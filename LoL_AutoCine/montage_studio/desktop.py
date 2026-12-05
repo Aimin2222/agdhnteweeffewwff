@@ -136,6 +136,12 @@ class Studio:
                         self.status.set("録画プレビュー出力・客観QA PASS / 実LoL撮影未検証")
                         self.append(json.dumps(data["plan"]["sync_analysis"],ensure_ascii=False,indent=2))
                         self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
+                        handoff=data["plan"].get("capture_handoff",{})
+                        requests=handoff.get("shots",[])
+                        ready=sum(s["status"]=="WAIT_LIVE_EVIDENCE" for s in requests)
+                        hold=sum(s["status"]=="HOLD_CAPTURE_PROPOSAL" for s in requests)
+                        self.append(f"3D撮影計画: {len(requests)}件 / 実機証拠待ち {ready}件 / "
+                                    f"ROFL登録待ち {len(requests)-ready-hold}件 / HOLD {hold}件（撮影なし）")
                         self.append("実機撮影・正式品質受入は未完了です。")
                     else:self.status.set("HOLD: 出力未確定");self.append(data)
         except queue.Empty:pass
