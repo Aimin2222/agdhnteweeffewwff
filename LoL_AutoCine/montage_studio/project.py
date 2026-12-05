@@ -5,6 +5,7 @@ import json
 from dataclasses import replace
 
 from . import media
+from .capture_bridge import draft_handoff
 from .reference import analyze_reference
 from .music import supplied_beats
 from .planner import FPS, Preferences, Sync, impacts, make_plan, number, PlanError
@@ -104,6 +105,7 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     plan["registered_reference"]=bool(reference)
     plan["reference_analysis"]=reference_report
     plan["scope"]="RECORDING_PREVIEW_ONLY"
+    plan["capture_handoff"]=draft_handoff(plan,sync,bool(replay))
     return video,music,plan,ffmpeg,ffprobe,start
 
 
@@ -135,6 +137,9 @@ def revise_plan(plan,begin_seconds,end_seconds,*,camera_factor=None,grade=None):
                 for axis,limit in (("yaw",45.),("zoom",12.),("fov",7.)):
                     k[axis]=round(max(-limit,min(limit,k[axis]*camera_factor)),4)
         changed.append(shot["shot_id"])
+    if "capture_handoff" in out:
+        out["capture_handoff"]={"schema":"AC_MONTAGE_CAPTURE_HANDOFF_V1",
+            "status":"STALE_REBUILD_REQUIRED","recorded":False,"visual_qa":"NOT_RUN"}
     out["status"]="REVISED_PLAN_ONLY"
     out["revision"]={"changed_shots":changed,"rendered":False}
     return out
