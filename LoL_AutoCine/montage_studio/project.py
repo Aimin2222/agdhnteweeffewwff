@@ -55,7 +55,14 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     source_info=media.probe(video,ffprobe);music_info=media.probe(music,ffprobe)
     media.stream(source_info,"audio")  # never silently discard game audio
     vf=int(media.duration(source_info,"video")*FPS+1e-6)
-    sync=Sync(**project["sync"])
+    if ("sync" in project)==("clock_ocr" in project):
+        raise PlanError("choose exactly one of manual sync or local clock OCR")
+    if "clock_ocr" in project:
+        from .sync_ocr import read_clock_sync
+        sync,sync_report=read_clock_sync(video,source_info,project["clock_ocr"],ffmpeg,progress)
+    else:
+        sync=Sync(**project["sync"])
+        sync_report={"method":"MANUAL_TWO_ANCHORS","status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
     if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
     events=scan_rows(load_json(project["events_json"]))
     aliases=project["player_aliases"]
@@ -90,6 +97,7 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at)
     plan["music_analysis"]={"method":method,"bpm":analysis.bpm,"periodicity":analysis.confidence,
                              "instrument_separation":"NOT_RUN","start_seconds":start}
+    plan["sync_analysis"]=sync_report
     plan["source_event_count"]=len(selected)
     plan["excluded_death_ids"]=[e.event_id for e in selected if e.role=="death" and not prefs.include_deaths]
     plan["registered_replay"]=bool(replay)
