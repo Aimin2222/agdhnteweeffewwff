@@ -5,18 +5,19 @@ import json
 import queue
 import threading
 import tkinter as tk
-from tkinter import filedialog, ttk, messagebox
+from tkinter import filedialog, ttk, messagebox, simpledialog
 
-from .project import create, load_json
+from .production import produce, revise
+from .direction import revision_range
 
 
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
-    required=("recording","music","events_json","aliases")
+    required=("recording","music","aliases") if values.get("allow_event_scan") else ("recording","music","events_json","aliases")
     if any(not values.get(k,"").strip() for k in required):
         raise ValueError("録画・楽曲・イベントJSON・対象名が必要です")
     project={"schema":"AC_MONTAGE_PROJECT_V1",
-        **{k:values[k].strip() for k in ("recording","music","events_json")},
+        **{k:values.get(k,"").strip() for k in ("recording","music","events_json")},
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
         "music_start":float(values.get("music_start") or 0),
         "preferences":{"include_deaths":bool(values.get("include_deaths",False))}}
@@ -38,9 +39,16 @@ def project_from_fields(values):
 class Studio:
     def __init__(self,root):
         self.root=root
-        root.title("AutoCine | Montage Studio（先行試験版）")
-        root.geometry("920x770");root.minsize(760,650);root.protocol("WM_DELETE_WINDOW",self.close)
+        root.title("AutoCine | Montage Studio（制作候補版）")
+        root.geometry("960x820");root.minsize(780,680);root.protocol("WM_DELETE_WINDOW",self.close)
         self.messages=queue.Queue();self.running=False;self.result=None
+        self.stop=threading.Event()
+        self.preset=tk.StringVar(value="auto")
+        self.instruction=tk.StringVar(value="")
+        self.model=tk.StringVar(value="")
+        self.capture_scope=tk.StringVar(value="off")
+        self.approved_blue=tk.BooleanVar(value=False);self.approved_red=tk.BooleanVar(value=False)
+        self.settings_text=tk.StringVar(value="自動演出 / 録画のみ / AIなし")
         self.fields={k:tk.StringVar(value="0" if k=="music_start" else "") for k in (
             "recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","music_start","music_duration","output","clock_roi","clock_start","clock_end")}
         self.deaths=tk.BooleanVar(value=False)
@@ -49,12 +57,12 @@ class Studio:
         self.status=tk.StringVar(value="素材を登録してください")
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
         ttk.Label(p,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(anchor="w")
-        ttk.Label(p,text="録画プレビュー · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
-        ttk.Label(p,text="先行試験版：ROFL撮影は未接続です。既存スキャンのイベントJSONと手動同期またはローカル時計OCRで編集できます。",
+        ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
+        ttk.Label(p,text="制作候補版：録画編集・任意の3D撮影・区間修正。実機未検証の撮影は本人の事前確認が必要です。",
                   wraplength=740).pack(anchor="w",pady=(0,8))
         files=ttk.LabelFrame(p,text="01   素材登録",padding=8);files.pack(fill="x")
         rows=(("recording","実プレイ動画",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
-              ("replay","リプレイ（登録のみ）",(("ROFL","*.rofl"),)),
+              ("replay","リプレイ（任意）",(("ROFL","*.rofl"),)),
               ("music","楽曲",(("音声","*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.mp4"),)),
               ("reference","参考動画 / URL",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
               ("events_json","スキャンイベント",(("JSON","*.json"),)))
@@ -84,10 +92,17 @@ class Studio:
         out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
+        settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
+        ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
+        ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
         actions=ttk.Frame(p);actions.pack(fill="x",pady=8)
         self.savebtn=ttk.Button(actions,text="計画・QA保存",command=self.save_result,state="disabled")
         self.savebtn.pack(side="right",padx=(8,0))
-        self.btn=ttk.Button(actions,text="Montage制作開始（録画プレビュー）",command=self.start)
+        self.revbtn=ttk.Button(actions,text="部分修正",command=self.start_revision)
+        self.revbtn.pack(side="right",padx=(8,0))
+        self.cancelbtn=ttk.Button(actions,text="停止予約",command=self.cancel,state="disabled")
+        self.cancelbtn.pack(side="right",padx=(8,0))
+        self.btn=ttk.Button(actions,text="Montage制作開始",command=self.start)
         self.btn.pack(side="left",fill="x",expand=True)
         ttk.Label(p,textvariable=self.status,wraplength=760).pack(anchor="w")
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="both",expand=True,pady=(6,0))
@@ -104,23 +119,107 @@ class Studio:
     def pick_output(self):
         v=filedialog.asksaveasfilename(defaultextension=".mp4",filetypes=[("MP4","*.mp4")],confirmoverwrite=False)
         if v:self.fields["output"].set(v)
+    def configure_production(self):
+        if self.running:return
+        dlg=tk.Toplevel(self.root);dlg.title("制作設定");dlg.transient(self.root)
+        panel=ttk.Frame(dlg,padding=12);panel.pack(fill="both",expand=True)
+        ttk.Label(panel,text="演出プリセット").grid(row=0,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=self.preset,state="readonly",values=("auto","clean","cinematic","impact")).grid(row=0,column=1,sticky="ew")
+        ttk.Label(panel,text="希望する演出（任意）").grid(row=1,column=0,sticky="w")
+        ttk.Entry(panel,textvariable=self.instruction,width=46).grid(row=1,column=1,sticky="ew")
+        ttk.Label(panel,text="任意の導入済みOllama").grid(row=2,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=self.model,state="readonly",values=("","qwen3:1.7b","qwen3:4b")).grid(row=2,column=1,sticky="ew")
+        ttk.Label(panel,text="3D撮影（実機候補）").grid(row=3,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("off","scan","first","all")).grid(row=3,column=1,sticky="ew")
+        ttk.Checkbutton(panel,text="BLUE側 thirdを実機目視で承認済み",variable=self.approved_blue).grid(row=4,column=0,columnspan=2,sticky="w")
+        ttk.Checkbutton(panel,text="RED側 thirdを実機目視で承認済み",variable=self.approved_red).grid(row=5,column=0,columnspan=2,sticky="w")
+        ttk.Label(panel,text="off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補。事前に対応リプレイを1xで一時停止・俯瞰対象固定し、他のカメラアプリを閉じてください。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
+                  wraplength=530).grid(row=6,column=0,columnspan=2,sticky="w",pady=8)
+        def close_settings():
+            self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'}")
+            dlg.destroy()
+        ttk.Button(panel,text="確定",command=close_settings).grid(row=7,column=1,sticky="e")
+        dlg.protocol("WM_DELETE_WINDOW",close_settings)
+        panel.columnconfigure(1,weight=1)
+        dlg.grab_set()
+
+    def settings(self,revision=False):
+        opts={"instruction":self.instruction.get(),"preset":self.preset.get()}
+        if self.model.get():
+            if revision:raise ValueError("部分修正ではルール演出を使用します。AIをなしにしてください")
+            if self.capture_scope.get()!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
+            if not messagebox.askyesno("ローカルAI使用確認","導入済み・起動済みのローカルOllama 1回のみの利用を許可しますか？"):
+                return None
+            opts["model"]=self.model.get()
+        if self.capture_scope.get()!="off":
+            ledger={}
+            if self.approved_blue.get():ledger["BLUE"]=["third"]
+            if self.approved_red.get():ledger["RED"]=["third"]
+            if revision and self.capture_scope.get()=="scan":raise ValueError("部分修正で新規イベント取得はできません")
+            if self.capture_scope.get()!="scan" and not ledger:raise ValueError("実機目視で承認済みのサイドが必要です")
+            if not messagebox.askyesno("実機撮影の個別確認",
+                "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いて1x一時停止・俯瞰対象固定にし、他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"):
+                return None
+            opts["capture"]={"scope":"changed" if revision else self.capture_scope.get(),
+                             "confirmed_same_replay":True,"confirmed_exclusive":True,"approved":ledger}
+        return opts
+
+    def _launch(self,job):
+        self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled")
+        self.cancelbtn.configure(state="normal");self.savebtn.configure(state="disabled")
+        self.result=None;self.status.set("素材を確認しています")
+        def worker():
+            try:self.messages.put(("result",job(self.stop,lambda s:self.messages.put(("progress",s)))))
+            except Exception as e:self.messages.put(("error",str(e)))
+        threading.Thread(target=worker,daemon=False).start()
+
+    def cancel(self):
+        if self.running:
+            self.stop.set();self.cancelbtn.configure(state="disabled")
+            self.append("停止予約: 実行中のFFmpeg処理が終了した安全境界、または撮影停止時に止めます。")
+
     def start(self):
         if self.running:return
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
         values["auto_clock"]=self.auto_clock.get()
         values["same_match"]=self.same_match.get()
+        values["allow_event_scan"]=self.capture_scope.get()!="off"
         try:
             project=project_from_fields(values)
             if not values["output"]:raise ValueError("新規出力先を選択してください")
+            opts=self.settings()
+            if opts is None:return
         except (ValueError,TypeError) as e:
             messagebox.showwarning("入力不足",str(e));return
-        self.running=True;self.btn.configure(state="disabled");self.savebtn.configure(state="disabled")
-        self.result=None;self.status.set("素材を確認しています")
-        def worker():
-            try:self.messages.put(("result",create(project,values["output"],progress=lambda s:self.messages.put(("progress",s)))))
-            except Exception as e:self.messages.put(("error",str(e)))
-        threading.Thread(target=worker,daemon=False).start()
+        self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,**opts))
+
+    def start_revision(self):
+        if self.running:return
+        manifest=filedialog.askopenfilename(title="旧制作フォルダのmanifest.json",filetypes=[("JSON","*.json")])
+        if not manifest:return
+        try:interval=revision_range(self.instruction.get())
+        except ValueError as e:messagebox.showwarning("修正範囲",str(e));return
+        begin=simpledialog.askfloat("部分修正","開始秒（出力動画基準）",minvalue=0,
+                                    initialvalue=interval[0] if interval else 0,parent=self.root)
+        if begin is None:return
+        end=simpledialog.askfloat("部分修正","終了秒（交差するショットをまとめて更新）",minvalue=0,
+                                  initialvalue=interval[1] if interval else begin+1,parent=self.root)
+        if end is None:return
+        output=filedialog.asksaveasfilename(defaultextension=".mp4",filetypes=[("MP4","*.mp4")],confirmoverwrite=False)
+        if not output:return
+        try:
+            opts=self.settings(revision=True)
+            if opts is None:return
+            if opts.get("capture"):
+                factor=simpledialog.askfloat("カメラ強度","変更倍率0〜1.6（1=現状、キャンセルで中止）",
+                                             minvalue=0,maxvalue=1.6,initialvalue=1,parent=self.root)
+                if factor is None:return
+                opts["camera_factor"]=factor
+        except (ValueError,TypeError) as e:
+            messagebox.showwarning("入力不足",str(e));return
+        self._launch(lambda stop,progress:revise(manifest,output,begin,end,stop=stop,progress=progress,**opts))
+
     def append(self,msg):
         self.log.configure(state="normal");self.log.insert("end",msg+"\n");self.log.see("end");self.log.configure(state="disabled")
     def poll(self):
@@ -130,19 +229,16 @@ class Studio:
                 if tag=="progress":
                     self.status.set(data);self.append(data)
                 else:
-                    self.running=False;self.btn.configure(state="normal")
+                    self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
-                        self.status.set("録画プレビュー出力・客観QA PASS / 実LoL撮影未検証")
-                        self.append(json.dumps(data["plan"]["sync_analysis"],ensure_ascii=False,indent=2))
+                        capture=data["qa"].get("captured_shots",0)
+                        self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
                         self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
-                        handoff=data["plan"].get("capture_handoff",{})
-                        requests=handoff.get("shots",[])
-                        ready=sum(s["status"]=="WAIT_LIVE_EVIDENCE" for s in requests)
-                        hold=sum(s["status"]=="HOLD_CAPTURE_PROPOSAL" for s in requests)
-                        self.append(f"3D撮影計画: {len(requests)}件 / 実機証拠待ち {ready}件 / "
-                                    f"ROFL登録待ち {len(requests)-ready-hold}件 / HOLD {hold}件（撮影なし）")
-                        self.append("実機撮影・正式品質受入は未完了です。")
+                        self.append("制作履歴: "+data["manifest"])
+                        if data["qa"].get("freeze_candidate_shots"):
+                            self.append("停止画候補の目視確認が必要です。")
+                        self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")
                     else:self.status.set("HOLD: 出力未確定");self.append(data)
         except queue.Empty:pass
         self.root.after(150,self.poll)

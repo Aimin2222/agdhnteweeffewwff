@@ -1,0 +1,393 @@
+"""End-to-end local production + immutable, shot-granularity revision bundles.
+
+No worker/Task dispatch, credentials, install, or remote AI. A live capture
+is explicit; default is the recording path. Each output is create-only.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+import copy
+import hashlib
+import json
+import os
+import shutil
+import tempfile
+import uuid
+
+from . import media
+from .direction import choose_direction, shot_style, validate_style, revision_range
+from .live_capture import capture_shots, collect_event_export, validate_capture_options
+from .planner import FPS, PlanError, Sync, number
+from .project import prepare, revise_plan
+from .capture_bridge import draft_handoff
+from .production_render import RENDERER_VERSION, assemble, cutaway_ranges, render_checked, verify_segment
+
+SCHEMA="AC_MONTAGE_PRODUCTION_V1"
+MAX_MANIFEST=16*1024*1024
+
+
+def _sha(path):
+    h=hashlib.sha256()
+    with Path(path).open("rb") as f:
+        for block in iter(lambda:f.read(1024*1024),b""):h.update(block)
+    return h.hexdigest()
+
+
+def _file_info(path):
+    p=media.local_file(path)
+    before=p.stat()
+    digest=_sha(p)
+    after=p.stat()
+    if (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
+        raise PlanError("素材の読み取り中に変更を検出")
+    return {"bytes":after.st_size,"sha256":digest}
+
+
+def _fingerprints(project,require_events=True):
+    result={}
+    for name in ("recording","music","events_json","replay","reference"):
+        p=project.get(name)
+        if not p:continue
+        if name=="reference" and isinstance(p,str) and p.startswith(("https://","http://")):
+            # Registered only. Never fetch the URL.
+            continue
+        path=media.local_file(p)
+        result[name]={"path":str(path),**_file_info(path)}
+    required={"recording","music"}|({"events_json"} if require_events else set())
+    if not required<=set(result):raise PlanError("素材不足")
+    return result
+
+
+def _canonical(v):
+    return json.dumps(v,ensure_ascii=False,allow_nan=False,sort_keys=True,separators=(",",":"))
+
+
+def _same(a,b):return _canonical(a)==_canonical(b)
+
+
+def _json_write(path,value):
+    with Path(path).open("x",encoding="utf-8") as f:
+        f.write(json.dumps(value,ensure_ascii=False,allow_nan=False,indent=2))
+        f.write("\n")
+
+
+def _json_read(path):
+    p=media.local_file(path,{".json"})
+    if p.stat().st_size>MAX_MANIFEST:raise PlanError("制作履歴が大きすぎます")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _stop(stop):
+    if stop is not None and stop.is_set():raise PlanError("CANCELLED_NO_RETRY")
+
+
+@contextmanager
+def production_lock():
+    # Separate from AutoCine's protected Task locks. Same local user's Studio
+    # processes share this marker; stale foreign markers are never deleted.
+    p=Path(tempfile.gettempdir())/"AutoCine-Montage-Studio-production.lock"
+    token=uuid.uuid4().hex
+    try:
+        with p.open("x",encoding="ascii") as f:f.write(token)
+    except FileExistsError as exc:
+        raise PlanError("他のStudio制作中、または未確認の停止マーカーがあります") from exc
+    try:yield
+    finally:
+        if not p.is_symlink() and p.is_file() and p.read_text(encoding="ascii")==token:
+            p.unlink()
+
+
+def _output_paths(output):
+    if not isinstance(output,(str,os.PathLike)) or str(output).startswith(("//","\\\\")) or "://" in str(output):
+        raise PlanError("ローカルの新規MP4を指定してください")
+    p=Path(output).expanduser()
+    if p.suffix.lower()!=".mp4" or p.exists() or p.is_symlink() or not p.parent.is_dir():
+        raise PlanError("新規MP4を指定してください（上書き禁止）")
+    out=p.parent.resolve(strict=True)/p.name
+    root=out.with_name(out.stem+".autocine")
+    if root.exists() or root.is_symlink():raise PlanError("同名の制作履歴が存在します（上書き禁止）")
+    return out,root
+
+
+def _engine(ffmpeg,ffprobe):
+    return {"renderer":RENDERER_VERSION,"ffmpeg":_file_info(ffmpeg),"ffprobe":_file_info(ffprobe)}
+
+
+def _snapshot(project):
+    # Capture approval/model options never persist as reusable authorization.
+    allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
+             "player_aliases","music_start","music_duration","preferences","beats")
+    p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
+    for name in ("recording","music","events_json","replay","reference"):
+        path=p.get(name)
+        if path and not (name=="reference" and isinstance(path,str) and path.startswith(("http://","https://"))):
+            p[name]=str(media.local_file(path))
+    return p
+
+
+def _plan_check(plan,source,music,start,ffprobe):
+    source_info=media.probe(source,ffprobe);music_info=media.probe(music,ffprobe)
+    media.stream(source_info,"audio");media.stream(music_info,"audio")
+    # Ensure original audio covers the used recording interval, not just a
+    # present stream. Don't silently pad a truncated source track.
+    sv=media.duration(source_info,"video");sa=media.duration(source_info,"audio")
+    shots=media._validate_plan(plan,int(sv*FPS+1e-6),int((media.duration(music_info,"audio")-start)*FPS+1e-6))
+    if any(s["source_end"]/FPS>sa+.01 for s in shots):raise PlanError("録画の音声範囲が不足")
+    ids=[s.get("shot_id") for s in shots]
+    if (len(set(ids))!=len(ids) or any(not isinstance(s,str) or not s.startswith("shot-") or
+        not s[5:].isascii() or not s[5:].isdigit() or len(s)>16 for s in ids)):
+        raise PlanError("制作ショットID不正")
+    for shot in shots:
+        times=[e["output_frame"] for e in shot["events"]]
+        if any(type(v) is not int for v in times) or times!=sorted(times):raise PlanError("イベント順序が不正")
+    return shots
+
+
+def _key(shot,style,capture,assets,engine):
+    v={"shot":shot,"style":style,"capture":capture,
+       "recording":assets["recording"]["sha256"],"engine":engine}
+    return hashlib.sha256(_canonical(v).encode()).hexdigest()
+
+
+def _copy_verified(src,dst,info):
+    if not _same(_file_info(src),info) or dst.exists():raise PlanError("既存成果・再利用素材のハッシュHOLD")
+    with src.open("rb") as f,dst.open("xb") as g:shutil.copyfileobj(f,g,1024*1024)
+    if not _same(_file_info(dst),info) or not _same(_file_info(src),info):
+        raise PlanError("再利用素材のreadback不一致")
+
+
+def _capture_record(root,captures):
+    result={}
+    for sid,record in captures.items():
+        fixed=sid+"-capture.mp4";wav=sid+"-capture.wav"
+        if record.get("video")!=fixed or record.get("audio")!=wav:
+            raise PlanError("3D撮影素材名不正")
+        result[sid]={"video":fixed,"audio":wav,"video_info":_file_info(root/fixed),
+                     "audio_info":_file_info(root/wav),"qa":record["qa"]}
+    return result
+
+
+def _verify_capture_entries(root,entries,ids):
+    if not isinstance(entries,dict) or not set(entries)<=set(ids):raise PlanError("撮影履歴が不正")
+    for sid,row in entries.items():
+        if (row.get("video")!=sid+"-capture.mp4" or row.get("audio")!=sid+"-capture.wav" or
+            row.get("qa",{}).get("status")!="PASS_CAPTURE_MEASUREMENT_ONLY" or
+            not _same(_file_info(root/row["video"]),row["video_info"]) or
+            not _same(_file_info(root/row["audio"]),row["audio_info"])):
+            raise PlanError("撮影履歴のreadback不一致")
+
+
+def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
+                   *,parent=None,parent_root=None,changed=None):
+    shots=_plan_check(plan,project["recording"],project["music"],start,ffprobe)
+    ids=[s["shot_id"] for s in shots]
+    _verify_capture_entries(root,captures,ids)
+    if set(styles)!=set(ids):raise PlanError("演出計画の対応不一致")
+    rows=[]
+    for i,shot in enumerate(shots):
+        _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
+        style=validate_style(styles[sid]);capture=captures.get(sid)
+        key=_key(shot,style,capture,assets,engine)
+        n=shot["output_end"]-shot["output_start"]
+        if parent is not None and sid not in changed:
+            old=parent["segments"][i]
+            if old["shot_id"]!=sid or old["filename"]!=name or old["cache_key"]!=key:
+                raise PlanError("未変更区間の依存hash不一致")
+            progress(f"再利用中 {i+1}/{len(shots)}")
+            _copy_verified(parent_root/name,root/name,old["file"])
+            qa=verify_segment(root/name,n,ffmpeg,ffprobe)
+            row={**old,"qa":qa,"reused":True}
+        else:
+            progress(f"編集・区間品質検査 {i+1}/{len(shots)}")
+            row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
+                               capture=root/capture["video"] if capture else None)
+            row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
+        row["cutaway_ranges"]=cutaway_ranges(shot) if capture else []
+        rows.append(row)
+    _stop(stop)
+    candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,progress)
+    qa["segment_count"]=len(rows)
+    qa["reused_segments"]=sum(r["reused"] for r in rows)
+    qa["repaired_segments"]=sum(bool(r["automatic_repair"]) and not r["reused"] for r in rows)
+    qa["freeze_candidate_shots"]=[r["shot_id"] for r in rows if r["qa"]["freeze_candidate"]]
+    qa["captured_shots"]=len(captures)
+    qa["music_used_seconds"]=plan["duration_frames"]/FPS
+    qa["music_scope"]="SELECTED_SHOTS_CONTINUOUS_SECTION_NOT_FULL_TRACK_GUARANTEE"
+    qa["capture_visual_review"]="NOT_RUN"
+    return rows,candidate,qa
+
+
+def _finish(root,out,candidate,manifest,assets,stop):
+    _stop(stop)
+    if not _same(_fingerprints(manifest["project"]),assets):raise PlanError("素材の原本変更を検出")
+    manifest["output"]={"path":str(out),**_file_info(candidate)}
+    # Write bundle first, publish the validated MP4 last, create-only.
+    _json_write(root/"manifest.json",manifest)
+    # This binds the approved candidate. Revision additionally requires the
+    # actual external output and absence of HOLD. No post-publication writes.
+    _json_write(root/"complete.json",{"schema":SCHEMA,"manifest_sha256":_sha(root/"manifest.json"),
+                                     "output_sha256":manifest["output"]["sha256"]})
+    _stop(stop)
+    try:os.link(candidate,out)
+    except OSError as exc:raise PlanError("MP4の安全な確定に失敗（既存出力未変更）") from exc
+    return {"status":manifest["status"],"plan":manifest["plan"],"qa":manifest["qa"],
+            "manifest":str(root/"manifest.json"),"output":str(out),
+            "direction":manifest["direction"],"windows_replay_capture":manifest["windows_replay_capture"],
+            "formal_montage_acceptance":False}
+
+
+def _hold(root,exc):
+    # Never overwrite a previous attempt. Local diagnostic only.
+    try:_json_write(root/"hold.json",{"status":"HOLD_NO_RETRY","reason":str(exc)[:1000]})
+    except (OSError,ValueError):pass
+
+
+def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",model=None,capture=None,
+            stop=None,progress=lambda s:None):
+    project=_snapshot(project)
+    opts=validate_capture_options(capture)
+    if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/allのみ")
+    if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
+    out,root=_output_paths(output)
+    with production_lock():
+        root.mkdir()
+        try:
+            _stop(stop)
+            progress("素材の原本とツールを確認中")
+            if not project.get("events_json"):
+                if opts is None:raise PlanError("イベントJSONまたは本人確認したROFLイベント取得が必要")
+                preexisting=_fingerprints(project,require_events=False)
+                # Deposit the generated source evidence in this immutable bundle.
+                events_path=root/"source-events.json"
+                collect_event_export(project,opts,events_path,stop=stop,progress=progress)
+                project["events_json"]=str(events_path.resolve())
+                assets=_fingerprints(project)
+                if not _same({k:v for k,v in assets.items() if k!="events_json"},preexisting):
+                    raise PlanError("イベント取得中に原本が変化")
+            elif opts is not None and opts["scope"]=="scan":
+                raise PlanError("イベント取得のみモードではイベントJSON欄を空にしてください")
+            else:
+                assets=_fingerprints(project)
+            source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress)
+            engine=_engine(ffmpeg,ffprobe)
+            _plan_check(plan,source,music,start,ffprobe)
+            _stop(stop)
+            progress("演出を設計中")
+            style,direction=choose_direction(instruction,preset,model=model,
+               summary={"shots":len(plan["shots"]),"duration_frames":plan["duration_frames"],
+                        "bpm":plan["music_analysis"].get("bpm"),
+                        "reference_median_cut_interval":plan["reference_analysis"].get("median_candidate_interval"),
+                        "reference_motion_proxy":plan["reference_analysis"].get("median_motion_proxy"),
+                        "reference_saturation_proxy":plan["reference_analysis"].get("mean_saturation_proxy"),
+                        "event_counts":[len(s["events"]) for s in plan["shots"]]})
+            styles={s["shot_id"]:shot_style(style,s) for s in plan["shots"]}
+            _stop(stop)
+            raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
+            captures=_capture_record(root,raw)
+            plan["scope"]="HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION"
+            rows,candidate,qa=_render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress)
+            manifest={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":assets,"engine":engine,
+                      "plan":plan,"styles":styles,"segments":rows,"captures":captures,"music_start":start,
+                      "direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},"qa":qa,"parent":None,
+                      "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if captures else "NOT_RUN",
+                      "formal_montage_acceptance":False}
+            return _finish(root,out,candidate,manifest,assets,stop)
+        except Exception as exc:
+            _hold(root,exc);raise
+
+
+def _load_parent(path,ffmpeg,ffprobe):
+    p=media.local_file(path,{".json"});root=p.parent
+    if p.name!="manifest.json" or (root/"hold.json").exists():raise PlanError("成功した制作履歴を指定してください")
+    m=_json_read(p);complete=_json_read(root/"complete.json")
+    if (m.get("schema")!=SCHEMA or m.get("status")!="PASS_LOCAL_MEDIA_CANDIDATE" or
+            complete.get("schema")!=SCHEMA or complete.get("manifest_sha256")!=_sha(p) or
+            complete.get("output_sha256")!=m["output"]["sha256"]):
+        raise PlanError("完成履歴の証拠が不足")
+    if (not _same(_file_info(m["output"]["path"]),{k:m["output"][k] for k in ("bytes","sha256")}) or
+            not _same(_fingerprints(m["project"]),m["assets"]) or
+            not _same(_engine(ffmpeg,ffprobe),m["engine"])):
+        raise PlanError("旧出力・素材・レンダラーの同一性HOLD")
+    plan=m["plan"]
+    shots=_plan_check(plan,m["project"]["recording"],m["project"]["music"],m["music_start"],ffprobe)
+    ids=[s["shot_id"] for s in shots]
+    _verify_capture_entries(root,m["captures"],ids)
+    rows=m["segments"]
+    if len(rows)!=len(shots) or set(m["styles"])!=set(ids):raise PlanError("旧区間の対応不一致")
+    for i,(shot,row) in enumerate(zip(shots,rows)):
+        sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
+        if (row["shot_id"]!=sid or row["filename"]!=name or
+            row["cache_key"]!=_key(shot,validate_style(m["styles"][sid]),m["captures"].get(sid),m["assets"],m["engine"]) or
+            not _same(_file_info(root/name),row["file"])):
+            raise PlanError("旧区間cache hash不一致")
+    return p,root,m
+
+
+def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",
+           camera_factor=None,capture=None,stop=None,progress=lambda s:None):
+    """Whole intersecting shots only, cached bytes for every unchanged shot.
+    Recapture is an explicit new operation, never inherited from history.
+    """
+    opts=validate_capture_options(capture)
+    if opts is not None and opts["scope"]!="changed":raise PlanError("部分撮影はchangedのみ")
+    if camera_factor is not None and opts is None:raise PlanError("カメラ変更には実機再撮影の新規確認が必要")
+    out,root=_output_paths(output)
+    with production_lock():
+        ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
+        p,old_root,old=_load_parent(manifest_path,ffmpeg,ffprobe)
+        parent_sha=_sha(p)
+        if begin is None and end is None:
+            interval=revision_range(instruction)
+            if interval is None:raise PlanError("修正範囲を秒または時刻で明示してください")
+            begin,end=interval
+        begin,end=number(begin,"revision begin"),number(end,"revision end")
+        if camera_factor is None and any(word in instruction for word in ("カメラ","回り込み")):
+            if opts is None:raise PlanError("カメラ指示には今回の実機再撮影確認が必要")
+            if any(word in instruction for word in ("控え","抑え","減ら")):camera_factor=.65
+            elif any(word in instruction for word in ("派手","強","激し")):camera_factor=1.25
+            else:raise PlanError("カメラ変更倍率を明示してください")
+        original=old["plan"]
+        if not 0<=begin<end<=original["duration_frames"]/FPS+.000001:
+            raise PlanError("部分修正範囲が不正")
+        changed={s["shot_id"] for s in original["shots"] if s["output_start"]/FPS<end and s["output_end"]/FPS>begin}
+        if not changed:raise PlanError("部分修正の対象なし")
+        if camera_factor is not None:
+            plan=revise_plan(original,begin,end,camera_factor=camera_factor)
+        else:plan=copy.deepcopy(original)
+        anchors=original["capture_handoff"]["sync_anchors"]
+        plan["capture_handoff"]=draft_handoff(plan,Sync(**anchors),bool(old["project"].get("replay")))
+        style,direction=choose_direction(instruction,preset)
+        styles=copy.deepcopy(old["styles"])
+        for s in plan["shots"]:
+            if s["shot_id"] in changed:styles[s["shot_id"]]=shot_style(style,s)
+        plan["revision"]={"changed_shots":sorted(changed),"requested_seconds":[begin,end],
+                          "rendered":True,"parent_manifest_sha256":parent_sha}
+        root.mkdir()
+        try:
+            _stop(stop)
+            captures={}
+            for sid,record in old["captures"].items():
+                if opts is not None and sid in changed:continue
+                _copy_verified(old_root/record["video"],root/record["video"],record["video_info"])
+                _copy_verified(old_root/record["audio"],root/record["audio"],record["audio_info"])
+                captures[sid]=copy.deepcopy(record)
+            if opts:
+                raw=capture_shots(old["project"],plan,opts,root,ffmpeg,ffprobe,shot_ids=changed,
+                                  stop=stop,progress=progress)
+                captures.update(_capture_record(root,raw))
+            plan["scope"]="HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION"
+            rows,candidate,qa=_render_bundle(root,old["project"],plan,styles,captures,old["assets"],old["engine"],
+                                            ffmpeg,ffprobe,old["music_start"],stop,progress,
+                                            parent=old,parent_root=old_root,changed=changed)
+            # Source revision, prior MP4 and all prior cache entries must stay unchanged.
+            _,_,fresh=_load_parent(p,ffmpeg,ffprobe)
+            if _sha(p)!=parent_sha or not _same(fresh,old):raise PlanError("旧制作履歴の変更HOLD")
+            m={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":old["project"],"assets":old["assets"],
+               "engine":old["engine"],"plan":plan,"styles":styles,"segments":rows,
+               "captures":captures,"music_start":old["music_start"],"direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},
+               "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
+               "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if captures else "NOT_RUN",
+               "formal_montage_acceptance":False}
+            return _finish(root,out,candidate,m,old["assets"],stop)
+        except Exception as exc:_hold(root,exc);raise
