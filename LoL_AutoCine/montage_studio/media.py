@@ -1,0 +1,196 @@
+"""Local FFmpeg render and objective QA. No changes to existing AutoCine recorder."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+
+from .planner import FPS, PlanError
+from .music import analyze_pcm
+
+
+class MediaError(RuntimeError):
+    pass
+
+
+def local_file(value, suffixes=None):
+    # A local regular file only; no URL/protocol or implicit shell expansion.
+    if not isinstance(value,(str,os.PathLike)) or str(value).startswith(("//","\\\\")) or "://" in str(value):
+        raise MediaError("only local filesystem paths are supported")
+    p=Path(value).expanduser()
+    if not p.is_file() or p.is_symlink():
+        raise MediaError("素材は既存のローカル通常ファイルを指定してください")
+    p=p.resolve(strict=True)
+    if suffixes and p.suffix.lower() not in suffixes:
+        raise MediaError(f"未対応のファイル拡張子: {p.suffix}")
+    return p
+
+
+def tools(ffmpeg=None,ffprobe=None):
+    paths=[ffmpeg or shutil.which("ffmpeg"),ffprobe or shutil.which("ffprobe")]
+    if not all(paths):
+        raise MediaError("既存のFFmpegとffprobeをPATHに用意してください（自動DLなし）")
+    return tuple(str(local_file(Path(p).resolve(strict=True))) for p in paths)
+
+
+def call(args,timeout=900,stdout=subprocess.PIPE):
+    try:
+        p=subprocess.run([str(a) for a in args],stdout=stdout,stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL,timeout=timeout,check=False)
+    except subprocess.TimeoutExpired as e:
+        raise MediaError("メディア処理の時間上限に達しました") from e
+    if p.returncode:
+        error=p.stderr.decode("utf-8","replace")[-2000:]
+        raise MediaError(f"FFmpeg/ffprobe終了コード {p.returncode}: {error}")
+    return p
+
+
+def probe(path, ffprobe, count=False):
+    cmd=[ffprobe,"-v","error","-protocol_whitelist","file,pipe","-show_streams","-show_format","-of","json"]
+    if count:cmd+=["-count_frames"]
+    p=call(cmd+[str(path)],timeout=1200 if count else 60)
+    return json.loads(p.stdout)
+
+
+def stream(data,kind):
+    rows=[s for s in data.get("streams",[]) if s.get("codec_type")==kind and not s.get("disposition",{}).get("attached_pic")]
+    if not rows:raise MediaError(f"{kind} stream missing")
+    return rows[0]
+
+
+def duration(data,kind=None):
+    item=stream(data,kind) if kind else data["format"]
+    try:d=float(item.get("duration") or data["format"]["duration"])
+    except (ValueError,TypeError,KeyError) as e:raise MediaError("素材の長さを特定できません") from e
+    if not np.isfinite(d) or d<=0:raise MediaError("invalid duration")
+    return d
+
+
+def decode_music(path,ffmpeg,seconds,start=0.):
+    if not 4<=seconds<=900 or start<0:raise MediaError("楽曲分析範囲は4〜900秒です")
+    p=call([ffmpeg,"-hide_banner","-v","error","-nostdin","-ss",f"{start:.9f}","-protocol_whitelist","file,pipe","-i",path,
+            "-t",f"{seconds:.9f}","-map","0:a:0","-vn","-ac","1","-ar","11025",
+            "-f","f32le","-"],timeout=180)
+    pcm=np.frombuffer(p.stdout,dtype="<f4")
+    return analyze_pcm(pcm)
+
+
+def _sec(n):return f"{n/FPS:.9f}"
+
+
+def _validate_plan(plan,source_frames,music_frames):
+    if plan.get("schema")!="AC_MONTAGE_PLAN_V1" or plan.get("fps")!=FPS:
+        raise MediaError("unsupported plan")
+    shots=plan.get("shots")
+    if not isinstance(shots,list) or not 1<=len(shots)<=200:
+        raise MediaError("invalid shot count")
+    cursor=0; src_end=0; beats=set(plan["beat_frames"])
+    for shot in shots:
+        a,b,c,d,impact=[shot[k] for k in ("source_start","source_end","output_start","output_end","anchor_output")]
+        if any(type(x) is not int for x in (a,b,c,d,impact)) or not (0<=src_end<=a<b<=source_frames and c==cursor and d>c and b-a==d-c and c<=impact<d and impact in beats):
+            raise MediaError("plan interval/beat invariant failed")
+        evs=shot["events"]
+        if not evs or not any(e["id"]==shot["anchor_event"] and e["output_frame"]==impact for e in evs):
+            raise MediaError("anchor mismatch")
+        if any(not(a<=e["source_frame"]<b and e["output_frame"]==c+e["source_frame"]-a) for e in evs):
+            raise MediaError("event timing mismatch")
+        g=shot["grade"]
+        if not isinstance(g,(int,float)) or not 0<=g<=1:raise MediaError("invalid grade")
+        cursor=d;src_end=b
+    if cursor!=plan["duration_frames"] or cursor>music_frames:raise MediaError("invalid duration")
+    return shots
+
+
+def _render_shot(source,shot,dst,ffmpeg):
+    n=shot["source_end"]-shot["source_start"]; d=_sec(n)
+    grade=shot["grade"]; contrast=1+grade*.12; sat=1+grade*.08
+    vf=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+        f"eq=contrast={contrast:.5f}:saturation={sat:.5f},format=yuv420p,"
+        f"trim=end_frame={n},setpts=PTS-STARTPTS")
+    af=f"aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad,atrim=duration={d},asetpts=PTS-STARTPTS"
+    # One shot per process, normalized H264 + lossless PCM, bounded threads.
+    call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",_sec(shot["source_start"]),
+        "-protocol_whitelist","file,pipe","-i",source,"-t",d,"-map","0:v:0","-map","0:a:0","-vf",vf,"-af",af,
+        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","17",
+        "-pix_fmt","yuv420p","-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000",
+        "-ac","2",dst],timeout=1200)
+
+
+def verify_output(path,expected_frames,ffmpeg,ffprobe):
+    p=probe(path,ffprobe,count=True)
+    v,a=stream(p,"video"),stream(p,"audio")
+    try:
+        frames=int(v["nb_read_frames"]); fps=float(Fraction(v["avg_frame_rate"]))
+        vd=duration(p,"video");ad=duration(p,"audio")
+    except (ValueError,KeyError,ZeroDivisionError) as e:raise MediaError("output timing probe failed") from e
+    exp=expected_frames/FPS
+    checks={"h264":v.get("codec_name")=="h264", "1080p":v.get("width")==1920 and v.get("height")==1080,
+        "60fps":abs(fps-60)<.03,"frame_count":frames==expected_frames,
+        "duration":abs(vd-exp)<=.05,"av_duration":abs(ad-vd)<=.08,
+        "aac_stereo":a.get("codec_name")=="aac" and a.get("channels")==2 and a.get("sample_rate")=="48000"}
+    # Decode both tracks with -xerror, and measure audio peak/mean.
+    q=call([ffmpeg,"-hide_banner","-v","info","-xerror","-nostdin","-protocol_whitelist","file,pipe","-i",path,"-map","0:v:0","-map","0:a:0","-af","volumedetect","-f","null","-"],timeout=1200)
+    log=q.stderr.decode("utf-8","replace")
+    peak=re.findall(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf)) dB",log)
+    mean=re.findall(r"mean_volume:\s*(-?(?:\d+(?:\.\d+)?|inf)) dB",log)
+    peak_db=float(peak[-1]) if peak else None;mean_db=float(mean[-1]) if mean else None
+    checks["audio_non_silent"]=mean_db is not None and mean_db>-55
+    checks["audio_headroom"]=peak_db is not None and peak_db<=-.1
+    if not all(checks.values()):raise MediaError("output QA HOLD: "+json.dumps(checks))
+    return {"status":"PASS_OBJECTIVE_MEDIA_QA","checks":checks,"frames":frames,
+            "fps":fps,"video_seconds":vd,"audio_seconds":ad,"audio_peak_db":peak_db,
+            "audio_mean_db":mean_db,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
+
+def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lambda x:None):
+    source=local_file(source);music=local_file(music)
+    if str(output).startswith(("//","\\\\")) or "://" in str(output):raise MediaError("local output required")
+    out=Path(output).expanduser()
+    if out.suffix.lower()!=".mp4" or out.exists() or out.is_symlink():
+        raise MediaError("新規 .mp4 出力先を指定（上書き禁止）")
+    if not out.parent.is_dir():raise MediaError("output parent missing")
+    out=out.parent.resolve()/out.name
+    src=probe(source,ffprobe);mu=probe(music,ffprobe)
+    source_video=stream(src,"video");stream(src,"audio");stream(mu,"audio")
+    if (not isinstance(music_start,(int,float)) or not np.isfinite(music_start) or music_start<0):
+        raise MediaError("invalid music start")
+    shots=_validate_plan(plan,int(duration(src,"video")*FPS+1e-6),int((duration(mu,"audio")-music_start)*FPS+1e-6))
+    d=_sec(plan["duration_frames"])
+    with tempfile.TemporaryDirectory(prefix=".autocine-montage-",dir=out.parent) as tmp:
+        root=Path(tmp); entries=[]
+        for i,shot in enumerate(shots):
+            name=f"shot-{i:04d}.mov"
+            progress(f"編集中 {i+1}/{len(shots)}")
+            _render_shot(source,shot,root/name,ffmpeg)
+            entries.append(f"file '{name}'\nduration {_sec(shot['output_end']-shot['output_start'])}\n")
+        lst=root/"segments.ffconcat";lst.write_text("ffconcat version 1.0\n"+"".join(entries),encoding="ascii")
+        candidate=root/"candidate.mp4"
+        # Continuous music track: never cut/restart BGM between clips.
+        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
+            "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.94:latency=1[a]")
+        progress("楽曲・ゲーム音を合成中")
+        call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1","-protocol_whitelist","file,pipe","-i",lst,
+              "-ss",f"{music_start:.9f}","-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,"-map","0:v:0","-map","[a]",
+              "-t",d,"-c:v","copy","-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
+              "-movflags","+faststart",candidate],timeout=1200)
+        progress("出力品質を検証中")
+        qa=verify_output(candidate,plan["duration_frames"],ffmpeg,ffprobe)
+        try:source_fps=float(Fraction(source_video["avg_frame_rate"]))
+        except (KeyError,ValueError,ZeroDivisionError):source_fps=None
+        qa["source_video"]={"width":source_video.get("width"),"height":source_video.get("height"),
+                            "avg_fps":source_fps,"scaled_or_padded":(source_video.get("width"),source_video.get("height"))!=(1920,1080),
+                            "fps_normalized":source_fps is None or abs(source_fps-60)>.03}
+        qa["music_and_game_mix"]="source_audio_plus_continuous_music"
+        # Same-directory file link is create-only, even if a competing file appears.
+        try:os.link(candidate,out)
+        except OSError as e:raise MediaError("新規出力の安全な確定に失敗しました（既存ファイルは未変更）") from e
+    return qa

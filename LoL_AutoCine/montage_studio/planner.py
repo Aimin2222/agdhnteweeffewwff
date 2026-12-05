@@ -1,0 +1,238 @@
+"""Deterministic frame-domain montage plan. Pure logic, no replay/API or media writes."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from math import isfinite
+from typing import Iterable
+
+FPS = 60
+SCHEMA = "AC_MONTAGE_PLAN_V1"
+
+
+class PlanError(ValueError):
+    """An explicit HOLD, never a guess at missing event/beat evidence."""
+
+
+def number(value, label: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+        raise PlanError(f"{label}: finite number required")
+    return float(value)
+
+
+def frame(value: float) -> int:
+    return round(number(value, "time") * FPS)
+
+
+def ident(value) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 128:
+        raise PlanError("invalid identifier")
+    return value.strip()
+
+
+def norm(value: str) -> str:
+    return "".join(value.split()).casefold() if isinstance(value, str) else ""
+
+
+@dataclass(frozen=True)
+class Sync:
+    """Two explicit match/recording anchors; refuse non-unit or unstable timebases."""
+    match0: float
+    video0: float
+    match1: float
+    video1: float
+
+    def __post_init__(self):
+        m0,v0,m1,v1 = (number(x,"sync") for x in (self.match0,self.video0,self.match1,self.video1))
+        if min(m0,v0) < 0 or m1-m0 < 5 or v1-v0 <= 0:
+            raise PlanError("need two ordered sync anchors at least 5 seconds apart")
+        if not .995 <= (v1-v0)/(m1-m0) <= 1.005:
+            raise PlanError("recording clock drift exceeds 0.5%; re-check anchors")
+
+    def to_video(self, match_time):
+        t = number(match_time,"event time")
+        if not self.match0 <= t <= self.match1:
+            raise PlanError("event outside verified sync anchors")
+        return self.video0 + (t-self.match0)*(self.video1-self.video0)/(self.match1-self.match0)
+
+    def to_match(self, video_time):
+        return self.match0 + (video_time-self.video0)*(self.match1-self.match0)/(self.video1-self.video0)
+
+
+@dataclass(frozen=True)
+class Impact:
+    event_id: str
+    match_time: float
+    video_frame: int
+    role: str
+
+
+def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_frames: int):
+    """Use existing scanner's normalized ChampionKill events, not guessed vision labels."""
+    names = {norm(x) for x in aliases if norm(x)}
+    if not names:
+        raise PlanError("target player alias required")
+    seen = set()
+    pairs = {}
+    result = []
+    events=list(events)
+    if any(not isinstance(raw,dict) for raw in events):raise PlanError("invalid event row")
+    for raw in sorted(events, key=lambda r: number(r.get("time"), "event time")):
+        killer, victim = norm(raw.get("killer")), norm(raw.get("victim"))
+        assists = raw.get("assisters", [])
+        if not killer or not victim or not isinstance(assists, list):
+            raise PlanError("malformed normalized ChampionKill")
+        role = "kill" if killer in names else "death" if victim in names else "assist" if names.intersection(norm(a) for a in assists) else ""
+        if not role:
+            continue
+        t = number(raw["time"],"event time")
+        # A recording may cover only a known part of the match.
+        if not sync.match0 <= t <= sync.match1:
+            continue
+        value=raw.get("event_id")
+        if type(value) is not int or value<0:raise PlanError("valid scanner event id required")
+        event_id=ident(str(value))
+        if event_id in seen:
+            continue
+        seen.add(event_id)
+        pair = (killer,victim)
+        if pair in pairs and t-pairs[pair] <= 1.5:
+            continue
+        pairs[pair] = t
+        f = frame(sync.to_video(t))
+        if not 0 <= f < total_frames:
+            raise PlanError("mapped event outside recording")
+        result.append(Impact(event_id,t,f,role))
+    return result
+
+
+@dataclass(frozen=True)
+class Preferences:
+    pre: float = 1.2
+    post: float = .9
+    group_gap: float = 2.2
+    camera_intensity: float = .7
+    grade: float = .28
+    include_deaths: bool = False
+
+    def __post_init__(self):
+        for name,lo,hi in (("pre",.5,3),("post",.5,3),("group_gap",.5,5),
+                           ("camera_intensity",0,1),("grade",0,1)):
+            if not lo <= number(getattr(self,name),name) <= hi:
+                raise PlanError(f"{name}: outside supported range")
+        if type(self.include_deaths) is not bool:
+            raise PlanError("include_deaths must be boolean")
+
+
+@dataclass(frozen=True)
+class Shot:
+    shot_id: str
+    source_start: int
+    source_end: int
+    output_start: int
+    output_end: int
+    anchor_event: str
+    anchor_output: int
+    events: tuple[dict, ...]
+    camera: dict
+    grade: float
+
+
+def _camera(group, sync, start, end, intensity, energy, index):
+    """Existing CameraPlan.scene_keyframes schema: offsets relative to first kill.
+    Request only; no visual or live world-coordinate claim.
+    """
+    first = group[0].match_time
+    begin = sync.to_match(start/FPS)-first
+    finish = sync.to_match(end/FPS)-first
+    events = [e.match_time-first for e in group]
+    multi = len(group)>1
+    amp = intensity*(.65+.35*energy)*(0.65 if multi else 1)
+    direction = -1 if index % 2 else 1
+    # Bounded angles and zoom; leave visibility margin for multi-kill.
+    yaw = direction*min(45., 35.*amp)
+    zoom = min(12., 12.*amp)*(0.3 if multi else 1)
+    fov = 2.+5.*amp if multi else -4.*amp
+    points = [(begin, -yaw*.35, 0., 0.)]
+    for j,t in enumerate(events):
+        points.append((t, yaw*(.3+.7*(j+1)/len(events)), zoom, fov))
+    points.append((finish,yaw*.65,0.,0.))
+    keys = []
+    for t,y,z,f in points:
+        if keys and t-keys[-1]["time"] < .04:
+            continue
+        keys.append({"time":round(t,5),"yaw":round(y,4),"zoom":round(z,4),"fov":round(f,4)})
+    return {"status":"PLANNED_NOT_CAPTURED", "style":"third_cinema",
+            "target_lock":True,"first_event_match_time":first,
+            "capture_start_match_time":round(sync.to_match(start/FPS),5),
+            "capture_end_match_time":round(sync.to_match(end/FPS),5),
+            "scene_keyframes":keys,"speed_policy":"existing_calibrated_camera",
+            "requires_windows_visual_qa":True}
+
+
+def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: int,
+              preferences=Preferences(), energy_at=None):
+    """Chronological non-overlapping source groups; align peak impact to actual beat.
+    Each shot is a continuous 1x stretch, no warping or synthetic frames.
+    """
+    if not isinstance(video_frames,int) or not isinstance(music_frames,int) or min(video_frames,music_frames)<=0:
+        raise PlanError("invalid media length")
+    if not all(isinstance(e,Impact) and 0<=e.video_frame<video_frames for e in events):raise PlanError("invalid impacts")
+    beats = sorted(set(frame(x) for x in beat_times))
+    beats = [b for b in beats if 0 <= b < music_frames]
+    if len(beats)<3:
+        raise PlanError("not enough verified beats in music range")
+    selected = sorted((e for e in events if preferences.include_deaths or e.role!="death"),key=lambda e:e.video_frame)
+    groups = []
+    for e in selected:
+        if groups and e.video_frame-groups[-1][-1].video_frame <= frame(preferences.group_gap):
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    shots=[]; omitted=[]; cursor=0; prev_source_end=0
+    for i,group in enumerate(groups):
+        # Prefer final kill for a combo payoff; all events remain represented.
+        anchor = next((x for x in reversed(group) if x.role=="kill"),group[-1])
+        first,last=group[0].video_frame,group[-1].video_frame
+        lo=max(0,prev_source_end,first-frame(preferences.pre))
+        hi=min(video_frames,last+frame(preferences.post))
+        if first<lo or hi<=last:
+            omitted.extend(e.event_id for e in group);continue
+        min_before=anchor.video_frame-first+min(frame(.5),first-lo)
+        max_before=anchor.video_frame-lo
+        min_after=last-anchor.video_frame+min(frame(.5),hi-last)
+        max_after=hi-anchor.video_frame
+        opts=[]
+        for b in beats:
+            before=b-cursor
+            if before<min_before: continue
+            if before>max_before: break
+            ends=[z for z in beats if b+min_after<=z<=b+max_after and z>cursor]
+            if not ends:
+                # Last/source-edge shot may end off-beat, but the impact remains on beat.
+                ends=[min(music_frames,b+max_after)]
+            for end in ends:
+                if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
+                score=abs(before-max_before)+abs((end-b)-max_after)
+                opts.append((score,b,end))
+        if not opts:
+            omitted.extend(e.event_id for e in group);continue
+        _,b,end=min(opts)
+        start=anchor.video_frame-(b-cursor)
+        source_end=start+(end-cursor)
+        if not(lo<=start<=first<=last<source_end<=hi):
+            raise PlanError("internal shot interval invariant")
+        strength=float(energy_at(b/FPS)) if energy_at else .5
+        strength=max(0., min(1.,strength))
+        shot=Shot(f"shot-{i+1:03d}",start,source_end,cursor,end,
+                  anchor.event_id,b,tuple({"id":e.event_id,"role":e.role,
+                    "match_time":e.match_time,"source_frame":e.video_frame,
+                    "output_frame":cursor+e.video_frame-start} for e in group),
+                  _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i),
+                  round(preferences.grade*(.7+.3*strength),4))
+        shots.append(shot);cursor=end;prev_source_end=source_end
+    if not shots:
+        raise PlanError("no complete beat-aligned event segment; check music/recording/sync")
+    return {"schema":SCHEMA,"fps":FPS,"status":"PLAN_ONLY", "duration_frames":cursor,
+            "beat_frames":beats,"shots":[asdict(s) for s in shots],
+            "omitted_event_ids":omitted,"mode":"recording_preview",
+            "capture_qa":"NOT_RUN","reference_analysis":"NOT_RUN"}
