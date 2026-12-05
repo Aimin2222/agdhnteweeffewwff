@@ -12,15 +12,23 @@ from .project import create, load_json
 
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
-    required=("recording","music","events_json","aliases","match0","video0","match1","video1")
+    required=("recording","music","events_json","aliases")
     if any(not values.get(k,"").strip() for k in required):
-        raise ValueError("録画・楽曲・イベントJSON・対象名・同期2点が必要です")
+        raise ValueError("録画・楽曲・イベントJSON・対象名が必要です")
     project={"schema":"AC_MONTAGE_PROJECT_V1",
         **{k:values[k].strip() for k in ("recording","music","events_json")},
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
-        "sync":{k:float(values[k]) for k in ("match0","video0","match1","video1")},
         "music_start":float(values.get("music_start") or 0),
         "preferences":{"include_deaths":bool(values.get("include_deaths",False))}}
+    if values.get("auto_clock"):
+        if not values.get("same_match"):
+            raise ValueError("同じ試合の連続録画であることを確認してください")
+        project["clock_ocr"]={"roi":[float(x.strip()) for x in values.get("clock_roi","").split(",")],
+                              "continuous_same_match":True}
+        if values.get("clock_start","").strip():project["clock_ocr"]["start"]=float(values["clock_start"])
+        if values.get("clock_end","").strip():project["clock_ocr"]["end"]=float(values["clock_end"])
+    else:
+        project["sync"]={k:float(values[k]) for k in ("match0","video0","match1","video1")}
     for key in ("replay","reference"):
         if values.get(key,"").strip():project[key]=values[key].strip()
     if values.get("music_duration","").strip():project["music_duration"]=float(values["music_duration"])
@@ -31,16 +39,18 @@ class Studio:
     def __init__(self,root):
         self.root=root
         root.title("AutoCine | Montage Studio（先行試験版）")
-        root.geometry("890x770");root.minsize(760,650);root.protocol("WM_DELETE_WINDOW",self.close)
+        root.geometry("920x770");root.minsize(760,650);root.protocol("WM_DELETE_WINDOW",self.close)
         self.messages=queue.Queue();self.running=False;self.result=None
         self.fields={k:tk.StringVar(value="0" if k=="music_start" else "") for k in (
-            "recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","music_start","music_duration","output")}
+            "recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","music_start","music_duration","output","clock_roi","clock_start","clock_end")}
         self.deaths=tk.BooleanVar(value=False)
+        self.auto_clock=tk.BooleanVar(value=False)
+        self.same_match=tk.BooleanVar(value=False)
         self.status=tk.StringVar(value="素材を登録してください")
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
         ttk.Label(p,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(anchor="w")
         ttk.Label(p,text="録画プレビュー · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
-        ttk.Label(p,text="先行試験版：ROFL撮影は未接続です。既存スキャンのイベントJSONと録画同期2点で編集できます。",
+        ttk.Label(p,text="先行試験版：ROFL撮影は未接続です。既存スキャンのイベントJSONと手動同期またはローカル時計OCRで編集できます。",
                   wraplength=740).pack(anchor="w",pady=(0,8))
         files=ttk.LabelFrame(p,text="01   素材登録",padding=8);files.pack(fill="x")
         rows=(("recording","実プレイ動画",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
@@ -62,6 +72,15 @@ class Studio:
             ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=r,column=c+1,sticky="ew",pady=2,padx=(0,8))
         sync.columnconfigure(1,weight=1);sync.columnconfigure(3,weight=1)
         ttk.Checkbutton(sync,text="デスも採用する",variable=self.deaths).grid(row=4,column=0,columnspan=4,sticky="w",pady=(2,0))
+        ttk.Checkbutton(sync,text="試合時計OCRで自動同期（Tesseractが必要）",variable=self.auto_clock,command=self.toggle_clock).grid(row=5,column=0,columnspan=4,sticky="w")
+        ttk.Label(sync,text="時計範囲 x,y,w,h (0〜1)").grid(row=6,column=0,columnspan=2,sticky="w")
+        ttk.Entry(sync,textvariable=self.fields["clock_roi"]).grid(row=6,column=2,columnspan=2,sticky="ew")
+        for c,k,label in ((0,"clock_start","OCR開始秒（任意）"),(2,"clock_end","OCR終了秒（任意）")):
+            ttk.Label(sync,text=label).grid(row=7,column=c,sticky="w")
+            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=7,column=c+1,sticky="ew")
+        ttk.Checkbutton(sync,text="同じ試合の連続録画（途中カット・停止なし）",variable=self.same_match).grid(row=8,column=0,columnspan=4,sticky="w")
+        self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])>=6]
+        self.toggle_clock()
         out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
@@ -74,6 +93,11 @@ class Studio:
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="both",expand=True,pady=(6,0))
         root.after(150,self.poll)
 
+    def toggle_clock(self):
+        for widget in self.clock_widgets:
+            if self.auto_clock.get():widget.grid()
+            else:widget.grid_remove()
+
     def pick(self,key,types):
         v=filedialog.askopenfilename(filetypes=[*types,("すべて","*.*")])
         if v:self.fields[key].set(v)
@@ -84,6 +108,8 @@ class Studio:
         if self.running:return
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
+        values["auto_clock"]=self.auto_clock.get()
+        values["same_match"]=self.same_match.get()
         try:
             project=project_from_fields(values)
             if not values["output"]:raise ValueError("新規出力先を選択してください")
@@ -108,6 +134,7 @@ class Studio:
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
                         self.status.set("録画プレビュー出力・客観QA PASS / 実LoL撮影未検証")
+                        self.append(json.dumps(data["plan"]["sync_analysis"],ensure_ascii=False,indent=2))
                         self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
                         self.append("実機撮影・正式品質受入は未完了です。")
                     else:self.status.set("HOLD: 出力未確定");self.append(data)
