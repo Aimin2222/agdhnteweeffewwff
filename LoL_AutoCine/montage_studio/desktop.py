@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
+from uuid import uuid4
 import queue
 import threading
 import tkinter as tk
@@ -36,6 +38,33 @@ def project_from_fields(values):
     return project
 
 
+def effective_scope(requested,values,*,revision=False):
+    """Default to a fresh scan only when missing events and a ROFL is supplied."""
+    if requested=="auto":
+        if revision:return "off"
+        return "scan" if values.get("replay","").strip() and not values.get("events_json","").strip() else "off"
+    return requested
+
+
+def fresh_output(requested,recording):
+    """Choose an unused sibling name, without creating or overwriting any file."""
+    raw=requested.strip()
+    if raw:
+        path=Path(raw).expanduser()
+        if path.suffix.lower()!=".mp4":raise ValueError("MP4出力名を指定してください")
+    else:
+        source=Path(recording).expanduser()
+        path=source.with_name(source.stem+"-montage.mp4")
+    def unused(p):
+        bundle=p.with_name(p.stem+".autocine")
+        return not (p.exists() or p.is_symlink() or bundle.exists() or bundle.is_symlink())
+    if unused(path):return str(path)
+    for _ in range(8):
+        candidate=path.with_name(path.stem+"-"+uuid4().hex[:8]+".mp4")
+        if unused(candidate):return str(candidate)
+    raise ValueError("新規出力名を確保できません")
+
+
 class Studio:
     def __init__(self,root):
         self.root=root
@@ -46,9 +75,9 @@ class Studio:
         self.preset=tk.StringVar(value="auto")
         self.instruction=tk.StringVar(value="")
         self.model=tk.StringVar(value="")
-        self.capture_scope=tk.StringVar(value="off")
+        self.capture_scope=tk.StringVar(value="auto")
         self.approved_blue=tk.BooleanVar(value=False);self.approved_red=tk.BooleanVar(value=False)
-        self.settings_text=tk.StringVar(value="自動演出 / 録画のみ / AIなし")
+        self.settings_text=tk.StringVar(value="自動演出 / イベント自動取得（必要時） / AIなし")
         self.fields={k:tk.StringVar(value="0" if k=="music_start" else "") for k in (
             "recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","music_start","music_duration","output","clock_roi","clock_start","clock_end")}
         self.deaths=tk.BooleanVar(value=False)
@@ -130,10 +159,10 @@ class Studio:
         ttk.Label(panel,text="任意の導入済みOllama").grid(row=2,column=0,sticky="w")
         ttk.Combobox(panel,textvariable=self.model,state="readonly",values=("","qwen3:1.7b","qwen3:4b")).grid(row=2,column=1,sticky="ew")
         ttk.Label(panel,text="3D撮影（実機候補）").grid(row=3,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("off","scan","first","all")).grid(row=3,column=1,sticky="ew")
+        ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("auto","off","scan","first","all")).grid(row=3,column=1,sticky="ew")
         ttk.Checkbutton(panel,text="BLUE側 thirdを実機目視で承認済み",variable=self.approved_blue).grid(row=4,column=0,columnspan=2,sticky="w")
         ttk.Checkbutton(panel,text="RED側 thirdを実機目視で承認済み",variable=self.approved_red).grid(row=5,column=0,columnspan=2,sticky="w")
-        ttk.Label(panel,text="off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補。事前に対応リプレイを1xで一時停止・俯瞰対象固定し、他のカメラアプリを閉じてください。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
+        ttk.Label(panel,text="auto=JSONがなければイベント取得、あれば録画編集のみ。off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補。対応リプレイを開き、他のカメラアプリを閉じてください。カメラ準備と再生速度は自動設定します。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
                   wraplength=530).grid(row=6,column=0,columnspan=2,sticky="w",pady=8)
         def close_settings():
             self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'}")
@@ -143,24 +172,25 @@ class Studio:
         panel.columnconfigure(1,weight=1)
         dlg.grab_set()
 
-    def settings(self,revision=False):
+    def settings(self,revision=False,scope=None):
+        if scope is None:scope=effective_scope(self.capture_scope.get(),{},revision=revision)
         opts={"instruction":self.instruction.get(),"preset":self.preset.get()}
         if self.model.get():
             if revision:raise ValueError("部分修正ではルール演出を使用します。AIをなしにしてください")
-            if self.capture_scope.get()!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
+            if scope!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
             if not messagebox.askyesno("ローカルAI使用確認","導入済み・起動済みのローカルOllama 1回のみの利用を許可しますか？"):
                 return None
             opts["model"]=self.model.get()
-        if self.capture_scope.get()!="off":
+        if scope!="off":
             ledger={}
             if self.approved_blue.get():ledger["BLUE"]=["third"]
             if self.approved_red.get():ledger["RED"]=["third"]
-            if revision and self.capture_scope.get()=="scan":raise ValueError("部分修正で新規イベント取得はできません")
-            if self.capture_scope.get()!="scan" and not ledger:raise ValueError("実機目視で承認済みのサイドが必要です")
-            if not messagebox.askyesno("実機撮影の個別確認",
-                "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いて1x一時停止・俯瞰対象固定にし、他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"):
+            if revision and scope=="scan":raise ValueError("部分修正で新規イベント取得はできません")
+            if scope!="scan" and not ledger:raise ValueError("実機目視で承認済みのサイドが必要です")
+            if not messagebox.askyesno("リプレイ操作の個別確認",
+                "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開き、他のカメラアプリを閉じましたか？ この1回の再生操作・必要なカメラ操作を許可しますか？"):
                 return None
-            opts["capture"]={"scope":"changed" if revision else self.capture_scope.get(),
+            opts["capture"]={"scope":"changed" if revision else scope,
                              "confirmed_same_replay":True,"confirmed_exclusive":True,"approved":ledger}
         return opts
 
@@ -184,14 +214,18 @@ class Studio:
         values["include_deaths"]=self.deaths.get()
         values["auto_clock"]=self.auto_clock.get()
         values["same_match"]=self.same_match.get()
-        values["allow_event_scan"]=self.capture_scope.get()!="off"
+        scope=effective_scope(self.capture_scope.get(),values)
+        values["allow_event_scan"]=scope!="off"
         try:
             project=project_from_fields(values)
-            if not values["output"]:raise ValueError("新規出力先を選択してください")
-            opts=self.settings()
+            if scope=="scan" and project.get("events_json"):raise ValueError("scanではイベントJSON欄を空にしてください")
+            values["output"]=fresh_output(values["output"],project["recording"])
+            opts=self.settings(scope=scope)
             if opts is None:return
         except (ValueError,TypeError) as e:
             messagebox.showwarning("入力不足",str(e));return
+        self.fields["output"].set(values["output"])
+        self.append("新規出力先: "+values["output"])
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,**opts))
 
     def start_revision(self):
