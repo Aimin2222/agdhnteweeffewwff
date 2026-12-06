@@ -14,7 +14,8 @@ import numpy as np
 
 from montage_studio import media
 from montage_studio.direction import choose_direction, rules, validate_style, revision_range
-from montage_studio.live_capture import match_scan, validate_take, validate_capture_options, capture_shots, collect_event_export, Backend
+from montage_studio.live_capture import match_scan, validate_take, validate_capture_options, capture_shots, collect_event_export, Backend, _camera_snapshot, _prepare_camera, _restore, _playback_snapshot
+from montage_studio.desktop import effective_scope, fresh_output
 from montage_studio.planner import PlanError
 from montage_studio.production import produce, revise, _sha, _json_read, production_lock
 from montage_studio.production_render import cutaway_ranges, render_checked, verify_segment
@@ -88,31 +89,102 @@ class CaptureContracts(unittest.TestCase):
         with self.assertRaises(PlanError):validate_capture_options({"scope":"all","confirmed_same_replay":True,
             "confirmed_exclusive":False,"approved":{"BLUE":["third"]}})
         self.assertIsNone(validate_capture_options(None))
-    def test_collect_event_export_no_capture_and_restore(self):
+    def test_collect_event_export_no_camera_and_restore_playing(self):
         roster=[Player(0,"Owner","Owner#X","","Ahri","ORDER",selection_name="Ahri")]+[
             Player(i,f"P{i}",f"P{i}#X","",f"C{i}","CHAOS",selection_name=f"C{i}") for i in range(1,10)]
-        pb={"time":1.0,"length":9.0,"paused":True,"speed":1.0,"seeking":False}
-        state={"selectionName":"Ahri","cameraMode":"top","cameraAttached":True,
-               "selectionOffset":{"x":0.,"y":0.,"z":0.},"cameraRotation":{"x":0.,"y":50.,"z":0.},"fieldOfView":65.}
-        def seek(t):pb["time"]=t;return t
-        closed=[]
-        api=SimpleNamespace(playback=lambda:copy.deepcopy(pb),render=lambda:copy.deepcopy(state),playerlist=lambda:roster,
-                            set_playback=lambda **kw:pb.update(kw),set_render=lambda **kw:state.update(kw),
-                            seek=seek,close=lambda:closed.append(True))
-        def forbid(*a,**kw):raise AssertionError("scan mode must not record")
-        def scan(api,p,**kw):
-            pb["time"]=8.
-            return ScanResult(3,[],9.,True,EVENTS)
-        backend=Backend(api,forbid,scan,lambda x:x,forbid,forbid)
         opts={"scope":"scan","confirmed_same_replay":True,"confirmed_exclusive":True,"approved":{}}
+        for initial in ({"paused":False,"speed":2.},{"paused":True,"speed":.5}):
+            with self.subTest(initial=initial), tempfile.TemporaryDirectory() as td:
+                pb={"time":1.0,"length":9.0,"seeking":False,**initial}
+                original=copy.deepcopy(pb);closed=[]
+                def seek(t):pb["time"]=t;return t
+                def forbid(*a,**kw):raise AssertionError("scan mode must not access camera or record")
+                api=SimpleNamespace(playback=lambda:copy.deepcopy(pb),render=forbid,playerlist=lambda:roster,
+                    set_playback=lambda **kw:pb.update(kw),set_render=forbid,
+                    seek=seek,close=lambda:closed.append(True))
+                def scan(api,p,**kw):
+                    self.assertTrue(pb["paused"]);self.assertEqual(pb["speed"],1.)
+                    pb.update(time=8.,paused=True,speed=1.)
+                    return ScanResult(3,[],9.,True,EVENTS)
+                backend=Backend(api,forbid,scan,lambda x:x,forbid,forbid)
+                root=Path(td);replay=root/"a.rofl";replay.write_bytes(b"fixture")
+                dest=root/"events.json"
+                result=collect_event_export({"replay":str(replay),"player_aliases":["Owner"]},opts,dest,backend=backend)
+                self.assertEqual(result["identity"],"OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED")
+                self.assertEqual(result["camera_control"],"NOT_USED_SCAN_ONLY")
+                self.assertTrue(result["complete"])
+                self.assertEqual(_json_read(dest)["events"],EVENTS)
+                self.assertEqual(pb,original);self.assertEqual(len(closed),1)
+
+    def test_scan_failure_and_restore_failure_no_export(self):
+        roster=[Player(i,f"P{i}",f"P{i}#X","",f"C{i}","ORDER",selection_name=f"C{i}") for i in range(10)]
+        for broken_restore in (False,True):
+            with self.subTest(broken_restore=broken_restore),tempfile.TemporaryDirectory() as td:
+                pb={"time":1.,"length":9.,"paused":False,"speed":2.,"seeking":False}
+                old=copy.deepcopy(pb);closed=[]
+                def seek(t):
+                    if broken_restore:return t+2
+                    pb["time"]=t;return t
+                def forbid(*a,**kw):raise AssertionError("camera/record forbidden")
+                def scan(api,p,**kw):
+                    pb["time"]=8.
+                    return ScanResult(3,[],9.,False,EVENTS)
+                api=SimpleNamespace(playback=lambda:copy.deepcopy(pb),render=forbid,playerlist=lambda:roster,
+                    set_playback=lambda **kw:pb.update(kw),set_render=forbid,seek=seek,close=lambda:closed.append(True))
+                b=Backend(api,forbid,scan,lambda x:x,forbid,forbid)
+                r=Path(td)/"match.rofl";r.write_bytes(b"x");out=r.with_suffix(".json")
+                opts={"scope":"scan","confirmed_same_replay":True,"confirmed_exclusive":True,"approved":{}}
+                with self.assertRaisesRegex(PlanError,"RESTORE_HOLD" if broken_restore else "イベント取得未完了"):
+                    collect_event_export({"replay":str(r),"player_aliases":["P0"]},opts,out,backend=b)
+                self.assertFalse(out.exists());self.assertEqual(closed,[True])
+                if not broken_restore:self.assertEqual(pb,old)
+
+    def test_auto_camera_and_restore_free_and_attached(self):
+        player=Player(0,"Owner","Owner#X","","Ahri","ORDER",selection_name="Ahri")
+        for attached in (False,True):
+            with self.subTest(attached=attached):
+                pb={"time":1.,"length":9.,"paused":True,"speed":.5,"seeking":False}
+                state={"selectionName":"Other" if attached else "","cameraMode":"fps","cameraAttached":attached,
+                       "selectionOffset":{"x":3.,"y":4.,"z":5.},"cameraRotation":{"x":1.,"y":12.,"z":0.},"fieldOfView":47.}
+                if not attached:state["cameraPosition"]={"x":100.,"y":200.,"z":300.}
+                old=copy.deepcopy(state);old_pb=copy.deepcopy(pb)
+                def seek(t):pb["time"]=t;return t
+                api=SimpleNamespace(playback=lambda:copy.deepcopy(pb),render=lambda:copy.deepcopy(state),
+                    set_playback=lambda **kw:pb.update(kw),set_render=lambda **kw:state.update(kw),seek=seek)
+                snapshot=_playback_snapshot(api);camera=_camera_snapshot(api)
+                _prepare_camera(api,player)
+                self.assertEqual(state["selectionName"],"Ahri")
+                self.assertEqual(state["cameraMode"],"top")
+                self.assertTrue(state["cameraAttached"])
+                if not attached:state["cameraPosition"]={"x":400.,"y":500.,"z":600.}
+                _restore(api,snapshot,camera=camera,identity_ok=lambda:True)
+                self.assertEqual(state,old);self.assertEqual(pb,old_pb)
+                with self.assertRaisesRegex(PlanError,"リプレイ変更"):
+                    _restore(api,snapshot,camera=camera,identity_ok=lambda:False)
+                state["cameraMode"]="unknown"
+                with self.assertRaises(PlanError):_camera_snapshot(api)
+
+    def test_camera_prepare_readback_hold(self):
+        p=Player(0,"Owner","Owner#X","","Ahri","ORDER",selection_name="Ahri")
+        api=SimpleNamespace(set_render=lambda **kw:None,render=lambda:{"cameraMode":"fps"})
+        with self.assertRaisesRegex(PlanError,"自動カメラ準備"): _prepare_camera(api,p)
+
+    def test_auto_scope_and_no_overwrite_output(self):
+        self.assertEqual(effective_scope("auto",{"replay":"match.rofl"}),"scan")
+        self.assertEqual(effective_scope("auto",{"replay":"match.rofl","events_json":"events.json"}),"off")
+        self.assertEqual(effective_scope("auto",{"replay":"match.rofl"},revision=True),"off")
+        self.assertEqual(effective_scope("first",{}),"first")
         with tempfile.TemporaryDirectory() as td:
-            root=Path(td);replay=root/"a.rofl";replay.write_bytes(b"fixture")
-            dest=root/"events.json"
-            result=collect_event_export({"replay":str(replay),"player_aliases":["Owner"]},opts,dest,backend=backend)
-            self.assertEqual(result["identity"],"OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED")
-            self.assertTrue(result["complete"])
-            self.assertEqual(_json_read(dest)["events"],EVENTS)
-            self.assertEqual(pb["time"],1.);self.assertEqual(len(closed),1)
+            src=Path(td)/"video.mp4";src.write_bytes(b"original")
+            out=Path(fresh_output("",str(src)))
+            self.assertEqual(out.name,"video-montage.mp4");self.assertFalse(out.exists())
+            out.write_bytes(b"old")
+            new=Path(fresh_output(str(out),str(src)))
+            self.assertNotEqual(new,out);self.assertFalse(new.exists())
+            new.with_suffix(".autocine").mkdir()
+            newer=Path(fresh_output(str(new),str(src)))
+            self.assertNotEqual(newer,new);self.assertFalse(newer.exists())
+            self.assertEqual(out.read_bytes(),b"old");self.assertEqual(src.read_bytes(),b"original")
 
     def test_production_lock_does_not_remove_foreign_marker(self):
         with tempfile.TemporaryDirectory() as td,patch("montage_studio.production.tempfile.gettempdir",return_value=td):
@@ -240,8 +312,8 @@ class RealProductionTests(unittest.TestCase):
         opts={"scope":"first","confirmed_same_replay":True,"confirmed_exclusive":True,"approved":{"BLUE":["third"]}}
         class FakeAPI:
             def __init__(self):
-                self.pb={"time":1.0,"length":9.0,"paused":True,"speed":1.0,"seeking":False}
-                self.state={"selectionName":"Ahri","cameraMode":"top","cameraAttached":True,
+                self.pb={"time":1.0,"length":9.0,"paused":False,"speed":2.0,"seeking":False}
+                self.state={"selectionName":"Champ1","cameraMode":"fps","cameraAttached":True,
                             "selectionOffset":{"x":0.,"y":0.,"z":0.},"cameraRotation":{"x":0.,"y":50.,"z":0.},"fieldOfView":65.}
                 self.closed=False
             def playback(self):return copy.deepcopy(self.pb)
@@ -261,7 +333,10 @@ class RealProductionTests(unittest.TestCase):
             log.append("scan");api.pb["time"]=8.5
             return ScanResult(3,[],9.,True,copy.deepcopy(EVENTS))
         def record(api,src,player,tpl,start,end,kills,raw,stop,progress,audio_factory):
-            log.append("record");api.state["cameraMode"]="fps";api.pb["time"]=end
+            log.append("record")
+            self.assertEqual(api.state["selectionName"],"Ahri");self.assertEqual(api.state["cameraMode"],"top")
+            self.assertTrue(api.pb["paused"]);self.assertEqual(api.pb["speed"],1.)
+            api.state["cameraMode"]="fps";api.pb["time"]=end
             self.assertEqual(tpl.fps,60);self.assertEqual(tpl.camera_control_mode,"fixed_auto")
             n=round((end-start)*60)
             media.call([self.ff,"-v","error","-f","lavfi","-i",
