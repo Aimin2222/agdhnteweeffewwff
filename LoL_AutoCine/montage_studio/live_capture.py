@@ -1,6 +1,7 @@
 """Explicit, synchronous replay-capture host. No automatic launch or installation."""
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -8,6 +9,7 @@ import sys
 import threading
 import wave
 import math
+import time
 
 from . import media
 from .capture_bridge import bind_capture_arguments, draft_handoff
@@ -33,6 +35,17 @@ def validate_capture_options(options):
 
 def _cancel(stop):
     if stop is not None and stop.is_set():raise PlanError("CANCELLED_NO_RETRY")
+
+
+def _scan_progress(progress,message):
+    previous=-1
+    def report(pct,*_):
+        nonlocal previous
+        step=int(max(0,min(100,pct))//5)
+        if step!=previous:
+            previous=step
+            progress(f"{message} {step*5}%")
+    return report
 
 
 def _event_map(rows):
@@ -64,46 +77,99 @@ def match_scan(export,expected,scan):
         raise PlanError("同一試合イベント確認HOLD")
 
 
-def _capture_ready(api):
-    pb=api.playback();state=api.render()
+def _playback_snapshot(api):
+    pb=api.playback()
+    if not isinstance(pb,dict):raise PlanError("Replay API再生状態を取得できません")
     t=number(pb.get("time"),"playback time");length=number(pb.get("length"),"replay length")
-    if not (pb.get("paused") is True and pb.get("seeking") is False and
-            number(pb.get("speed"),"playback speed")==1 and 0<=t<=length<=7200):
-        raise PlanError("対応リプレイを一時停止・1xにしてください")
-    # Restore only a known attached top view. Do not try to restore an unknown
-    # free camera position or rewrite arbitrary replay render properties.
-    if (not isinstance(state,dict) or state.get("cameraMode")!="top" or state.get("cameraAttached") is not True or
-            not isinstance(state.get("selectionName"),str) or not state["selectionName"] or
+    speed=number(pb.get("speed"),"playback speed")
+    if not (type(pb.get("paused")) is bool and pb.get("seeking") is False and
+            0<=t<=length<=7200 and length>0 and 0<speed<=16):
+        raise PlanError("リプレイの再生状態が不明/シーク中です。安定後に実行してください")
+    return t,length,pb["paused"],speed
+
+
+def _camera_snapshot(api):
+    # Only supported, round-trippable render fields; never guess unknown modes.
+    state=api.render()
+    if not isinstance(state,dict):raise PlanError("Replay APIカメラ状態を取得できません")
+    if (state.get("cameraMode") not in ("top","fps") or
+            type(state.get("cameraAttached")) is not bool or
+            not isinstance(state.get("selectionName"),str) or
+            (state["cameraAttached"] and not state["selectionName"]) or
             not all(k in state for k in CAMERA_KEYS)):
-        raise PlanError("元のカメラを俯瞰・対象固定にしてから撮影してください")
-    for key in ("selectionOffset","cameraRotation"):
-        if not isinstance(state[key],dict) or set(state[key])!={"x","y","z"}:raise PlanError("元カメラ状態不明")
-        for v in state[key].values():number(v,key)
+        raise PlanError("3D撮影の元カメラ状態を安全に復元できません（mode/attached/selectionNameを確認）")
+    keys=CAMERA_KEYS if state["cameraAttached"] else CAMERA_KEYS+("cameraPosition",)
+    for key in keys:
+        if key in ("selectionOffset","cameraRotation","cameraPosition"):
+            if not isinstance(state.get(key),dict) or set(state[key])!={"x","y","z"}:raise PlanError("元カメラ座標不明")
+            for v in state[key].values():number(v,key)
     if not 1<=number(state["fieldOfView"],"FOV")<=180:raise PlanError("元FOV不明")
-    return t,length,{k:state[k] for k in CAMERA_KEYS}
+    return {k:deepcopy(state[k]) for k in keys}
 
 
-def _restore(api,snapshot):
-    t,length,state=snapshot
+def _check_paused(api,length):
+    t,n,paused,speed=_playback_snapshot(api)
+    if not (paused and speed==1 and abs(n-length)<=.05):
+        raise PlanError("Replay API一時停止・1x設定の確認HOLD")
+    return t
+
+
+def _prepare_playback(api,snapshot):
+    api.set_playback(paused=True,speed=1.)
+    _check_paused(api,snapshot[1])
+
+
+def _prepare_camera(api,player):
+    sel=player.selection_name or player.champion
+    if not sel:raise PlanError("撮影対象のカメラ識別名がありません")
+    # Same supported top-view setup as the existing recorder's mirror restore.
+    api.set_render(selectionName=sel,cameraMode="top",cameraAttached=True,
+                   selectionOffset={"x":0.,"y":0.,"z":0.},fieldOfView=65.)
+    now=api.render()
+    try:
+        ok=(now.get("cameraMode")=="top" and now.get("cameraAttached") is True and
+            norm(now.get("selectionName")) in player.aliases() and
+            all(abs(number(now["selectionOffset"][k],"offset"))<=2 for k in ("x","y","z")) and
+            abs(number(now["fieldOfView"],"FOV")-65)<=.5)
+    except (AttributeError,KeyError,TypeError,PlanError):ok=False
+    if not ok:raise PlanError("自動カメラ準備の独立GET不一致HOLD")
+
+
+def _verify_camera(api,state):
+    now=api.render()
+    try:
+        ok=(now.get("cameraMode")==state["cameraMode"] and
+            now.get("cameraAttached") is state["cameraAttached"] and
+            isinstance(now.get("selectionName"),str) and norm(now["selectionName"])==norm(state["selectionName"]) and
+            all(abs(number(now["selectionOffset"][k],"offset")-state["selectionOffset"][k])<=2 for k in ("x","y","z")) and
+            all(abs((number(now["cameraRotation"][k],"rotation")-state["cameraRotation"][k]+180)%360-180)<=.5 for k in ("x","y","z")) and
+            abs(number(now["fieldOfView"],"FOV")-state["fieldOfView"])<=.5)
+        if "cameraPosition" in state:
+            ok=ok and all(abs(number(now["cameraPosition"][k],"position")-state["cameraPosition"][k])<=2 for k in ("x","y","z"))
+    except (AttributeError,KeyError,TypeError,PlanError):ok=False
+    if not ok:raise PlanError("RESTORE_HOLD: カメラ状態/数値の不一致")
+
+
+def _restore(api,snapshot,*,camera=None,identity_ok):
+    t,length,paused,speed=snapshot
+    # Don't write into a different replay. A failed restore denies output.
+    pb=api.playback()
+    if abs(number(pb.get("length"),"restore length")-length)>.05 or not identity_ok():
+        raise PlanError("RESTORE_HOLD: リプレイ変更")
     api.set_playback(paused=True,speed=1.)
     actual=api.seek(t)
     if abs(number(actual,"restored seek")-t)>.8:raise PlanError("RESTORE_HOLD: 再生位置")
-    api.set_render(**state)
-    pb=api.playback();now=api.render()
-    if not (pb.get("paused") is True and pb.get("seeking") is False and
-            abs(number(pb.get("time"),"restored time")-t)<=.8 and
-            number(pb.get("speed"),"restored speed")==1 and
-            abs(number(pb.get("length"),"restored length")-length)<=.05 and
-            now.get("cameraMode")==state["cameraMode"] and now.get("cameraAttached") is True and
-            norm(now.get("selectionName"))==norm(state["selectionName"])):
-        raise PlanError("RESTORE_HOLD: Replay状態")
-    try:
-        off=all(abs(float(now["selectionOffset"][k])-float(state["selectionOffset"][k]))<=2 for k in ("x","y","z"))
-        rot=all(abs((float(now["cameraRotation"][k])-float(state["cameraRotation"][k])+180)%360-180)<=.5 for k in ("x","y","z"))
-        fov=abs(float(now["fieldOfView"])-float(state["fieldOfView"]))<=.5
-    except (KeyError,ValueError,TypeError,OverflowError) as e:
-        raise PlanError("RESTORE_HOLD: カメラ状態") from e
-    if not (off and rot and fov):raise PlanError("RESTORE_HOLD: カメラ数値不一致")
+    if camera is not None:
+        api.set_render(**camera)
+        _verify_camera(api,camera)
+    if abs(_check_paused(api,length)-t)>.8:raise PlanError("RESTORE_HOLD: 停止位置")
+    start=time.monotonic()
+    if not paused or speed!=1:api.set_playback(paused=paused,speed=speed)
+    now,n,p,s=_playback_snapshot(api)
+    elapsed=time.monotonic()-start
+    if not (p is paused and abs(s-speed)<1e-6 and abs(n-length)<=.05 and
+            max(0,t-.8)<=now<=min(length,t+.8+(0 if paused else speed*elapsed))):
+        raise PlanError("RESTORE_HOLD: 元の再生状態不一致")
 
 
 def validate_take(take,raw,request,ffmpeg,ffprobe):
@@ -162,14 +228,17 @@ class Backend:
 
 def windows_backend(require_capture=True):
     if sys.platform!="win32":raise PlanError("Windows + LoL実リプレイのみ撮影できます")
-    from core.audio import PreferredGameAudio
-    from core.capture import WGCWindowSource, find_lol_hwnd
-    from core.jobs import record_one_clip
     from core.players import parse_players
     from core.replay_api import ReplayAPI
     from core.scanner import scan_kills
+    if not require_capture:
+        # Event acquisition needs only the local replay data API, never WGC/audio.
+        return Backend(ReplayAPI(),None,scan_kills,parse_players,None,None)
+    from core.audio import PreferredGameAudio
+    from core.capture import WGCWindowSource, find_lol_hwnd
+    from core.jobs import record_one_clip
     if find_lol_hwnd() is None:raise PlanError("LoLリプレイのウィンドウがありません")
-    if require_capture and not PreferredGameAudio._helper_path().is_file():raise PlanError("既存LoL専用音声ヘルパーがありません（自動導入なし）")
+    if not PreferredGameAudio._helper_path().is_file():raise PlanError("既存LoL専用音声ヘルパーがありません（自動導入なし）")
     return Backend(ReplayAPI(),WGCWindowSource,scan_kills,parse_players,record_one_clip,PreferredGameAudio)
 
 
@@ -201,33 +270,46 @@ def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=
     _event_map(events)
     _cancel(stop)
     backend=backend or windows_backend();api=backend.api
-    state=None;source=None;changed=False; results={}
+    state=None;camera=None;source=None;changed=False;camera_changed=False; results={}
     try:
-        state=_capture_ready(api)
+        state=_playback_snapshot(api)
         if abs(state[1]-float(export["length"]))>.05:raise PlanError("スキャン前リプレイ長不一致")
         aliases=project["player_aliases"]
-        def target_player(roster):
-            players=backend.players(roster)
+        def target_player(players):
             matches=[p for p in players if all(norm(a) in p.aliases() for a in aliases)]
             if len(matches)!=1 or not aliases or len(players)!=10:
                 raise PlanError("10人のリプレイから対象1名を一意に確認できません")
             return matches[0]
-        player=target_player(api.playerlist())
+        roster=deepcopy(backend.players(api.playerlist()))
+        player=target_player(roster)
+        def identity_ok():return backend.players(api.playerlist())==roster
         side="RED" if player.team in ("CHAOS","RED") else "BLUE"
         if opts["approved"].get(side)!=["third"]:raise PlanError("対象サイドの事前目視QA承認なし")
+        camera=_camera_snapshot(api)
+        _cancel(stop)
         # No live scan before identity/side/preconditions.
         progress("LoLリプレイの全イベントを再照合中")
         changed=True
-        scan=backend.scan(api,player,stop=stop,scan_speed=8.,progress=lambda *_:None,event_mode="both")
+        _prepare_playback(api,state)
+        scan=backend.scan(api,player,stop=stop,scan_speed=8.,progress=_scan_progress(progress,"イベント照合中"),event_mode="both")
         _cancel(stop);match_scan(export,events,scan)
-        if target_player(api.playerlist())!=player:raise PlanError("スキャン後の対象変更")
+        if not identity_ok():raise PlanError("スキャン後の対象変更")
         requests=[bind_capture_arguments(s,sync,events,scan,player,aliases,opts["approved"],
                     same_replay_confirmed=True) for s in select]
+        _cancel(stop)
+        _prepare_playback(api,state)
+        actual=api.seek(requests[0].start)
+        if abs(number(actual,"camera preparation seek")-requests[0].start)>.8 or not identity_ok():
+            raise PlanError("自動カメラ準備位置/対象不一致HOLD")
+        _check_paused(api,state[1])
+        progress("撮影対象・カメラを自動設定中")
+        camera_changed=True
+        _prepare_camera(api,player)
         source=backend.source_factory()
         source.start()
         for i,req in enumerate(requests):
             _cancel(stop)
-            if target_player(api.playerlist())!=player or abs(number(api.playback().get("length"),"length")-state[1])>.05:
+            if not identity_ok() or abs(number(api.playback().get("length"),"length")-state[1])>.05:
                 raise PlanError("撮影途中のリプレイ/対象変更")
             raw=root/(req.shot_id+"-capture.mp4")
             if raw.exists() or raw.with_suffix(".wav").exists():raise PlanError("撮影出力上書き拒否")
@@ -246,7 +328,7 @@ def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=
             if source is not None:source.stop()
         finally:
             try:
-                if changed and state is not None:_restore(api,state)
+                if changed and state is not None:_restore(api,state,camera=camera if camera_changed else None,identity_ok=identity_ok)
             finally:api.close()
     return results
 
@@ -264,26 +346,30 @@ def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None
     backend=backend or windows_backend(require_capture=False);api=backend.api
     state=None;changed=False
     try:
-        state=_capture_ready(api)
+        state=_playback_snapshot(api)
         aliases=project["player_aliases"]
-        def select():
-            players=backend.players(api.playerlist())
+        def select(players):
             valid=[p for p in players if aliases and all(norm(a) in p.aliases() for a in aliases)]
             if len(players)!=10 or len(valid)!=1:raise PlanError("対象プレイヤー一意性HOLD")
             return valid[0]
-        player=select()
-        progress("既存LoLスキャナからイベントを取得中")
-        changed=True
-        scan=backend.scan(api,player,stop=stop,scan_speed=8.,progress=lambda *_:None,event_mode="both")
+        roster=deepcopy(backend.players(api.playerlist()))
+        player=select(roster)
+        def identity_ok():return backend.players(api.playerlist())==roster
         _cancel(stop)
-        if scan.complete is not True or abs(number(scan.length,"scan length")-state[1])>.05 or select()!=player:
+        progress("既存LoLスキャナからイベントを取得中（カメラ設定不要）")
+        changed=True
+        _prepare_playback(api,state)
+        scan=backend.scan(api,player,stop=stop,scan_speed=8.,progress=_scan_progress(progress,"イベント取得中"),event_mode="both")
+        _cancel(stop)
+        if scan.complete is not True or abs(number(scan.length,"scan length")-state[1])>.05 or not identity_ok():
             raise PlanError("イベント取得未完了/リプレイ変更")
         _event_map(scan.events)
         result={"schema":"AC_MONTAGE_EVENT_EXPORT_V1","complete":True,"length":scan.length,
-                "events":scan.events,"identity":"OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED"}
+                "events":scan.events,"identity":"OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED",
+                "camera_control":"NOT_USED_SCAN_ONLY","playback_restore":"VERIFIED_BEFORE_EXPORT"}
     finally:
         try:
-            if changed and state is not None:_restore(api,state)
+            if changed and state is not None:_restore(api,state,identity_ok=identity_ok)
         finally:api.close()
     import json
     with Path(dest).open("x",encoding="utf-8") as f:
