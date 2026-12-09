@@ -1,0 +1,14 @@
+{
+  "source_commit": "7cc6986565ef74973dc235aae4ff1d6d6d899eb0",
+  "source_version": "5.10.32-test",
+  "entry_point": "LoL_AutoCine/START_AUTOCINE_UI3.bat",
+  "distribution": "Windows source/BAT trial, no new EXE",
+  "work_feature_audit": "70 rows; see docs/ui3/C3_ACCEPTANCE70_IMPLEMENTATION_20261027.csv",
+  "work_acceptance": "284 cases; see qa/ui3_three_views_20261028/ACCEPTANCE_RESULTS_284.json",
+  "independent_audit": "26 findings; see qa/ui3_audit_20261028/RECONCILIATION_JA.md",
+  "visual_fidelity": "20 R1/R2 states REVIEW; see qa/ui3_fidelity_v2_20261028/RESULT_JA.md",
+  "final_work_spec": "design/ui/final_implementation_spec_20261028/; 239 planned cases",
+  "final_spec_progress": "qa/ui3_final_spec_20261028/PROGRESS_JA.md; 21 visuals REVIEW",
+  "ui_variants": "candidate3 T-A-M, League Director R1, Lolnam R2",
+  "live_lol_result": "NOT_RUN"
+}

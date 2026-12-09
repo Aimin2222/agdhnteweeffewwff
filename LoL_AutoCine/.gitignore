@@ -1,0 +1,27 @@
+# Generated/runtime data (may contain personal local paths and replay metadata)
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+venv/
+.env
+.env.*
+*.log
+*.tmp
+*.wav
+*.mp4
+*.rofl
+*.exe
+*.obj
+*.pdb
+diagnostics/*.zip
+diagnostics/*.log
+diagnostics/*.json
+diagnostics/performance/
+diagnostics/ffmpeg/
+diagnostics/local_dev/
+output/
+outputs/
+clips/
+tools/bin/ffmpeg_gpu/
+.git/
