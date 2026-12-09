@@ -7,6 +7,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
+from .manual_add import build_manual_add, manual_events_path_for
+from .manual_events import SCHEMA
 from .production import produce, revise
 from .direction import revision_range
 
@@ -54,6 +56,11 @@ class Studio:
         self.deaths=tk.BooleanVar(value=False)
         self.auto_clock=tk.BooleanVar(value=False)
         self.same_match=tk.BooleanVar(value=False)
+        self.manual_events=[]
+        self.kill_video_time=tk.StringVar(value="")
+        self.kill_killer=tk.StringVar(value="")
+        self.kill_victim=tk.StringVar(value="敵")
+        self.manual_status=tk.StringVar(value="手動追加：0件")
         self.status=tk.StringVar(value="素材を登録してください")
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
         ttk.Label(p,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(anchor="w")
@@ -92,6 +99,16 @@ class Studio:
         out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
+        kill=ttk.LabelFrame(p,text="04   キル時刻の手動追加（追加のみ）",padding=8);kill.pack(fill="x",pady=(8,0))
+        ttk.Label(kill,text="録画時刻（秒）").grid(row=0,column=0,sticky="w")
+        ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=0,column=1,sticky="ew",padx=(0,8),pady=2)
+        ttk.Label(kill,text="キラー（空なら対象名）").grid(row=0,column=2,sticky="w")
+        ttk.Entry(kill,textvariable=self.kill_killer,width=18).grid(row=0,column=3,sticky="ew",pady=2)
+        ttk.Label(kill,text="ビクティム（既定：敵）").grid(row=1,column=0,sticky="w")
+        ttk.Entry(kill,textvariable=self.kill_victim,width=18).grid(row=1,column=1,sticky="ew",padx=(0,8),pady=2)
+        ttk.Button(kill,text="追加",command=self.add_manual_kill).grid(row=1,column=2,columnspan=2,sticky="ew",pady=2)
+        ttk.Label(kill,textvariable=self.manual_status,wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
+        kill.columnconfigure(1,weight=1);kill.columnconfigure(3,weight=1)
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
@@ -112,6 +129,51 @@ class Studio:
         for widget in self.clock_widgets:
             if self.auto_clock.get():widget.grid()
             else:widget.grid_remove()
+
+    def _manual_fail(self,msg):
+        self.manual_status.set(msg);self.append(msg)
+        messagebox.showwarning("手動追加",msg)
+
+    def save_manual_events(self):
+        """Write the in-memory manual-events list to its JSON file. Returns the path, or None."""
+        path=manual_events_path_for(self.fields["events_json"].get(),self.fields["recording"].get())
+        if path is None:return None
+        try:
+            with open(path,"w",encoding="utf-8") as f:
+                json.dump({"schema":SCHEMA,"events":self.manual_events},f,ensure_ascii=False,indent=2)
+        except OSError as e:
+            msg=f"手動イベントの保存に失敗しました：{e}"
+            self.manual_status.set(msg);self.append(msg)
+            return None
+        return path
+
+    def add_manual_kill(self):
+        """Step 3 add-only: video time -> match time -> validate -> save. No edit/delete yet."""
+        if self.running:return
+        raw=self.kill_video_time.get().strip()
+        try:video_time=float(raw)
+        except (TypeError,ValueError):
+            self._manual_fail(f"録画時刻は数値で入力してください（入力：{raw!r}）");return
+        if self.auto_clock.get():
+            self._manual_fail("手動追加は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください");return
+        try:anchors={k:float(self.fields[k].get()) for k in ("match0","video0","match1","video1")}
+        except (TypeError,ValueError):
+            self._manual_fail("同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください");return
+        aliases=[a.strip() for a in self.fields["aliases"].get().split(",") if a.strip()]
+        killer=self.kill_killer.get().strip() or (aliases[0] if aliases else "")
+        victim=self.kill_victim.get().strip()
+        try:
+            entries,match_time,warnings=build_manual_add(self.manual_events,video_time,anchors,killer,victim)
+        except ValueError as e:
+            self._manual_fail(str(e));return
+        self.manual_events=entries
+        path=self.save_manual_events()
+        msg=(f"手動キルを追加しました：録画 {video_time}秒 → 試合 {match_time:.3f}秒（{killer} → {victim}）／計 {len(self.manual_events)}件")
+        if warnings:msg+="／注意："+"；".join(warnings)
+        if path:msg+=f"／保存：{path}"
+        else:msg+="／保存先が決まらずメモリのみに保持しています（録画またはスキャンイベントを登録してください）"
+        self.manual_status.set(msg);self.append(msg)
+        self.kill_video_time.set("")
 
     def pick(self,key,types):
         v=filedialog.askopenfilename(filetypes=[*types,("すべて","*.*")])
@@ -187,6 +249,10 @@ class Studio:
         values["allow_event_scan"]=self.capture_scope.get()!="off"
         try:
             project=project_from_fields(values)
+            if self.manual_events:
+                mpath=self.save_manual_events()
+                if mpath is None:raise ValueError("手動イベントの保存に失敗したため、制作を開始しません")
+                project["manual_events_json"]=mpath
             if not values["output"]:raise ValueError("新規出力先を選択してください")
             opts=self.settings()
             if opts is None:return
