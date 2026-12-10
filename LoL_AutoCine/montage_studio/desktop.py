@@ -4,9 +4,12 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
+import tempfile
 import threading
 import tkinter as tk
 from dataclasses import asdict
+from pathlib import Path
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
 from .manual_add import build_manual_add, manual_events_path_for
@@ -18,7 +21,19 @@ from .manual_edit import (
     load_manual_file,
     save_manual_file,
 )
-from .production import produce, revise, revise_events
+from .preview import (
+    DRAFT_PREFIX,
+    PreviewState,
+    build_draft,
+    discard_draft,
+    draft_key,
+    find_ffplay,
+    open_with_default_player,
+    play_draft,
+    shot_thumbnail,
+    timeline_model,
+)
+from .production import _fingerprints, produce, revise, revise_events
 from .direction import revision_range
 
 
@@ -131,6 +146,17 @@ class Studio:
         self.kill_victim=tk.StringVar(value="敵")
         self.manual_status=tk.StringVar(value="手動追加：0件")
         self.status=tk.StringVar(value="素材を登録してください")
+        self.preview_state=PreviewState()
+        self.preview_status=tk.StringVar(value="下書きプレビュー：未作成")
+        self.preview_info=tk.StringVar(value="")
+        self.preview_window=None
+        self.preview_timeline=None
+        self.preview_thumbs={}
+        self.preview_thumb_images={}
+        self._preview_selected=None
+        self._preview_building=False
+        self._ffplay_proc=None
+        self._preview_root=None
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
         ttk.Label(p,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(anchor="w")
         ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
@@ -216,6 +242,20 @@ class Studio:
         ttk.Button(listbtns,text="スキャナ時刻を修正",command=self.add_scanner_edit).pack(side="left",padx=(0,6))
         ttk.Button(listbtns,text="一覧を読み込み",command=self.load_manual_events).pack(side="left")
         kill.columnconfigure(1,weight=1);kill.columnconfigure(3,weight=1)
+        preview=ttk.LabelFrame(p,text="05   下書きプレビュー",padding=8);preview.pack(fill="x",pady=(8,0))
+        self.preview_build_btn=ttk.Button(preview,text="プレビューを作る",command=self.build_preview)
+        self.preview_build_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
+        self.preview_open_btn=ttk.Button(preview,text="プレビューを開く",command=self.open_preview_window)
+        self.preview_open_btn.grid(row=0,column=1,sticky="w",padx=(0,6))
+        self.preview_play_btn=ttk.Button(preview,text="再生",command=self.play_preview,state="disabled")
+        self.preview_play_btn.grid(row=0,column=2,sticky="w",padx=(0,6))
+        self.preview_stop_btn=ttk.Button(preview,text="停止",command=self.stop_preview,state="disabled")
+        self.preview_stop_btn.grid(row=0,column=3,sticky="w")
+        ttk.Label(preview,textvariable=self.preview_status,wraplength=740).grid(row=1,column=0,columnspan=4,sticky="w",pady=(2,0))
+        ttk.Label(preview,text="下書きは960×540・60fpsで、タイミングと構成の確認用です。画質の最終判断はフル書き出しで行います。"
+                  "動画は別ウィンドウ（ffplay）で再生します。プレビューは録画のみで表示しています。3D撮影の切替は最終書き出しで確認してください。"
+                  "プレビューはルール演出で表示しています。最終書き出しでは選択中の演出を使います。",
+                  wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
@@ -641,6 +681,7 @@ class Studio:
         else:msg+="／保存先が決まらずメモリのみに保持しています（録画またはスキャンイベントを登録してください）"
         self.manual_status.set(msg);self.append(msg)
         self.refresh_manual_list()
+        self._mark_preview_stale()
         self.kill_video_time.set("")
 
     def _selected_manual_row(self):
@@ -727,6 +768,7 @@ class Studio:
         if path:msg+=f"／保存：{path}"
         self.manual_status.set(msg);self.append(msg)
         self.refresh_manual_list()
+        self._mark_preview_stale()
 
     def delete_manual_kill(self):
         """Step 4 delete: remove the selected manual event from the list/file."""
@@ -751,6 +793,7 @@ class Studio:
         if path:msg+=f"／保存：{path}"
         self.manual_status.set(msg);self.append(msg)
         self.refresh_manual_list()
+        self._mark_preview_stale()
 
     def add_scanner_edit(self):
         """Step 4 scanner correction: new time for a scanner event_id."""
@@ -789,10 +832,14 @@ class Studio:
         if path:msg+=f"／保存：{path}"
         self.manual_status.set(msg);self.append(msg)
         self.refresh_manual_list()
+        self._mark_preview_stale()
 
     def pick(self,key,types):
         v=filedialog.askopenfilename(filetypes=[*types,("すべて","*.*")])
         if v:
+            if key in ("recording","music","replay") and self.fields[key].get()!=v:
+                # A replaced asset changes the plan: the draft is stale.
+                self._mark_preview_stale()
             if key=="recording" and self.fields[key].get()!=v:
                 # A new recording invalidates the auto-detected sync:
                 # never apply a sync detected for another file.
@@ -855,6 +902,7 @@ class Studio:
     def _launch(self,job):
         self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled");self.reveventsbtn.configure(state="disabled")
         self.cancelbtn.configure(state="normal");self.savebtn.configure(state="disabled")
+        self.preview_build_btn.configure(state="disabled")
         self.result=None;self.status.set("素材を確認しています")
         def worker():
             try:self.messages.put(("result",job(self.stop,lambda s:self.messages.put(("progress",s)))))
@@ -868,6 +916,8 @@ class Studio:
 
     def start(self):
         if self.running:return
+        if self._preview_building:
+            messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから制作を開始してください");return
         # Load a previous session's manual-events file before deciding
         # whether one exists: pick() only auto-loads when the path comes
         # from the file dialog, so a typed-in path would otherwise leave
@@ -928,6 +978,8 @@ class Studio:
 
     def start_revision(self):
         if self.running:return
+        if self._preview_building:
+            messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから部分修正を開始してください");return
         manifest=filedialog.askopenfilename(title="旧制作フォルダのmanifest.json",filetypes=[("JSON","*.json")])
         if not manifest:return
         try:interval=revision_range(self.instruction.get())
@@ -965,6 +1017,8 @@ class Studio:
         with a warning instead of being silently ignored.
         """
         if self.running:return
+        if self._preview_building:
+            messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから再計画を開始してください");return
         if not self._ensure_manual_loaded():return
         if self.model.get():
             messagebox.showwarning("入力不足","手動イベントの再計画ではルール演出を使用します。AIをなしにしてください");return
@@ -989,6 +1043,337 @@ class Studio:
             instruction=self.instruction.get(),preset=self.preset.get(),
             stop=stop,progress=progress))
 
+    # ------------------------------------------------------------------
+    # 下書きプレビュー (preview-design.md)
+    # ------------------------------------------------------------------
+
+    def _preview_project(self):
+        """Build the project dict for a draft preview (no output, no
+        capture, rule-based direction only). Mirrors start()'s input
+        validation and manual-events handling, but never asks for an
+        output file or a capture/model confirmation: a preview films
+        nothing and starts no model."""
+        if not self._ensure_manual_loaded():
+            return None
+        values = {k: v.get() for k, v in self.fields.items()}
+        values["include_deaths"] = self.deaths.get()
+        values["auto_clock"] = self.auto_clock.get()
+        values["auto_sync"] = self.auto_sync.get()
+        values["same_match"] = self.same_match.get()
+        values["input_mode"] = self.input_mode.get()
+        values["allow_event_scan"] = self.capture_scope.get() != "off"
+        try:
+            project = project_from_fields(values)
+            if (project.get("input_mode") == "recording_only"
+                    and not self.manual_events):
+                raise ValueError("録画のみモードでは手動キルが少なくとも1件必要です。先にキル時刻を追加してください")
+            if values["auto_sync"] and project.get("input_mode") == "both":
+                cached = self.derived_sync.get(values["recording"])
+                if cached is not None:
+                    project["sync"] = asdict(cached)
+                    project["sync_method"] = "AUTO_CLOCK_OCR"
+                    project.pop("auto_sync", None)
+            if self.manual_events:
+                mpath = self.save_manual_events()
+                if mpath is None:
+                    raise ValueError("手動イベントの保存に失敗したため、プレビューを作成しません")
+                project["manual_events_json"] = mpath
+        except (ValueError, TypeError) as e:
+            messagebox.showwarning("入力不足", str(e))
+            return None
+        return project
+
+    def build_preview(self):
+        """Build the draft preview in a worker thread (section 05).
+
+        The worker prepares the plan, shows the timeline + thumbnails
+        immediately, then renders the draft video. Results arrive
+        through poll() so the GUI stays responsive. While a draft is
+        building, production start is disabled (CPU contention); while
+        a production runs, this button is disabled."""
+        if self.running or self._preview_building:
+            return
+        project = self._preview_project()
+        if project is None:
+            return
+        # A rebuild discards the previous draft: its plan is stale now.
+        self._cleanup_preview_draft()
+        self.stop_preview(silent=True)
+        self._preview_building = True
+        self.preview_build_btn.configure(state="disabled")
+        self.btn.configure(state="disabled")
+        self.revbtn.configure(state="disabled")
+        self.reveventsbtn.configure(state="disabled")
+        self.preview_play_btn.configure(state="disabled")
+        self.preview_status.set("下書きプレビュー：計画を作成中…")
+
+        def worker():
+            try:
+                self._preview_worker(project)
+            except Exception as e:
+                self.messages.put(("preview_failed", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _preview_worker(self, project):
+        """Draft-preview worker (no tkinter use here)."""
+        from . import media
+        from .direction import choose_direction, shot_style
+        from .project import prepare
+        root = None
+        try:
+            _video, _music, plan, _ffmpeg, _ffprobe, _start = prepare(
+                project, progress=lambda s: self.messages.put(("progress", s)))
+            model = timeline_model(plan)
+            # Rule-based direction only: the preview must never wait
+            # on an Ollama call.
+            style, _info = choose_direction(self.instruction.get(),
+                                            self.preset.get(), model=None)
+            styles = {s["shot_id"]: shot_style(style, s)
+                      for s in plan["shots"]}
+            assets = _fingerprints(project)
+            key = draft_key(plan, styles, assets)
+            self.messages.put(("preview_plan", (plan, model, key)))
+            if project.get("input_mode") == "replay_only":
+                # Timeline-only in v1: no recording to draw a draft
+                # from before filming.
+                self.messages.put(("preview_no_draft",
+                    "リプレイモードの下書き動画には3D撮影が必要です。"
+                    "先に撮影するか、タイムラインで確認してください"))
+                return
+            root = Path(tempfile.mkdtemp(prefix=DRAFT_PREFIX))
+            ffmpeg, _ffprobe = media.tools()
+            thumbs = {}
+            for shot in plan["shots"]:
+                dst = root / f"thumb-{shot['shot_id']}.png"
+                try:
+                    shot_thumbnail(project["recording"], shot, dst, ffmpeg)
+                    thumbs[shot["shot_id"]] = str(dst)
+                except Exception:
+                    # A missing thumbnail must not block the draft.
+                    continue
+            self.messages.put(("preview_thumbnails", thumbs))
+            result = build_draft(project, plan, styles, root=root,
+                                 progress=lambda s: self.messages.put(
+                                     ("preview_progress", s)))
+            self.messages.put(("preview_ready", result))
+        except Exception as e:
+            if root is not None:
+                discard_draft(root)
+            self.messages.put(("preview_failed", str(e)))
+
+    def _mark_preview_stale(self):
+        """The plan changed: the current draft (if any) is stale.
+
+        Deletes the stale draft file so it can never be played by
+        mistake, disables playback, and shows the rebuild notice. A
+        draft that is still building is marked stale too; its result
+        is discarded when it arrives (see poll "preview_ready")."""
+        old = self.preview_state.mark_stale()
+        if old:
+            try:
+                p = Path(old)
+                if p.is_file():
+                    p.unlink()
+                discard_draft(p.parent)
+            except OSError:
+                pass
+            self._preview_root = None
+            self.preview_status.set("下書きプレビュー：古いプレビューです — 作り直してください")
+            self.preview_play_btn.configure(state="disabled")
+            self.preview_stop_btn.configure(state="disabled")
+            self._refresh_preview_window()
+
+    def _cleanup_preview_draft(self):
+        """Discard the current draft entirely (rebuild / close)."""
+        old = self.preview_state.clear()
+        if old:
+            try:
+                p = Path(old)
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
+        if self._preview_root:
+            discard_draft(self._preview_root)
+            self._preview_root = None
+        self.preview_thumbs = {}
+        self.preview_thumb_images = {}
+
+    def open_preview_window(self):
+        """Show the preview (timeline + thumbnails) in its own window."""
+        if self.preview_window is not None and self.preview_window.winfo_exists():
+            self.preview_window.lift()
+            self._refresh_preview_window()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("プレビュー（下書き）")
+        win.geometry("980x560")
+        self.preview_window = win
+        win.protocol("WM_DELETE_WINDOW", self._close_preview_window)
+        frame = ttk.Frame(win, padding=10)
+        frame.pack(fill="both", expand=True)
+        self._preview_info_label = ttk.Label(frame, textvariable=self.preview_info,
+                                             wraplength=940)
+        self._preview_info_label.pack(anchor="w")
+        self._preview_stale_label = ttk.Label(frame, text="", foreground="red")
+        self._preview_stale_label.pack(anchor="w")
+        ttk.Label(frame, text="タイムライン（横軸：出力動画の時間）").pack(anchor="w", pady=(6, 0))
+        self._preview_canvas = tk.Canvas(frame, width=940, height=110, bg="white")
+        self._preview_canvas.pack(fill="x", pady=(2, 0))
+        self._preview_canvas.bind("<Button-1>", self._on_preview_canvas_click)
+        ttk.Label(frame, text="ショット（キルの瞬間のフレーム）").pack(anchor="w", pady=(6, 0))
+        self._preview_thumb_frame = ttk.Frame(frame)
+        self._preview_thumb_frame.pack(fill="x")
+        self._preview_big_label = ttk.Label(frame, text="ショットを選択してください")
+        self._preview_big_label.pack(anchor="w", pady=(6, 0))
+        self._preview_shot_label = ttk.Label(frame, text="", wraplength=940)
+        self._preview_shot_label.pack(anchor="w")
+        btns = ttk.Frame(frame)
+        btns.pack(fill="x", pady=(8, 0))
+        ttk.Button(btns, text="再生", command=self.play_preview).pack(side="left", padx=(0, 6))
+        ttk.Button(btns, text="停止", command=self.stop_preview).pack(side="left", padx=(0, 6))
+        ttk.Label(btns, text="動画は別ウィンドウ（ffplay）で再生します。Space＝一時停止、←／→＝5秒移動、q＝閉じる").pack(side="left")
+        self._refresh_preview_window()
+
+    def _close_preview_window(self):
+        if self.preview_window is not None:
+            try:
+                self.preview_window.destroy()
+            except tk.TclError:
+                pass
+        self.preview_window = None
+
+    def _refresh_preview_window(self):
+        """Redraw the preview window from the current timeline / thumbs /
+        state. No-op when the window is closed (it re-renders on open)."""
+        if self.preview_window is None or not self.preview_window.winfo_exists():
+            return
+        model = self.preview_timeline
+        if self.preview_state.is_stale():
+            self._preview_stale_label.configure(text="古いプレビューです — 作り直してください")
+        else:
+            self._preview_stale_label.configure(text="")
+        if model is None:
+            self.preview_info.set("まず「プレビューを作る」を押してください")
+            return
+        duration = model["duration_seconds"]
+        self.preview_info.set(
+            f"下書きプレビュー：{len(model['shots'])}ショット・{duration:.1f}秒・"
+            "960×540・60fps・音声付き（ルール演出で表示）")
+        canvas = self._preview_canvas
+        canvas.delete("all")
+        width = 940
+        scale = width / duration if duration > 0 else 0
+        for band in model["shots"]:
+            x0 = band["start_seconds"] * scale
+            x1 = band["end_seconds"] * scale
+            selected = band["shot_id"] == self._preview_selected
+            canvas.create_rectangle(x0, 20, x1, 70,
+                                    fill="#cfe8ff" if selected else "#e8e8e8",
+                                    outline="#444444")
+            canvas.create_text((x0 + x1) / 2, 45,
+                               text=f"{band['shot_id']}\n{band['length_seconds']:.1f}秒・キル{band['kill_count']}")
+        for beat in model["beat_seconds"]:
+            x = beat * scale
+            canvas.create_line(x, 70, x, 82, fill="#888888")
+        for mark in model["kill_marks"]:
+            x = mark["output_seconds"] * scale
+            color = "#d02020" if mark["role"] == "kill" else "#e0a020"
+            canvas.create_oval(x - 4, 86, x + 4, 94, fill=color, outline=color)
+        for widget in self._preview_thumb_frame.winfo_children():
+            widget.destroy()
+        for band in model["shots"]:
+            sid = band["shot_id"]
+            path = self.preview_thumbs.get(sid)
+            img = None
+            if path and os.path.exists(path):
+                try:
+                    img = tk.PhotoImage(file=path)
+                except tk.TclError:
+                    img = None
+            if img is not None:
+                self.preview_thumb_images[sid] = img
+                label = ttk.Label(self._preview_thumb_frame, image=img)
+            else:
+                label = ttk.Label(self._preview_thumb_frame,
+                                  text=f"{sid}\n（サムネイルなし）")
+            label.pack(side="left", padx=(0, 4))
+            label.bind("<Button-1>", lambda e, s=sid: self._select_preview_shot(s))
+        self._show_preview_shot()
+
+    def _on_preview_canvas_click(self, event):
+        model = self.preview_timeline
+        if not model or model["duration_seconds"] <= 0:
+            return
+        t = event.x / 940.0 * model["duration_seconds"]
+        for band in model["shots"]:
+            if band["start_seconds"] <= t < band["end_seconds"]:
+                self._select_preview_shot(band["shot_id"])
+                return
+
+    def _select_preview_shot(self, shot_id):
+        self._preview_selected = shot_id
+        self._refresh_preview_window()
+
+    def _show_preview_shot(self):
+        if self._preview_selected is None:
+            return
+        for band in (self.preview_timeline or {}).get("shots", []):
+            if band["shot_id"] == self._preview_selected:
+                self._preview_shot_label.configure(
+                    text=f"{band['shot_id']}：{band['start_seconds']:.2f}〜{band['end_seconds']:.2f}秒・"
+                         f"長さ{band['length_seconds']:.2f}秒・キル{band['kill_count']}件・"
+                         f"イベント{band['event_count']}件")
+                img = self.preview_thumb_images.get(band["shot_id"])
+                if img is not None:
+                    self._preview_big_label.configure(image=img, text="")
+                else:
+                    self._preview_big_label.configure(image="", text=f"{band['shot_id']}（サムネイルなし）")
+                return
+
+    def play_preview(self):
+        """Play the draft in a separate ffplay window (from the selected
+        shot when one is selected, else from the start). Falls back to
+        the OS default player when ffplay is missing."""
+        if not self.preview_state.is_ready():
+            messagebox.showwarning("下書きプレビュー",
+                "再生できる下書きがありません。先に「プレビューを作る」を押してください")
+            return
+        self.stop_preview(silent=True)
+        start = 0.
+        for band in (self.preview_timeline or {}).get("shots", []):
+            if band["shot_id"] == self._preview_selected:
+                start = band["start_seconds"]
+                break
+        ffplay = find_ffplay()
+        if ffplay is None:
+            try:
+                open_with_default_player(self.preview_state.draft_path)
+            except Exception as e:
+                messagebox.showwarning("下書きプレビュー", f"下書きを開けませんでした：{e}")
+                return
+            self.preview_status.set("ffplay が見つからないため、既定のプレイヤーで下書きを開きます")
+            return
+        try:
+            self._ffplay_proc = play_draft(self.preview_state.draft_path, ffplay, start=start)
+        except Exception as e:
+            messagebox.showwarning("下書きプレビュー", str(e))
+            return
+        self.preview_stop_btn.configure(state="normal")
+        self.preview_status.set("下書きプレビュー：再生中（Space＝一時停止、←／→＝5秒移動、q＝閉じる）")
+
+    def stop_preview(self, silent=False):
+        proc = self._ffplay_proc
+        self._ffplay_proc = None
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self.preview_stop_btn.configure(state="disabled")
+        if not silent and self.preview_state.is_ready():
+            self.preview_status.set("下書きプレビュー：再生できます")
+
     def append(self,msg):
         self.log.configure(state="normal");self.log.insert("end",msg+"\n");self.log.see("end");self.log.configure(state="disabled")
     def poll(self):
@@ -1001,14 +1386,58 @@ class Studio:
                     self._detecting=False
                     self.detect_btn.configure(state="normal")
                     self._show_derived_sync(data)
+                    # A new sync changes the plan: the draft is stale.
+                    self._mark_preview_stale()
                 elif tag=="sync_failed":
                     self._detecting=False
                     self.detect_btn.configure(state="normal")
                     msg=f"自動同期に失敗しました：{data}。手動アンカーを入力してください"
                     self.sync_status.set(msg);self.append(msg)
                     messagebox.showwarning("自動同期",msg)
+                elif tag=="preview_plan":
+                    plan, model, key = data
+                    self.preview_state.set_building(plan, key)
+                    self.preview_timeline = model
+                    self._preview_selected = model["shots"][0]["shot_id"] if model["shots"] else None
+                    self.preview_status.set("下書きプレビュー：タイムラインを表示中（下書き描画中）")
+                    self._refresh_preview_window()
+                elif tag=="preview_thumbnails":
+                    self.preview_thumbs = data
+                    self._refresh_preview_window()
+                elif tag=="preview_progress":
+                    self.preview_status.set(data)
+                elif tag=="preview_ready":
+                    self._preview_building=False
+                    self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal")
+                    if self.preview_state.state == "building":
+                        self._preview_root = data["root"]
+                        self.preview_state.set_ready(data["draft_path"])
+                        qa = data["qa"]
+                        self.preview_status.set(f"下書きプレビュー：再生できます（960×540・60fps・{qa.get('video_seconds', 0):.1f}秒）")
+                        self.preview_play_btn.configure(state="normal")
+                    else:
+                        # Became stale while building: discard the fresh draft.
+                        discard_draft(data["root"])
+                        self.preview_status.set("下書きプレビュー：古いプレビューです — 作り直してください")
+                    self._refresh_preview_window()
+                elif tag=="preview_failed":
+                    self._preview_building=False
+                    self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal")
+                    self.preview_state.clear()
+                    self.preview_status.set(f"下書きプレビューの作成に失敗しました：{data}")
+                    self.append(f"下書きプレビューの作成に失敗しました：{data}")
+                    self._refresh_preview_window()
+                elif tag=="preview_no_draft":
+                    self._preview_building=False
+                    self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal")
+                    self.preview_status.set(data + "（タイムラインで確認してください）")
+                    self._refresh_preview_window()
                 else:
                     self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
+                    self.preview_build_btn.configure(state="normal")
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
                         capture=data["qa"].get("captured_shots",0)
@@ -1018,8 +1447,16 @@ class Studio:
                         if data["qa"].get("freeze_candidate_shots"):
                             self.append("停止画候補の目視確認が必要です。")
                         self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")
+                        # A production changed the plan: the draft is stale.
+                        self._mark_preview_stale()
                     else:self.status.set("HOLD: 出力未確定");self.append(data)
         except queue.Empty:pass
+        # Notice when the user closes the ffplay window.
+        if self._ffplay_proc is not None and self._ffplay_proc.poll() is not None:
+            self._ffplay_proc = None
+            self.preview_stop_btn.configure(state="disabled")
+            if self.preview_state.is_ready():
+                self.preview_status.set("再生が終了しました")
         self.root.after(150,self.poll)
     def save_result(self):
         if self.result is None or self.running:return
@@ -1031,6 +1468,8 @@ class Studio:
     def close(self):
         if self.running:
             messagebox.showinfo("制作中","制作終了を待ってから閉じてください。");return
+        self.stop_preview(silent=True)
+        self._cleanup_preview_draft()
         self.root.destroy()
 
 

@@ -13,9 +13,14 @@ from .planner import FPS
 
 NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
            "force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
+                 "force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
 ENCODE=["-c:v","libx264","-preset","fast","-crf","17","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
+ENCODE_DRAFT=["-c:v","libx264","-preset","ultrafast","-crf","28","-threads","4",
+              "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
+              "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 RENDERER_VERSION="AC_STUDIO_SEGMENTS_V1"
 
 
@@ -67,7 +72,7 @@ def effect_filter(style,shot):
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -87,7 +92,15 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     duration against the shot length, allowing up to 6 extra frames);
     the shared trim=end_frame={n} drops any overshoot, so no -ss seek
     is applied to the video input.
+
+    Draft preview (draft=True): same shots, same effects, same audio
+    mix as the full render, but at 960x540 with ultrafast/CRF 28
+    (NORMALIZE_DRAFT / ENCODE_DRAFT). The draft is a timing/composition
+    check, not a quality judgement; draft=False (the default) is
+    byte-identical to the previous behaviour.
     """
+    normalize=NORMALIZE_DRAFT if draft else NORMALIZE
+    encode=ENCODE_DRAFT if draft else ENCODE
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     if source is None:
@@ -106,18 +119,18 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
               "-protocol_whitelist","file,pipe","-i",capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
-        graph=(f"[0:v:0]{NORMALIZE},trim=end_frame={n},setpts=PTS-STARTPTS[v];"
+        graph=(f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[v];"
                f"[v]"+effect_filter(style,shot)+"[outv];"
                f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
         args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
-               "-t",d,"-r","60","-fps_mode","cfr",*ENCODE,dst]
+               "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
         media.call(args,timeout=1200)
         return
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           "-protocol_whitelist","file,pipe","-i",source]
-    graph=f"[0:v:0]{NORMALIZE},trim=end_frame={n},setpts=PTS-STARTPTS[game];"
+    graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[game];"
     use_camera=bool(capture is not None)
     if use_camera:
         capture=media.local_file(capture)
@@ -125,7 +138,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         if not ranges:raise media.MediaError("No safe camera cutaway interval")
         args+=["-protocol_whitelist","file,pipe","-i",capture]
         cond="+".join(f"gte(t,{sec(a)})*lt(t,{sec(b)})" for a,b in ranges)
-        graph+=(f"[1:v:0]{NORMALIZE},trim=end_frame={n},setpts=PTS-STARTPTS[cam];"
+        graph+=(f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[cam];"
                 f"[game][cam]overlay=shortest=1:eof_action=endall:enable='{cond}'[v];")
         start="[v]"
     else:start="[game]"
@@ -133,7 +146,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
             f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
     args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
-           "-t",d,"-r","60","-fps_mode","cfr",*ENCODE,dst]
+           "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
     media.call(args,timeout=1200)
 
 
@@ -163,13 +176,40 @@ def verify_segment(path,frames,ffmpeg,ffprobe):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.):
+def verify_segment_light(path,frames,ffprobe):
+    """Light readback for a draft segment: frame count / fps / duration
+    / codec only. No black-frame or freeze detection (a draft is a
+    timing check, and the slow second FFmpeg pass would defeat the
+    point of a fast draft). Expects 960x540, not 1920x1080."""
+    info=media.probe(path,ffprobe,count=True)
+    v,a=media.stream(info,"video"),media.stream(info,"audio")
+    try:
+        real=int(v["nb_read_frames"])
+        fps=float(Fraction(v["avg_frame_rate"]))
+        vd,ad=media.duration(info,"video"),media.duration(info,"audio")
+    except (KeyError,ValueError,ZeroDivisionError) as exc:
+        raise media.MediaError("draft segment timing readback unavailable") from exc
+    if not (real==frames and abs(fps-FPS)<.03 and abs(vd-frames/FPS)<=.025 and
+            abs(ad-frames/FPS)<=.035 and v.get("codec_name")=="h264" and
+            v.get("pix_fmt")=="yuv420p" and v.get("width")==960 and v.get("height")==540 and
+            a.get("codec_name")=="pcm_s16le" and a.get("sample_rate")=="48000" and a.get("channels")==2):
+        raise media.MediaError("draft segment frame/codec/audio duration HOLD")
+    return {"frames":real,"fps":fps,"video_seconds":vd,"audio_seconds":ad,
+            "black_detected":False,"freeze_candidate":False,
+            "visual_subject_qa":"NOT_RUN"}
+
+
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
     MP4) and `capture_audio` (filmed native WAV) are required, plus the
     audio offset from the capture QA; all three are passed through to
     render_segment. The fallback (clean style) retry is unchanged.
+
+    Draft preview (draft=True): renders at 960x540 / ultrafast / CRF 28
+    and checks the segment with the light readback only (no black-frame
+    or freeze pass). draft=False is the previous behaviour.
     """
     style=validate_style(style)
     n=shot["output_end"]-shot["output_start"]
@@ -180,8 +220,10 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
         candidate=root/(filename+f".try{index}.mov")
         try:
             render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
-                           capture_audio=capture_audio,capture_audio_offset=capture_audio_offset)
-            qa=verify_segment(candidate,n,ffmpeg,ffprobe)
+                           capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
+                           draft=draft)
+            qa=(verify_segment_light(candidate,n,ffprobe) if draft
+                else verify_segment(candidate,n,ffmpeg,ffprobe))
         except media.MediaError:
             if candidate.exists():candidate.unlink()
             if index or style==fallback:raise
@@ -192,7 +234,14 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     raise media.MediaError("segment HOLD")
 
 
-def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress):
+def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False):
+    """Join rendered segments and mix the continuous music track.
+
+    Draft preview (draft=True): identical join and mix, but the final
+    objective QA (verify_output, 1080p/h264/aac checks) is skipped --
+    a 540p draft cannot pass it. Returns a light qa dict with
+    status "DRAFT" instead. draft=False is the previous behaviour.
+    """
     n=plan["duration_frames"];d=sec(n)
     # Fixed safe filenames only, 0-based sequential segment ordering.
     if len(segments)!=len(plan["shots"]):raise media.MediaError("segment count mismatch")
@@ -215,7 +264,21 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress):
                 "-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,
                 "-map","0:v:0","-map","[a]","-t",d,"-c:v","copy","-c:a","aac","-b:a","320k",
                 "-ar","48000","-ac","2","-movflags","+faststart",candidate],timeout=1200)
-    progress("最終MP4の客観品質検査中")
+    progress("下書きの軽い確認中" if draft else "最終MP4の客観品質検査中")
+    if draft:
+        info=media.probe(candidate,ffprobe)
+        v=media.stream(info,"video")
+        vd=media.duration(info,"video")
+        qa={"status":"DRAFT",
+            "frames":round(vd*FPS),
+            "fps":60.0,
+            "video_seconds":vd,
+            "audio_seconds":media.duration(info,"audio"),
+            "width":v.get("width"),"height":v.get("height"),
+            "music_and_game_mix":"original_recording_audio_plus_continuous_music",
+            "gpu_filter_execution":"NOT_USED",
+            "video_encoder":"libx264"}
+        return candidate,qa
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
     qa["gpu_filter_execution"]="NOT_USED"

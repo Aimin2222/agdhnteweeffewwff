@@ -1,0 +1,340 @@
+"""Draft preview ("下書きプレビュー") for Montage Studio. Pure logic, no tkinter.
+
+Two layers (preview-design.md):
+(a) timeline + per-shot thumbnails straight from the plan (no rendering),
+(b) a draft video: same shots, effects and audio mix as the full
+production, drawn at 960x540 / ultrafast / CRF 28 through the existing
+render path with draft=True. The draft is a timing/composition check,
+not a quality judgement; the full 1080p export remains the final word
+on picture quality.
+
+The draft is disposable: it lives in a tempfile directory, has no
+manifest, no production history and no create-only rules. It must
+never be confused with a production MP4.
+
+This module deliberately does NOT touch project.create() (the
+"recording preview", PASS_RECORDING_PREVIEW_ONLY). The new feature is
+called "下書きプレビュー" everywhere (code and UI) to avoid that
+collision.
+
+Playback is a separate ffplay window (subprocess.Popen, -autoexit,
+-window_title). tkinter has no video playback, and embedding would
+need frame-by-frame playback with audio drift or a new dependency.
+When ffplay is missing, the draft is opened with the OS default
+player instead.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from . import media
+from .direction import validate_style
+from .planner import FPS, PlanError
+from .production import _plan_check
+from .production_render import assemble, render_checked
+
+DRAFT_PREFIX = "autocine-preview-"
+DRAFT_NAME = "draft.mp4"
+DRAFT_WIDTH = 960
+DRAFT_HEIGHT = 540
+FFPLAY_TITLE = "AutoCine プレビュー（下書き）"
+
+
+def _canonical(value):
+    return json.dumps(value, ensure_ascii=False, allow_nan=False,
+                      sort_keys=True, separators=(",", ":"))
+
+
+def timeline_model(plan):
+    """Build the timeline display model from a plan dict (no FFmpeg).
+
+    Returns {"duration_frames", "duration_seconds", "shots": [...],
+    "beat_frames", "beat_seconds", "kill_marks": [...]}. Each shot band
+    carries start/end (frames and seconds), length, kill count and the
+    anchor position; each kill mark carries its output frame/seconds,
+    role and shot. Raises PlanError when the plan shape is invalid.
+    """
+    if not isinstance(plan, dict) or plan.get("schema") != "AC_MONTAGE_PLAN_V1":
+        raise PlanError("プレビューには有効な計画が必要です")
+    if plan.get("fps") != FPS:
+        raise PlanError("プレビューには60fpsの計画が必要です")
+    shots = plan.get("shots")
+    if not isinstance(shots, list) or not 1 <= len(shots) <= 200:
+        raise PlanError("プレビューには1〜200ショットの計画が必要です")
+    bands = []
+    marks = []
+    for shot in shots:
+        try:
+            start = shot["output_start"]
+            end = shot["output_end"]
+            anchor = shot["anchor_output"]
+            events = shot["events"]
+        except (KeyError, TypeError) as exc:
+            raise PlanError("計画のショット形式が不正です") from exc
+        if (any(type(v) is not int for v in (start, end, anchor))
+                or not 0 <= start < end or not start <= anchor < end
+                or not isinstance(events, (list, tuple))):
+            raise PlanError("計画のショット形式が不正です")
+        shot_events = []
+        for event in events:
+            try:
+                frame = event["output_frame"]
+                role = event["role"]
+                ident = event["id"]
+            except (KeyError, TypeError) as exc:
+                raise PlanError("計画のイベント形式が不正です") from exc
+            if type(frame) is not int or role not in ("kill", "death", "assist"):
+                raise PlanError("計画のイベント形式が不正です")
+            shot_events.append({"id": ident, "role": role,
+                                "output_frame": frame,
+                                "output_seconds": frame / FPS})
+            marks.append({"output_frame": frame,
+                          "output_seconds": frame / FPS,
+                          "role": role, "shot_id": shot["shot_id"],
+                          "event_id": ident})
+        bands.append({"shot_id": shot["shot_id"],
+                      "output_start": start, "output_end": end,
+                      "start_seconds": start / FPS,
+                      "end_seconds": end / FPS,
+                      "length_seconds": (end - start) / FPS,
+                      "kill_count": sum(1 for e in shot_events
+                                        if e["role"] == "kill"),
+                      "event_count": len(shot_events),
+                      "anchor_output": anchor,
+                      "anchor_seconds": anchor / FPS,
+                      "events": shot_events})
+    duration = plan.get("duration_frames")
+    if type(duration) is not int or duration <= 0:
+        raise PlanError("計画の長さが不正です")
+    beats = plan.get("beat_frames", [])
+    if not isinstance(beats, list) or any(type(b) is not int for b in beats):
+        raise PlanError("計画のビート形式が不正です")
+    return {"duration_frames": duration,
+            "duration_seconds": duration / FPS,
+            "shots": bands,
+            "beat_frames": list(beats),
+            "beat_seconds": [b / FPS for b in beats],
+            "kill_marks": marks}
+
+
+def draft_key(plan, styles, assets):
+    """Hash identifying the exact plan/styles/assets a draft was built from.
+
+    Any change to a shot, a style or an asset hash changes the key, so
+    a draft built for an older plan is never mistaken for current.
+    """
+    value = {"shots": plan.get("shots"), "styles": styles, "assets": assets}
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
+                root=None, progress=lambda s: None):
+    """Render the draft video for a plan. Returns a result dict.
+
+    {"draft_path": str, "qa": dict, "root": str} -- draft_path is
+    <root>/draft.mp4 (960x540, 60fps, same audio mix as production),
+    qa is the light draft QA (status "DRAFT"), root is the disposable
+    temp directory (remove it with discard_draft()).
+
+    Replay-only mode has no recording, so there is no footage to draw
+    a draft from before filming: raises PlanError telling the user to
+    film first or use the timeline. A failed render removes its partial
+    output and re-raises -- a half-drawn draft must never be played.
+    """
+    if not isinstance(project, dict) or not isinstance(plan, dict):
+        raise PlanError("下書きプレビューには制作と計画が必要です")
+    if project.get("input_mode") == "replay_only":
+        raise PlanError("リプレイモードの下書き動画には3D撮影が必要です。"
+                        "先に撮影するか、タイムラインで確認してください")
+    recording = project.get("recording")
+    if not recording:
+        raise PlanError("下書きプレビューには録画が必要です")
+    music = project.get("music")
+    if not music:
+        raise PlanError("下書きプレビューには楽曲が必要です")
+    ffmpeg, ffprobe = media.tools(ffmpeg, ffprobe)
+    start = 0.
+    analysis = plan.get("music_analysis") or {}
+    if isinstance(analysis, dict) and analysis.get("start_seconds") is not None:
+        start = float(analysis["start_seconds"])
+    shots = _plan_check(plan, recording, music, start, ffprobe)
+    ids = [s["shot_id"] for s in shots]
+    if not isinstance(styles, dict) or set(styles) != set(ids):
+        raise PlanError("演出計画の対応不一致")
+    validated = {sid: validate_style(styles[sid]) for sid in ids}
+    own_root = root is None
+    if own_root:
+        root = Path(tempfile.mkdtemp(prefix=DRAFT_PREFIX))
+    else:
+        root = Path(root)
+        root.mkdir(parents=True, exist_ok=True)
+    try:
+        names = []
+        for i, shot in enumerate(shots):
+            progress(f"下書き描画中 {i + 1}/{len(shots)}ショット")
+            name = f"segment-{i:04d}.mov"
+            render_checked(recording, shot, root, name, ffmpeg, ffprobe,
+                           validated[shot["shot_id"]], draft=True)
+            names.append(name)
+        candidate, qa = assemble(root, names, music, plan, start,
+                                 ffmpeg, ffprobe, progress, draft=True)
+        draft = root / DRAFT_NAME
+        os.replace(candidate, draft)
+        return {"draft_path": str(draft), "qa": qa, "root": str(root)}
+    except Exception:
+        if own_root:
+            discard_draft(root)
+        raise
+
+
+def discard_draft(root):
+    """Remove a draft temp directory. Only removes directories this
+    module created (name starts with DRAFT_PREFIX); anything else is
+    left alone so a caller bug can never delete user files."""
+    try:
+        root = Path(root)
+    except (TypeError, ValueError):
+        return
+    if root.name.startswith(DRAFT_PREFIX) and root.is_dir():
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def shot_thumbnail(source, shot, dst, ffmpeg):
+    """Extract one 320px-wide frame for a shot (the kill moment).
+
+    The frame is the anchor frame: source_start +
+    (anchor_output - output_start), in frames. Raises PlanError when
+    there is no recording (replay-only before filming) or the shot
+    shape is invalid. Returns dst (a Path).
+    """
+    if source is None:
+        raise PlanError("サムネイルには録画が必要です")
+    source = media.local_file(source)
+    try:
+        at = shot["source_start"] + (shot["anchor_output"]
+                                     - shot["output_start"])
+    except (KeyError, TypeError) as exc:
+        raise PlanError("サムネイルのショット形式が不正です") from exc
+    if type(at) is not int or at < 0:
+        raise PlanError("サムネイルの位置が不正です")
+    dst = Path(dst)
+    media.call([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-n",
+                "-ss", f"{at / FPS:.9f}", "-protocol_whitelist", "file,pipe",
+                "-i", str(source), "-frames:v", "1",
+                "-vf", "scale=320:-1", str(dst)], timeout=120)
+    return dst
+
+
+def find_ffplay(ffplay=None):
+    """Locate ffplay: an explicit path wins, otherwise PATH lookup.
+    Returns the path string, or None when ffplay is not available."""
+    if ffplay:
+        try:
+            return str(media.local_file(ffplay))
+        except media.MediaError:
+            return None
+    found = shutil.which("ffplay")
+    return str(found) if found else None
+
+
+def play_draft(path, ffplay, start=0.):
+    """Start ffplay in its own window for a draft video. Returns the
+    Popen object so the caller can stop it (terminate) and notice when
+    the user closes it (poll). Raises MediaError when the draft file
+    or the ffplay executable is missing."""
+    draft = media.local_file(path, {".mp4"})
+    if not ffplay:
+        raise media.MediaError("ffplay が見つかりません")
+    try:
+        start = float(start)
+    except (TypeError, ValueError) as exc:
+        raise media.MediaError("再生開始位置が不正です") from exc
+    if start < 0:
+        raise media.MediaError("再生開始位置が不正です")
+    try:
+        return subprocess.Popen(
+            [str(ffplay), "-autoexit", "-window_title", FFPLAY_TITLE,
+             "-ss", f"{start:.3f}", str(draft)],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL)
+    except OSError as exc:
+        raise media.MediaError(f"ffplay の起動に失敗しました：{exc}") from exc
+
+
+def open_with_default_player(path):
+    """Open a draft with the OS default player (ffplay fallback).
+
+    Windows launches it with os.startfile; elsewhere the path is
+    returned so the caller can show it. Always returns the path string.
+    """
+    draft = media.local_file(path, {".mp4"})
+    if os.name == "nt":
+        os.startfile(str(draft))  # noqa: S606 -- local file, user action
+    return str(draft)
+
+
+class PreviewState:
+    """Draft-preview state machine. Pure logic, no tkinter.
+
+    States: "none" (nothing built yet) -> "building" (draft rendering)
+    -> "ready" (playable) -> "stale" (plan changed; rebuild manually).
+    A stale draft is never played: mark_stale() clears the draft path
+    and returns it so the caller can delete the file.
+    """
+
+    def __init__(self):
+        self.state = "none"
+        self.plan = None
+        self.key = None
+        self.draft_path = None
+
+    def set_building(self, plan, key):
+        self.state = "building"
+        self.plan = copy.deepcopy(plan)
+        self.key = key
+        self.draft_path = None
+
+    def set_ready(self, draft_path):
+        if self.state != "building":
+            raise PlanError("下書きの作成中ではありません")
+        self.state = "ready"
+        self.draft_path = str(draft_path)
+
+    def mark_stale(self):
+        """Mark the current draft stale. Returns the old draft path
+        (or None) so the caller can delete the file; the state no
+        longer points at it."""
+        old = self.draft_path
+        if self.state in ("ready", "building"):
+            self.state = "stale"
+        self.draft_path = None
+        return old
+
+    def is_ready(self):
+        return self.state == "ready" and self.draft_path is not None
+
+    def is_stale(self):
+        return self.state == "stale"
+
+    def needs_rebuild(self, key):
+        return self.state in ("none", "stale") or self.key != key
+
+    def matches_key(self, key):
+        return self.key is not None and self.key == key
+
+    def clear(self):
+        """Reset to "none". Returns the old draft path (or None) so
+        the caller can delete the file."""
+        old = self.draft_path
+        self.state = "none"
+        self.plan = None
+        self.key = None
+        self.draft_path = None
+        return old
