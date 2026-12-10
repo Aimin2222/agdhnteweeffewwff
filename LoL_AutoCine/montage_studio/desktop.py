@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import shutil
@@ -104,6 +105,41 @@ class DerivedSyncCache:
         self.sync = None
 
 
+def _float_field(value, message):
+    """Convert a GUI numeric field, with a user-readable error.
+
+    Empty and non-numeric text must not leak Python's raw
+    ``could not convert string to float`` message into the input
+    dialog. Non-finite spellings (nan/inf) are rejected for the same
+    reason: they are not usable seconds or ROI coordinates.
+    """
+    try:
+        result = float(str(value).strip())
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not math.isfinite(result):
+        raise ValueError(message)
+    return result
+
+
+def apply_simple_sync_values(values, simple_mode, same_match_confirmed):
+    """Apply the simple screen's sync defaults to start() values.
+
+    Simple + both always uses auto-sync (clock OCR with automatic ROI
+    detection); manual anchors belong to the detailed screen only.
+    The same-match confirmation recorded during scanning is reused.
+    Returns True when the caller still has to ask that confirmation
+    before production can start. Detailed mode and the identity-sync
+    input modes are left exactly as they were.
+    """
+    if not simple_mode or values.get("input_mode", "both") != "both":
+        return False
+    values["auto_sync"] = True
+    values["auto_clock"] = False
+    values["same_match"] = bool(same_match_confirmed)
+    return not values["same_match"]
+
+
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
     input_mode=values.get("input_mode","both")
@@ -141,12 +177,22 @@ def project_from_fields(values):
     elif values.get("auto_clock"):
         if not values.get("same_match"):
             raise ValueError("同じ試合の連続録画であることを確認してください")
-        project["clock_ocr"]={"roi":[float(x.strip()) for x in values.get("clock_roi","").split(",")],
-                              "continuous_same_match":True}
-        if values.get("clock_start","").strip():project["clock_ocr"]["start"]=float(values["clock_start"])
-        if values.get("clock_end","").strip():project["clock_ocr"]["end"]=float(values["clock_end"])
+        roi_message="時計OCRのROIを数値で入力してください（x,y,w,h）"
+        roi=[_float_field(x,roi_message)
+             for x in str(values.get("clock_roi","") or "").split(",")]
+        if len(roi)!=4:
+            raise ValueError(roi_message)
+        project["clock_ocr"]={"roi":roi,"continuous_same_match":True}
+        if str(values.get("clock_start","") or "").strip():
+            project["clock_ocr"]["start"]=_float_field(
+                values["clock_start"],"時計OCRの開始秒を数値で入力してください")
+        if str(values.get("clock_end","") or "").strip():
+            project["clock_ocr"]["end"]=_float_field(
+                values["clock_end"],"時計OCRの終了秒を数値で入力してください")
     else:
-        project["sync"]={k:float(values[k]) for k in ("match0","video0","match1","video1")}
+        anchor_message="同期アンカー（試合時刻A/B・録画時刻A/B）を秒数で入力してください"
+        project["sync"]={k:_float_field(values.get(k,""),anchor_message)
+                         for k in ("match0","video0","match1","video1")}
     for key in ("replay","reference"):
         if values.get(key,"").strip():project[key]=values[key].strip()
     if values.get("music_duration","").strip():project["music_duration"]=float(values["music_duration"])
@@ -325,7 +371,34 @@ class Studio:
         self._edit_hint=ttk.Label(p,text="リプレイ→対象選択→自動作成。難しい設定は隠れています。",
                                   wraplength=740)
         self._edit_hint.pack(anchor="w",pady=(0,4))
-        files=ttk.LabelFrame(p,text="01   素材登録",padding=8);files.pack(fill="x")
+        # Main content scroll area: the simple steps (including step 5)
+        # and detailed sections 01-08 can be taller than the window.
+        # The title/edit-mode row above and the status/log below stay
+        # fixed outside the scroll area, so progress and the log are
+        # always visible while every production step remains reachable.
+        scroll_frame=ttk.Frame(p);scroll_frame.pack(fill="both",expand=True)
+        self._main_scroll_canvas=tk.Canvas(
+            scroll_frame,highlightthickness=0,bd=0,bg=root.cget("bg"))
+        self._main_scrollbar=ttk.Scrollbar(
+            scroll_frame,orient="vertical",
+            command=self._main_scroll_canvas.yview)
+        self._main_scroll_canvas.configure(
+            yscrollcommand=self._main_scrollbar.set)
+        self._main_scroll_canvas.pack(side="left",fill="both",expand=True)
+        self._main_scrollbar.pack(side="right",fill="y")
+        content=ttk.Frame(self._main_scroll_canvas)
+        self._main_content=content
+        self._main_content_window=self._main_scroll_canvas.create_window(
+            (0,0),window=content,anchor="nw")
+        content.bind("<Configure>",lambda _e:self._refresh_main_scroll())
+        self._main_scroll_canvas.bind(
+            "<Configure>",
+            lambda e:self._main_scroll_canvas.itemconfigure(
+                self._main_content_window,width=e.width))
+        root.bind_all("<MouseWheel>",self._on_main_mousewheel,add="+")
+        root.bind_all("<Button-4>",self._on_main_mousewheel,add="+")
+        root.bind_all("<Button-5>",self._on_main_mousewheel,add="+")
+        files=ttk.LabelFrame(content,text="01   素材登録",padding=8);files.pack(fill="x")
         ttk.Label(files,text="制作モード").grid(row=0,column=0,sticky="w",pady=2)
         mode_frame=ttk.Frame(files);mode_frame.grid(row=0,column=1,columnspan=2,sticky="w",pady=2)
         for value,label in (("both","両方"),("recording_only","録画のみ"),
@@ -347,7 +420,7 @@ class Studio:
             button.grid(row=r,column=2)
             self._file_widgets[key]=(entry,button)
         files.columnconfigure(1,weight=1)
-        sync=ttk.LabelFrame(p,text="02   試験版の同期情報（秒）",padding=8);sync.pack(fill="x",pady=(8,0))
+        sync=ttk.LabelFrame(content,text="02   試験版の同期情報（秒）",padding=8);sync.pack(fill="x",pady=(8,0))
         ttk.Label(sync,text="対象名（別名はカンマ区切り）").grid(row=0,column=0,columnspan=2,sticky="w")
         ttk.Entry(sync,textvariable=self.fields["aliases"]).grid(row=0,column=2,columnspan=2,sticky="ew",pady=2)
         for i,(k,label) in enumerate((("match0","試合時刻 A"),("video0","録画時刻 A"),("match1","試合時刻 B"),("video1","録画時刻 B"),("music_start","楽曲開始"),("music_duration","楽曲上限（任意）"))):
@@ -375,10 +448,10 @@ class Studio:
         self.auto_sync_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==10]
         self._sync_mode_widgets=[self._auto_clock_check,self._auto_sync_check]
         self.toggle_sync_mode()
-        out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
+        out=ttk.LabelFrame(content,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
-        kill=ttk.LabelFrame(p,text="04   キル時刻の手動追加・修正",padding=8);kill.pack(fill="x",pady=(8,0))
+        kill=ttk.LabelFrame(content,text="04   キル時刻の手動追加・修正",padding=8);kill.pack(fill="x",pady=(8,0))
         self.kill_time_label=ttk.Label(kill,text="録画時刻（秒）")
         self.kill_time_label.grid(row=0,column=0,sticky="w")
         ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=0,column=1,sticky="ew",padx=(0,8),pady=2)
@@ -405,7 +478,7 @@ class Studio:
         ttk.Button(listbtns,text="スキャナ時刻を修正",command=self.add_scanner_edit).pack(side="left",padx=(0,6))
         ttk.Button(listbtns,text="一覧を読み込み",command=self.load_manual_events).pack(side="left")
         kill.columnconfigure(1,weight=1);kill.columnconfigure(3,weight=1)
-        preview=ttk.LabelFrame(p,text="05   下書きプレビュー",padding=8);preview.pack(fill="x",pady=(8,0))
+        preview=ttk.LabelFrame(content,text="05   下書きプレビュー",padding=8);preview.pack(fill="x",pady=(8,0))
         self.preview_build_btn=ttk.Button(preview,text="プレビューを作る",command=self.build_preview)
         self.preview_build_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
         self.preview_open_btn=ttk.Button(preview,text="プレビューを開く",command=self.open_preview_window)
@@ -419,7 +492,7 @@ class Studio:
                   "動画は別ウィンドウ（ffplay）で再生します。プレビューは録画のみで表示しています。3D撮影の切替は最終書き出しで確認してください。"
                   "プレビューはルール演出で表示しています。最終書き出しでは選択中の演出を使います。",
                   wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
-        climax=ttk.LabelFrame(p,text="06   盛り上がり（クライマックス）",padding=8);climax.pack(fill="x",pady=(8,0))
+        climax=ttk.LabelFrame(content,text="06   盛り上がり（クライマックス）",padding=8);climax.pack(fill="x",pady=(8,0))
         self.climax_detect_btn=ttk.Button(climax,text="盛り上がりを検出",command=self.detect_climax)
         self.climax_detect_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
         ttk.Label(climax,textvariable=self.climax_status,wraplength=620).grid(row=0,column=1,columnspan=3,sticky="w")
@@ -437,7 +510,7 @@ class Studio:
         # per-effect toggle + strength slider, kill-callout checkbox.
         # A preset fills the toggles/sliders; changing one by hand
         # switches the preset display to "カスタム" (EffectsState).
-        effects=ttk.LabelFrame(p,text="07   エフェクト",padding=8);effects.pack(fill="x",pady=(8,0))
+        effects=ttk.LabelFrame(content,text="07   エフェクト",padding=8);effects.pack(fill="x",pady=(8,0))
         ttk.Label(effects,text="プリセット").grid(row=0,column=0,sticky="w")
         self.effects_preset_combo=ttk.Combobox(effects,textvariable=self.effects_preset,
             values=list(EFFECT_PRESETS)+[EffectsState.CUSTOM],state="readonly",width=14)
@@ -465,7 +538,7 @@ class Studio:
         # (Shorts). The one-click controls are added by the one-click
         # feature; the section number is reserved by the bundle
         # design (07 = effects).
-        output=ttk.LabelFrame(p,text="08   出力",padding=8);output.pack(fill="x",pady=(8,0))
+        output=ttk.LabelFrame(content,text="08   出力",padding=8);output.pack(fill="x",pady=(8,0))
         ttk.Label(output,text="エンコーダ").grid(row=0,column=0,sticky="w")
         enc_frame=ttk.Frame(output);enc_frame.grid(row=0,column=1,columnspan=3,sticky="w")
         for value,label in (("auto","自動（推奨）"),("nvenc","NVENC（NVIDIA GPU）"),("cpu","CPU（libx264）")):
@@ -498,10 +571,10 @@ class Studio:
         self.oneclick_btn.grid(row=5,column=0,columnspan=2,sticky="w",pady=(6,0))
         ttk.Label(output,textvariable=self.oneclick_status,wraplength=480).grid(row=5,column=2,columnspan=2,sticky="w",pady=(6,0))
         self._refresh_oneclick_button()
-        settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
+        settings=ttk.Frame(content);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
-        actions=ttk.Frame(p);actions.pack(fill="x",pady=8)
+        actions=ttk.Frame(content);actions.pack(fill="x",pady=8)
         self.savebtn=ttk.Button(actions,text="計画・QA保存",command=self.save_result,state="disabled")
         self.savebtn.pack(side="right",padx=(8,0))
         self.revbtn=ttk.Button(actions,text="部分修正",command=self.start_revision)
@@ -514,7 +587,7 @@ class Studio:
         self.btn.pack(side="left",fill="x",expand=True)
         self._status_label=ttk.Label(p,textvariable=self.status,wraplength=760)
         self._status_label.pack(anchor="w")
-        self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="both",expand=True,pady=(6,0))
+        self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="x",expand=False,pady=(6,0))
         # Frame references for the simple/detailed layout (design 6.1):
         # the toggle hides/shows these, never destroys them.
         self._files_frame=files
@@ -527,7 +600,7 @@ class Studio:
         self._output_frame=output
         self._settings_frame=settings
         self._actions_frame=actions
-        self._build_simple_frame(p)
+        self._build_simple_frame(content)
         self.toggle_input_mode()
         self._apply_edit_mode()
         root.after(150,self.poll)
@@ -538,6 +611,66 @@ class Studio:
 
     def _is_simple_mode(self):
         return self.edit_mode.get()=="simple"
+
+    def _apply_simple_sync(self, values):
+        """Force simple+both auto-sync; ask same-match if unconfirmed."""
+        needs_confirmation=apply_simple_sync_values(
+            values,self._is_simple_mode(),
+            self.replay_flow.same_match_confirmed)
+        if not needs_confirmation:
+            return True
+        if not messagebox.askyesno(
+                "同じ試合の確認",
+                "録画とリプレイは同じ試合ですか？\n"
+                "違う試合の組み合わせでは、同期が合わずキルと映像がずれます。"):
+            return False
+        self.replay_flow.same_match_confirmed=True
+        values["same_match"]=True
+        return True
+
+    def _refresh_main_scroll(self):
+        """Keep the scroll region and inner width matched to content."""
+        canvas=getattr(self,"_main_scroll_canvas",None)
+        if canvas is None:
+            return
+        try:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            width=canvas.winfo_width()
+            if width>1:
+                canvas.itemconfigure(self._main_content_window,width=width)
+        except tk.TclError:
+            pass
+
+    def _on_main_mousewheel(self, event):
+        """Scroll the main content, without stealing nested scrollers."""
+        canvas=getattr(self,"_main_scroll_canvas",None)
+        content=getattr(self,"_main_content",None)
+        if canvas is None or content is None:
+            return
+        widget=getattr(event,"widget",None)
+        try:
+            if widget is not None and widget.winfo_class() in (
+                    "Text","Listbox","Treeview","TCombobox","TScale","Scale"):
+                return
+            current=widget
+            while current is not None and current not in (canvas,content):
+                current=current.master
+            if current is None:
+                return
+        except (AttributeError,tk.TclError):
+            return
+        if getattr(event,"num",None)==4:
+            units=-1
+        elif getattr(event,"num",None)==5:
+            units=1
+        else:
+            delta=getattr(event,"delta",0) or 0
+            if not delta:
+                return
+            # Windows reports multiples of 120; some platforms report
+            # smaller deltas. One notch should still move visibly.
+            units=-int(delta/120) if abs(delta)>=120 else (-1 if delta>0 else 1)
+        canvas.yview_scroll(units,"units")
 
     def _build_simple_frame(self, p):
         """Simple (かんたん) production frame: steps 1-5, click-only.
@@ -691,7 +824,8 @@ class Studio:
                 frame.pack(fill="x",pady=pady)
             self._edit_hint.configure(text="シーン・タイムライン・キーフレーム・カラーまで調整できます。")
         self._status_label.pack(anchor="w")
-        self.log.pack(fill="both",expand=True,pady=(6,0))
+        self.log.pack(fill="x",expand=False,pady=(6,0))
+        self._refresh_main_scroll()
         self._hide_simple_sync_fail()
 
     def _hide_simple_sync_fail(self):
@@ -1842,6 +1976,7 @@ class Studio:
         values["encoder_policy"]=self.encoder_policy.get()
         values["output_mode"]=self.output_mode.get()
         values["project_preset"]=self.selected_preset.get()
+        if not self._apply_simple_sync(values):return
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -2187,6 +2322,8 @@ class Studio:
         values["music_section_auto"] = self.music_section_auto.get()
         values["encoder_policy"] = self.encoder_policy.get()
         values["output_mode"] = self.output_mode.get()
+        if not self._apply_simple_sync(values):
+            return None
         try:
             project = project_from_fields(values)
             if (project.get("input_mode") == "recording_only"
