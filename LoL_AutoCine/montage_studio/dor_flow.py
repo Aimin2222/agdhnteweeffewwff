@@ -334,7 +334,12 @@ def compute_sync(recording_duration, full_clip_end):
     offset d = duration - Full.clipEndTime; recording time is match
     time + d. Anchors cover the whole recording (design 3.1):
     video1 is frame-quantized like prepare()'s duration check, so the
-    end anchor never exceeds the probed video length.
+    end anchor never exceeds the probed video length.  Some frame
+    boundaries (for example 58477/60 = 974.616666...) round upward
+    when written with six decimal places; move those boundaries one
+    frame inward so even that legacy field representation stays inside
+    the recording.  match1 moves by the same amount, preserving both
+    the slope and the offset exactly.
     """
     _require(_is_number(recording_duration) and recording_duration > 0,
              "録画の長さが取得できませんでした。録画ファイルを確認してください")
@@ -342,7 +347,11 @@ def compute_sync(recording_duration, full_clip_end):
              "全体録画の情報（Full）が読み取れませんでした")
     duration = float(recording_duration)
     offset = duration - float(full_clip_end)
-    video1 = math.floor(duration * FPS + 1e-9) / FPS
+    end_frame = math.floor(duration * FPS + 1e-9)
+    video1 = end_frame / FPS
+    if float(f"{video1:.6f}") > video1:
+        end_frame -= 1
+        video1 = end_frame / FPS
     match1 = video1 - offset
     video0 = max(0.0, offset)
     match0 = video0 - offset

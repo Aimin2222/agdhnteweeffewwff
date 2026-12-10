@@ -150,6 +150,18 @@ def apply_simple_sync_values(values, simple_mode, same_match_confirmed):
     return not values["same_match"]
 
 
+def _anchor_field_text(value):
+    """Text for a sync-anchor field, without upward rounding.
+
+    Six decimals can round a frame boundary upward (for example
+    974.616666... -> 974.616667), putting video1 outside the
+    recording in prepare().  Keep that concise form only when it
+    round-trips exactly; otherwise use repr's round-trip precision.
+    """
+    text = f"{value:.6f}"
+    return text if float(text) == value else repr(value)
+
+
 def _anchor_fields(values):
     """Manual/dor sync anchors from GUI fields, Japanese error if bad."""
     message="同期アンカー（試合の時刻と録画の時刻の対応A/B）を秒数で入力してください"
@@ -1568,7 +1580,7 @@ class Studio:
         self.fields["events_json"].set(str(export_path))
         self.fields["aliases"].set(flow.aliases_text())
         for k in ("match0","video0","match1","video1"):
-            self.fields[k].set(f"{flow.anchors[k]:.6f}")
+            self.fields[k].set(_anchor_field_text(flow.anchors[k]))
         self.auto_clock.set(False);self.auto_sync.set(False)
         self.same_match.set(False)
         self.derived_sync.clear()
