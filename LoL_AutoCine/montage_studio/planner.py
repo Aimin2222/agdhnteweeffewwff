@@ -10,6 +10,17 @@ from .climax import CLIMAX_WEIGHT
 FPS = 60
 SCHEMA = "AC_MONTAGE_PLAN_V1"
 
+# Beat-alignment fallback (PC test 2026-12-11): when the first usable
+# beat lands after the normal pre-roll window (fast song, but the
+# intro beat detection starts late), every group used to be omitted
+# because the output cursor never advanced, and production stopped
+# with zero shots.  Tier B extends the pre-roll up to this many
+# seconds before the group's first event, heavily score-penalised so
+# a normal-window beat always wins.  Tier C builds a plain-timing
+# shot with a warning instead of omitting the kill.
+EXTENDED_PRE_SECONDS = 5.0
+EXTENSION_PENALTY = 10000
+
 
 class PlanError(ValueError):
     """An explicit HOLD, never a guess at missing event/beat evidence."""
@@ -214,19 +225,37 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
     outside the selected music section, so the finale falls back to
     plain beat alignment). The final shot records "climax_aligned"
     when its anchor beat landed within one beat period of the drop.
+
+    Beat-alignment fallback tiers, per group: (A) a beat inside the
+    normal pre-roll window; (B) a beat reached by extending the
+    pre-roll up to EXTENDED_PRE_SECONDS before the first event
+    (score-penalised, so A always wins when it exists); (C) a
+    plain-timing shot at the normal pre/post lengths when no beat
+    fits at all.  Output shots always stay gapless (the cursor only
+    advances by whole shots), so music sync is never broken by a
+    gap.  Fallback use is reported in plan["warnings"] (Japanese,
+    with the numbers) and plan["beat_alignment"]; production only
+    stops when there is no kill to show or every kill sits on the
+    recording edge where no shot can be cut.
     """
     if not isinstance(video_frames,int) or not isinstance(music_frames,int) or min(video_frames,music_frames)<=0:
-        raise PlanError("invalid media length")
+        raise PlanError("映像または楽曲の長さが不正です")
     if climax_frame is not None:
         climax_frame = int(round(number(climax_frame, "climax frame")))
     use_climax = (climax_frame is not None
                   and 0 <= climax_frame < music_frames)
-    if not all(isinstance(e,Impact) and 0<=e.video_frame<video_frames for e in events):raise PlanError("invalid impacts")
+    if not all(isinstance(e,Impact) and 0<=e.video_frame<video_frames for e in events):
+        raise PlanError("キルの位置が録画の範囲外です")
     beats = sorted(set(frame(x) for x in beat_times))
     beats = [b for b in beats if 0 <= b < music_frames]
-    if len(beats)<3:
-        raise PlanError("not enough verified beats in music range")
     selected = sorted((e for e in events if preferences.include_deaths or e.role!="death"),key=lambda e:e.video_frame)
+    music_seconds = music_frames / FPS
+    first_beat_seconds = beats[0] / FPS if beats else None
+    if not selected:
+        raise PlanError(
+            f"対象のキルが0件のため制作できません（イベント{len(events)}件／"
+            f"ビート{len(beats)}個／楽曲区間{music_seconds:.1f}秒）。"
+            "対象とキルの選択を確認してください")
     groups = []
     for e in selected:
         if groups and e.video_frame-groups[-1][-1].video_frame <= frame(preferences.group_gap):
@@ -234,6 +263,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         else:
             groups.append([e])
     shots=[]; omitted=[]; cursor=0; prev_source_end=0
+    aligned_shots=[]; extended_shots=[]; unaligned_shots=[]
+    unaligned_event_ids=[]; max_extended_pre=0.0
     for i,group in enumerate(groups):
         # Prefer final kill for a combo payoff; all events remain represented.
         anchor = next((x for x in reversed(group) if x.role=="kill"),group[-1])
@@ -246,36 +277,57 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         max_before=anchor.video_frame-lo
         min_after=last-anchor.video_frame+min(frame(.5),hi-last)
         max_after=hi-anchor.video_frame
+        # Tier B reach: pre-roll extended up to EXTENDED_PRE_SECONDS
+        # before the group's first event, never overlapping the
+        # previous shot's source range.
+        lo_ext=max(0,prev_source_end,first-frame(EXTENDED_PRE_SECONDS))
+        max_before_ext=max(max_before,anchor.video_frame-lo_ext)
         opts=[]
-        for b in beats:
-            before=b-cursor
-            if before<min_before: continue
-            if before>max_before: break
-            ends=[z for z in beats if b+min_after<=z<=b+max_after and z>cursor]
-            if not ends:
-                # Last/source-edge shot may end off-beat, but the impact remains on beat.
-                ends=[min(music_frames,b+max_after)]
-            for end in ends:
-                if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
-                score=abs(before-max_before)+abs((end-b)-max_after)
-                if i == len(groups) - 1 and use_climax:
-                    # Finale only: pull the anchor beat towards the drop.
-                    score += CLIMAX_WEIGHT * abs(b - climax_frame)
-                opts.append((score,b,end))
-        if not opts:
-            omitted.extend(e.event_id for e in group);continue
-        _,b,end=min(opts)
+        if len(beats)>=3:
+            for b in beats:
+                before=b-cursor
+                if before<min_before: continue
+                if before>max_before_ext: break
+                ends=[z for z in beats if b+min_after<=z<=b+max_after and z>cursor]
+                if not ends:
+                    # Last/source-edge shot may end off-beat, but the impact remains on beat.
+                    ends=[min(music_frames,b+max_after)]
+                for end in ends:
+                    if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
+                    score=abs(before-max_before)+abs((end-b)-max_after)
+                    if before>max_before:
+                        # Tier B: only when no normal-window beat fits.
+                        score+=EXTENSION_PENALTY+4*(before-max_before)
+                    if i == len(groups) - 1 and use_climax:
+                        # Finale only: pull the anchor beat towards the drop.
+                        score += CLIMAX_WEIGHT * abs(b - climax_frame)
+                    opts.append((score,b,end))
+        if opts:
+            _,b,end=min(opts)
+            extended = (b-cursor) > max_before
+        else:
+            # Tier C: plain timing at the normal pre/post lengths.
+            # The kill is shown even though it cannot land on a beat;
+            # the warning below says so with the numbers.
+            before=min(max_before,max(min_before,frame(preferences.pre)))
+            after=min(max_after,max(min_after,frame(preferences.post)))
+            if cursor+before+after>music_frames:
+                after=min_after
+            if cursor+before+after>music_frames:
+                before=min_before
+            b=cursor+before; end=b+after; extended=False
         start=anchor.video_frame-(b-cursor)
         source_end=start+(end-cursor)
-        if not(lo<=start<=first<=last<source_end<=hi):
-            raise PlanError("internal shot interval invariant")
+        if not(lo_ext<=start<=first<=last<source_end<=hi):
+            raise PlanError("ショット区間の計算が不正です（内部エラー）")
         strength=float(energy_at(b/FPS)) if energy_at else .5
         strength=max(0., min(1.,strength))
         aligned = bool(
-            i == len(groups) - 1 and use_climax
+            opts and i == len(groups) - 1 and use_climax
             and _beat_period(beats) is not None
             and abs(b - climax_frame) <= _beat_period(beats))
-        shot=Shot(f"shot-{i+1:03d}",start,source_end,cursor,end,
+        shot_id=f"shot-{i+1:03d}"
+        shot=Shot(shot_id,start,source_end,cursor,end,
                   anchor.event_id,b,tuple({"id":e.event_id,"role":e.role,
                     "match_time":e.match_time,"source_frame":e.video_frame,
                     "output_frame":cursor+e.video_frame-start} for e in group),
@@ -283,13 +335,59 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                   round(preferences.grade*(.7+.3*strength),4),
                   climax_aligned=aligned)
         shots.append(shot);cursor=end;prev_source_end=source_end
+        if not opts:
+            unaligned_shots.append(shot_id)
+            unaligned_event_ids.extend(e.event_id for e in group)
+        elif extended:
+            extended_shots.append(shot_id)
+            aligned_shots.append(shot_id)
+            max_extended_pre=max(max_extended_pre,(first-start)/FPS)
+        else:
+            aligned_shots.append(shot_id)
     if not shots:
-        raise PlanError("no complete beat-aligned event segment; check music/recording/sync")
+        raise PlanError(
+            f"キル{len(selected)}件すべてが録画の端にあり、ショットを"
+            f"作れませんでした（ビート{len(beats)}個／"
+            f"楽曲区間{music_seconds:.1f}秒）。録画の範囲を確認してください")
+    warnings=[]
+    if len(beats)<3:
+        warnings.append(
+            f"楽曲区間{music_seconds:.1f}秒で検出できたビートが{len(beats)}個"
+            "だけのため、音ハメなしの通常タイミングで制作します。"
+            "別の楽曲や区間だと合わせられる場合があります")
+    if extended_shots:
+        warnings.append(
+            f"音ハメのため{len(extended_shots)}ショットはキル前の映像を"
+            f"長めにしました（最長{max_extended_pre:.1f}秒／"
+            f"最初のビート{first_beat_seconds:.1f}秒）")
+    if unaligned_shots and len(beats)>=3:
+        warnings.append(
+            f"ビートに合わせられなかったキルが{len(unaligned_event_ids)}件"
+            f"あります（ビート{len(beats)}個／"
+            f"最初のビート{first_beat_seconds:.1f}秒／"
+            f"楽曲区間{music_seconds:.1f}秒）。"
+            "そのキルは通常タイミングで制作します")
+    if cursor>music_frames:
+        warnings.append(
+            f"ショットの合計{cursor/FPS:.1f}秒が楽曲区間{music_seconds:.1f}秒"
+            "より長いため、後半はBGMが終わります。"
+            "楽曲区間を長くすると改善します")
     finale = shots[-1]
     return {"schema":SCHEMA,"fps":FPS,"status":"PLAN_ONLY", "duration_frames":cursor,
             "beat_frames":beats,"shots":[asdict(s) for s in shots],
             "omitted_event_ids":omitted,"mode":"recording_preview",
             "capture_qa":"NOT_RUN","reference_analysis":"NOT_RUN",
+            "warnings":warnings,
+            "beat_alignment":{
+                "beat_count":len(beats),
+                "first_beat_seconds":(round(first_beat_seconds,3)
+                                      if first_beat_seconds is not None else None),
+                "music_seconds":round(music_seconds,3),
+                "kill_count":len(selected),
+                "aligned_shots":aligned_shots,
+                "extended_pre_shots":extended_shots,
+                "unaligned_shots":unaligned_shots,
+                "unaligned_event_ids":unaligned_event_ids},
             # Climax alignment of the finale (design sec. 4). The frame
             # is recorded only when the drop was inside the selected
             # music section; "used" is True only when the final shot's

@@ -68,7 +68,13 @@ class TestPlanner(unittest.TestCase):
     def test_empty_events_hold(self):
         with self.assertRaises(PlanError):make_plan([],SYNC,540,BEATS,600)
     def test_invalid_beats_hold(self):
-        with self.assertRaises(PlanError):make_plan(impacts(EVENTS,["Owner"],SYNC,540),SYNC,540,[1,2],600)
+        # Beat fallback (2026-12-11, Aimin asked for a fallback):
+        # too few beats no longer stops production; shots are made
+        # at normal timing with a Japanese warning in the plan.
+        p=make_plan(impacts(EVENTS,["Owner"],SYNC,540),SYNC,540,[1,2],600)
+        self.assertTrue(p["shots"])
+        self.assertTrue(p["warnings"])
+        self.assertIn("ビート",p["warnings"][0])
     def test_outside_recorded_range(self):
         with self.assertRaises(PlanError):impacts(EVENTS,["Owner"],SYNC,100)
     def test_death_default_exclusion(self):

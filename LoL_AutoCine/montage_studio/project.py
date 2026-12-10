@@ -509,7 +509,7 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         # Manual kills are the only event source in this mode. Zero
         # events here means there is nothing to build a montage from;
         # stop with a clear message instead of make_plan()'s generic
-        # "no complete beat-aligned event segment" error.
+        # no-kills error.
         if not events:
             raise PlanError("録画のみモードでは手動キルが少なくとも1件必要です。先にキル時刻を追加してください")
         # A manual kill exactly at the end of the recording maps to
@@ -535,8 +535,8 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     selected=impacts(events,aliases,sync,vf,exclude_event_ids=exclude_event_ids)
     if not selected and exclude_event_ids:
         # The exclusion left no kill for the plan. Fail loudly with
-        # a clear reason instead of make_plan()'s generic
-        # "no complete beat-aligned event segment" error, so the user
+        # a clear reason instead of make_plan()'s generic no-kills
+        # error, so the user
         # knows to check a kill back in the kill list.
         raise PlanError("キルを除外した結果、対象のキルが残りませんでした。キル一覧でチェックを入れたキルがあるか確認してください")
     manual_applied, manual_dropped=_manual_outcome(
@@ -578,6 +578,10 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     climax_frame = _climax_frame(climax_result, finale_project, sec)
     plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at,
                    climax_frame=climax_frame)
+    # Beat-alignment fallback warnings (extended pre-roll / plain
+    # timing) go to the production log; the plan keeps them too.
+    for warning in plan.get("warnings",[]):
+        progress(f"注意：{warning}")
     plan["climax_analysis"]=climax_to_dict(climax_result, climax_energy)
     # Round the stored curve to 3 decimals (~15KB even for a 900s
     # song) and fill in the finale decision make_plan() just made.
