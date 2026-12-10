@@ -16,7 +16,7 @@ import tempfile
 import uuid
 
 from . import media
-from .direction import choose_direction, shot_style, validate_style, revision_range
+from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import capture_shots, collect_event_export, validate_capture_options
 from .planner import FPS, PlanError, Sync, number
 from .project import prepare, revise_plan
@@ -350,6 +350,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     qa["video_encoder"]=encoders.pop() if len(encoders)==1 else ("mixed" if encoders else "libx264")
     qa["encoder_policy"]=encoder_policy
     qa["encoder_fallback_segments"]=[r["shot_id"] for r in rows if r.get("encoder_fallback")]
+    qa["callout_skipped_no_font_segments"]=[r["shot_id"] for r in rows if r.get("callout_skipped_no_font")]
     if probe_reason:qa["encoder_probe_reason"]=probe_reason
     return rows,candidate,qa
 
@@ -379,8 +380,18 @@ def _hold(root,exc):
     except (OSError,ValueError):pass
 
 
+def _inherited_effects(old):
+    """Effects/callout of a parent manifest's requested style, for
+    revise()/revise_events() when the caller passes none: a revision
+    keeps the parent's effects unless the caller explicitly says
+    otherwise (the GUI passes its current section-07 values, which
+    win when given). Returns (effects, callout)."""
+    requested = old.get("direction", {}).get("requested", {}) if isinstance(old, dict) else {}
+    return requested.get("effects"), bool(requested.get("callout"))
+
+
 def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",model=None,capture=None,
-            stop=None,progress=lambda s:None):
+            effects=None,callout=False,stop=None,progress=lambda s:None):
     project=_snapshot(project)
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
@@ -443,6 +454,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         "reference_motion_proxy":plan["reference_analysis"].get("median_motion_proxy"),
                         "reference_saturation_proxy":plan["reference_analysis"].get("mean_saturation_proxy"),
                         "event_counts":[len(s["events"]) for s in plan["shots"]]})
+            # Effects (section 07): user-selected effects travel as
+            # part of the style dict (design section 3.4), never as a
+            # project key -- _snapshot() already passes styles through
+            # and _key() hashes the style, so cache separation is
+            # automatic. with_effects() is a no-op when nothing was
+            # selected, so the default output is unchanged.
+            style=with_effects(style,effects,callout)
             styles={s["shot_id"]:shot_style(style,s) for s in plan["shots"]}
             _stop(stop)
             raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
@@ -487,7 +505,7 @@ def _load_parent(path,ffmpeg,ffprobe):
 
 
 def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",
-           camera_factor=None,capture=None,stop=None,progress=lambda s:None):
+           camera_factor=None,capture=None,effects=None,callout=False,stop=None,progress=lambda s:None):
     """Whole intersecting shots only, cached bytes for every unchanged shot.
     Recapture is an explicit new operation, never inherited from history.
     """
@@ -520,6 +538,19 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         anchors=original["capture_handoff"]["sync_anchors"]
         plan["capture_handoff"]=draft_handoff(plan,Sync(**anchors),bool(old["project"].get("replay")))
         style,direction=choose_direction(instruction,preset)
+        # Effects are inherited from the parent unless the caller
+        # explicitly overrides them: a partial revision reuses
+        # unchanged segments byte-identically (their effects are baked
+        # in), so changing effects for changed shots only would make
+        # the video inconsistent. The GUI does not pass effects here.
+        # effects=None inherits; an explicit {} removes them from
+        # changed shots. callout=False inherits the parent's value.
+        inherited_effects, inherited_callout = _inherited_effects(old)
+        if effects is None:
+            effects = inherited_effects
+        if not callout:
+            callout = inherited_callout
+        style = with_effects(style, effects, callout)
         styles=copy.deepcopy(old["styles"])
         for s in plan["shots"]:
             if s["shot_id"] in changed:styles[s["shot_id"]]=shot_style(style,s)
@@ -563,7 +594,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
 
 
 def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_json=None,
-                  instruction="",preset="auto",stop=None,progress=lambda s:None):
+                  instruction="",preset="auto",effects=None,callout=False,stop=None,progress=lambda s:None):
     """Re-plan from the CURRENT manual-events file, then re-render.
 
     Step 6 (kill-time edit): after the user adds/edits/deletes manual
@@ -622,6 +653,14 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         structure_changed=([s["shot_id"] for s in new_shots]
                            !=[s["shot_id"] for s in old_shots])
         style,direction=choose_direction(instruction,preset)
+        # Effects are inherited from the parent unless the caller
+        # explicitly overrides them (same rule as revise()).
+        inherited_effects, inherited_callout = _inherited_effects(old)
+        if effects is None:
+            effects = inherited_effects
+        if not callout:
+            callout = inherited_callout
+        style = with_effects(style, effects, callout)
         # NVENC: resolve the encoder before creating the output dir
         # (explicit "nvenc" fails loudly here when unavailable). The
         # engine stays old["engine"], as in revise().

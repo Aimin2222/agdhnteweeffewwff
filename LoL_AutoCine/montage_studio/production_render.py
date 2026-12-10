@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 import re
 
 from . import media
-from .direction import validate_style
+from .direction import (ADOPTED_EFFECTS, EFFECT_ORDER, EFFECT_TAIL,
+                        KILL_MOMENT_EFFECTS, validate_style)
 from .planner import FPS, PlanError
 
 NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
@@ -88,7 +91,159 @@ def cutaway_ranges(shot):
     return out
 
 
-def effect_filter(style,shot):
+def _event_times(shot):
+    """Segment-local seconds of each event in the shot, in order.
+
+    Events without a usable output_frame (hand-built test shots)
+    are skipped: a missing frame cannot be placed on the timeline,
+    and skipping it must never stop a render."""
+    start = shot.get("output_start", 0)
+    times = []
+    for e in shot.get("events", ()):
+        frame = e.get("output_frame") if isinstance(e, dict) else None
+        if isinstance(frame, int) and not isinstance(frame, bool):
+            times.append((frame - start) / FPS)
+    return times
+
+
+def _gate_expr(shot, before=0.3, after=0.6):
+    """Numeric 0/1 gate expression for the kill-moment window around
+    each event (anchor -0.3s to +0.6s, design section 3.3; Trial
+    gpu_full.event_gate idea). "0" when the shot has no events."""
+    parts = [f"between(t,{max(0., t - before):.3f},{t + after:.3f})"
+             for t in _event_times(shot)]
+    return "+".join(parts) if parts else "0"
+
+
+def _enable_gate(shot, before=0.3, after=0.6):
+    """FFmpeg enable='...' expression for the kill-moment window.
+    None when the shot has no events: kill-moment effects then do
+    not apply at all."""
+    return "'" + _gate_expr(shot, before, after) + "'" if _event_times(shot) else None
+
+
+def callout_text(shot):
+    """Kill-callout text for a shot (Trial effects.auto_title logic,
+    adapted): the count of kill-role events in the shot. Assist-only
+    shots say ASSIST / N ASSISTS; a shot with neither kills nor
+    assists has no callout (None)."""
+    roles = [e.get("role") for e in shot.get("events", ())]
+    kills = sum(1 for r in roles if r == "kill")
+    if kills:
+        return {1: "KILL", 2: "DOUBLE KILL", 3: "TRIPLE KILL",
+                4: "QUADRA KILL"}.get(kills, "PENTA KILL")
+    assists = sum(1 for r in roles if r == "assist")
+    if assists:
+        return "ASSIST" if assists == 1 else f"{assists} ASSISTS"
+    return None
+
+
+@lru_cache(maxsize=1)
+def find_jp_font():
+    """First existing Japanese-capable font (Trial effects.find_jp_font).
+    Windows JP fonts first, DejaVu as a fallback. None when no font is
+    found: the kill callout is then skipped, never a production stop."""
+    cands = [
+        r"C:\Windows\Fonts\meiryo.ttc", r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc", r"C:\Windows\Fonts\msgothic.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for c in cands:
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def _esc_font(path):
+    # Trial gpu_full.esc: forward slashes, escaped colon and quote.
+    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+
+
+def _effect_filters(effects, shot, size):
+    """Plain-FFmpeg filter fragments for the adopted effects
+    (effects-nvenc-shorts-design.md section 3.3, ported from Trial
+    effects._build_video_effect_filters and build_graph).
+
+    Order is Trial EFFECT_ORDER, with grain and bars last (same order
+    as Trial build_graph). Only strengths > 0.001 apply (Trial's own
+    cutoff). Kill-moment effects are gated by enable around each event;
+    whole-shot effects apply to the whole shot. No resolution is
+    hardcoded: size is (width, height) -- full 1920x1080, draft
+    960x540 -- so the draft shares the same filter code.
+
+    One Trial deviation, forced by FFmpeg: the scale filter does not
+    support the enable (timeline) option on this FFmpeg, so zoom_blur
+    gates its zoom amplitude inside the scale expression instead
+    (factor 1 outside the window, so scale + crop are identity there).
+    """
+    w, h = size
+    e = {k: v for k, v in effects.items() if v > 0.001}
+    if not e:
+        return []
+    gate = _enable_gate(shot)
+    f = []
+    k = e.get("motion_camera")
+    if k:
+        amp = 3 + 18 * k
+        f.append(f"crop=w=iw*0.94:h=ih*0.94:x='(iw-ow)/2+sin(2*PI*t/2.7)*{amp:.2f}':y='(ih-oh)/2+cos(2*PI*t/3.1)*{amp * 0.55:.2f}',scale={w}:{h}:flags=lanczos")
+    k = e.get("zoom_blur")
+    if k and gate:
+        z = 0.025 + 0.10 * k
+        g = _gate_expr(shot)
+        f.append(f"scale=w='{w}*(1+{z:.4f}*abs(sin(2*PI*t/1.6))*min({g},1))':h='{h}*(1+{z:.4f}*abs(sin(2*PI*t/1.6))*min({g},1))':eval=frame,crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2',tmix=frames=3:weights='1 2 1':scale=4:enable={gate}")
+    k = e.get("radial_blur")
+    if k and gate:
+        f.append(f"tmix=frames={3 if k < 0.6 else 5}:weights='1 2 1':enable={gate}")
+    k = e.get("glitch")
+    if k and gate:
+        px = int(2 + 18 * k)
+        f.append(f"rgbashift=rh={px}:bh=-{px}:enable={gate}")
+        f.append(f"noise=alls={int(6 + 20 * k)}:allf=t+u:enable={gate}")
+    k = e.get("chroma_leak")
+    if k and gate:
+        px = int(4 + 32 * k)
+        f.append(f"rgbashift=rh={px}:bh=-{px}:enable={gate}")
+    k = e.get("flash")
+    if k and gate:
+        amp = 0.18 + 0.65 * k
+        # One decaying pulse per event (Trial causal_pts_v1 form);
+        # max() keeps simultaneous events distinct without adding
+        # their brightness. A single event needs no max() wrapper:
+        # max() with one argument is an FFmpeg expression error.
+        pulses = [f"if(gte(t,{t:.9f}),{amp:.3f}*exp(-18*(t-{t:.9f})),0)"
+                  for t in _event_times(shot)]
+        expr = pulses[0] if len(pulses) == 1 else "max(" + ",".join(pulses) + ")"
+        f.append(f"eq=brightness='{expr}':eval=frame:enable={gate}")
+    k = e.get("focus_blur")
+    if k:
+        sigma = 1.0 + 8.0 * k
+        f.append(f"scale=iw/2:ih/2:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1,scale={w}:{h}:flags=bilinear")
+    k = e.get("vignette_fx")
+    if k:
+        f.append(f"vignette=angle={1.05 - 0.45 * k:.3f}")
+    k = e.get("glint")
+    if k:
+        f.append("unsharp=lx=5:ly=5:la=0.45")
+        f.append(f"eq=contrast={1.0 + 0.25 * k:.3f}:brightness={0.02 + 0.08 * k:.3f}")
+    k = e.get("vr_light_leak")
+    if k:
+        # Whole shot (design section 3.3 table): Trial gates this one
+        # on events, but the design lists it as whole-shot, and the
+        # design is authoritative here.
+        f.append(f"colorize=hue=28:saturation=0.85:lightness=0.62:mix={0.10 + 0.28 * k:.3f}")
+    k = e.get("grain")
+    if k:
+        f.append(f"noise=alls={int(18 * k)}:allf=t")
+    k = e.get("bars")
+    if k:
+        bh = 0.12 * k
+        f.append(f"drawbox=x=0:y=0:w=iw:h=ih*{bh:.3f}:color=black:t=fill")
+        f.append(f"drawbox=x=0:y=ih-ih*{bh:.3f}:w=iw:h=ih*{bh:.3f}:color=black:t=fill")
+    return f
+
+
+def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
     settings=validate_style(style)
     grade,accent=settings["grade"],settings["accent"]
     name=settings["style"]
@@ -104,10 +259,31 @@ def effect_filter(style,shot):
     if name=="impact" and accent>0:
         # Tiny temporal blend after impact, not an inferred object trail.
         vf+=f",tmix=frames=2:weights='1 4':enable='between(t,{t+.04:.9f},{t+.16:.9f})'"
+    # Adopted effects (design section 3.3) go AFTER the existing
+    # chain, in Trial EFFECT_ORDER. With no "effects" key the string
+    # below is empty and the result is byte-identical to before.
+    extra=_effect_filters(settings.get("effects",{}),shot,size)
+    if extra:
+        vf+=","+",".join(extra)
+    # Kill callout (design section 3.5): drawtext, default OFF. One
+    # callout per shot at the anchor, shown 1.55s (Trial
+    # kill_icons.normalize_options), right-top (Trial position).
+    # fontfile=None means no font was found: the callout is skipped
+    # (render_checked records it), never a production stop.
+    if settings.get("callout") and fontfile:
+        text=callout_text(shot)
+        anchor=shot.get("anchor_output")
+        if text and anchor is not None:
+            t=(anchor-shot["output_start"])/FPS
+            fontsize=max(24,size[1]//15)
+            vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
+                 f":fontsize={fontsize}:fontcolor=white:borderw=2:bordercolor=black"
+                 f":x=w-tw-40:y=40:enable='between(t,{t:.3f},{t+1.55:.3f})'"
+                 f":box=1:boxcolor=black@0.5:boxborderw=16")
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264"):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264",fontfile=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -140,6 +316,14 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     resolution (auto/nvenc/cpu) and the NVENC->libx264 retry live in
     render_checked, not here; this function renders with exactly the
     encoder it is given, and raises MediaError on an unknown one.
+
+    Effects: the style's "effects" (if any) are applied by
+    effect_filter, at full size (1920x1080) or draft size (960x540).
+    Kill callout (style "callout"): fontfile is the drawtext font to
+    use; None (the default) resolves it via find_jp_font() when the
+    style wants a callout, and skips the callout when no font exists
+    (render_checked records that). Pass an explicit fontfile to force
+    one (tests do this with DejaVu).
     """
     if encoder not in ("libx264","h264_nvenc"):
         raise media.MediaError("エンコーダの指定が不正です")
@@ -147,6 +331,9 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         encoder="libx264"
     normalize=NORMALIZE_DRAFT if draft else NORMALIZE
     encode=ENCODE_DRAFT if draft else (ENCODE_NVENC if encoder=="h264_nvenc" else ENCODE)
+    size=(960,540) if draft else (1920,1080)
+    font=(fontfile if fontfile is not None
+          else (find_jp_font() if validate_style(style).get("callout") else None))
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     if source is None:
@@ -166,7 +353,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
               "-protocol_whitelist","file,pipe","-i",capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
         graph=(f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[v];"
-               f"[v]"+effect_filter(style,shot)+"[outv];"
+               f"[v]"+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
                f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
         args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
@@ -188,7 +375,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                 f"[game][cam]overlay=shortest=1:eof_action=endall:enable='{cond}'[v];")
         start="[v]"
     else:start="[game]"
-    graph+=start+effect_filter(style,shot)+"[outv];"
+    graph+=start+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
     graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
             f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
     args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
@@ -309,8 +496,12 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
         # when NVENC was selected but this segment was saved by the
         # libx264 retry. A failed NVENC attempt on an earlier style
         # does not mark a later NVENC success as a fallback.
+        # Kill callout: True when the rendered style wanted a callout
+        # but no JP font was found, so the text was skipped (the
+        # production is not stopped for a missing font, design 3.5).
         return {"style_requested":style,"style_rendered":actual,"automatic_repair":index==1,"qa":qa,
-                "encoder":rendered,"encoder_fallback":encoder=="h264_nvenc" and rendered=="libx264"}
+                "encoder":rendered,"encoder_fallback":encoder=="h264_nvenc" and rendered=="libx264",
+                "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None}
     raise media.MediaError("segment HOLD")
 
 

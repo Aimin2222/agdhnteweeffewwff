@@ -10,6 +10,27 @@ from .planner import PlanError, number
 
 STYLES = ("clean", "cinematic", "impact")
 MODELS = ("qwen3:1.7b", "qwen3:4b")
+
+# Effects adopted in v1 (effects-nvenc-shorts-design.md section 3.3):
+# the Trial effects that run on plain FFmpeg filters, in Trial
+# EFFECT_ORDER (gpu_full.py). Grain and bars are Trial Template-level
+# effects; they run last, after the ordered effects (same order as
+# Trial build_graph: effects, then grain, then bars).
+ADOPTED_EFFECTS = ("motion_camera", "zoom_blur", "radial_blur", "glitch",
+                   "chroma_leak", "flash", "focus_blur", "vignette_fx",
+                   "glint", "vr_light_leak", "grain", "bars")
+EFFECT_ORDER = ("motion_camera", "zoom_blur", "radial_blur", "glitch",
+                "chroma_leak", "flash", "focus_blur", "vignette_fx",
+                "glint", "vr_light_leak")
+EFFECT_TAIL = ("grain", "bars")
+# Kill-moment effects: gated by enable around the anchor (anchor
+# -0.3s to +0.6s, design section 3.3). The rest apply to the whole shot.
+KILL_MOMENT_EFFECTS = ("flash", "chroma_leak", "glitch", "zoom_blur", "radial_blur")
+# Trial VIDEO_EFFECT_DEFAULTS for the adopted effects.
+EFFECT_DEFAULTS = {"motion_camera": 0.35, "radial_blur": 0.25, "zoom_blur": 0.25,
+                   "glitch": 0.30, "chroma_leak": 0.35, "flash": 0.55,
+                   "focus_blur": 0.20, "vignette_fx": 0.20, "glint": 0.25,
+                   "vr_light_leak": 0.25, "grain": 0.15, "bars": 0.06}
 DIRECTION_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"style": {"type": "string", "enum": list(STYLES)},
@@ -19,8 +40,34 @@ DIRECTION_SCHEMA = {
 }
 
 
+def _validate_effects(value):
+    """Validate the optional "effects" style key: {name: 0..1}.
+
+    Unknown names and out-of-range strengths are PlanError, never
+    silently ignored (design section 3.4)."""
+    if not isinstance(value, dict):
+        raise PlanError("エフェクトは効果名と強さの対応表で指定してください")
+    out = {}
+    for name, strength in value.items():
+        if name not in ADOPTED_EFFECTS:
+            raise PlanError(f"未対応のエフェクトです：{name}")
+        strength = number(strength, f"エフェクト {name} の強さ")
+        if not 0 <= strength <= 1:
+            raise PlanError("エフェクトの強さは0〜1")
+        out[name] = strength
+    return out
+
+
 def validate_style(value):
-    if not isinstance(value, dict) or set(value) != {"style", "grade", "accent"}:
+    # Optional keys "effects" and "callout" (design section 3.4). The
+    # compatibility rule (design section 1.1-3): when "effects" is
+    # absent, the returned dict is exactly the old three-key dict --
+    # validate_style must NOT inject "effects": {} (that would change
+    # _key() and break _load_parent() for old manifests). The same
+    # applies to "callout" (default False = absent).
+    if (not isinstance(value, dict)
+            or not {"style", "grade", "accent"} <= set(value)
+            <= {"style", "grade", "accent", "effects", "callout"}):
         raise PlanError("制作演出の形式が不正です")
     if value["style"] not in STYLES:
         raise PlanError("未対応の演出です")
@@ -29,7 +76,76 @@ def validate_style(value):
         raise PlanError("演出強度は0〜1")
     if value["style"] == "clean":
         accent = 0.
-    return {"style": value["style"], "grade": grade, "accent": accent}
+    result = {"style": value["style"], "grade": grade, "accent": accent}
+    if "effects" in value:
+        result["effects"] = _validate_effects(value["effects"])
+    if "callout" in value:
+        if not isinstance(value["callout"], bool):
+            raise PlanError("キル表示は true/false で指定してください")
+        result["callout"] = value["callout"]
+    return result
+
+
+def with_effects(style, effects=None, callout=False):
+    """Merge user-selected effects into a validated style dict.
+
+    effects=None and callout=False leave the style unchanged: an empty
+    effects dict is a no-op (validate_style never injects the "effects"
+    key, so an old style hashes identically -- the cache rule). The
+    caller decides whether to inherit a parent's effects; this helper
+    only merges what it is given.
+    """
+    merged = dict(validate_style(style))
+    if effects:
+        merged["effects"] = dict(effects)
+    if callout:
+        merged["callout"] = True
+    return validate_style(merged)
+
+
+class EffectsState:
+    """Headless GUI state for section 07 (effects).
+
+    Pure logic: preset selection, per-effect toggles + strengths, and
+    the kill-callout flag. The desktop holds the Tk widgets and
+    mirrors this state; the state itself needs no tkinter (GUI tests
+    use it directly). Preset names and values come from the desktop's
+    EFFECT_PRESETS so this class stays free of display labels.
+    """
+    CUSTOM = "カスタム"
+
+    def __init__(self, presets=None):
+        self.presets = {k: dict(v) for k, v in (presets or {}).items()}
+        self.preset_name = "既定" if "既定" in self.presets else ""
+        self._effects = dict(self.presets.get(self.preset_name, {}))
+        self.callout = False
+
+    def set_preset(self, name):
+        if name not in self.presets:
+            raise PlanError(f"未対応のエフェクトプリセットです：{name}")
+        self.preset_name = name
+        self._effects = dict(self.presets[name])
+
+    def set_effect(self, name, on, strength):
+        if name not in ADOPTED_EFFECTS:
+            raise PlanError(f"未対応のエフェクトです：{name}")
+        strength = round(number(strength, f"エフェクト {name} の強さ"), 2)
+        if not 0 <= strength <= 1:
+            raise PlanError("エフェクトの強さは0〜1")
+        if on and strength > 0.001:
+            self._effects[name] = strength
+        else:
+            self._effects.pop(name, None)
+        self.preset_name = self._match_preset()
+
+    def _match_preset(self):
+        for name, effects in self.presets.items():
+            if {k: round(v, 2) for k, v in effects.items()} == self._effects:
+                return name
+        return self.CUSTOM
+
+    def effects_dict(self):
+        return dict(self._effects)
 
 
 def rules(instruction="", preset="auto"):

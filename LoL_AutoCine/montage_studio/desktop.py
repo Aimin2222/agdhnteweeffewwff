@@ -35,7 +35,28 @@ from .preview import (
     timeline_model,
 )
 from .production import _fingerprints, produce, revise, revise_events
-from .direction import revision_range
+from .direction import (ADOPTED_EFFECTS, EFFECT_DEFAULTS, EffectsState,
+                        revision_range, with_effects)
+
+# Effect presets (design section 3.4): named "effects" dicts. These
+# live on the desktop side, not in direction.py. "既定" is the current
+# output only; "キル強調" and "シネマ強め" use Trial's default
+# strengths. Individual toggles override a preset (the display then
+# reads "カスタム").
+EFFECT_PRESETS = {
+    "既定": {},
+    "キル強調": {"flash": 0.55, "chroma_leak": 0.35, "zoom_blur": 0.25, "glitch": 0.3},
+    "シネマ強め": {"vignette_fx": 0.2, "glint": 0.25, "focus_blur": 0.2,
+                  "vr_light_leak": 0.25, "grain": 0.15, "bars": 0.06},
+}
+EFFECT_LABELS = {
+    "motion_camera": "モーションカメラ", "radial_blur": "放射ブラー",
+    "zoom_blur": "ズームブラー", "glitch": "グリッチ",
+    "chroma_leak": "色収差", "flash": "フラッシュ",
+    "focus_blur": "フォーカスブラー", "vignette_fx": "ビネット",
+    "glint": "グリント", "vr_light_leak": "光漏れ",
+    "grain": "グレイン", "bars": "シネマバー",
+}
 
 
 class DerivedSyncCache:
@@ -180,6 +201,16 @@ class Studio:
         self.climax_canvas=None
         self.encoder_policy=tk.StringVar(value="auto")
         self.encoder_status=tk.StringVar(value="")
+        # Effects (section 07). EffectsState is the headless logic
+        # (preset/toggles/callout); the Tk vars below mirror it.
+        # Preset values come from EFFECT_PRESETS; the per-effect
+        # strength sliders step 0.05 (design section 3.6).
+        self.effects_state=EffectsState(EFFECT_PRESETS)
+        self.effects_preset=tk.StringVar(value=self.effects_state.preset_name)
+        self.effects_on={name:tk.BooleanVar(value=False) for name in ADOPTED_EFFECTS}
+        self.effects_strength={name:tk.DoubleVar(value=EFFECT_DEFAULTS[name]) for name in ADOPTED_EFFECTS}
+        self.effects_callout=tk.BooleanVar(value=False)
+        self._effects_applying=False
         # Music-section auto-selection (section 06). Default OFF. The
         # state object is the headless-testable logic (status text,
         # fill guard, edit-turns-off); the BooleanVar is the checkbox.
@@ -309,6 +340,34 @@ class Studio:
         ttk.Checkbutton(climax,text="楽曲の区間を自動選択する（盛り上がりを含む）",variable=self.music_section_auto).grid(row=4,column=0,columnspan=4,sticky="w")
         ttk.Label(climax,textvariable=self.music_section_status,wraplength=740).grid(row=5,column=0,columnspan=4,sticky="w")
         climax.columnconfigure(1,weight=1)
+        # Section 07 "エフェクト" (design section 3.6): preset combo,
+        # per-effect toggle + strength slider, kill-callout checkbox.
+        # A preset fills the toggles/sliders; changing one by hand
+        # switches the preset display to "カスタム" (EffectsState).
+        effects=ttk.LabelFrame(p,text="07   エフェクト",padding=8);effects.pack(fill="x",pady=(8,0))
+        ttk.Label(effects,text="プリセット").grid(row=0,column=0,sticky="w")
+        self.effects_preset_combo=ttk.Combobox(effects,textvariable=self.effects_preset,
+            values=list(EFFECT_PRESETS)+[EffectsState.CUSTOM],state="readonly",width=14)
+        self.effects_preset_combo.grid(row=0,column=1,sticky="w",padx=(0,8))
+        self.effects_preset_combo.bind("<<ComboboxSelected>>",self._on_effects_preset)
+        ttk.Checkbutton(effects,text="キル表示（DOUBLE KILL など）を出す",variable=self.effects_callout,
+                        command=self._on_effects_callout).grid(row=0,column=2,columnspan=2,sticky="w")
+        self.effects_widgets={}
+        for i,name in enumerate(ADOPTED_EFFECTS):
+            r=1+i//2;c=(i%2)*2
+            check=ttk.Checkbutton(effects,text=EFFECT_LABELS[name],variable=self.effects_on[name],
+                                  command=lambda n=name:self._on_effect_toggled(n))
+            check.grid(row=r,column=c,sticky="w")
+            scale=ttk.Scale(effects,from_=0,to=1,length=130,orient="horizontal",
+                            variable=self.effects_strength[name],
+                            command=lambda _v,n=name:self._on_effect_strength(n))
+            scale.grid(row=r,column=c+1,sticky="ew",padx=(0,8))
+            self.effects_widgets[name]=(check,scale)
+        ttk.Label(effects,text="05 プレビューで確認できます。キル瞬間の効果（フラッシュ・色収差・グリッチ・"
+                  "ズームブラー・放射ブラー）はキルの前後だけにかかります。キル表示は日本語フォントが"
+                  "見つからない環境では出ません（制作は止まりません）。",
+                  wraplength=740).grid(row=1+len(ADOPTED_EFFECTS)//2+1,column=0,columnspan=4,sticky="w")
+        effects.columnconfigure(1,weight=1);effects.columnconfigure(3,weight=1)
         # Section 08 "出力": encoder policy only in v1 (NVENC). The
         # aspect (horizontal/vertical/both) and one-click controls are
         # added by the Shorts and one-click features; the section
@@ -607,6 +666,62 @@ class Studio:
             self.fields["music_duration"].set(duration_text)
         finally:
             self.music_section_state.end_fill()
+
+    # ------------------------------------------------------------------
+    # Section 07: effects (EffectsState holds the logic; these
+    # handlers only mirror it into the Tk widgets).
+    # ------------------------------------------------------------------
+
+    def _refresh_effect_widgets(self):
+        """Mirror EffectsState into the toggles/sliders/preset combo."""
+        current = self.effects_state.effects_dict()
+        self._effects_applying = True
+        try:
+            for name in ADOPTED_EFFECTS:
+                self.effects_on[name].set(name in current)
+                self.effects_strength[name].set(
+                    current.get(name, EFFECT_DEFAULTS[name]))
+            self.effects_preset.set(self.effects_state.preset_name)
+            self.effects_callout.set(self.effects_state.callout)
+        finally:
+            self._effects_applying = False
+
+    def _on_effects_preset(self, _event=None):
+        """Preset selected: fill the toggles/sliders from it."""
+        if self._effects_applying:
+            return
+        try:
+            self.effects_state.set_preset(self.effects_preset.get())
+        except ValueError as e:
+            messagebox.showwarning("エフェクト", str(e))
+            self.effects_preset.set(self.effects_state.preset_name)
+            return
+        self._refresh_effect_widgets()
+
+    def _on_effect_toggled(self, name):
+        """One toggle changed: update the state, refresh the preset
+        display (it becomes "カスタム" unless the result matches a
+        preset exactly)."""
+        if self._effects_applying:
+            return
+        self.effects_state.set_effect(
+            name, self.effects_on[name].get(),
+            self.effects_strength[name].get())
+        self.effects_preset.set(self.effects_state.preset_name)
+
+    def _on_effect_strength(self, name):
+        """One slider moved: same as a toggle change. The Scale
+        command fires continuously while dragging; set_effect is
+        cheap (a dict update), so no throttling is needed."""
+        if self._effects_applying:
+            return
+        self.effects_state.set_effect(
+            name, self.effects_on[name].get(),
+            self.effects_strength[name].get())
+        self.effects_preset.set(self.effects_state.preset_name)
+
+    def _on_effects_callout(self):
+        self.effects_state.callout = self.effects_callout.get()
 
     def _time_label(self):
         """The clock the manual-kill input uses: match time in replay-only
@@ -1155,7 +1270,9 @@ class Studio:
             if opts is None:return
         except (ValueError,TypeError) as e:
             messagebox.showwarning("入力不足",str(e));return
-        self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,**opts))
+        self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
+                                                  effects=self.effects_state.effects_dict(),
+                                                  callout=self.effects_state.callout,**opts))
 
     def start_revision(self):
         if self.running:return
@@ -1313,6 +1430,11 @@ class Studio:
             # on an Ollama call.
             style, _info = choose_direction(self.instruction.get(),
                                             self.preset.get(), model=None)
+            # Section 07 effects apply to the draft too (the same
+            # effect_filter renders it), so the preview shows what the
+            # final export will look like.
+            style = with_effects(style, self.effects_state.effects_dict(),
+                                 self.effects_state.callout)
             styles = {s["shot_id"]: shot_style(style, s)
                       for s in plan["shots"]}
             assets = _fingerprints(project)
