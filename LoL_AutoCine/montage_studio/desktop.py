@@ -44,6 +44,15 @@ from .oneclick import (LAST_PRESET_NAME, MODE_AUTO, MODE_INSTRUCTED,
                        preset_path, resolve_one_click_source, restore_values,
                        save_preset)
 from .planner import PlanError
+from .replay_flow import (
+    ReplayFlow,
+    check_replay_prerequisites,
+    fetch_players,
+    launch_replay,
+    list_recent_replays,
+    scan_match,
+    write_events_json,
+)
 
 # Effect presets (design section 3.4): named "effects" dicts. These
 # live on the desktop side, not in direction.py. "既定" is the current
@@ -214,6 +223,21 @@ class Studio:
         self.auto_sync=tk.BooleanVar(value=False)
         self.derived_sync=DerivedSyncCache()
         self._detecting=False
+        # Replay integration (simple flow): the headless ReplayFlow state
+        # (ROFL / roster / selected player / scan cache / kill checks).
+        # The simple/detailed toggle never touches it (design 1.6).
+        self.replay_flow=ReplayFlow()
+        # Edit mode (design 1.2): one toggle for the whole screen.
+        # Default simple: the app's goal is one-click, click-only.
+        self.edit_mode=tk.StringVar(value="simple")
+        self._scanning=False
+        self._scan_stop=threading.Event()
+        self._replay_loading=False
+        self.simple_status=tk.StringVar(value="")
+        self.simple_scan_status=tk.StringVar(value="まだスキャンしていません")
+        self.simple_include_assists=tk.BooleanVar(value=False)
+        self._simple_kills=[]
+        self._simple_recent_paths={}
         self.sync_status=tk.StringVar(value="")
         self.manual_events=[]
         self.manual_notes={}
@@ -266,6 +290,18 @@ class Studio:
         ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
         ttk.Label(p,text="制作候補版：録画編集・任意の3D撮影・区間修正。実機未検証の撮影は本人の事前確認が必要です。",
                   wraplength=740).pack(anchor="w",pady=(0,8))
+        # Edit mode (design 1.2 / 6.1): ONE toggle at the very top of the
+        # main screen. It controls the whole screen's visibility; the
+        # state (inputs, selection, scan result, kill list) is shared
+        # and never reset by switching (design 1.6).
+        mode_row=ttk.Frame(p);mode_row.pack(fill="x",pady=(0,4))
+        ttk.Label(mode_row,text="編集モード：").pack(side="left")
+        for value,label in (("simple","★ かんたん編集"),("detailed","⚙ 詳細編集")):
+            ttk.Radiobutton(mode_row,text=label,variable=self.edit_mode,
+                            value=value,command=self.toggle_edit_mode).pack(side="left",padx=(0,10))
+        self._edit_hint=ttk.Label(p,text="リプレイ→対象選択→自動作成。難しい設定は隠れています。",
+                                  wraplength=740)
+        self._edit_hint.pack(anchor="w",pady=(0,4))
         files=ttk.LabelFrame(p,text="01   素材登録",padding=8);files.pack(fill="x")
         ttk.Label(files,text="制作モード").grid(row=0,column=0,sticky="w",pady=2)
         mode_frame=ttk.Frame(files);mode_frame.grid(row=0,column=1,columnspan=2,sticky="w",pady=2)
@@ -453,9 +489,406 @@ class Studio:
         self.cancelbtn.pack(side="right",padx=(8,0))
         self.btn=ttk.Button(actions,text="Montage制作開始",command=self.start)
         self.btn.pack(side="left",fill="x",expand=True)
-        ttk.Label(p,textvariable=self.status,wraplength=760).pack(anchor="w")
+        self._status_label=ttk.Label(p,textvariable=self.status,wraplength=760)
+        self._status_label.pack(anchor="w")
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="both",expand=True,pady=(6,0))
+        # Frame references for the simple/detailed layout (design 6.1):
+        # the toggle hides/shows these, never destroys them.
+        self._files_frame=files
+        self._sync_frame=sync
+        self._out_frame=out
+        self._kill_frame=kill
+        self._preview_frame=preview
+        self._climax_frame=climax
+        self._effects_frame=effects
+        self._output_frame=output
+        self._settings_frame=settings
+        self._actions_frame=actions
+        self._build_simple_frame(p)
+        self.toggle_input_mode()
+        self._apply_edit_mode()
         root.after(150,self.poll)
+
+    # ------------------------------------------------------------------
+    # Simple / detailed edit mode (replay-integration design 1 / 6).
+    # ------------------------------------------------------------------
+
+    def _is_simple_mode(self):
+        return self.edit_mode.get()=="simple"
+
+    def _build_simple_frame(self, p):
+        """Simple (かんたん) production frame: steps 1-5, click-only.
+
+        Shares the same StringVar/BooleanVar/fields as the detailed
+        sections (design 1.6): the recording/music entries, the output
+        mode radio, the effect preset combo and the callout checkbox
+        are the same variables the detailed screen uses. The frame's
+        own layout uses grid, so hiding a step (grid_remove) never
+        disturbs the order of the others.
+        """
+        frame=ttk.LabelFrame(p,text="★ かんたん制作",padding=8)
+        self._simple_frame=frame
+        frame.columnconfigure(0,weight=1)
+        mode_row=ttk.Frame(frame)
+        mode_row.grid(row=0,column=0,sticky="ew")
+        self._simple_mode_row=mode_row
+        ttk.Label(mode_row,text="制作モード").pack(side="left")
+        for value,label in (("both","両方"),("recording_only","録画のみ"),
+                            ("replay_only","リプレイのみ")):
+            ttk.Radiobutton(mode_row,text=label,variable=self.input_mode,
+                            value=value,command=self.toggle_input_mode).pack(side="left",padx=(0,10))
+        # Steps 1-3 (replay): hidden as a group in recording_only mode.
+        group=ttk.Frame(frame)
+        group.grid(row=1,column=0,sticky="ew",pady=(8,0))
+        self._simple_replay_group=group
+        ttk.Label(group,text="① リプレイを読み込む").pack(anchor="w")
+        row=ttk.Frame(group);row.pack(fill="x")
+        ttk.Button(row,text="選択",command=self._load_rofl_dialog).pack(side="left",padx=(0,6))
+        self._simple_recent=ttk.Combobox(row,state="readonly",width=40)
+        self._simple_recent.pack(side="left",fill="x",expand=True)
+        self._simple_recent.bind("<<ComboboxSelected>>",self._on_simple_recent)
+        ttk.Label(group,textvariable=self.simple_status,wraplength=740).pack(anchor="w")
+        ttk.Label(group,text="② 対象を選ぶ").pack(anchor="w",pady=(6,0))
+        self._simple_player_list=tk.Listbox(group,height=10,selectmode="browse",exportselection=False)
+        self._simple_player_list.pack(fill="x")
+        self._simple_player_list.bind("<<ListboxSelect>>",self._on_simple_player_selected)
+        self._simple_player_note=ttk.Label(group,text="対象を1人クリックして選んでください",wraplength=740)
+        self._simple_player_note.pack(anchor="w")
+        ttk.Label(group,text="③ キルをスキャン").pack(anchor="w",pady=(6,0))
+        row=ttk.Frame(group);row.pack(fill="x")
+        self._simple_scan_btn=ttk.Button(row,text="スキャン",command=self.start_scan)
+        self._simple_scan_btn.pack(side="left",padx=(0,6))
+        self._simple_scan_stop_btn=ttk.Button(row,text="停止",command=self._stop_scan,state="disabled")
+        self._simple_scan_stop_btn.pack(side="left",padx=(0,6))
+        ttk.Checkbutton(row,text="アシストも含める",variable=self.simple_include_assists,
+                        command=self._on_simple_include_assists).pack(side="left")
+        ttk.Label(group,textvariable=self.simple_scan_status,wraplength=740).pack(anchor="w")
+        self._simple_kill_list=tk.Listbox(group,height=8,selectmode="browse",exportselection=False)
+        self._simple_kill_list.pack(fill="x")
+        self._simple_kill_list.bind("<Button-1>",self._on_simple_kill_click,add="+")
+        # Recording-only notice (replaces steps 1-3 in that mode).
+        note=ttk.Label(frame,
+            text="録画のみモードでは、リプレイの読み込みとスキャンはありません。キル時刻は詳細画面で手動で入れてください。",
+            wraplength=740)
+        note.grid(row=2,column=0,sticky="ew",pady=(8,0))
+        self._simple_recording_only_note=note
+        note.grid_remove()
+        # Step 4: recording + music (recording is both-mode only here;
+        # music is picked in every mode -- it is required in all of them).
+        step4=ttk.Frame(frame)
+        step4.grid(row=3,column=0,sticky="ew",pady=(8,0))
+        self._simple_step4=step4
+        self._simple_step4_label=ttk.Label(step4,text="④ 録画と楽曲を選ぶ")
+        self._simple_step4_label.grid(row=0,column=0,sticky="w")
+        rec_row=ttk.Frame(step4)
+        rec_row.grid(row=1,column=0,sticky="ew")
+        self._simple_rec_row=rec_row
+        ttk.Label(rec_row,text="録画").pack(side="left")
+        ttk.Entry(rec_row,textvariable=self.fields["recording"]).pack(side="left",fill="x",expand=True,padx=6)
+        ttk.Button(rec_row,text="選択",command=lambda:self.pick(
+            "recording",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),))).pack(side="left")
+        mus_row=ttk.Frame(step4)
+        mus_row.grid(row=2,column=0,sticky="ew",pady=(2,0))
+        self._simple_music_row=mus_row
+        ttk.Label(mus_row,text="楽曲").pack(side="left")
+        ttk.Entry(mus_row,textvariable=self.fields["music"]).pack(side="left",fill="x",expand=True,padx=6)
+        ttk.Button(mus_row,text="選択",command=lambda:self.pick(
+            "music",(("音声","*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.mp4"),))).pack(side="left")
+        # Step 5: orientation, effect preset, start / one-click / stop.
+        step5=ttk.Frame(frame)
+        step5.grid(row=4,column=0,sticky="ew",pady=(8,0))
+        self._simple_step5=step5
+        ttk.Label(step5,text="⑤ 制作する").pack(anchor="w")
+        ori=ttk.Frame(step5);ori.pack(fill="x")
+        ttk.Label(ori,text="向き").pack(side="left")
+        for value,label in (("horizontal","横"),("vertical","縦"),("both","両方")):
+            ttk.Radiobutton(ori,text=label,variable=self.output_mode,
+                            value=value).pack(side="left",padx=(0,8))
+        eff=ttk.Frame(step5);eff.pack(fill="x",pady=(2,0))
+        ttk.Label(eff,text="エフェクト").pack(side="left")
+        self._simple_effects_combo=ttk.Combobox(eff,textvariable=self.effects_preset,
+            values=list(EFFECT_PRESETS)+[EffectsState.CUSTOM],state="readonly",width=14)
+        self._simple_effects_combo.pack(side="left",padx=(0,8))
+        self._simple_effects_combo.bind("<<ComboboxSelected>>",self._on_effects_preset)
+        ttk.Checkbutton(eff,text="キル表示を出す",variable=self.effects_callout,
+                        command=self._on_effects_callout).pack(side="left")
+        btns=ttk.Frame(step5);btns.pack(fill="x",pady=(6,0))
+        self.simple_btn=ttk.Button(btns,text="Montage制作開始",command=self.start)
+        self.simple_btn.pack(side="left",fill="x",expand=True,padx=(0,6))
+        self.simple_oneclick_btn=ttk.Button(btns,text="ワンクリック制作",command=self.start_one_click)
+        self.simple_oneclick_btn.pack(side="left",padx=(0,6))
+        self.simple_cancel_btn=ttk.Button(btns,text="停止予約",command=self.cancel,state="disabled")
+        self.simple_cancel_btn.pack(side="left")
+        ttk.Label(step5,textvariable=self.oneclick_status,wraplength=740).pack(anchor="w",pady=(2,0))
+        # Auto-sync failure -> detailed manual anchors (design 5.3).
+        # Packed only when an auto-sync failure is shown.
+        self._simple_sync_fail_btn=ttk.Button(
+            step5,text="詳細に切り替えて手動アンカーを入れる",
+            command=self._goto_manual_anchors)
+        self._refresh_simple_recent()
+        self._refresh_oneclick_button()
+
+    def toggle_edit_mode(self):
+        """Simple/detailed radio changed: switch the visible screen.
+
+        Only visibility changes: widgets are hidden/shown, never
+        destroyed, and the shared variables keep every input,
+        selection, scan result and kill list (design 1.6). Simple mode
+        forces the production mode to おまかせ (design 1.3).
+        """
+        if self._is_simple_mode():
+            self.mode.set(MODE_AUTO)
+        self._apply_edit_mode()
+
+    def _apply_edit_mode(self):
+        """Repack the main screen for the current edit mode.
+
+        pack_forget loses the pack order, so every section is
+        forgotten and the visible ones are re-packed in canonical
+        order, followed by the status label and the log. Simple shows
+        the simple frame + the (shared) preview; detailed shows
+        sections 01-08 + settings + actions.
+        """
+        order=[(self._files_frame,0),(self._sync_frame,(8,0)),
+               (self._out_frame,(8,0)),(self._kill_frame,(8,0)),
+               (self._preview_frame,(8,0)),(self._climax_frame,(8,0)),
+               (self._effects_frame,(8,0)),(self._output_frame,(8,0)),
+               (self._settings_frame,(8,0)),(self._actions_frame,8)]
+        for frame,_pady in order:
+            frame.pack_forget()
+        self._simple_frame.pack_forget()
+        self._status_label.pack_forget()
+        self.log.pack_forget()
+        if self._is_simple_mode():
+            self._simple_frame.pack(fill="x")
+            self._preview_frame.pack(fill="x",pady=(8,0))
+            self._edit_hint.configure(text="リプレイ→対象選択→自動作成。難しい設定は隠れています。")
+        else:
+            for frame,pady in order:
+                frame.pack(fill="x",pady=pady)
+            self._edit_hint.configure(text="シーン・タイムライン・キーフレーム・カラーまで調整できます。")
+        self._status_label.pack(anchor="w")
+        self.log.pack(fill="both",expand=True,pady=(6,0))
+        self._hide_simple_sync_fail()
+
+    def _hide_simple_sync_fail(self):
+        self._simple_sync_fail_btn.pack_forget()
+
+    def _show_simple_sync_fail(self, reason):
+        """Auto-sync failed in simple mode: show the way to manual anchors."""
+        if not self._is_simple_mode():
+            return
+        self.simple_status.set(f"自動同期に失敗しました：{reason}。手動アンカーを入れる場合は、詳細に切り替えてください")
+        self._simple_sync_fail_btn.pack(anchor="w",pady=(4,0))
+
+    def _goto_manual_anchors(self):
+        """Switch to detailed and guide to the manual anchor fields (design 5.3)."""
+        self.edit_mode.set("detailed")
+        self._apply_edit_mode()
+        # Manual anchors only show when neither OCR mode is on.
+        self.auto_sync.set(False)
+        self.toggle_sync_mode()
+        self.sync_status.set("自動同期が失敗したため、手動アンカーを入力してください。試合時刻 A/B・録画時刻 A/B を入れてから制作開始してください")
+        self.append("詳細画面に切り替えました。同期アンカーを手動で入力してください")
+
+    # ------------------------------------------------------------------
+    # Replay loading / player pick / kill scan (design 2 / 3 / 4).
+    # ------------------------------------------------------------------
+
+    def _refresh_simple_recent(self):
+        """Recent ROFL files for the simple frame's combobox."""
+        try:
+            recent=list_recent_replays()
+        except Exception:
+            recent=[]
+        self._simple_recent_paths={p.name:p for p in recent}
+        self._simple_recent["values"]=[p.name for p in recent]
+
+    def _load_rofl_dialog(self):
+        if self.running or self._replay_loading or self._scanning:
+            return
+        try:
+            from core.paths import replays_dir
+            initial=str(replays_dir())
+        except Exception:
+            initial=""
+        path=filedialog.askopenfilename(title="リプレイ（ROFL）を選択",initialdir=initial,
+                                       filetypes=[("LoL Replay","*.rofl"),("すべて","*.*")])
+        if path:
+            self._start_rofl_load(Path(path))
+
+    def _on_simple_recent(self, _event=None):
+        name=self._simple_recent.get()
+        path=self._simple_recent_paths.get(name)
+        if path is not None:
+            self._start_rofl_load(path)
+
+    def _start_rofl_load(self, rofl_path):
+        """Load a ROFL: launch it in the LoL client, then fetch the 10 players.
+
+        Pre-flight warnings (design 3.5) are shown but do not block the
+        launch -- the association-launch fallback can start the client
+        itself. The heavy work runs in a worker thread; the result
+        arrives through poll() as ("replay_players", ...) /
+        ("replay_failed", ...).
+        """
+        if self.running or self._replay_loading or self._scanning:
+            return
+        for ok,message in check_replay_prerequisites():
+            self.append(("✓ " if ok else "！")+message)
+            if not ok:
+                self.simple_status.set(message)
+        self.replay_flow.load_rofl(rofl_path)
+        self._simple_player_list.delete(0,"end")
+        self._simple_player_note.configure(text="対象を1人クリックして選んでください")
+        self._simple_kills=[]
+        self._simple_kill_list.delete(0,"end")
+        self.simple_scan_status.set("まだスキャンしていません")
+        self._replay_loading=True
+        self._scan_stop.clear()
+        self.simple_status.set(f"リプレイを読み込み中…：{rofl_path.name}")
+        def worker():
+            try:
+                method=launch_replay(rofl_path)
+                from core.replay_api import ReplayAPI
+                api=ReplayAPI()
+                try:
+                    players,warning=fetch_players(api,stop=self._scan_stop)
+                finally:
+                    api.close()
+                self.messages.put(("replay_players",(players,warning,method,str(rofl_path))))
+            except Exception as e:
+                self.messages.put(("replay_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _on_simple_player_selected(self, _event=None):
+        """A roster row was clicked: fix the target, auto-fill aliases (design 7.6)."""
+        selection=self._simple_player_list.curselection()
+        if not selection:
+            return
+        idx=selection[0]
+        if not 0<=idx<len(self.replay_flow.players):
+            return
+        player=self.replay_flow.players[idx]
+        aliases=self.replay_flow.select_player(player)
+        self.fields["aliases"].set(aliases)
+        self._simple_player_note.configure(text=f"対象：{player.label()}")
+        self.append(f"対象を選びました：{player.label()}")
+        # A new target re-filters the cached scan (no re-scan, design 4.2).
+        self._refresh_simple_kill_list()
+        self._mark_preview_stale()
+
+    def start_scan(self):
+        """Scan the whole match once (design 4.2). Reuses a complete cached scan."""
+        if self.running or self._scanning or self._replay_loading:
+            return
+        if self.replay_flow.rofl_path is None:
+            messagebox.showwarning("スキャン","先にリプレイを読み込んでください")
+            return
+        if self.replay_flow.selected is None:
+            messagebox.showwarning("スキャン","先に対象を1人選んでください")
+            return
+        if self.replay_flow.scan_result is not None and self.replay_flow.scan_result.complete:
+            self._finish_scan(self.replay_flow.scan_result)
+            self.append("スキャン済みの試合イベントを再利用しました")
+            return
+        if self.input_mode.get()=="both" and not self.replay_flow.same_match_confirmed:
+            # One confirmation that the recording and the replay are the
+            # same match (design 3.6); replay_only has no recording.
+            if not messagebox.askyesno("同じ試合の確認",
+                    "録画とリプレイは同じ試合ですか？\n違う試合の組み合わせでは、同期が合わずキルと映像がずれます。"):
+                return
+            self.replay_flow.same_match_confirmed=True
+        self._scanning=True
+        self._scan_stop.clear()
+        self._simple_scan_btn.configure(state="disabled")
+        self._simple_scan_stop_btn.configure(state="normal")
+        self.simple_scan_status.set("スキャン中…（リプレイを8倍速で再生しています）")
+        def worker():
+            try:
+                from core.replay_api import ReplayAPI
+                api=ReplayAPI()
+                try:
+                    result=scan_match(api,progress=lambda *a:self.messages.put(("scan_progress",a)),
+                                      stop=self._scan_stop)
+                finally:
+                    api.close()
+                self.messages.put(("scan_done",result))
+            except Exception as e:
+                self.messages.put(("scan_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _stop_scan(self):
+        if self._scanning:
+            self._scan_stop.set()
+            self.simple_scan_status.set("スキャンを停止しています…")
+            self._simple_scan_stop_btn.configure(state="disabled")
+
+    def _finish_scan(self, result):
+        """Cache a scan, write its export, fill the events field (design 7.4)."""
+        self.replay_flow.set_scan_result(result)
+        output=self.fields["output"].get().strip()
+        dest=self.replay_flow.export_path(output or None)
+        written=write_events_json(result,dest)
+        self.fields["events_json"].set(str(written))
+        self.append(f"スキャンが完了しました：{len(result.events)}件のイベント／{written}")
+        self._refresh_simple_kill_list()
+        self._mark_preview_stale()
+
+    def _on_simple_include_assists(self):
+        self.replay_flow.set_include_assists(self.simple_include_assists.get())
+        self._refresh_simple_kill_list()
+
+    def _refresh_simple_kill_list(self):
+        """Rebuild the simple kill list from the cached scan (design 6.2).
+
+        Rows mirror the Trial's format (Trial _fill_kills): checkbox,
+        time, role, killer -> victim, multikill. A target with 0 kills
+        fails loudly with the target's name (design 4.4).
+        """
+        self._simple_kills=[]
+        self._simple_kill_list.delete(0,"end")
+        if self.replay_flow.scan_result is None:
+            self.simple_scan_status.set("まだスキャンしていません")
+            return
+        if self.replay_flow.selected is None:
+            self.simple_scan_status.set("対象を選んでからスキャンしてください")
+            return
+        try:
+            kills=self.replay_flow.filtered_kills()
+        except PlanError as e:
+            self.simple_scan_status.set(str(e))
+            self.append(str(e))
+            return
+        self._simple_kills=kills
+        for k in kills:
+            mark="☑" if self.replay_flow.is_checked(k.event_id) else "☐"
+            multi={1:"",2:" ダブルキル",3:" トリプルキル",4:" クアドラキル"}.get(
+                k.multikill," ペンタキル" if k.multikill>=5 else "")
+            role="⚔ キル" if k.role=="kill" else "＋ アシスト"
+            self._simple_kill_list.insert("end",
+                f"{mark}  {int(k.time//60):02d}:{k.time%60:04.1f}  [{role}] {k.killer} → {k.victim}{multi}")
+        self.simple_scan_status.set(f"キル {len(kills)}件（対象：{self.replay_flow.selected.name}）")
+
+    def _on_simple_kill_click(self, event):
+        """Only a click inside the checkbox column toggles it (Trial _on_kill_list_click)."""
+        kills=self._simple_kills
+        if not kills:
+            return
+        idx=self._simple_kill_list.nearest(event.y)
+        if not 0<=idx<len(kills):
+            return
+        bbox=self._simple_kill_list.bbox(idx)
+        if not bbox or not (bbox[1]<=event.y<=bbox[1]+bbox[3]):
+            return
+        import tkinter.font as tkfont
+        width=tkfont.Font(font=self._simple_kill_list.cget("font")).measure("☑")+13
+        if event.x<0 or event.x>width:
+            return
+        kill=kills[idx]
+        self.replay_flow.set_checked(kill.event_id,not self.replay_flow.is_checked(kill.event_id))
+        self._refresh_simple_kill_list()
+        return "break"
 
     def _on_auto_clock(self):
         if self.auto_clock.get():
@@ -501,6 +934,24 @@ class Studio:
             self.manual_status.set("リプレイモード：録画が無いため、映像は3D撮影で作ります。キルは試合時刻で入力します")
         else:
             self.manual_status.set(f"手動追加：{len(self.manual_events)}件")
+        # Simple frame (design 6.4): recording_only hides the replay
+        # steps (1-3) and shows the notice instead; replay_only hides
+        # the recording picker in step 4 (music is still picked there,
+        # it is required in every mode). grid_remove keeps the row
+        # order, so no repacking is needed.
+        if getattr(self,"_simple_replay_group",None) is not None:
+            if rec_only:
+                self._simple_replay_group.grid_remove()
+                self._simple_recording_only_note.grid()
+            else:
+                self._simple_recording_only_note.grid_remove()
+                self._simple_replay_group.grid()
+            if rep_only:
+                self._simple_rec_row.grid_remove()
+                self._simple_step4_label.configure(text="④ 楽曲を選ぶ")
+            else:
+                self._simple_rec_row.grid()
+                self._simple_step4_label.configure(text="④ 録画と楽曲を選ぶ")
 
     def toggle_sync_mode(self):
         """Show only the controls for the selected sync mode.
@@ -1273,26 +1724,42 @@ class Studio:
                                  "「Montage制作開始」は部分修正モードでは始まりません。"
                                  if mode=="partial" else ""))
 
-    def settings(self,revision=False):
+    def settings(self,revision=False,capture_scope=None):
         # Production mode (design section 5.4): おまかせ ignores the
         # instruction field; 指示する / 部分修正 use it as-is.
         opts={"instruction":instruction_for_mode(self.mode.get(),self.instruction.get()),"preset":self.preset.get()}
+        # Effective capture scope: the caller may override it (the
+        # simple flow decides it from the input mode, design 6.5).
+        scope=capture_scope if capture_scope is not None else self.capture_scope.get()
         if self.model.get():
             if revision:raise ValueError("部分修正ではルール演出を使用します。AIをなしにしてください")
-            if self.capture_scope.get()!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
+            if scope!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
             if not messagebox.askyesno("ローカルAI使用確認","導入済み・起動済みのローカルOllama 1回のみの利用を許可しますか？"):
                 return None
             opts["model"]=self.model.get()
-        if self.capture_scope.get()!="off":
+        if scope!="off":
             ledger={}
-            if self.approved_blue.get():ledger["BLUE"]=["third"]
-            if self.approved_red.get():ledger["RED"]=["third"]
-            if revision and self.capture_scope.get()=="scan":raise ValueError("部分修正で新規イベント取得はできません")
-            if self.capture_scope.get()!="scan" and not ledger:raise ValueError("実機目視で承認済みのサイドが必要です")
-            if not messagebox.askyesno("実機撮影の個別確認",
-                "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いて1x一時停止・俯瞰対象固定にし、他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"):
-                return None
-            opts["capture"]={"scope":"changed" if revision else self.capture_scope.get(),
+            if self._is_simple_mode():
+                # Simple mode has no approval checkboxes on screen: the
+                # one confirmation dialog IS the approval for this
+                # production (design 6.5, resolving design Q6). It is
+                # recorded for the selected player's side; both sides
+                # when no player is selected (e.g. a hand-typed target
+                # from the detailed screen). Never skipped in simple mode.
+                if not messagebox.askyesno("実機撮影の個別確認",
+                    "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いて1x一時停止・俯瞰対象固定にし、他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"):
+                    return None
+                side=self.replay_flow.target_side()
+                ledger={side:["third"]} if side else {"BLUE":["third"],"RED":["third"]}
+            else:
+                if self.approved_blue.get():ledger["BLUE"]=["third"]
+                if self.approved_red.get():ledger["RED"]=["third"]
+                if revision and scope=="scan":raise ValueError("部分修正で新規イベント取得はできません")
+                if scope!="scan" and not ledger:raise ValueError("実機目視で承認済みのサイドが必要です")
+                if not messagebox.askyesno("実機撮影の個別確認",
+                    "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いて1x一時停止・俯瞰対象固定にし、他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"):
+                    return None
+            opts["capture"]={"scope":"changed" if revision else scope,
                              "confirmed_same_replay":True,"confirmed_exclusive":True,"approved":ledger}
         return opts
 
@@ -1300,6 +1767,10 @@ class Studio:
         self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled");self.reveventsbtn.configure(state="disabled")
         self.cancelbtn.configure(state="normal");self.savebtn.configure(state="disabled")
         self.preview_build_btn.configure(state="disabled");self.oneclick_btn.configure(state="disabled")
+        # The simple frame's start / one-click / stop buttons mirror the
+        # detailed actions frame (same job, same states).
+        self.simple_btn.configure(state="disabled");self.simple_oneclick_btn.configure(state="disabled")
+        self.simple_cancel_btn.configure(state="normal")
         self.result=None;self.status.set("素材を確認しています")
         def worker():
             try:self.messages.put(("result",job(self.stop,lambda s:self.messages.put(("progress",s)))))
@@ -1315,6 +1786,12 @@ class Studio:
         if self.running:return
         if self._preview_building:
             messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから制作を開始してください");return
+        # Simple mode (design 1.3): the production mode is forced to
+        # おまかせ here as well as in the toggle, so a preset applied
+        # by one-click cannot smuggle another mode into the simple flow.
+        if self._is_simple_mode():
+            self.mode.set(MODE_AUTO)
+            self._hide_simple_sync_fail()
         # Production mode (design section 5.4): 部分修正 is a導線 to
         # the revision buttons and never starts a full production.
         ok,msg=mode_allows_production(self.mode.get())
@@ -1349,16 +1826,20 @@ class Studio:
                 # drops what the user entered, or in this case an
                 # empty plan). 3D capture is not available without a
                 # replay, so a capture scope other than "off" is
-                # refused instead of silently ignored.
+                # refused instead of silently ignored. Simple mode
+                # always uses scope "off" here (see below), so the
+                # stored scope is only checked in detailed mode.
                 if not self.manual_events:
                     raise ValueError("録画のみモードでは手動キルが少なくとも1件必要です。先にキル時刻を追加してください")
-                if self.capture_scope.get()!="off":
+                if self.capture_scope.get()!="off" and not self._is_simple_mode():
                     raise ValueError("録画のみモードでは3D撮影はできません。撮影を「off」にしてください")
-            if project.get("input_mode")=="replay_only":
+            if project.get("input_mode")=="replay_only" and not self._is_simple_mode():
                 # Replay-only has no recording: the filmed take IS the
                 # footage, so filming is required. Scope "scan" only
                 # acquires events (no footage) and is refused here with
                 # a clear message instead of failing later in rendering.
+                # Simple mode always films everything (effective scope
+                # "all", see below), so this check is detailed-only.
                 if self.capture_scope.get()=="off":
                     raise ValueError("リプレイモードでは3D撮影が必要です。撮影を first / all にしてください")
                 if self.capture_scope.get()=="scan":
@@ -1378,7 +1859,15 @@ class Studio:
                 if mpath is None:raise ValueError("手動イベントの保存に失敗したため、制作を開始しません")
                 project["manual_events_json"]=mpath
             if not values["output"]:raise ValueError("新規出力先を選択してください")
-            opts=self.settings()
+            # Simple mode (design 6.5): the capture scope is decided by
+            # the input mode -- replay_only films everything ("all"),
+            # otherwise no filming ("off"). The stored capture_scope var
+            # is untouched; settings() takes the effective scope.
+            if self._is_simple_mode():
+                effective_scope="all" if project.get("input_mode")=="replay_only" else "off"
+                opts=self.settings(capture_scope=effective_scope)
+            else:
+                opts=self.settings()
             if opts is None:return
             # One-click: auto-save the started settings as _last.json
             # (design section 5.2). A save failure is logged, never
@@ -1554,10 +2043,15 @@ class Studio:
         """Enable the one-click button only when a preset exists to
         load (_last.json, or the selected named preset)."""
         btn=getattr(self,"oneclick_btn",None)
-        if btn is None:
+        simple_btn=getattr(self,"simple_oneclick_btn",None)
+        if btn is None and simple_btn is None:
             return
         source=resolve_one_click_source(self.projects_dir,self.selected_preset.get())
-        btn.configure(state="normal" if source is not None else "disabled")
+        state="normal" if source is not None else "disabled"
+        if btn is not None:
+            btn.configure(state=state)
+        if simple_btn is not None:
+            simple_btn.configure(state=state)
         self.oneclick_status.set("前回の設定で制作できます" if source is not None
                                  else "前回の設定がありません（初回は通常の制作を行ってください）")
 
@@ -1619,9 +2113,13 @@ class Studio:
             messagebox.showwarning("ワンクリック制作",
                 "次の素材が見つからないため開始できません："+", ".join(labels.get(k,k) for k in missing));return
         ok,msg=mode_allows_production(values["mode"])
-        if not ok:
+        if not ok and not self._is_simple_mode():
             messagebox.showwarning("制作モード",msg);return
         self._apply_preset_values(values)
+        # Simple mode (design 1.3): a loaded preset must not smuggle
+        # 指示する / 部分修正 into the simple flow; force おまかせ.
+        if self._is_simple_mode():
+            self.mode.set(MODE_AUTO)
         try:
             output=one_click_output_path(values["output_dir"],values["recording"],
                                          values["output_mode"])
@@ -1696,6 +2194,8 @@ class Studio:
         self.preview_build_btn.configure(state="disabled")
         self.oneclick_btn.configure(state="disabled")
         self.btn.configure(state="disabled")
+        self.simple_btn.configure(state="disabled")
+        self.simple_oneclick_btn.configure(state="disabled")
         self.revbtn.configure(state="disabled")
         self.reveventsbtn.configure(state="disabled")
         self.preview_play_btn.configure(state="disabled")
@@ -2013,6 +2513,7 @@ class Studio:
                     msg=f"自動同期に失敗しました：{data}。手動アンカーを入力してください"
                     self.sync_status.set(msg);self.append(msg)
                     messagebox.showwarning("自動同期",msg)
+                    self._show_simple_sync_fail(data)
                 elif tag=="climax_detected":
                     self._climax_detecting=False
                     self.climax_detect_btn.configure(state="normal")
@@ -2026,6 +2527,45 @@ class Studio:
                     msg=f"盛り上がりの検出に失敗しました：{data}"
                     self.climax_status.set(msg);self.append(msg)
                     messagebox.showwarning("盛り上がり",msg)
+                elif tag=="replay_players":
+                    players,warning,method,rofl=data
+                    self._replay_loading=False
+                    self.replay_flow.set_players(players,warning)
+                    self._simple_player_list.delete(0,"end")
+                    for player in players:
+                        self._simple_player_list.insert("end",player.label())
+                    self.simple_status.set(f"リプレイを読み込みました（{method}）：{Path(rofl).name}／{len(players)}人")
+                    self._simple_player_note.configure(text=warning or "対象を1人クリックして選んでください")
+                    self.append(f"リプレイを読み込みました（{method}）：{rofl}／{len(players)}人")
+                    if warning:
+                        self.append(warning)
+                elif tag=="replay_failed":
+                    self._replay_loading=False
+                    self.simple_status.set(f"リプレイを読み込めませんでした：{data}")
+                    self.append(f"リプレイを読み込めませんでした：{data}")
+                    messagebox.showwarning("リプレイの読み込み",f"リプレイを読み込めませんでした：{data}")
+                elif tag=="scan_progress":
+                    pct,cur,length,_n_events,n_kills=data
+                    self.simple_scan_status.set(
+                        f"スキャン中… {pct:.0f}%（{int(cur//60):02d}:{cur%60:04.1f} / "
+                        f"{int(length//60):02d}:{length%60:04.1f}・キル {n_kills}件）")
+                elif tag=="scan_done":
+                    self._scanning=False
+                    self._simple_scan_btn.configure(state="normal")
+                    self._simple_scan_stop_btn.configure(state="disabled")
+                    try:
+                        self._finish_scan(data)
+                    except PlanError as e:
+                        self.simple_scan_status.set(str(e))
+                        self.append(str(e))
+                        messagebox.showwarning("スキャン",str(e))
+                elif tag=="scan_failed":
+                    self._scanning=False
+                    self._simple_scan_btn.configure(state="normal")
+                    self._simple_scan_stop_btn.configure(state="disabled")
+                    self.simple_scan_status.set(f"スキャンに失敗しました：{data}")
+                    self.append(f"スキャンに失敗しました：{data}")
+                    messagebox.showwarning("スキャン",str(data))
                 elif tag=="preview_plan":
                     plan, model, key = data
                     self._apply_music_section(plan)
@@ -2041,7 +2581,7 @@ class Studio:
                     self.preview_status.set(data)
                 elif tag=="preview_ready":
                     self._preview_building=False
-                    self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if self.preview_state.state == "building":
                         self._preview_root = data["root"]
@@ -2056,7 +2596,7 @@ class Studio:
                     self._refresh_preview_window()
                 elif tag=="preview_failed":
                     self._preview_building=False
-                    self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.preview_state.clear()
                     self.preview_status.set(f"下書きプレビューの作成に失敗しました：{data}")
@@ -2064,12 +2604,13 @@ class Studio:
                     self._refresh_preview_window()
                 elif tag=="preview_no_draft":
                     self._preview_building=False
-                    self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.preview_status.set(data + "（タイムラインで確認してください）")
                     self._refresh_preview_window()
                 else:
-                    self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
+                    self.running=False;self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
+                    self.simple_cancel_btn.configure(state="disabled")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
@@ -2104,7 +2645,12 @@ class Studio:
                         self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")
                         # A production changed the plan: the draft is stale.
                         self._mark_preview_stale()
-                    else:self.status.set("HOLD: 出力未確定");self.append(data)
+                    else:
+                        self.status.set("HOLD: 出力未確定");self.append(data)
+                        # Auto-sync failed at production time (design 5.3):
+                        # in simple mode, show the way to manual anchors.
+                        if "自動同期に失敗しました" in str(data):
+                            self._show_simple_sync_fail(str(data))
         except queue.Empty:pass
         # Notice when the user closes the ffplay window.
         if self._ffplay_proc is not None and self._ffplay_proc.poll() is not None:
@@ -2123,6 +2669,7 @@ class Studio:
     def close(self):
         if self.running:
             messagebox.showinfo("制作中","制作終了を待ってから閉じてください。");return
+        self._scan_stop.set()
         self.stop_preview(silent=True)
         self._cleanup_preview_draft()
         self.root.destroy()
