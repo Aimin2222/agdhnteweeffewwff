@@ -561,7 +561,9 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     plan["manual_events_applied"]=manual_applied
     plan["manual_events_dropped"]=manual_dropped
     plan["music_analysis"]={"method":method,"bpm":analysis.bpm,"periodicity":analysis.confidence,
-                             "instrument_separation":"NOT_RUN","start_seconds":start}
+                             "instrument_separation":"NOT_RUN","start_seconds":start,
+                             "tempo_map":[[round(float(s),3),round(float(b),3)]
+                                         for s,b in analysis.tempo_map]}
     plan["sync_analysis"]=sync_report
     plan["input_mode"]=input_mode
     plan["output_mode"]=output_mode_of(project)
