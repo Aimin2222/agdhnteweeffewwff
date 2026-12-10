@@ -56,10 +56,13 @@ def timeline_model(plan):
     """Build the timeline display model from a plan dict (no FFmpeg).
 
     Returns {"duration_frames", "duration_seconds", "shots": [...],
-    "beat_frames", "beat_seconds", "kill_marks": [...]}. Each shot band
-    carries start/end (frames and seconds), length, kill count and the
-    anchor position; each kill mark carries its output frame/seconds,
-    role and shot. Raises PlanError when the plan shape is invalid.
+    "beat_frames", "beat_seconds", "kill_marks": [...], "climax": {...} | None}.
+    Each shot band carries start/end (frames and seconds), length, kill
+    count and the anchor position; each kill mark carries its output
+    frame/seconds, role and shot. "climax" carries the drop and climax
+    section in output seconds (from plan["climax_analysis"] when
+    prepare() ran, else from plan["climax_frame"]), or None when no
+    climax was detected. Raises PlanError when the plan shape is invalid.
     """
     if not isinstance(plan, dict) or plan.get("schema") != "AC_MONTAGE_PLAN_V1":
         raise PlanError("プレビューには有効な計画が必要です")
@@ -121,7 +124,36 @@ def timeline_model(plan):
             "shots": bands,
             "beat_frames": list(beats),
             "beat_seconds": [b / FPS for b in beats],
-            "kill_marks": marks}
+            "kill_marks": marks,
+            "climax": _climax_mark(plan)}
+
+
+def _climax_mark(plan):
+    """Drop/climax marks for the timeline (None when undetected).
+
+    Prefers plan["climax_analysis"] (prepare() output, seconds in the
+    selected music section = output seconds); falls back to
+    plan["climax_frame"] (make_plan() output, frames) for plans built
+    without prepare(). A plan with no climax information yields None.
+    """
+    analysis = plan.get("climax_analysis")
+    if isinstance(analysis, dict) and analysis.get("method") == "ENERGY_RISE_PLATEAU":
+        return {"drop_seconds": analysis.get("drop_time"),
+                "climax_start_seconds": analysis.get("climax_start"),
+                "climax_end_seconds": analysis.get("climax_end"),
+                "used_for_finale": bool(analysis.get("used_for_finale"))}
+    if isinstance(analysis, dict) and analysis.get("climax_start") is not None:
+        return {"drop_seconds": analysis.get("drop_time"),
+                "climax_start_seconds": analysis.get("climax_start"),
+                "climax_end_seconds": analysis.get("climax_end"),
+                "used_for_finale": bool(analysis.get("used_for_finale"))}
+    frame = plan.get("climax_frame")
+    if type(frame) is int:
+        return {"drop_seconds": frame / FPS,
+                "climax_start_seconds": None,
+                "climax_end_seconds": None,
+                "used_for_finale": bool(plan.get("climax_finale", {}).get("used"))}
+    return None
 
 
 def draft_key(plan, styles, assets):

@@ -144,9 +144,12 @@ def _snapshot(project):
     # fall back to both-mode requirements; dropping auto_sync would make
     # prepare() fail with "choose exactly one..." when no sync was
     # pre-detected by the GUI).
+    # climax_override / climax_align are kept too (climax feature):
+    # revise_events() re-plans with the current manual file, and the
+    # finale must keep the same climax alignment the user chose.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)

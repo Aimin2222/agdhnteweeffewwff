@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from . import media
 from .capture_bridge import draft_handoff
+from .climax import ClimaxResult, align_target, climax_to_dict, detect_climax
 from .manual_edit import load_manual_file
 from .manual_events import ManualEventError, merge_events
 from .reference import analyze_reference
@@ -213,6 +214,55 @@ def _replay_length(events_data):
                     "スキャンし直すか、length を含むイベントJSONを使ってください")
 
 
+def _detect_climax(music, ffmpeg, sec, start, analysis, method):
+    """Detect the climax/drop on the selected music section.
+
+    Advisory only: detection never stops prepare(). The energy curve
+    comes from the beat analysis itself (HEURISTIC path); in the
+    SUPPLIED-beats path the analysis energy is a placeholder (0.5),
+    so the music is decoded once more for the curve. A decode failure
+    there yields ENERGY_UNAVAILABLE and prepare() continues without
+    climax alignment. Returns (ClimaxResult, energy list | None).
+    """
+    if method == "SUPPLIED":
+        try:
+            decoded = media.decode_music(music, ffmpeg, sec, start)
+            energy = list(decoded.energy)
+        except Exception:
+            return ClimaxResult(
+                method="ENERGY_UNAVAILABLE",
+                reason="楽曲のエネルギー曲線を取得できませんでした（ビート指定モード）"), None
+    else:
+        energy = list(analysis.energy)
+    return detect_climax(energy), energy
+
+
+def _climax_frame(result, project, sec):
+    """Output frame of the drop to align the finale to, or None.
+
+    Manual override (project["climax_override"], seconds from the
+    selected section start) wins over detection. Alignment is off
+    when project["climax_align"] is False. Falls back to the climax
+    start when no drop was found (align_target). None means
+    make_plan() keeps exactly its old behaviour.
+    """
+    if project.get("climax_align") is False:
+        return None
+    override = project.get("climax_override")
+    if override is not None:
+        try:
+            t = float(override)
+        except (TypeError, ValueError):
+            raise PlanError("クライマックス時刻は秒数で入力してください")
+        if not 0 <= t < sec:
+            raise PlanError("クライマックス時刻は選択区間の範囲内で入力してください")
+        return int(round(t * FPS))
+    target = align_target(result)
+    if target is None:
+        return None
+    return int(round(target * FPS))
+
+
 def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     if not isinstance(project,dict) or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
         raise PlanError("unsupported project schema")
@@ -357,7 +407,18 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
         analysis=supplied_beats(project["beats"],sec);method="SUPPLIED"
     else:
         analysis=media.decode_music(music,ffmpeg,sec,start);method="HEURISTIC_SPECTRAL_FLUX"
-    plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at)
+    climax_result, climax_energy = _detect_climax(music, ffmpeg, sec, start, analysis, method)
+    climax_frame = _climax_frame(climax_result, project, sec)
+    plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at,
+                   climax_frame=climax_frame)
+    plan["climax_analysis"]=climax_to_dict(climax_result, climax_energy)
+    # Round the stored curve to 3 decimals (~15KB even for a 900s
+    # song) and fill in the finale decision make_plan() just made.
+    if plan["climax_analysis"]["energy"]:
+        plan["climax_analysis"]["energy"]=[
+            round(float(v), 3) for v in plan["climax_analysis"]["energy"]]
+    plan["climax_analysis"]["used_for_finale"]=plan["climax_finale"]["used"]
+    plan["climax_analysis"]["finale_beat"]=plan["climax_finale"]["finale_beat"]
     plan["manual_events_applied"]=manual_applied
     plan["manual_events_dropped"]=manual_dropped
     plan["music_analysis"]={"method":method,"bpm":analysis.bpm,"periodicity":analysis.confidence,

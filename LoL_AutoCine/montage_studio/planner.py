@@ -5,6 +5,8 @@ from dataclasses import asdict, dataclass
 from math import isfinite
 from typing import Iterable
 
+from .climax import CLIMAX_WEIGHT
+
 FPS = 60
 SCHEMA = "AC_MONTAGE_PLAN_V1"
 
@@ -64,6 +66,16 @@ class Impact:
     match_time: float
     video_frame: int
     role: str
+
+
+def _beat_period(beat_frames) -> float | None:
+    """Mean inter-beat gap in frames (None when fewer than two beats)."""
+    if not beat_frames or len(beat_frames) < 2:
+        return None
+    diffs = [b - a for a, b in zip(beat_frames, beat_frames[1:]) if b > a]
+    if not diffs:
+        return None
+    return sum(diffs) / len(diffs)
 
 
 def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_frames: int):
@@ -135,6 +147,9 @@ class Shot:
     events: tuple[dict, ...]
     camera: dict
     grade: float
+    # True only for the final shot whose anchor beat landed within
+    # one beat period of the drop (climax alignment, design sec. 4).
+    climax_aligned: bool = False
 
 
 def _camera(group, sync, start, end, intensity, energy, index):
@@ -170,12 +185,24 @@ def _camera(group, sync, start, end, intensity, energy, index):
 
 
 def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: int,
-              preferences=Preferences(), energy_at=None):
+              preferences=Preferences(), energy_at=None, climax_frame=None):
     """Chronological non-overlapping source groups; align peak impact to actual beat.
     Each shot is a continuous 1x stretch, no warping or synthetic frames.
+
+    climax_frame (output frame of the drop, or None) pulls ONLY the
+    final group's anchor beat towards the drop (climax-drop-design.md
+    section 4). None means exactly the old behaviour. A climax_frame
+    outside [0, music_frames) is ignored the same way (the drop is
+    outside the selected music section, so the finale falls back to
+    plain beat alignment). The final shot records "climax_aligned"
+    when its anchor beat landed within one beat period of the drop.
     """
     if not isinstance(video_frames,int) or not isinstance(music_frames,int) or min(video_frames,music_frames)<=0:
         raise PlanError("invalid media length")
+    if climax_frame is not None:
+        climax_frame = int(round(number(climax_frame, "climax frame")))
+    use_climax = (climax_frame is not None
+                  and 0 <= climax_frame < music_frames)
     if not all(isinstance(e,Impact) and 0<=e.video_frame<video_frames for e in events):raise PlanError("invalid impacts")
     beats = sorted(set(frame(x) for x in beat_times))
     beats = [b for b in beats if 0 <= b < music_frames]
@@ -213,6 +240,9 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             for end in ends:
                 if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
                 score=abs(before-max_before)+abs((end-b)-max_after)
+                if i == len(groups) - 1 and use_climax:
+                    # Finale only: pull the anchor beat towards the drop.
+                    score += CLIMAX_WEIGHT * abs(b - climax_frame)
                 opts.append((score,b,end))
         if not opts:
             omitted.extend(e.event_id for e in group);continue
@@ -223,16 +253,29 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             raise PlanError("internal shot interval invariant")
         strength=float(energy_at(b/FPS)) if energy_at else .5
         strength=max(0., min(1.,strength))
+        aligned = bool(
+            i == len(groups) - 1 and use_climax
+            and _beat_period(beats) is not None
+            and abs(b - climax_frame) <= _beat_period(beats))
         shot=Shot(f"shot-{i+1:03d}",start,source_end,cursor,end,
                   anchor.event_id,b,tuple({"id":e.event_id,"role":e.role,
                     "match_time":e.match_time,"source_frame":e.video_frame,
                     "output_frame":cursor+e.video_frame-start} for e in group),
                   _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i),
-                  round(preferences.grade*(.7+.3*strength),4))
+                  round(preferences.grade*(.7+.3*strength),4),
+                  climax_aligned=aligned)
         shots.append(shot);cursor=end;prev_source_end=source_end
     if not shots:
         raise PlanError("no complete beat-aligned event segment; check music/recording/sync")
+    finale = shots[-1]
     return {"schema":SCHEMA,"fps":FPS,"status":"PLAN_ONLY", "duration_frames":cursor,
             "beat_frames":beats,"shots":[asdict(s) for s in shots],
             "omitted_event_ids":omitted,"mode":"recording_preview",
-            "capture_qa":"NOT_RUN","reference_analysis":"NOT_RUN"}
+            "capture_qa":"NOT_RUN","reference_analysis":"NOT_RUN",
+            # Climax alignment of the finale (design sec. 4). The frame
+            # is recorded only when the drop was inside the selected
+            # music section; "used" is True only when the final shot's
+            # anchor beat actually landed within one beat period of it.
+            "climax_frame": climax_frame if use_climax else None,
+            "climax_finale": {"used": bool(finale.climax_aligned),
+                              "finale_beat": finale.anchor_output if finale.climax_aligned else None}}

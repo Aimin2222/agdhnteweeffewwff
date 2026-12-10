@@ -12,6 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
+from .climax import ClimaxState, detect_file
 from .manual_add import build_manual_add, manual_events_path_for
 from .manual_edit import (
     apply_manual_delete,
@@ -112,6 +113,16 @@ def project_from_fields(values):
     for key in ("replay","reference"):
         if values.get(key,"").strip():project[key]=values[key].strip()
     if values.get("music_duration","").strip():project["music_duration"]=float(values["music_duration"])
+    # Climax/drop alignment (section 06). Default ON: the finale is
+    # pulled towards the detected drop. The override is seconds from
+    # the selected music section start (empty = automatic).
+    project["climax_align"]=bool(values.get("climax_align", True))
+    override=str(values.get("climax_override", "") or "").strip()
+    if override:
+        try:
+            project["climax_override"]=float(override)
+        except ValueError:
+            raise ValueError("クライマックス時刻は秒数で入力してください") from None
     return project
 
 
@@ -149,6 +160,12 @@ class Studio:
         self.preview_state=PreviewState()
         self.preview_status=tk.StringVar(value="下書きプレビュー：未作成")
         self.preview_info=tk.StringVar(value="")
+        self.climax_align=tk.BooleanVar(value=True)
+        self.climax_override=tk.StringVar(value="")
+        self.climax_status=tk.StringVar(value="盛り上がり：未検出")
+        self.climax_state=ClimaxState()
+        self._climax_detecting=False
+        self.climax_canvas=None
         self.preview_window=None
         self.preview_timeline=None
         self.preview_thumbs={}
@@ -256,6 +273,18 @@ class Studio:
                   "動画は別ウィンドウ（ffplay）で再生します。プレビューは録画のみで表示しています。3D撮影の切替は最終書き出しで確認してください。"
                   "プレビューはルール演出で表示しています。最終書き出しでは選択中の演出を使います。",
                   wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
+        climax=ttk.LabelFrame(p,text="06   盛り上がり（クライマックス）",padding=8);climax.pack(fill="x",pady=(8,0))
+        self.climax_detect_btn=ttk.Button(climax,text="盛り上がりを検出",command=self.detect_climax)
+        self.climax_detect_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
+        ttk.Label(climax,textvariable=self.climax_status,wraplength=620).grid(row=0,column=1,columnspan=3,sticky="w")
+        self.climax_canvas=tk.Canvas(climax,width=700,height=80,background="white",highlightthickness=1,highlightbackground="gray")
+        self.climax_canvas.grid(row=1,column=0,columnspan=4,sticky="ew",pady=(6,2))
+        ttk.Checkbutton(climax,text="最後のキルをドロップに合わせる",variable=self.climax_align).grid(row=2,column=0,columnspan=2,sticky="w")
+        ttk.Label(climax,text="クライマックス時刻（秒、選択区間の先頭から、空欄＝自動）").grid(row=2,column=2,sticky="w")
+        ttk.Entry(climax,textvariable=self.climax_override,width=10).grid(row=2,column=3,sticky="ew")
+        ttk.Label(climax,text="検出は表示のみです。楽曲全体のエネルギー曲線から一番の盛り上がりと、その直前のドロップを探します。"
+                  "ドロップがはっきりしない曲では、最後のキルは従来どおりビートに合わせます。",wraplength=740).grid(row=3,column=0,columnspan=4,sticky="w")
+        climax.columnconfigure(1,weight=1)
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
@@ -430,6 +459,84 @@ class Studio:
             except Exception as e:
                 self.messages.put(("sync_failed", str(e)))
         threading.Thread(target=worker, daemon=True).start()
+
+    def detect_climax(self):
+        """Run climax/drop detection on the whole music file (display only).
+
+        Decodes the file once (up to 900s) and runs detect_climax() on
+        the energy curve. The result is shown in section 06 only; it
+        does not change the plan until production runs, which detects
+        on the selected section itself. Runs in a worker thread so the
+        GUI stays responsive during the decode.
+        """
+        if self.running or self._climax_detecting:
+            return
+        music = self.fields["music"].get().strip()
+        if not music:
+            messagebox.showwarning("盛り上がり", "楽曲を登録してください")
+            return
+        self._climax_detecting = True
+        self.climax_status.set("盛り上がりを検出中…（楽曲をデコードしています）")
+        self.climax_detect_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                result, energy = self._detect_climax_sync(music)
+                self.messages.put(("climax_detected", (result, energy)))
+            except Exception as e:
+                self.messages.put(("climax_failed", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _detect_climax_sync(self, music):
+        """Decode the whole music file and detect its climax/drop."""
+        from . import media
+        ffmpeg, ffprobe = media.tools()
+        result, energy, _seconds, _total = detect_file(music, ffmpeg, ffprobe)
+        return result, energy
+
+    def _show_climax(self, result, energy):
+        """Show a detection result in section 06 (main thread)."""
+        try:
+            start = float(self.fields["music_start"].get() or 0)
+        except ValueError:
+            start = 0.0
+        try:
+            duration = float(self.fields["music_duration"].get() or 0)
+        except ValueError:
+            duration = 0.0
+        section = (start, duration) if duration > 0 else None
+        self.climax_state.set_detected(result, energy, section)
+        text = self.climax_state.summary_text()
+        note = self.climax_state.section_text()
+        self.climax_status.set(f"盛り上がり：{text}" + (f"（{note}）" if note else ""))
+        self._draw_climax_curve()
+
+    def _draw_climax_curve(self):
+        """Draw the energy curve: climax section shaded, drop in red."""
+        canvas = self.climax_canvas
+        if canvas is None:
+            return
+        canvas.delete("all")
+        energy = self.climax_state.energy
+        result = self.climax_state.result
+        if not energy:
+            return
+        w = int(canvas["width"]); h = int(canvas["height"])
+        total = len(energy) * 0.5  # seconds per energy bin
+        def x(t): return t / total * w
+        def y(v): return h - 4 - max(0.0, min(1.0, v)) * (h - 8)
+        if result is not None and result.climax_start is not None:
+            canvas.create_rectangle(x(result.climax_start), 0,
+                                    x(result.climax_end), h,
+                                    fill="#fff3cd", outline="")
+        pts = []
+        for i, v in enumerate(energy):
+            pts.append(x(i * 0.5)); pts.append(y(v))
+        if len(pts) >= 4:
+            canvas.create_line(pts, fill="#2f6fb2", width=1)
+        if result is not None and result.drop_time is not None:
+            canvas.create_line(x(result.drop_time), 0, x(result.drop_time), h,
+                               fill="red", width=2)
 
     def _time_label(self):
         """The clock the manual-kill input uses: match time in replay-only
@@ -932,6 +1039,8 @@ class Studio:
         values["same_match"]=self.same_match.get()
         values["input_mode"]=self.input_mode.get()
         values["allow_event_scan"]=self.capture_scope.get()!="off"
+        values["climax_align"]=self.climax_align.get()
+        values["climax_override"]=self.climax_override.get()
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -1062,6 +1171,8 @@ class Studio:
         values["same_match"] = self.same_match.get()
         values["input_mode"] = self.input_mode.get()
         values["allow_event_scan"] = self.capture_scope.get() != "off"
+        values["climax_align"] = self.climax_align.get()
+        values["climax_override"] = self.climax_override.get()
         try:
             project = project_from_fields(values)
             if (project.get("input_mode") == "recording_only"
@@ -1280,6 +1391,24 @@ class Studio:
             x = mark["output_seconds"] * scale
             color = "#d02020" if mark["role"] == "kill" else "#e0a020"
             canvas.create_oval(x - 4, 86, x + 4, 94, fill=color, outline=color)
+        climax_mark = model.get("climax")
+        if climax_mark:
+            # Climax section as a yellow strip above the shot bands,
+            # drop as a red line through the whole timeline.
+            cs = climax_mark.get("climax_start_seconds")
+            ce = climax_mark.get("climax_end_seconds")
+            if cs is not None and ce is not None:
+                canvas.create_rectangle(cs * scale, 8, ce * scale, 18,
+                                        fill="#ffe08a", outline="#d0a020")
+                if (ce - cs) * scale > 40:
+                    canvas.create_text((cs + ce) / 2 * scale, 13,
+                                       text="盛り上がり", font=("", 8))
+            drop = climax_mark.get("drop_seconds")
+            if drop is not None:
+                x = drop * scale
+                canvas.create_line(x, 8, x, 94, fill="red", width=2)
+                canvas.create_text(min(x + 4, width - 30), 6, anchor="w",
+                                   text="ドロップ", fill="red", font=("", 8))
         for widget in self._preview_thumb_frame.winfo_children():
             widget.destroy()
         for band in model["shots"]:
@@ -1394,6 +1523,19 @@ class Studio:
                     msg=f"自動同期に失敗しました：{data}。手動アンカーを入力してください"
                     self.sync_status.set(msg);self.append(msg)
                     messagebox.showwarning("自動同期",msg)
+                elif tag=="climax_detected":
+                    self._climax_detecting=False
+                    self.climax_detect_btn.configure(state="normal")
+                    self._show_climax(*data)
+                    # A climax result is display-only here; the plan
+                    # detects on its own selected section, so the draft
+                    # is not marked stale.
+                elif tag=="climax_failed":
+                    self._climax_detecting=False
+                    self.climax_detect_btn.configure(state="normal")
+                    msg=f"盛り上がりの検出に失敗しました：{data}"
+                    self.climax_status.set(msg);self.append(msg)
+                    messagebox.showwarning("盛り上がり",msg)
                 elif tag=="preview_plan":
                     plan, model, key = data
                     self.preview_state.set_building(plan, key)
