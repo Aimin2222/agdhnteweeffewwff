@@ -116,10 +116,15 @@ def _engine(ffmpeg,ffprobe):
 
 def _snapshot(project):
     # Capture approval/model options never persist as reusable authorization.
+    # manual_events_json is kept (step 6): it is the INPUT file for
+    # revise_events(), which re-plans from the current manual file. It is
+    # deliberately NOT fingerprinted (_fingerprints covers only the
+    # immutable inputs): the user edits this file between produce() and
+    # revise_events(), so a hash check would wrongly block the revision.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
-             "player_aliases","music_start","music_duration","preferences","beats")
+             "player_aliases","music_start","music_duration","preferences","beats","manual_events_json")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
-    for name in ("recording","music","events_json","replay","reference"):
+    for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
         if path and not (name=="reference" and isinstance(path,str) and path.startswith(("http://","https://"))):
             p[name]=str(media.local_file(path))
@@ -389,5 +394,110 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
                "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
                "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if captures else "NOT_RUN",
                "formal_montage_acceptance":False}
+            return _finish(root,out,candidate,m,old["assets"],stop)
+        except Exception as exc:_hold(root,exc);raise
+
+
+def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_json=None,
+                  instruction="",preset="auto",stop=None,progress=lambda s:None):
+    """Re-plan from the CURRENT manual-events file, then re-render.
+
+    Step 6 (kill-time edit): after the user adds/edits/deletes manual
+    kill times in the GUI, the parent manifest's plan is stale. This
+    re-runs prepare() with the current manual-events file (the step 5
+    merge inside prepare picks the edits up) and builds a new
+    create-only production linked to the parent. events_json is never
+    rewritten; the parent manifest, its MP4 and its segments are never
+    modified (verified again at the end, as in revise()).
+
+    Shot reuse: make_plan() numbers shots positionally, so adding a
+    kill can renumber later shots. When the re-planned shot list is
+    not longer than the parent's, unchanged shots are reused by
+    cache-key hash (the existing _render_bundle parent path); only
+    shots whose content changed are re-rendered. A longer shot list
+    (kill added) is fully re-rendered, and the change is recorded in
+    plan["revision"]. Hash-reuse across a longer shot list is a later
+    milestone.
+
+    3D captures: not supported yet. A re-plan can move/renumber shots,
+    so old capture footage cannot be remapped to the new shot list
+    safely. If the parent has captures, this raises PlanError instead
+    of silently misattributing footage. Recording-only productions
+    (the current default) are fully supported.
+    """
+    out,root=_output_paths(output)
+    with production_lock():
+        ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
+        p,old_root,old=_load_parent(manifest_path,ffmpeg,ffprobe)
+        parent_sha=_sha(p)
+        if old.get("captures"):
+            raise PlanError("3D撮影ありの制作は、手動イベント修正後の再計画に未対応です。"
+                "手動キルの追加・修正・削除をした制作は、録画のみの制作で再計画してください。"
+                "3D撮影の再計画対応は別工程です")
+        project=copy.deepcopy(old["project"])
+        mpath=manual_events_json or project.get("manual_events_json")
+        if not mpath:
+            raise PlanError("手動イベントファイルが指定されていません。"
+                "制作時の手動イベントファイルを指定するか、制作し直してください")
+        project["manual_events_json"]=str(mpath)
+        _stop(stop)
+        progress("手動イベントを反映して計画を作り直しています")
+        _video,_music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress)
+        old_shots=old["plan"]["shots"];new_shots=plan["shots"]
+        # Positional reuse is safe whenever the re-planned shot list is
+        # not longer than the parent's: make_plan() numbers shots
+        # positionally (shot-001, shot-002, ...), so new shot i maps to
+        # old segment i, and the cache-key comparison below is the real
+        # guard -- a shot is reused only when its full content (shot
+        # dict + style + capture + assets + engine) hashes identically.
+        # A longer shot list (kill added) cannot reuse positionally and
+        # is fully re-rendered. structure_changed records whether the
+        # shot-id list differs (kill added or deleted), separately from
+        # whether reuse applied.
+        reusable=len(new_shots)<=len(old_shots)
+        structure_changed=([s["shot_id"] for s in new_shots]
+                           !=[s["shot_id"] for s in old_shots])
+        style,direction=choose_direction(instruction,preset)
+        root.mkdir()
+        try:
+            _stop(stop)
+            if reusable:
+                # Positional reuse: changed = shots whose cache key differs
+                # from the parent segment (computed with the carried-over
+                # style, before refreshing styles for changed shots).
+                styles=copy.deepcopy(old["styles"])
+                changed=set()
+                for i,shot in enumerate(new_shots):
+                    sid=shot["shot_id"]
+                    key=_key(shot,styles[sid],None,old["assets"],old["engine"])
+                    if key!=old["segments"][i]["cache_key"]:
+                        changed.add(sid)
+                for shot in new_shots:
+                    if shot["shot_id"] in changed:
+                        styles[shot["shot_id"]]=shot_style(style,shot)
+                rows,candidate,qa=_render_bundle(root,project,plan,styles,{},old["assets"],old["engine"],
+                                                ffmpeg,ffprobe,start,stop,progress,
+                                                parent=old,parent_root=old_root,changed=changed)
+            else:
+                # Shot list changed (kill added/deleted): full re-render.
+                # Positional segment reuse cannot apply across renumbering.
+                styles={s["shot_id"]:shot_style(style,s) for s in new_shots}
+                changed={s["shot_id"] for s in new_shots}
+                rows,candidate,qa=_render_bundle(root,project,plan,styles,{},old["assets"],old["engine"],
+                                                ffmpeg,ffprobe,start,stop,progress)
+            plan["scope"]="RECORDING_PRODUCTION"
+            plan["revision"]={"changed_shots":sorted(changed),"replanned":True,
+                "manual_events_applied":plan.get("manual_events_applied",[]),
+                "manual_events_dropped":plan.get("manual_events_dropped",[]),
+                "structure_changed":structure_changed,"rendered":True,
+                "parent_manifest_sha256":parent_sha}
+            # Source revision, prior MP4 and all prior cache entries must stay unchanged.
+            _,_,fresh=_load_parent(p,ffmpeg,ffprobe)
+            if _sha(p)!=parent_sha or not _same(fresh,old):raise PlanError("旧制作履歴の変更HOLD")
+            m={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":old["assets"],
+               "engine":old["engine"],"plan":plan,"styles":styles,"segments":rows,
+               "captures":{},"music_start":start,"direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},
+               "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
+               "windows_replay_capture":"NOT_RUN","formal_montage_acceptance":False}
             return _finish(root,out,candidate,m,old["assets"],stop)
         except Exception as exc:_hold(root,exc);raise

@@ -17,7 +17,7 @@ from .manual_edit import (
     load_manual_file,
     save_manual_file,
 )
-from .production import produce, revise
+from .production import produce, revise, revise_events
 from .direction import revision_range
 
 
@@ -143,6 +143,8 @@ class Studio:
         self.savebtn.pack(side="right",padx=(8,0))
         self.revbtn=ttk.Button(actions,text="部分修正",command=self.start_revision)
         self.revbtn.pack(side="right",padx=(8,0))
+        self.reveventsbtn=ttk.Button(actions,text="手動イベントで再計画",command=self.start_events_revision)
+        self.reveventsbtn.pack(side="right",padx=(8,0))
         self.cancelbtn=ttk.Button(actions,text="停止予約",command=self.cancel,state="disabled")
         self.cancelbtn.pack(side="right",padx=(8,0))
         self.btn=ttk.Button(actions,text="Montage制作開始",command=self.start)
@@ -493,7 +495,7 @@ class Studio:
         return opts
 
     def _launch(self,job):
-        self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled")
+        self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled");self.reveventsbtn.configure(state="disabled")
         self.cancelbtn.configure(state="normal");self.savebtn.configure(state="disabled")
         self.result=None;self.status.set("素材を確認しています")
         def worker():
@@ -559,6 +561,43 @@ class Studio:
             messagebox.showwarning("入力不足",str(e));return
         self._launch(lambda stop,progress:revise(manifest,output,begin,end,stop=stop,progress=progress,**opts))
 
+    def start_events_revision(self):
+        """Step 6: re-plan from the current manual-events file and re-render.
+
+        Picks up manual adds/edits/deletes saved in the manual-events
+        file and builds a revised production (new manifest linked to the
+        parent). The parent manifest/MP4/segments are never modified.
+        Recording-only productions; a parent with 3D captures is refused
+        loudly by revise_events (capture remapping is a later milestone).
+        No Ollama and no new 3D capture here, same as start_revision:
+        a selected model or a capture scope other than "off" is refused
+        with a warning instead of being silently ignored.
+        """
+        if self.running:return
+        if not self._ensure_manual_loaded():return
+        if self.model.get():
+            messagebox.showwarning("入力不足","手動イベントの再計画ではルール演出を使用します。AIをなしにしてください");return
+        if self.capture_scope.get()!="off":
+            messagebox.showwarning("入力不足","手動イベントの再計画では新規3D撮影は行いません。撮影は「off」にしてください");return
+        manifest=filedialog.askopenfilename(title="旧制作フォルダのmanifest.json",filetypes=[("JSON","*.json")])
+        if not manifest:return
+        mpath=self._manual_path()
+        if self.manual_events:
+            # Save the in-memory list first so the file on disk reflects
+            # the GUI state revise_events() will read.
+            saved=self.save_manual_events()
+            if saved is None:
+                messagebox.showwarning("手動イベント","手動イベントの保存に失敗したため、再計画を開始しません");return
+            mpath=saved
+        elif mpath is None or not os.path.exists(mpath):
+            messagebox.showwarning("手動イベント","手動イベントファイルがありません。先にキル時刻を追加・修正して保存してください");return
+        output=filedialog.asksaveasfilename(defaultextension=".mp4",filetypes=[("MP4","*.mp4")],confirmoverwrite=False)
+        if not output:return
+        self._launch(lambda stop,progress:revise_events(
+            manifest,output,manual_events_json=mpath,
+            instruction=self.instruction.get(),preset=self.preset.get(),
+            stop=stop,progress=progress))
+
     def append(self,msg):
         self.log.configure(state="normal");self.log.insert("end",msg+"\n");self.log.see("end");self.log.configure(state="disabled")
     def poll(self):
@@ -568,7 +607,7 @@ class Studio:
                 if tag=="progress":
                     self.status.set(data);self.append(data)
                 else:
-                    self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
+                    self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
                         capture=data["qa"].get("captured_shots",0)
