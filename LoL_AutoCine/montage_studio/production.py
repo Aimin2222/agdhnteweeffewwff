@@ -462,7 +462,14 @@ def _inherited_effects(old):
 
 
 def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",model=None,capture=None,
-            effects=None,callout=False,stop=None,progress=lambda s:None):
+            effects=None,callout=False,stop=None,progress=lambda s:None,exclude_event_ids=None):
+    """Produce one montage MP4 (and its manifest) from a project.
+
+    exclude_event_ids (optional): event ids (int or str) the user
+    unchecked in the kill list. They are passed to prepare() and
+    never enter the plan. The scanner export file itself is NOT
+    filtered (the filming identity check needs the full match set).
+    """
     project=_snapshot(project)
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
@@ -515,7 +522,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 raise PlanError("イベント取得のみモードではイベントJSON欄を空にしてください")
             else:
                 assets=_fingerprints(project)
-            source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress)
+            source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress,
+                                                      exclude_event_ids=exclude_event_ids)
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
             # explicit "nvenc" policy raises PlanError here when NVENC

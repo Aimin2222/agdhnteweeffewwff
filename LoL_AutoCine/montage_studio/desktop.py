@@ -187,6 +187,29 @@ def project_from_fields(values):
     return project
 
 
+def kill_exclude_event_ids(replay_flow, simple_mode):
+    """Event ids to exclude from the next plan.
+
+    Only the simple screen has kill-list checkboxes, so detailed mode
+    always excludes nothing. Production start and draft preview share
+    this decision so their plans cannot disagree about unchecked kills.
+    """
+    return replay_flow.excluded_event_ids() if simple_mode else []
+
+
+def prepare_preview_plan(project, exclude_event_ids, progress=lambda s: None):
+    """Prepare a draft-preview plan with the production exclusion set.
+
+    Kept as a small headless helper: the preview worker calls this
+    instead of prepare() directly, and tests can verify the resulting
+    plan (including prepare()'s loud PlanError when every kill is
+    unchecked) without starting tkinter.
+    """
+    from .project import prepare
+    return prepare(project, progress=progress,
+                   exclude_event_ids=list(exclude_event_ids or []))
+
+
 class Studio:
     def __init__(self,root,projects_dir=None):
         self.root=root
@@ -838,6 +861,7 @@ class Studio:
     def _on_simple_include_assists(self):
         self.replay_flow.set_include_assists(self.simple_include_assists.get())
         self._refresh_simple_kill_list()
+        self._mark_preview_stale()
 
     def _refresh_simple_kill_list(self):
         """Rebuild the simple kill list from the cached scan (design 6.2).
@@ -888,6 +912,7 @@ class Studio:
         kill=kills[idx]
         self.replay_flow.set_checked(kill.event_id,not self.replay_flow.is_checked(kill.event_id))
         self._refresh_simple_kill_list()
+        self._mark_preview_stale()
         return "break"
 
     def _on_auto_clock(self):
@@ -1875,7 +1900,16 @@ class Studio:
             self._save_last_preset(values["output"])
         except (ValueError,TypeError) as e:
             messagebox.showwarning("入力不足",str(e));return
+        # Simple mode: unchecked kills in the kill list are excluded
+        # from the plan (ReplayFlow tracks the checkbox state). The
+        # export file itself is never filtered (the filming identity
+        # check needs the full match set); the exclusion is applied
+        # at the plan level by prepare(). Detailed mode has no
+        # kill-list checkboxes, so nothing is excluded there.
+        excluded = kill_exclude_event_ids(self.replay_flow,
+                                          self._is_simple_mode())
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
+                                                  exclude_event_ids=excluded,
                                                   effects=self.effects_state.effects_dict(),
                                                   callout=self.effects_state.callout,**opts))
 
@@ -2187,6 +2221,12 @@ class Studio:
         project = self._preview_project()
         if project is None:
             return
+        # Snapshot the unchecked kills on the Tk main thread, using
+        # exactly the same simple/detailed decision as production
+        # start. The worker must not read the edit-mode var or the
+        # checkbox state after the user has moved on.
+        excluded = kill_exclude_event_ids(self.replay_flow,
+                                          self._is_simple_mode())
         # A rebuild discards the previous draft: its plan is stale now.
         self._cleanup_preview_draft()
         self.stop_preview(silent=True)
@@ -2203,20 +2243,21 @@ class Studio:
 
         def worker():
             try:
-                self._preview_worker(project)
+                self._preview_worker(project, excluded)
             except Exception as e:
                 self.messages.put(("preview_failed", str(e)))
         threading.Thread(target=worker, daemon=True).start()
 
-    def _preview_worker(self, project):
+    def _preview_worker(self, project, exclude_event_ids=None):
         """Draft-preview worker (no tkinter use here)."""
         from . import media
         from .direction import choose_direction, shot_style
-        from .project import prepare
         root = None
         try:
-            _video, _music, plan, _ffmpeg, _ffprobe, _start = prepare(
-                project, progress=lambda s: self.messages.put(("progress", s)))
+            _video, _music, plan, _ffmpeg, _ffprobe, _start = (
+                prepare_preview_plan(
+                    project, exclude_event_ids,
+                    progress=lambda s: self.messages.put(("progress", s))))
             model = timeline_model(plan)
             # Rule-based direction only: the preview must never wait
             # on an Ollama call.

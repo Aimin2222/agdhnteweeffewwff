@@ -11,15 +11,12 @@ the existing filming verification (live_capture.match_scan requires the
 export to be the FULL match ChampionKill set, not only the planned
 target's kills):
 
-* The scan export always contains the FULL match event set. The kill-list
-  checkboxes therefore do NOT remove kills from the plan in v1: impacts()
-  selects by player_aliases from the full export, so an unchecked kill
-  would still enter the plan. The checkbox state is kept in ReplayFlow
-  (session state) and shown in the GUI, but it does not filter the export.
-  Excluding individual scanner kills from the plan needs a planner /
-  manual-events "exclude scanner event" mechanism (or a match_scan subset
-  check), which is a follow-up design decision for central -- it must not
-  be smuggled in by weakening the filming identity check here.
+* The scan export always contains the FULL match event set; it is never
+  filtered. The kill-list checkboxes exclude kills from the PLAN instead:
+  ReplayFlow.excluded_event_ids() collects the unchecked event ids, the
+  GUI passes them to produce()/prepare() as exclude_event_ids, and
+  planner.impacts() skips them. The export stays full, so the filming
+  identity check is unaffected.
 * write_events_json overwrites an existing file ("w"), unlike
   collect_event_export's create-only ("x"). A re-scan of the same ROFL
   supersedes the previous scan file; refusing to overwrite would fail a
@@ -307,6 +304,24 @@ class ReplayFlow:
 
     def checked_kills(self):
         return [k for k in self.filtered_kills() if self.is_checked(k.event_id)]
+
+    def excluded_event_ids(self):
+        """event_ids of the target's kills that are unchecked (excluded).
+
+        The GUI passes this list to produce()/prepare() as
+        exclude_event_ids, so the unchecked kills never enter the plan.
+        The scan export file itself is NOT filtered (the filming
+        identity check needs the full match set). Empty when no scan
+        or no target is selected, and also when the target has no
+        kills (the production itself then fails loudly in prepare()).
+        """
+        if self.scan_result is None or self.selected is None:
+            return []
+        try:
+            kills = self.filtered_kills()
+        except PlanError:
+            return []
+        return [k.event_id for k in kills if not self.is_checked(k.event_id)]
 
     def aliases_text(self):
         if self.selected is None:

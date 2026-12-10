@@ -392,7 +392,16 @@ def _select_music_section(project, selected, prefs, music, music_info, ffmpeg, p
         "override_used": overridden}
 
 
-def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
+def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_event_ids=None):
+    """Build the montage plan for one production run.
+
+    exclude_event_ids (optional): event ids (int or str) the user
+    unchecked in the kill list. They are passed to impacts() and
+    never enter the plan. The scanner export file itself is NOT
+    filtered (the filming identity check needs the full match set).
+    When the exclusion leaves no kill for the plan, prepare() fails
+    loudly with a clear message instead of building an empty plan.
+    """
     if not isinstance(project,dict) or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
         raise PlanError("unsupported project schema")
     input_mode=project.get("input_mode","both")
@@ -509,7 +518,13 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
             if isinstance(t,(int,float)) and t==sync.match1:
                 raise PlanError(f"手動キル（試合時刻{t}秒）がリプレイの終わり（{sync.match1}秒）とちょうど同じ時刻です。リプレイの長さより前にしてください")
     progress("イベントと録画時刻を対応付け中")
-    selected=impacts(events,aliases,sync,vf)
+    selected=impacts(events,aliases,sync,vf,exclude_event_ids=exclude_event_ids)
+    if not selected and exclude_event_ids:
+        # The exclusion left no kill for the plan. Fail loudly with
+        # a clear reason instead of make_plan()'s generic
+        # "no complete beat-aligned event segment" error, so the user
+        # knows to check a kill back in the kill list.
+        raise PlanError("キルを除外した結果、対象のキルが残りませんでした。キル一覧でチェックを入れたキルがあるか確認してください")
     manual_applied, manual_dropped=_manual_outcome(
         manual_rows,selected,aliases,sync,progress)
     overrides=project.get("preferences",{})

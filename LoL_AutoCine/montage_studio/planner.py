@@ -78,11 +78,27 @@ def _beat_period(beat_frames) -> float | None:
     return sum(diffs) / len(diffs)
 
 
-def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_frames: int):
-    """Use existing scanner's normalized ChampionKill events, not guessed vision labels."""
+def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_frames: int,
+              exclude_event_ids=None):
+    """Use existing scanner's normalized ChampionKill events, not guessed vision labels.
+
+    exclude_event_ids (optional): event ids (int or str) the user
+    unchecked in the kill list. Those kills are skipped here, so they
+    never enter the plan. The scanner export file itself is NOT
+    filtered (the filming identity check needs the full match set);
+    the exclusion is applied at the plan level only. An excluded
+    event never enters the seen/pair dedup, so it cannot suppress a
+    later kill with the same killer/victim pair.
+    """
     names = {norm(x) for x in aliases if norm(x)}
     if not names:
         raise PlanError("target player alias required")
+    excluded = set()
+    if exclude_event_ids:
+        for raw_id in exclude_event_ids:
+            text = str(raw_id).strip()
+            if text:
+                excluded.add(text)
     seen = set()
     pairs = {}
     result = []
@@ -103,6 +119,8 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
         value=raw.get("event_id")
         if type(value) is not int or value<0:raise PlanError("valid scanner event id required")
         event_id=ident(str(value))
+        if event_id in excluded:
+            continue
         if event_id in seen:
             continue
         seen.add(event_id)
