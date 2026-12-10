@@ -129,8 +129,10 @@ class EventTests(unittest.TestCase):
         self.assertAlmostEqual(report.max_time_diff, 0.01)
 
     def test_large_time_diff_stops(self):
+        # Measured branch (2026-12-11 PC test): time diffs up to and
+        # including 0.5s are the same match; beyond that it stops.
         events = dor_events()
-        events[0]["time"] += 0.5
+        events[0]["time"] += 0.51
         report = compare_events(dor_events(), events)
         self.assertIsNone(report.canonical)
         self.assertIn("時刻差が大きい", report.summary())

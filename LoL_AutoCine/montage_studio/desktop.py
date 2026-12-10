@@ -1111,23 +1111,77 @@ class Studio:
         except tk.TclError:
             pass
 
-    def _on_main_mousewheel(self, event):
-        """Scroll the main content, without stealing nested scrollers."""
+    # Nested widgets that consume the wheel themselves (class
+    # bindings run before this bind_all handler).  Sliders are not
+    # listed: Tk 8.6 Scale/TScale have no MouseWheel binding, so the
+    # wheel over a slider scrolls the main content.
+    _WHEEL_SCROLLER_CLASSES=("Text","Listbox","Treeview","TCombobox")
+
+    def _nested_wheel_scroller(self, widget):
+        """Nearest wheel-consuming widget at/above widget, or None.
+
+        Returns the string "handled" for a scrollbar whose target is
+        the main canvas (its class binding already scrolled it) or
+        cannot be identified.
+        """
         canvas=getattr(self,"_main_scroll_canvas",None)
-        content=getattr(self,"_main_content",None)
-        if canvas is None or content is None:
-            return
-        widget=getattr(event,"widget",None)
+        current=widget
+        while current is not None:
+            if canvas is not None and current is canvas:
+                return None
+            cls=current.winfo_class()
+            if cls in self._WHEEL_SCROLLER_CLASSES:
+                return current
+            if cls in ("Scrollbar","TScrollbar"):
+                if current is getattr(self,"_main_scrollbar",None):
+                    return "handled"
+                # A nested scrollbar (e.g. the manual-kill tree's):
+                # find the scroller it belongs to among its siblings.
+                master=current.master
+                if master is not None:
+                    for sibling in master.winfo_children():
+                        if sibling.winfo_class() in (
+                                "Text","Listbox","Treeview"):
+                            return sibling
+                return "handled"
+            current=current.master
+        return None
+
+    def _wheel_scroller_can_move(self, scroller, units):
+        """True if the nested widget can still move in this direction.
+
+        Checked after the widget's class binding already ran, so a
+        widget that just reached its edge reports False and the main
+        canvas takes over from the same notch -- the wheel never
+        feels stuck on a short kill list or a finished log.
+        """
+        if scroller=="handled":
+            return True
         try:
-            if widget is not None and widget.winfo_class() in (
-                    "Text","Listbox","Treeview","TCombobox","TScale","Scale"):
-                return
-            current=widget
-            while current is not None and current not in (canvas,content):
-                current=current.master
-            if current is None:
-                return
-        except (AttributeError,tk.TclError):
+            if scroller.winfo_class()=="TCombobox":
+                index=scroller.current()
+                values=scroller.cget("values") or ()
+                if units<0:
+                    return index>0
+                return 0<=index<len(values)-1
+            first,last=scroller.yview()
+            if units<0:
+                return first>1e-9
+            return last<1-1e-9
+        except (AttributeError,tk.TclError,TypeError,ValueError):
+            return False
+
+    def _on_main_mousewheel(self, event):
+        """Scroll the main content from anywhere in the main window.
+
+        Labels, buttons, frames, the fixed header/footer and sliders
+        all scroll the main canvas.  Nested scrollers (log, kill
+        lists, tree, combobox) keep priority while they can move in
+        the wheel direction; at their edge the main canvas scrolls
+        instead.  Other windows (preview, dialogs) are left alone.
+        """
+        canvas=getattr(self,"_main_scroll_canvas",None)
+        if canvas is None:
             return
         if getattr(event,"num",None)==4:
             units=-1
@@ -1140,6 +1194,17 @@ class Studio:
             # Windows reports multiples of 120; some platforms report
             # smaller deltas. One notch should still move visibly.
             units=-int(delta/120) if abs(delta)>=120 else (-1 if delta>0 else 1)
+        widget=getattr(event,"widget",None)
+        try:
+            if widget is not None:
+                if str(widget.winfo_toplevel())!=str(self.root):
+                    return
+                scroller=self._nested_wheel_scroller(widget)
+                if scroller is not None \
+                        and self._wheel_scroller_can_move(scroller,units):
+                    return
+        except (AttributeError,tk.TclError):
+            return
         canvas.yview_scroll(units,"units")
 
     def _build_simple_frame(self, p):
@@ -1572,8 +1637,7 @@ class Studio:
             messagebox.showwarning("スキャン","先に対象を1人選んでください")
             return
         if self.replay_flow.scan_result is not None and self.replay_flow.scan_result.complete:
-            self._finish_scan(self.replay_flow.scan_result)
-            self.append("スキャン済みの試合イベントを再利用しました")
+            self._finish_scan(self.replay_flow.scan_result,reused=True)
             return
         if self.input_mode.get()=="both" \
                 and self.material_source.get()!="combined" \
@@ -1609,18 +1673,24 @@ class Studio:
             self.simple_scan_status.set("スキャンを停止しています…")
             self._simple_scan_stop_btn.configure(state="disabled")
 
-    def _finish_scan(self, result):
+    def _finish_scan(self, result, reused=False):
         """Cache a scan, write its export, fill the events field (design 7.4).
 
         In the combined path the scan export stays a separate file and
         the full same-match verification runs immediately; the events
-        field only becomes the combined export when it passes.
+        field only becomes the combined export when it passes.  A
+        reused scan (same ROFL, already scanned) is logged as reuse,
+        never as a fresh 8x scan; loading another ROFL discards the
+        cache in replay_flow.load_rofl().
         """
         self.replay_flow.set_scan_result(result)
         output=self.fields["output"].get().strip()
         dest=self.replay_flow.export_path(output or None)
         written=write_events_json(result,dest)
-        self.append(f"スキャンが完了しました：{len(result.events)}件のイベント／{written}")
+        if reused:
+            self.append(f"スキャン済みの試合イベントを再利用しました：{len(result.events)}件のイベント／{written}")
+        else:
+            self.append(f"スキャンが完了しました：{len(result.events)}件のイベント／{written}")
         if self.material_source.get()=="combined":
             self._refresh_simple_kill_list()
             self._mark_preview_stale()
@@ -1677,6 +1747,13 @@ class Studio:
                 self.combined_status.set(
                     "同じ試合の確認：dor.gg録画とJSONも読み込んでください")
             return
+        if not self.replay_flow.players:
+            # Replay not loaded yet (e.g. dor loaded first): this is
+            # not a roster mismatch, just the next step.
+            if self.material_source.get()=="combined":
+                self.combined_status.set(
+                    "同じ試合の確認：リプレイ（ROFL）も読み込んでください")
+            return
         roster=compare_rosters(self.dor_flow.players,
                                self.replay_flow.players)
         if not roster.ok:
@@ -1726,7 +1803,8 @@ class Studio:
         self.fields["aliases"].set(self.dor_flow.aliases_text())
         scan=self.replay_flow.scan_result
         if scan is not None and scan.complete:
-            self._finish_scan(scan)
+            # Same ROFL already scanned: reuse, do not re-scan at 8x.
+            self._finish_scan(scan,reused=True)
         else:
             self.combined_status.set(
                 "同じ試合の確認：選手10人一致。キルをスキャンしています…")

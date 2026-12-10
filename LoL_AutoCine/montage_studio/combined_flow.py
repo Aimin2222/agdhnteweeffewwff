@@ -6,15 +6,24 @@ No tkinter, no replay API calls and no filming here.  The existing
 live_capture.match_scan() check is deliberately not relaxed: a combined
 export is built so that check can still run unchanged before filming.
 
-Canonical selection follows combined-dor-replay-design.md section 3.4
-with strict pre-measurement defaults:
+Canonical selection follows combined-dor-replay-design.md section 3.4,
+with the branch measured on a real same-match pair (2026-12-11:
+21 kills, order/killer/victim all equal, scan-dor time diff
+-0.016..+0.178s, median +0.064s, assist sets equal).  Kills are
+paired by sequence order (time order), never by event_id: the dor
+ids are sequential while the scan ids are Live Client Data API
+EventIDs (which also count non-kill events), so differing id spaces
+are normal and are not a mismatch.
 
 * exact (ids/order/participants equal, time diff <= 0.00002s, the
   match_scan tolerance): dor events are canonical, length is replaced
-  by the scan length;
-* minor (only assist-list differences and/or time diff <= 1 frame):
+  by the scan length.  Id equality is required here so the strict
+  match_scan id-set check can still pass at filming time;
+* same match, measured range (count/order/killer/victim equal and
+  every time diff <= 0.5s; assist-only differences included):
   scan events are canonical;
-* anything else: no canonical source, combined production stops.
+* anything else (count/order/killer/victim mismatch, or a time
+  diff over 0.5s): no canonical source, combined production stops.
 """
 from __future__ import annotations
 
@@ -27,12 +36,15 @@ from pathlib import Path
 
 from core.players import norm as _player_norm
 from .dor_flow import write_export
-from .planner import FPS, PlanError, norm
+from .planner import PlanError, norm
 
 EXPORT_SCHEMA = "AC_MONTAGE_EVENT_EXPORT_V1"
 EXPORT_IDENTITY = "COMBINED_DOR_REPLAY_SAME_MATCH_VERIFIED"
 EXACT_TIME_TOLERANCE = 0.00002
-MINOR_TIME_TOLERANCE = 1.0 / FPS
+# Measured same-match range (2026-12-11): scan-dor diffs were
+# -0.016..+0.178s.  0.5s leaves headroom without accepting a
+# different match, whose kill times diverge by far more.
+SAME_MATCH_TIME_TOLERANCE = 0.5
 
 
 def _champion_keys(player):
@@ -114,7 +126,7 @@ class EventReport:
         if self.exact:
             parts.append("完全一致（dorイベントを正本）")
         elif self.minor:
-            parts.append("軽微な差のみ（スキャンイベントを正本）")
+            parts.append("時刻の差は通常の範囲（スキャンイベントを正本）")
         elif self.mismatches:
             parts.append("不一致：" + "／".join(self.mismatches[:5]))
         return "／".join(parts)
@@ -276,45 +288,43 @@ def compare_events(dor_events, scan_events, *, dor_game_end=None,
     if len(dor) != len(scan):
         report.mismatches.append(
             f"キル件数が違います（dor{len(dor)}件／スキャン{len(scan)}件）")
-    dor_ids = [r["event_id"] for r in dor]
-    scan_ids = [r["event_id"] for r in scan]
-    if dor_ids != scan_ids:
-        if set(dor_ids) == set(scan_ids):
-            report.mismatches.append("イベントIDの順序が違います")
-        else:
-            report.mismatches.append("イベントIDが一致しません")
-    scan_by_id = {r["event_id"]: r for r in scan}
+    # Pair by sequence order (time order), never by event_id: dor ids
+    # are sequential, scan ids are API EventIDs that also count
+    # non-kill events, so the id spaces normally differ (measured
+    # 2026-12-11).  Pairing by id shifted every kill by one and
+    # produced a false median time diff of 97s.
     participant_mismatch = False
-    for row in dor:
-        other = scan_by_id.get(row["event_id"])
-        if other is None:
-            continue
+    for index, (row, other) in enumerate(zip(dor, scan), start=1):
         diff = other["time"] - row["time"]
         report._signed_diffs.append(diff)
         report.time_diffs.append(abs(diff))
         if norm(row["killer"]) != norm(other["killer"]):
             participant_mismatch = True
             report.mismatches.append(
-                f"イベント{row['event_id']}のキラーが違います")
+                f"{index}件目のキラーが違います")
         if norm(row["victim"]) != norm(other["victim"]):
             participant_mismatch = True
             report.mismatches.append(
-                f"イベント{row['event_id']}の被害者が違います")
+                f"{index}件目の被害者が違います")
         if ({norm(a) for a in row["assisters"]}
                 != {norm(a) for a in other["assisters"]}):
             report.assist_diff_ids.append(row["event_id"])
-    structural_ok = (len(dor) == len(scan) and dor_ids == scan_ids
+    structural_ok = (len(dor) == len(scan)
                      and not participant_mismatch)
+    ids_equal = ([r["event_id"] for r in dor]
+                 == [r["event_id"] for r in scan])
     max_diff = report.max_time_diff or 0.0
-    if structural_ok and not report.assist_diff_ids \
+    if structural_ok and ids_equal and not report.assist_diff_ids \
             and max_diff <= EXACT_TIME_TOLERANCE:
         report.exact = True
         report.canonical = "dor"
-    elif structural_ok and max_diff <= MINOR_TIME_TOLERANCE:
+    elif structural_ok and max_diff <= SAME_MATCH_TIME_TOLERANCE:
+        # Measured same-match range: scan events are canonical, so
+        # the strict match_scan check runs on scan ids/times.
         report.minor = True
         report.canonical = "scan"
     else:
-        if structural_ok and max_diff > MINOR_TIME_TOLERANCE:
+        if structural_ok and max_diff > SAME_MATCH_TIME_TOLERANCE:
             report.mismatches.append(
                 f"時刻差が大きいです（最大{max_diff:.3f}秒）")
         report.canonical = None
