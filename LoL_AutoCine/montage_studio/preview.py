@@ -226,14 +226,40 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
         root.mkdir(parents=True, exist_ok=True)
     try:
         names = []
+        total_frames = max(1, sum(
+            shot["output_end"] - shot["output_start"] for shot in shots))
+        done_frames = 0
+        last_percent = [-1]
+        def emit(percent, label):
+            message = media.encode_progress_message(percent, label)
+            value = int(message.split("%", 1)[0].rsplit(" ", 1)[1])
+            if value > last_percent[0]:
+                last_percent[0] = value
+                progress(message)
         for i, shot in enumerate(shots):
-            progress(f"下書き描画中 {i + 1}/{len(shots)}ショット")
+            frames = shot["output_end"] - shot["output_start"]
+            label = f"下書き描画中 {i + 1}/{len(shots)}ショット"
+            emit(85 * done_frames / total_frames, label)
             name = f"segment-{i:04d}.mov"
-            render_checked(recording, shot, root, name, ffmpeg, ffprobe,
-                           validated[shot["shot_id"]], draft=True, aspect=aspect)
+            render_checked(
+                recording, shot, root, name, ffmpeg, ffprobe,
+                validated[shot["shot_id"]], draft=True, aspect=aspect,
+                progress_fraction=lambda f, base=done_frames, n=frames,
+                    label=label: emit(
+                        85 * (base + n * 0.8 * f) / total_frames, label))
+            done_frames += frames
+            emit(85 * done_frames / total_frames, label)
             names.append(name)
-        candidate, qa = assemble(root, names, music, plan, start,
-                                 ffmpeg, ffprobe, progress, draft=True, aspect=aspect)
+        candidate, qa = assemble(
+            root, names, music, plan, start, ffmpeg, ffprobe,
+            lambda message: emit(
+                96 if "確認中" in message else 85,
+                "下書きの最終確認中" if "確認中" in message
+                else "下書きの音声を合成中"),
+            draft=True, aspect=aspect,
+            progress_fraction=lambda f: emit(
+                85 + 10 * f, "下書きの音声を合成中"))
+        emit(99, "下書きの最終確認中")
         draft = root / DRAFT_NAME
         os.replace(candidate, draft)
         return {"draft_path": str(draft), "qa": qa, "root": str(root)}

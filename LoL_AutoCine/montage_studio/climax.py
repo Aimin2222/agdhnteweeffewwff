@@ -221,10 +221,70 @@ def climax_to_dict(result, energy):
     }
 
 
-def detect_file(path, ffmpeg, ffprobe, max_seconds=900.0):
+def _clock_text(seconds):
+    seconds = max(0.0, float(seconds))
+    minutes = int(seconds // 60)
+    rest = seconds - minutes * 60
+    if minutes >= 60:
+        return f"{minutes // 60}:{minutes % 60:02d}:{rest:04.1f}"
+    return f"{minutes}:{rest:04.1f}"
+
+
+def _beat_list_text(beats, limit=12):
+    shown = "、".join(_clock_text(b) for b in beats[:limit])
+    if len(beats) > limit:
+        shown += f" …（ほか{len(beats) - limit}個）"
+    return shown
+
+
+def beat_summary_text(analysis, section=None, limit=12):
+    """Japanese BPM / beat-position summary for section 06.
+
+    ``analysis`` is music.MusicAnalysis (or any object with ``bpm``,
+    ``beats`` and ``tempo_map``); beat times are seconds from the
+    music file start. ``section`` is an optional
+    (start_seconds, duration_seconds) pair: beats inside it are also
+    listed relative to the section start, because those are the
+    positions kills can actually land on. A tempo-changing song is
+    shown as its tempo map instead of one misleading BPM.
+    """
+    if analysis is None:
+        return "BPM・ビート：検出できませんでした"
+    beats = [float(b) for b in (getattr(analysis, "beats", ()) or ())]
+    tempo_map = [(float(start), float(bpm))
+                 for start, bpm in (getattr(analysis, "tempo_map", ()) or ())]
+    if len(tempo_map) > 1:
+        changes = " → ".join(
+            f"{_clock_text(start)}〜 BPM {bpm:.1f}"
+            for start, bpm in tempo_map)
+        lines = [f"BPM：テンポ変化あり（{changes}）"]
+    else:
+        lines = [f"BPM {float(analysis.bpm):.1f}"]
+    lines[0] += f"／ビート {len(beats)}個（音ハメできる場所）"
+    if beats:
+        lines.append(f"最初のビート（曲の先頭から）：{_beat_list_text(beats, limit)}")
+    if section is not None:
+        start, duration = section
+        if duration and duration > 0:
+            inside = [b - start for b in beats
+                      if start <= b < start + duration]
+            if inside:
+                lines.append(
+                    f"選択区間内：{len(inside)}個"
+                    f"（区間先頭から {_beat_list_text(inside, limit)}）")
+            else:
+                lines.append("選択区間内：ビートがありません")
+    return "\n".join(lines)
+
+
+def detect_file(path, ffmpeg, ffprobe, max_seconds=900.0,
+                return_analysis=False):
     """Detect the climax over a whole music file (GUI button path).
 
     Returns (ClimaxResult, energy list, seconds_used, total_seconds).
+    With ``return_analysis=True`` the MusicAnalysis from the same
+    decode (BPM, beats, tempo map) is appended, so the GUI can show
+    BPM/beat positions without decoding the file a second time.
     Files longer than max_seconds are analysed from the start only.
     Raises MediaError / PlanError on decode or analysis failure; the
     caller turns that into a display message, never a crash.
@@ -242,7 +302,8 @@ def detect_file(path, ffmpeg, ffprobe, max_seconds=900.0):
             climax_start=result.climax_start, climax_end=result.climax_end,
             peak_energy=result.peak_energy, confidence=result.confidence,
             reason=result.reason + f"（先頭{max_seconds:.0f}秒のみ分析）")
-    return result, list(analysis.energy), seconds, total
+    found = (result, list(analysis.energy), seconds, total)
+    return found + (analysis,) if return_analysis else found
 
 
 class ClimaxState:
@@ -257,18 +318,21 @@ class ClimaxState:
     def __init__(self):
         self.result = None
         self.energy = None
+        self.analysis = None  # MusicAnalysis: BPM / beats / tempo map
         self.section = None  # (start_seconds, duration_seconds) or None
 
-    def set_detected(self, result, energy, section=None):
+    def set_detected(self, result, energy, section=None, analysis=None):
         self.result = result
         self.energy = list(energy) if energy is not None else None
         self.section = section
+        self.analysis = analysis
 
     def mark_stale(self):
         """The music file changed: the displayed result no longer
         applies. Returns nothing; the caller re-detects on demand."""
         self.result = None
         self.energy = None
+        self.analysis = None
         self.section = None
 
     def is_clear(self):
@@ -292,6 +356,11 @@ class ClimaxState:
         if self.result is None:
             return "まだ検出していません"
         return self.result.reason
+
+    def beat_text(self, section=None):
+        """BPM / beat-position summary for the detected analysis."""
+        return beat_summary_text(
+            self.analysis, self.section if section is None else section)
 
     def section_text(self):
         """One-line Japanese note about the section relation."""

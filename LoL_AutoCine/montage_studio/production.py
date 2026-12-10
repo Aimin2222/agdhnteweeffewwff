@@ -29,6 +29,95 @@ SCHEMA="AC_MONTAGE_PRODUCTION_V1"
 MAX_MANIFEST=16*1024*1024
 
 
+class EncodeProgress:
+    """Overall encode percentage for one render bundle.
+
+    Segment encodes take 85% of the bar, weighted by segment length;
+    inside a segment the FFmpeg encode is 80% and the readback QA is
+    the remaining 20%, so a finished encode never claims the whole
+    segment. Joining/mixing takes the next 10% and final QA the last
+    stretch, capped at 99 until the caller publishes the result.
+    Messages keep the existing string progress protocol
+    (media.encode_progress_message) and never move backwards, even
+    when a segment is retried with another encoder/style.
+    """
+
+    def __init__(self,progress,shots,tag=""):
+        self.progress=progress
+        self.tag=tag
+        self.total_frames=max(1,sum(
+            shot["output_end"]-shot["output_start"] for shot in shots))
+        self.done_frames=0
+        self._last=-1
+        self._last_label=None
+
+    def emit(self,percent,label):
+        message=media.encode_progress_message(percent,label)
+        value=int(message.split("%",1)[0].rsplit(" ",1)[1])
+        if value<self._last or (value==self._last and label==self._last_label):
+            return
+        self._last=value
+        self._last_label=label
+        self.progress(message)
+
+    def segment_label(self,index,count):
+        return f"{self.tag}エンコード中（区間 {index+1}/{count}）"
+
+    def segment_start(self,index,count):
+        self.emit(85*self.done_frames/self.total_frames,
+                  self.segment_label(index,count))
+
+    def segment_fraction(self,index,count,frames):
+        base=self.done_frames
+        label=self.segment_label(index,count)
+        return lambda fraction: self.emit(
+            85*(base+frames*0.8*max(0.,min(1.,fraction)))/self.total_frames,
+            label)
+
+    def segment_done(self,index,count,frames):
+        self.done_frames+=frames
+        self.emit(85*self.done_frames/self.total_frames,
+                  self.segment_label(index,count))
+
+    def assemble_fraction(self):
+        return lambda fraction: self.emit(
+            85+10*max(0.,min(1.,fraction)),
+            f"{self.tag}連続BGMと実プレイ音を合成中")
+
+    def assemble_message(self,message):
+        # assemble() reports its two phases as plain strings; map them
+        # onto the reserved tail of the bar instead of losing the %.
+        if "品質検査" in message or "確認中" in message:
+            self.emit(96,f"{self.tag}最終確認中")
+        else:
+            self.emit(85,f"{self.tag}連続BGMと実プレイ音を合成中")
+
+    def bundle_done(self):
+        self.emit(99,f"{self.tag}最終確認中")
+
+
+def _scaled_progress(progress,base,span):
+    """Map one bundle's 0..99% messages into a slice of the whole job.
+
+    Used when both orientations render: horizontal fills the first
+    half of the bar and vertical the second, instead of restarting
+    at 0%. Plain (non-percentage) messages pass through unchanged.
+    """
+    def scaled(message):
+        if isinstance(message,str) and message.startswith("制作進捗 "):
+            head,sep,label=message.partition("｜")
+            try:
+                percent=float(head.removeprefix("制作進捗 ").removesuffix("%"))
+            except ValueError:
+                progress(message)
+                return
+            progress(media.encode_progress_message(
+                base+span*percent/100,label if sep else "エンコード中"))
+        else:
+            progress(message)
+    return scaled
+
+
 def _sha(path):
     h=hashlib.sha256()
     with Path(path).open("rb") as f:
@@ -344,6 +433,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     if aspect not in (ASPECT_HORIZONTAL,ASPECT_VERTICAL):
         raise PlanError("縦横の指定が不正です（16:9 / 9:16）")
     tag="縦版 " if aspect==ASPECT_VERTICAL else ""
+    encode_progress=EncodeProgress(progress,shots,tag)
     rows=[]
     for i,shot in enumerate(shots):
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
@@ -364,10 +454,11 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                 raise PlanError("未変更区間の依存hash不一致")
             reuse=(old.get("encoder")==current_encoder and old.get("aspect")==aspect)
         if reuse:
-            progress(f"{tag}再利用中 {i+1}/{len(shots)}")
+            encode_progress.segment_start(i,len(shots))
             _copy_verified(parent_root/name,root/name,old["file"])
             qa=verify_segment(root/name,n,ffmpeg,ffprobe,aspect)
             row={**old,"qa":qa,"reused":True}
+            encode_progress.segment_done(i,len(shots),n)
         elif replay_only:
             # Filming-only: every shot must have a filmed take (there is
             # no recording to fall back to). A missing take stops the
@@ -376,25 +467,32 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             # native audio offset recorded in the capture QA.
             if capture is None:
                 raise PlanError(f"リプレイモードでは全ショットの3D撮影が必要です（{sid} の撮影がありません）")
-            progress(f"{tag}撮影素材で描画 {i+1}/{len(shots)}")
+            encode_progress.segment_start(i,len(shots))
             offset=capture.get("qa",{}).get("native_audio_offset",0.)
             row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"],
                                capture_audio=root/capture["audio"],
                                capture_audio_offset=offset,
-                               encoder_policy=encoder_policy,aspect=aspect)
+                               encoder_policy=encoder_policy,aspect=aspect,
+                               progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
+            encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         else:
-            progress(f"{tag}編集・区間品質検査 {i+1}/{len(shots)}")
+            encode_progress.segment_start(i,len(shots))
             row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"] if capture else None,
-                               encoder_policy=encoder_policy,aspect=aspect)
+                               encoder_policy=encoder_policy,aspect=aspect,
+                               progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
+            encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         row["aspect"]=aspect
         row["cutaway_ranges"]=cutaway_ranges(shot) if capture else []
         rows.append(row)
     _stop(stop)
-    candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,progress,aspect=aspect)
+    candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,
+                          encode_progress.assemble_message,aspect=aspect,
+                          progress_fraction=encode_progress.assemble_fraction())
+    encode_progress.bundle_done()
     qa["segment_count"]=len(rows)
     qa["reused_segments"]=sum(r["reused"] for r in rows)
     qa["repaired_segments"]=sum(bool(r["automatic_repair"]) and not r["reused"] for r in rows)
@@ -581,7 +679,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # user-chosen output path; "both" writes horizontal to
             # the chosen path and vertical to <stem>_shorts.mp4.
             results={}
-            for aspect in _aspects_for_mode(mode):
+            aspects=_aspects_for_mode(mode)
+            for aspect_index,aspect in enumerate(aspects):
                 if aspect==ASPECT_HORIZONTAL:
                     aroot,aout,acaptures=root,out,captures
                 elif mode=="both":
@@ -589,7 +688,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 else:  # vertical only: the chosen output IS vertical
                     aroot,aout,acaptures=root,out,captures
                 vproject=dict(project);vproject["_render_aspect"]=aspect
-                rows,candidate,qa=_render_bundle(aroot,vproject,plan,styles,acaptures,assets,engine,ffmpeg,ffprobe,start,stop,progress)
+                bundle_progress=(_scaled_progress(progress,50*aspect_index,50)
+                                 if len(aspects)>1 else progress)
+                rows,candidate,qa=_render_bundle(aroot,vproject,plan,styles,acaptures,assets,engine,ffmpeg,ffprobe,start,stop,bundle_progress)
                 manifest={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":assets,"engine":engine,
                           "plan":plan,"styles":styles,"segments":rows,"captures":acaptures,"music_start":start,
                           "direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},"qa":qa,"parent":None,
@@ -606,7 +707,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         "shorts_output":vertical["output"],
                         "shorts_manifest":vertical["manifest"],
                         "shorts_qa":vertical["qa"]}
-            return results[_aspects_for_mode(mode)[0]]
+            return results[aspects[0]]
         except Exception as exc:
             # A root that finished _finish() keeps its valid output:
             # only the unfinished roots are held (a shared-work

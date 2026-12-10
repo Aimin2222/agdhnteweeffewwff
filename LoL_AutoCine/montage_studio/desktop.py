@@ -5,15 +5,18 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import tempfile
 import threading
 import tkinter as tk
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
-from .climax import ClimaxState, MusicSectionState, detect_file
+from .climax import (ClimaxState, MusicSectionState, beat_summary_text,
+                     detect_file)
 from .manual_add import build_manual_add, manual_events_path_for
 from .manual_edit import (
     apply_manual_delete,
@@ -45,6 +48,13 @@ from .oneclick import (LAST_PRESET_NAME, MODE_AUTO, MODE_INSTRUCTED,
                        preset_path, resolve_one_click_source, restore_values,
                        save_preset)
 from .planner import PlanError
+from .dor_flow import (
+    CLIP_EVENTS_NAME as DOR_CLIP_EVENTS_NAME,
+    TOTAL_EVENTS_NAME as DOR_TOTAL_EVENTS_NAME,
+    DorFlow,
+)
+from .dor_flow import export_path as dor_export_path
+from .dor_flow import write_export as dor_write_export
 from .replay_flow import (
     ReplayFlow,
     check_replay_prerequisites,
@@ -140,6 +150,13 @@ def apply_simple_sync_values(values, simple_mode, same_match_confirmed):
     return not values["same_match"]
 
 
+def _anchor_fields(values):
+    """Manual/dor sync anchors from GUI fields, Japanese error if bad."""
+    message="同期アンカー（試合の時刻と録画の時刻の対応A/B）を秒数で入力してください"
+    return {k:_float_field(values.get(k,""),message)
+            for k in ("match0","video0","match1","video1")}
+
+
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
     input_mode=values.get("input_mode","both")
@@ -170,6 +187,14 @@ def project_from_fields(values):
         # sync. Any sync checkboxes left on from another mode are
         # ignored here, never passed through.
         pass
+    elif values.get("sync_source")=="dor":
+        # dor.gg JSON sync (dor-json-design.md 3.2): the anchors were
+        # computed from the recording length and Full.clipEndTime by
+        # dor_flow. No OCR and no same-match confirmation -- the
+        # recording filename match and JSON validation are the basis.
+        # sync_method records the origin instead of manual anchors.
+        project["sync"]=_anchor_fields(values)
+        project["sync_method"]="DOR_JSON"
     elif values.get("auto_sync"):
         if not values.get("same_match"):
             raise ValueError("同じ試合の連続録画であることを確認してください")
@@ -177,7 +202,7 @@ def project_from_fields(values):
     elif values.get("auto_clock"):
         if not values.get("same_match"):
             raise ValueError("同じ試合の連続録画であることを確認してください")
-        roi_message="時計OCRのROIを数値で入力してください（x,y,w,h）"
+        roi_message="時計OCRのROIを数値で入力してください（試合時計の場所 x,y,w,h）"
         roi=[_float_field(x,roi_message)
              for x in str(values.get("clock_roi","") or "").split(",")]
         if len(roi)!=4:
@@ -185,14 +210,12 @@ def project_from_fields(values):
         project["clock_ocr"]={"roi":roi,"continuous_same_match":True}
         if str(values.get("clock_start","") or "").strip():
             project["clock_ocr"]["start"]=_float_field(
-                values["clock_start"],"時計OCRの開始秒を数値で入力してください")
+                values["clock_start"],"時計の読み取り開始（録画の秒）を数値で入力してください")
         if str(values.get("clock_end","") or "").strip():
             project["clock_ocr"]["end"]=_float_field(
-                values["clock_end"],"時計OCRの終了秒を数値で入力してください")
+                values["clock_end"],"時計の読み取り終了（録画の秒）を数値で入力してください")
     else:
-        anchor_message="同期アンカー（試合時刻A/B・録画時刻A/B）を秒数で入力してください"
-        project["sync"]={k:_float_field(values.get(k,""),anchor_message)
-                         for k in ("match0","video0","match1","video1")}
+        project["sync"]=_anchor_fields(values)
     for key in ("replay","reference"):
         if values.get(key,"").strip():project[key]=values[key].strip()
     if values.get("music_duration","").strip():project["music_duration"]=float(values["music_duration"])
@@ -233,14 +256,16 @@ def project_from_fields(values):
     return project
 
 
-def kill_exclude_event_ids(replay_flow, simple_mode):
+def kill_exclude_event_ids(flow, simple_mode):
     """Event ids to exclude from the next plan.
 
     Only the simple screen has kill-list checkboxes, so detailed mode
     always excludes nothing. Production start and draft preview share
     this decision so their plans cannot disagree about unchecked kills.
+    ``flow`` is the active simple-screen flow (ReplayFlow or DorFlow;
+    both expose excluded_event_ids()).
     """
-    return replay_flow.excluded_event_ids() if simple_mode else []
+    return flow.excluded_event_ids() if simple_mode else []
 
 
 def prepare_preview_plan(project, exclude_event_ids, progress=lambda s: None):
@@ -296,6 +321,24 @@ class Studio:
         # (ROFL / roster / selected player / scan cache / kill checks).
         # The simple/detailed toggle never touches it (design 1.6).
         self.replay_flow=ReplayFlow()
+        # dor.gg JSON import (dor-json-design.md): headless DorFlow
+        # state beside ReplayFlow. The simple screen's material source
+        # chooses which flow production uses; switching materials
+        # keeps both flows' state and swaps the shared fields through
+        # per-material snapshots. Default stays replay (design 4.1:
+        # ROFL remains the initial material until the dor path is
+        # verified on the real machine); dor is labelled おすすめ.
+        self.dor_flow=DorFlow()
+        self.material_source=tk.StringVar(value="replay")
+        self._material_current="replay"
+        self._material_snapshots={"dor":None,"replay":None}
+        self._dor_export_path=None
+        self._dor_offset_confirmed=False
+        self._dor_loading=False
+        self._preset_manual_ok=False
+        self.dor_status=tk.StringVar(value="まだ読み込んでいません")
+        self.dor_scan_status=tk.StringVar(value="まだ読み込んでいません")
+        self._dor_kills=[]
         # Edit mode (design 1.2): one toggle for the whole screen.
         # Default simple: the app's goal is one-click, click-only.
         self.edit_mode=tk.StringVar(value="simple")
@@ -322,6 +365,10 @@ class Studio:
         self.climax_align=tk.BooleanVar(value=True)
         self.climax_override=tk.StringVar(value="")
         self.climax_status=tk.StringVar(value="盛り上がり：未検出")
+        self.beat_status=tk.StringVar(
+            value="BPM・ビート：未検出（楽曲を選んで検出ボタンを押してください）")
+        self.production_progress_value=tk.DoubleVar(value=0)
+        self.production_progress_label=tk.StringVar(value="制作進捗：待機中")
         self.climax_state=ClimaxState()
         self._climax_detecting=False
         self.climax_canvas=None
@@ -346,6 +393,7 @@ class Studio:
         self.music_section_state=MusicSectionState()
         for key in ("music_start","music_duration"):
             self.fields[key].trace_add("write",self._on_music_field_edited)
+        self.fields["music"].trace_add("write",self._on_music_file_changed)
         self.preview_window=None
         self.preview_timeline=None
         self.preview_thumbs={}
@@ -368,7 +416,7 @@ class Studio:
         for value,label in (("simple","★ かんたん編集"),("detailed","⚙ 詳細編集")):
             ttk.Radiobutton(mode_row,text=label,variable=self.edit_mode,
                             value=value,command=self.toggle_edit_mode).pack(side="left",padx=(0,10))
-        self._edit_hint=ttk.Label(p,text="リプレイ→対象選択→自動作成。難しい設定は隠れています。",
+        self._edit_hint=ttk.Label(p,text="素材を選んで対象を選ぶだけ。難しい設定は隠れています。",
                                   wraplength=740)
         self._edit_hint.pack(anchor="w",pady=(0,4))
         # Main content scroll area: the simple steps (including step 5)
@@ -419,48 +467,92 @@ class Studio:
             button=ttk.Button(files,text="選択",command=lambda k=key,t=types:self.pick(k,t))
             button.grid(row=r,column=2)
             self._file_widgets[key]=(entry,button)
+        # dor.gg JSON load (dor-json-design.md 4.3): one action fills
+        # recording / events_json (generated export) / aliases /
+        # anchors from the recording + TotalEvents/ClipEvents pair.
+        ttk.Label(files,text="dor.gg録画＋JSON").grid(row=6,column=0,sticky="w",pady=2)
+        ttk.Label(files,textvariable=self.dor_status,wraplength=520).grid(
+            row=6,column=1,sticky="ew",padx=8,pady=2)
+        self._dor_load_btn=ttk.Button(files,text="録画とJSONを読み込む",
+                                      command=self._load_dor_dialog)
+        self._dor_load_btn.grid(row=6,column=2)
         files.columnconfigure(1,weight=1)
-        sync=ttk.LabelFrame(content,text="02   試験版の同期情報（秒）",padding=8);sync.pack(fill="x",pady=(8,0))
+        sync=ttk.LabelFrame(content,text="02   録画と試合の時刻合わせ（同期）",padding=8);sync.pack(fill="x",pady=(8,0))
+        self._sync_frame_title=sync
         ttk.Label(sync,text="対象名（別名はカンマ区切り）").grid(row=0,column=0,columnspan=2,sticky="w")
         ttk.Entry(sync,textvariable=self.fields["aliases"]).grid(row=0,column=2,columnspan=2,sticky="ew",pady=2)
-        for i,(k,label) in enumerate((("match0","試合時刻 A"),("video0","録画時刻 A"),("match1","試合時刻 B"),("video1","録画時刻 B"),("music_start","楽曲開始"),("music_duration","楽曲上限（任意）"))):
-            r=1+i//2;c=(i%2)*2
+        self._sync_help_label=ttk.Label(sync,
+            text="キルの時刻を、録画のどこかへ合わせるための設定です。dor.gg録画＋JSONを読み込んだ場合は自動で合います。リプレイの場合は通常は下の自動同期でOKです。自動で合わないときだけ、手動で2か所の対応を入れます。",
+            wraplength=740)
+        self._sync_help_label.grid(row=1,column=0,columnspan=4,sticky="w",pady=(2,4))
+        manual_rows=(("match0","A：試合の時刻（秒）"),("video0","A：録画の時刻（秒）"),
+                     ("match1","B：試合の時刻（秒）"),("video1","B：録画の時刻（秒）"))
+        for i,(k,label) in enumerate(manual_rows):
+            r=2+i//2;c=(i%2)*2
             ttk.Label(sync,text=label).grid(row=r,column=c,sticky="w",padx=(0,5),pady=2)
             ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=r,column=c+1,sticky="ew",pady=2,padx=(0,8))
+        self._manual_sync_help_label=ttk.Label(sync,
+            text="手動の入れ方：同じ場面について「試合の時刻○○秒のとき、録画の○○秒」を、離れた2か所（AとB）入れてください。例：試合60秒の場面が録画125秒なら、Aに60と125を入れます。",
+            wraplength=740)
+        self._manual_sync_help_label.grid(row=4,column=0,columnspan=4,sticky="w",pady=(2,4))
+        for i,(k,label) in enumerate((("music_start","楽曲の使い始め（秒）"),
+                                      ("music_duration","楽曲の長さ上限（秒・任意）"))):
+            c=i*2
+            ttk.Label(sync,text=label).grid(row=5,column=c,sticky="w",padx=(0,5),pady=2)
+            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=5,column=c+1,sticky="ew",pady=2,padx=(0,8))
         sync.columnconfigure(1,weight=1);sync.columnconfigure(3,weight=1)
-        ttk.Checkbutton(sync,text="デスも採用する",variable=self.deaths).grid(row=4,column=0,columnspan=4,sticky="w",pady=(2,0))
-        self._auto_clock_check=ttk.Checkbutton(sync,text="試合時計OCRで自動同期（Tesseractが必要）",variable=self.auto_clock,command=self._on_auto_clock)
-        self._auto_clock_check.grid(row=5,column=0,columnspan=4,sticky="w")
-        ttk.Label(sync,text="時計範囲 x,y,w,h (0〜1)").grid(row=6,column=0,columnspan=2,sticky="w")
-        ttk.Entry(sync,textvariable=self.fields["clock_roi"]).grid(row=6,column=2,columnspan=2,sticky="ew")
-        for c,k,label in ((0,"clock_start","OCR開始秒（任意）"),(2,"clock_end","OCR終了秒（任意）")):
-            ttk.Label(sync,text=label).grid(row=7,column=c,sticky="w")
-            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=7,column=c+1,sticky="ew")
-        ttk.Checkbutton(sync,text="同じ試合の連続録画（途中カット・停止なし）",variable=self.same_match).grid(row=8,column=0,columnspan=4,sticky="w")
-        self._auto_sync_check=ttk.Checkbutton(sync,text="自動同期（時計OCR・ROI自動検出）",variable=self.auto_sync,command=self._on_auto_sync)
-        self._auto_sync_check.grid(row=9,column=0,columnspan=4,sticky="w")
-        self.detect_btn=ttk.Button(sync,text="同期を自動検出",command=self.detect_sync)
-        self.detect_btn.grid(row=10,column=0,sticky="w")
-        ttk.Label(sync,textvariable=self.sync_status,wraplength=700).grid(row=10,column=1,columnspan=3,sticky="w")
-        self.manual_anchor_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (1,2)]
-        self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (6,7)]
-        self.same_match_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==8]
-        self.auto_sync_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==10]
+        ttk.Checkbutton(sync,text="デスも採用する",variable=self.deaths).grid(row=6,column=0,columnspan=4,sticky="w",pady=(2,0))
+        self._auto_clock_check=ttk.Checkbutton(sync,
+            text="録画画面の試合時計を読み取って自動で合わせる（時計の場所を手で指定）",
+            variable=self.auto_clock,command=self._on_auto_clock)
+        self._auto_clock_check.grid(row=7,column=0,columnspan=4,sticky="w")
+        self._ocr_help_label=ttk.Label(sync,
+            text="自動同期には Tesseract（文字読み取りソフト）が必要です。入っていないPCでは読み取れません。その場合はチェックを外して、上の手動入力を使ってください。",
+            wraplength=740)
+        self._ocr_help_label.grid(row=8,column=0,columnspan=4,sticky="w",pady=(2,4))
+        ttk.Label(sync,text="試合時計の場所 x,y,w,h（画面に対する割合0〜1）").grid(row=9,column=0,columnspan=2,sticky="w")
+        ttk.Entry(sync,textvariable=self.fields["clock_roi"]).grid(row=9,column=2,columnspan=2,sticky="ew")
+        for c,k,label in ((0,"clock_start","読み取り開始（録画の秒・任意）"),(2,"clock_end","読み取り終了（録画の秒・任意）")):
+            ttk.Label(sync,text=label).grid(row=10,column=c,sticky="w")
+            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=10,column=c+1,sticky="ew")
+        ttk.Checkbutton(sync,
+            text="この録画は、リプレイと同じ試合を途中カットなしで録画したものです",
+            variable=self.same_match).grid(row=11,column=0,columnspan=4,sticky="w")
+        self._auto_sync_check=ttk.Checkbutton(sync,
+            text="録画画面の試合時計を読み取って自動で合わせる（時計の場所も自動で探す・おすすめ）",
+            variable=self.auto_sync,command=self._on_auto_sync)
+        self._auto_sync_check.grid(row=12,column=0,columnspan=4,sticky="w")
+        self.detect_btn=ttk.Button(sync,text="時刻合わせを自動検出",command=self.detect_sync)
+        self.detect_btn.grid(row=13,column=0,sticky="w")
+        ttk.Label(sync,textvariable=self.sync_status,wraplength=700).grid(row=13,column=1,columnspan=3,sticky="w")
+        self.manual_anchor_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (2,3,4)]
+        self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (9,10)]
+        self.same_match_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==11]
+        self.auto_sync_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==13]
+        self._sync_help_widgets=[self._sync_help_label]
+        self._ocr_help_widgets=[self._ocr_help_label]
         self._sync_mode_widgets=[self._auto_clock_check,self._auto_sync_check]
         self.toggle_sync_mode()
         out=ttk.LabelFrame(content,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
-        ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
-        ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
-        kill=ttk.LabelFrame(content,text="04   キル時刻の手動追加・修正",padding=8);kill.pack(fill="x",pady=(8,0))
+        ttk.Label(out,text="出力先（保存場所）").pack(side="left",padx=(0,6))
+        self._detailed_output_entry=ttk.Entry(out,textvariable=self.fields["output"])
+        self._detailed_output_entry.pack(side="left",fill="x",expand=True)
+        self._detailed_output_btn=ttk.Button(out,text="選択",command=self.pick_output)
+        self._detailed_output_btn.pack(side="right",padx=(8,0))
+        kill=ttk.LabelFrame(content,text="04   キル時刻の手動追加・修正（任意）",padding=8);kill.pack(fill="x",pady=(8,0))
+        self._kill_help_label=ttk.Label(kill,
+            text="通常は入力不要です。キルの時刻はリプレイのスキャンで自動で分かります。ここは、キルを手で追加したいときや、スキャンした時刻を直したいときだけ使います。録画のみモードでは、ここでキル時刻を入れる必要があります。",
+            wraplength=740)
+        self._kill_help_label.grid(row=0,column=0,columnspan=5,sticky="w",pady=(0,4))
         self.kill_time_label=ttk.Label(kill,text="録画時刻（秒）")
-        self.kill_time_label.grid(row=0,column=0,sticky="w")
-        ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=0,column=1,sticky="ew",padx=(0,8),pady=2)
-        ttk.Label(kill,text="キラー（空なら対象名）").grid(row=0,column=2,sticky="w")
-        ttk.Entry(kill,textvariable=self.kill_killer,width=18).grid(row=0,column=3,sticky="ew",pady=2)
-        ttk.Label(kill,text="ビクティム（既定：敵）").grid(row=1,column=0,sticky="w")
-        ttk.Entry(kill,textvariable=self.kill_victim,width=18).grid(row=1,column=1,sticky="ew",padx=(0,8),pady=2)
-        ttk.Button(kill,text="追加",command=self.add_manual_kill).grid(row=1,column=2,columnspan=2,sticky="ew",pady=2)
-        ttk.Label(kill,textvariable=self.manual_status,wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
+        self.kill_time_label.grid(row=1,column=0,sticky="w")
+        ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=1,column=1,sticky="ew",padx=(0,8),pady=2)
+        ttk.Label(kill,text="キラー（空なら対象名）").grid(row=1,column=2,sticky="w")
+        ttk.Entry(kill,textvariable=self.kill_killer,width=18).grid(row=1,column=3,sticky="ew",pady=2)
+        ttk.Label(kill,text="ビクティム（既定：敵）").grid(row=2,column=0,sticky="w")
+        ttk.Entry(kill,textvariable=self.kill_victim,width=18).grid(row=2,column=1,sticky="ew",padx=(0,8),pady=2)
+        ttk.Button(kill,text="追加",command=self.add_manual_kill).grid(row=2,column=2,columnspan=2,sticky="ew",pady=2)
+        ttk.Label(kill,textvariable=self.manual_status,wraplength=740).grid(row=3,column=0,columnspan=4,sticky="w")
         cols=("video_time","match_time","killer","victim","kind","note")
         self.manual_tree=ttk.Treeview(kill,columns=cols,show="headings",height=6,selectmode="browse")
         for key,label,width in (("video_time","録画時刻（秒）",110),("match_time","試合時刻（秒）",110),
@@ -468,11 +560,11 @@ class Studio:
                                 ("kind","区分",110),("note","備考",200)):
             self.manual_tree.heading(key,text=label)
             self.manual_tree.column(key,width=width,stretch=True)
-        self.manual_tree.grid(row=3,column=0,columnspan=4,sticky="ew",pady=(6,2))
+        self.manual_tree.grid(row=4,column=0,columnspan=4,sticky="ew",pady=(6,2))
         tree_scroll=ttk.Scrollbar(kill,orient="vertical",command=self.manual_tree.yview)
-        tree_scroll.grid(row=3,column=4,sticky="ns",pady=(6,2))
+        tree_scroll.grid(row=4,column=4,sticky="ns",pady=(6,2))
         self.manual_tree.configure(yscrollcommand=tree_scroll.set)
-        listbtns=ttk.Frame(kill);listbtns.grid(row=4,column=0,columnspan=5,sticky="ew",pady=(2,0))
+        listbtns=ttk.Frame(kill);listbtns.grid(row=5,column=0,columnspan=5,sticky="ew",pady=(2,0))
         ttk.Button(listbtns,text="選択を修正",command=self.edit_manual_kill).pack(side="left",padx=(0,6))
         ttk.Button(listbtns,text="選択を削除",command=self.delete_manual_kill).pack(side="left",padx=(0,6))
         ttk.Button(listbtns,text="スキャナ時刻を修正",command=self.add_scanner_edit).pack(side="left",padx=(0,6))
@@ -492,19 +584,21 @@ class Studio:
                   "動画は別ウィンドウ（ffplay）で再生します。プレビューは録画のみで表示しています。3D撮影の切替は最終書き出しで確認してください。"
                   "プレビューはルール演出で表示しています。最終書き出しでは選択中の演出を使います。",
                   wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
-        climax=ttk.LabelFrame(content,text="06   盛り上がり（クライマックス）",padding=8);climax.pack(fill="x",pady=(8,0))
-        self.climax_detect_btn=ttk.Button(climax,text="盛り上がりを検出",command=self.detect_climax)
+        climax=ttk.LabelFrame(content,text="06   盛り上がり・BPM・音ハメ",padding=8);climax.pack(fill="x",pady=(8,0))
+        self.climax_detect_btn=ttk.Button(climax,text="盛り上がり・BPM・ビートを検出",command=self.detect_climax)
         self.climax_detect_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
         ttk.Label(climax,textvariable=self.climax_status,wraplength=620).grid(row=0,column=1,columnspan=3,sticky="w")
         self.climax_canvas=tk.Canvas(climax,width=700,height=80,background="white",highlightthickness=1,highlightbackground="gray")
         self.climax_canvas.grid(row=1,column=0,columnspan=4,sticky="ew",pady=(6,2))
-        ttk.Checkbutton(climax,text="最後のキルをドロップに合わせる",variable=self.climax_align).grid(row=2,column=0,columnspan=2,sticky="w")
-        ttk.Label(climax,text="クライマックス時刻（秒、選択区間の先頭から、空欄＝自動）").grid(row=2,column=2,sticky="w")
-        ttk.Entry(climax,textvariable=self.climax_override,width=10).grid(row=2,column=3,sticky="ew")
-        ttk.Label(climax,text="検出は表示のみです。楽曲全体のエネルギー曲線から一番の盛り上がりと、その直前のドロップを探します。"
-                  "ドロップがはっきりしない曲では、最後のキルは従来どおりビートに合わせます。",wraplength=740).grid(row=3,column=0,columnspan=4,sticky="w")
-        ttk.Checkbutton(climax,text="楽曲の区間を自動選択する（盛り上がりを含む）",variable=self.music_section_auto).grid(row=4,column=0,columnspan=4,sticky="w")
-        ttk.Label(climax,textvariable=self.music_section_status,wraplength=740).grid(row=5,column=0,columnspan=4,sticky="w")
+        self._beat_status_label=ttk.Label(climax,textvariable=self.beat_status,wraplength=740)
+        self._beat_status_label.grid(row=2,column=0,columnspan=4,sticky="w",pady=(2,4))
+        ttk.Checkbutton(climax,text="最後のキルをドロップに合わせる",variable=self.climax_align).grid(row=3,column=0,columnspan=2,sticky="w")
+        ttk.Label(climax,text="クライマックス時刻（秒、選択区間の先頭から、空欄＝自動）").grid(row=3,column=2,sticky="w")
+        ttk.Entry(climax,textvariable=self.climax_override,width=10).grid(row=3,column=3,sticky="ew")
+        ttk.Label(climax,text="検出は表示のみです。楽曲全体から一番の盛り上がり、その直前のドロップ、BPMとビート（音ハメできる場所）を探します。グラフ下の細い線がビートです。"
+                  "ドロップがはっきりしない曲では、最後のキルは従来どおりビートに合わせます。",wraplength=740).grid(row=4,column=0,columnspan=4,sticky="w")
+        ttk.Checkbutton(climax,text="楽曲の区間を自動選択する（盛り上がりを含む）",variable=self.music_section_auto).grid(row=5,column=0,columnspan=4,sticky="w")
+        ttk.Label(climax,textvariable=self.music_section_status,wraplength=740).grid(row=6,column=0,columnspan=4,sticky="w")
         climax.columnconfigure(1,weight=1)
         # Section 07 "エフェクト" (design section 3.6): preset combo,
         # per-effect toggle + strength slider, kill-callout checkbox.
@@ -587,6 +681,18 @@ class Studio:
         self.btn.pack(side="left",fill="x",expand=True)
         self._status_label=ttk.Label(p,textvariable=self.status,wraplength=760)
         self._status_label.pack(anchor="w")
+        # Encode progress stays outside the scroll area, so it is
+        # visible on both the simple and detailed screens while a
+        # production (or draft) is encoding.
+        progress_row=ttk.Frame(p);progress_row.pack(fill="x",pady=(4,0))
+        self._progress_row=progress_row
+        self._production_progress_label=ttk.Label(
+            progress_row,textvariable=self.production_progress_label)
+        self._production_progress_label.pack(side="left",padx=(0,8))
+        self.production_progress_bar=ttk.Progressbar(
+            progress_row,maximum=100,mode="determinate",
+            variable=self.production_progress_value)
+        self.production_progress_bar.pack(side="left",fill="x",expand=True)
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="x",expand=False,pady=(6,0))
         # Frame references for the simple/detailed layout (design 6.1):
         # the toggle hides/shows these, never destroys them.
@@ -613,7 +719,14 @@ class Studio:
         return self.edit_mode.get()=="simple"
 
     def _apply_simple_sync(self, values):
-        """Force simple+both auto-sync; ask same-match if unconfirmed."""
+        """Force simple+both auto-sync; ask same-match if unconfirmed.
+
+        The dor material is exempt: its anchors come from the dor.gg
+        JSON offset (or, after a preset restore, manual-equivalent
+        anchors) and are decided in _apply_dor_sync -- never OCR.
+        """
+        if self.material_source.get()=="dor":
+            return True
         needs_confirmation=apply_simple_sync_values(
             values,self._is_simple_mode(),
             self.replay_flow.same_match_confirmed)
@@ -627,6 +740,203 @@ class Studio:
         self.replay_flow.same_match_confirmed=True
         values["same_match"]=True
         return True
+
+    # ------------------------------------------------------------------
+    # Material source (dor.gg JSON / ROFL) and dor sync decision
+    # (dor-json-design.md 3.2 / 4.1 / 4.3).
+    # ------------------------------------------------------------------
+
+    _MATERIAL_FIELD_KEYS=("recording","events_json","aliases",
+                          "match0","video0","match1","video1")
+
+    def _material_snapshot(self):
+        snap={k:self.fields[k].get() for k in self._MATERIAL_FIELD_KEYS}
+        snap.update({"auto_clock":self.auto_clock.get(),
+                     "auto_sync":self.auto_sync.get(),
+                     "same_match":self.same_match.get()})
+        return snap
+
+    def _restore_material_snapshot(self,snap):
+        if snap is None:
+            for k in self._MATERIAL_FIELD_KEYS:
+                self.fields[k].set("")
+            self.auto_clock.set(False);self.auto_sync.set(False)
+            self.same_match.set(False)
+            return
+        for k in self._MATERIAL_FIELD_KEYS:
+            self.fields[k].set(snap[k])
+        self.auto_clock.set(snap["auto_clock"])
+        self.auto_sync.set(snap["auto_sync"])
+        self.same_match.set(snap["same_match"])
+
+    def _on_material_source_changed(self):
+        """Material radio changed: swap shared fields, keep both flows.
+
+        The outgoing material's shared fields (recording / events /
+        aliases / anchors / sync checkboxes) are snapshotted and the
+        incoming material's snapshot restored, so the detailed screen
+        always shows the selected material's data (design 4.3).
+        Neither flow's selection, scan/load result or kill checks are
+        touched.
+        """
+        new=self.material_source.get()
+        old=self._material_current
+        if new!=old:
+            self._material_snapshots[old]=self._material_snapshot()
+            self._restore_material_snapshot(self._material_snapshots[new])
+            self._material_current=new
+            self._preset_manual_ok=False
+            self.toggle_sync_mode()
+            self._mark_preview_stale()
+            if self._ensure_manual_loaded():
+                self.refresh_manual_list()
+        self._refresh_simple_material()
+
+    def _refresh_simple_material(self):
+        """Show the step groups for the input mode + material source."""
+        if getattr(self,"_simple_replay_group",None) is None:
+            return
+        mode=self.input_mode.get()
+        material=self.material_source.get()
+        both=mode=="both"
+        if both:
+            self._simple_material_row.grid()
+        else:
+            self._simple_material_row.grid_remove()
+        if mode=="recording_only":
+            self._simple_replay_group.grid_remove()
+            self._simple_dor_group.grid_remove()
+            self._simple_recording_only_note.grid()
+        else:
+            self._simple_recording_only_note.grid_remove()
+            if mode=="replay_only" or material=="replay":
+                self._simple_replay_group.grid()
+                self._simple_dor_group.grid_remove()
+            else:
+                self._simple_replay_group.grid_remove()
+                self._simple_dor_group.grid()
+        # Step 4: the dor recording is already chosen in step 1, so
+        # only music remains; replay_only has no recording either.
+        if mode=="replay_only" or (both and material=="dor"):
+            self._simple_rec_row.grid_remove()
+            self._simple_step4_label.configure(text="④ 楽曲を選ぶ")
+        else:
+            self._simple_rec_row.grid()
+            self._simple_step4_label.configure(text="④ 録画と楽曲を選ぶ")
+        # Step 5 dor sync basis line.
+        label=self._simple_dor_sync_label
+        if both and material=="dor" and self.dor_flow.export is not None:
+            label.configure(
+                text=f"同期：dor.gg JSON（ずれ {self.dor_flow.offset:+.2f}秒）")
+            if not label.winfo_manager():
+                label.pack(anchor="w",pady=(2,0))
+        else:
+            label.pack_forget()
+
+    def _active_kill_flow(self):
+        """The flow whose kill checkboxes apply (design 4.1)."""
+        return self.dor_flow if self.material_source.get()=="dor" \
+            else self.replay_flow
+
+    def _dor_fields_match(self):
+        """True while the shared fields still hold the loaded dor data."""
+        flow=self.dor_flow
+        if flow.export is None or self._dor_export_path is None:
+            return False
+        if self.fields["recording"].get().strip()!=flow.recording_path:
+            return False
+        if self.fields["events_json"].get().strip()!=self._dor_export_path:
+            return False
+        anchors=self._anchors_dict()
+        if anchors is None:
+            return False
+        return all(abs(anchors[k]-flow.anchors[k])<=0.001 for k in anchors)
+
+    def _apply_dor_sync(self, values):
+        """Decide dor sync for start()/preview values.
+
+        Returns (state, error): state is "dor" (JSON offset anchors),
+        "manual_preset" (preset-restored anchors, design 3.3), or
+        None (not the dor path; existing OCR/manual logic applies).
+        On "dor"/"manual_preset" the OCR flags in values are cleared
+        so production can never fall back to clock OCR or an empty
+        manual branch. Simple+dor without a load stops loudly instead
+        of guessing a sync.
+        """
+        if values.get("input_mode","both")!="both":
+            return None,None
+        loaded=self.dor_flow.export is not None
+        if self._is_simple_mode():
+            if self.material_source.get()!="dor":
+                return None,None
+            if loaded:
+                if self._dor_fields_match() and \
+                        self.fields["aliases"].get().strip()== \
+                        self.dor_flow.aliases_text():
+                    values["sync_source"]="dor"
+                    values["auto_sync"]=False;values["auto_clock"]=False
+                    return "dor",None
+                return None,("dor.ggの読み込み後に素材が変更されています。"
+                             "①でdor.gg録画とJSONを読み込み直してください")
+            if self._preset_manual_ok:
+                values["auto_sync"]=False;values["auto_clock"]=False
+                return "manual_preset",None
+            return None,"dor.ggの録画とJSONを選んでください（①で録画を選択）"
+        # Detailed: dor sync applies while the fields still hold the
+        # loaded dor data and no OCR mode is selected. Hand-edited
+        # anchors/events or an OCR checkbox make it manual/OCR again
+        # (design 3.2); a changed recording invalidates the dor data
+        # the same way, by no longer matching.
+        if loaded and not values.get("auto_sync") \
+                and not values.get("auto_clock") \
+                and self._dor_fields_match():
+            values["sync_source"]="dor"
+            return "dor",None
+        return None,None
+
+    def _dor_precheck(self, state, for_preview=False):
+        """Capture guard, offset confirmation, producible check.
+
+        Returns (proceed, error). The capture guard runs before any
+        filming approval dialog (design 4.3); preview films nothing,
+        so it skips only that guard. Warnings are deduplicated and
+        logged, never silently dropped.
+        """
+        if state!="dor":
+            return True,None
+        if not for_preview:
+            scope="off" if self._is_simple_mode() \
+                else self.capture_scope.get()
+            try:
+                self.dor_flow.ensure_capture_allowed(scope)
+            except PlanError as e:
+                return False,str(e)
+        if self.dor_flow.needs_offset_confirmation \
+                and not self._dor_offset_confirmed:
+            if not messagebox.askyesno(
+                    "同期の確認",
+                    f"録画と試合のずれが大きいです"
+                    f"（{self.dor_flow.offset:+.1f}秒）。\n"
+                    "同じ試合の録画とJSONですか？"
+                    "違う組み合わせではキルと映像がずれます。"):
+                self.status.set("制作を開始しませんでした（同期の確認でキャンセル）")
+                return False,None
+            self._dor_offset_confirmed=True
+        if self._is_simple_mode():
+            try:
+                warnings=self.dor_flow.ensure_producible(
+                    offset_confirmed=True)
+            except PlanError as e:
+                return False,str(e)
+        else:
+            warnings=list(self.dor_flow.warnings)
+            outside=len(self.dor_flow.out_of_range_kills())
+            if outside:
+                warnings.append(
+                    f"録画範囲外のキル／アシスト{outside}件は入りません")
+        for warning in dict.fromkeys(warnings):
+            self.append(f"注意：{warning}")
+        return True,None
 
     def _refresh_main_scroll(self):
         """Keep the scroll region and inner width matched to content."""
@@ -693,9 +1003,23 @@ class Studio:
                             ("replay_only","リプレイのみ")):
             ttk.Radiobutton(mode_row,text=label,variable=self.input_mode,
                             value=value,command=self.toggle_input_mode).pack(side="left",padx=(0,10))
-        # Steps 1-3 (replay): hidden as a group in recording_only mode.
+        # Material source inside "both" (dor-json-design.md 4.1):
+        # dor.gg recording + JSON, or ROFL replay. Both flows keep
+        # their own state; only the selected material is produced.
+        material_row=ttk.Frame(frame)
+        material_row.grid(row=1,column=0,sticky="ew",pady=(6,0))
+        self._simple_material_row=material_row
+        ttk.Label(material_row,text="素材").pack(side="left")
+        for value,label in (("dor","dor.gg録画＋JSON（おすすめ）"),
+                            ("replay","リプレイ（ROFL）")):
+            ttk.Radiobutton(material_row,text=label,
+                            variable=self.material_source,value=value,
+                            command=self._on_material_source_changed).pack(
+                                side="left",padx=(0,10))
+        # Steps 1-3 (replay): hidden as a group in recording_only mode
+        # and while the dor material is selected.
         group=ttk.Frame(frame)
-        group.grid(row=1,column=0,sticky="ew",pady=(8,0))
+        group.grid(row=2,column=0,sticky="ew",pady=(8,0))
         self._simple_replay_group=group
         ttk.Label(group,text="① リプレイを読み込む").pack(anchor="w")
         row=ttk.Frame(group);row.pack(fill="x")
@@ -722,17 +1046,60 @@ class Studio:
         self._simple_kill_list=tk.Listbox(group,height=8,selectmode="browse",exportselection=False)
         self._simple_kill_list.pack(fill="x")
         self._simple_kill_list.bind("<Button-1>",self._on_simple_kill_click,add="+")
+        # Steps 1-3 (dor.gg): recording + JSON load, target pick, kill
+        # list. Shown only for both + dor material; the replay group
+        # above keeps its own state meanwhile (design 4.3).
+        dor_group=ttk.Frame(frame)
+        dor_group.grid(row=2,column=0,sticky="ew",pady=(8,0))
+        self._simple_dor_group=dor_group
+        ttk.Label(dor_group,text="① dor.gg録画とJSONを選ぶ").pack(anchor="w")
+        row=ttk.Frame(dor_group);row.pack(fill="x")
+        self._dor_pick_btn=ttk.Button(row,text="録画を選択",
+                                      command=self._load_dor_dialog)
+        self._dor_pick_btn.pack(side="left",padx=(0,6))
+        ttk.Label(row,text="録画と同じフォルダの TotalEvents.json / "
+                  "ClipEvents.json を自動で読みます（見つからなければ個別に選べます）",
+                  wraplength=560).pack(side="left")
+        ttk.Label(dor_group,textvariable=self.dor_status,
+                  wraplength=740).pack(anchor="w")
+        self._dor_warnings_label=ttk.Label(dor_group,text="",wraplength=740)
+        self._dor_warnings_label.pack(anchor="w")
+        ttk.Label(dor_group,text="② 対象を選ぶ").pack(anchor="w",pady=(6,0))
+        self._dor_player_list=tk.Listbox(dor_group,height=10,
+                                         selectmode="browse",
+                                         exportselection=False)
+        self._dor_player_list.pack(fill="x")
+        self._dor_player_list.bind("<<ListboxSelect>>",
+                                   self._on_dor_player_selected)
+        self._dor_player_note=ttk.Label(
+            dor_group,text="録画とJSONを読み込むと、対象が自動で選ばれます",
+            wraplength=740)
+        self._dor_player_note.pack(anchor="w")
+        ttk.Label(dor_group,text="③ キル一覧（チェックを外すと除外）").pack(
+            anchor="w",pady=(6,0))
+        row=ttk.Frame(dor_group);row.pack(fill="x")
+        ttk.Checkbutton(row,text="アシストも含める",
+                        variable=self.simple_include_assists,
+                        command=self._on_simple_include_assists).pack(side="left")
+        ttk.Label(dor_group,textvariable=self.dor_scan_status,
+                  wraplength=740).pack(anchor="w")
+        self._dor_kill_list=tk.Listbox(dor_group,height=8,
+                                       selectmode="browse",
+                                       exportselection=False)
+        self._dor_kill_list.pack(fill="x")
+        self._dor_kill_list.bind("<Button-1>",self._on_dor_kill_click,add="+")
+        dor_group.grid_remove()
         # Recording-only notice (replaces steps 1-3 in that mode).
         note=ttk.Label(frame,
             text="録画のみモードでは、リプレイの読み込みとスキャンはありません。キル時刻は詳細画面で手動で入れてください。",
             wraplength=740)
-        note.grid(row=2,column=0,sticky="ew",pady=(8,0))
+        note.grid(row=3,column=0,sticky="ew",pady=(8,0))
         self._simple_recording_only_note=note
         note.grid_remove()
         # Step 4: recording + music (recording is both-mode only here;
         # music is picked in every mode -- it is required in all of them).
         step4=ttk.Frame(frame)
-        step4.grid(row=3,column=0,sticky="ew",pady=(8,0))
+        step4.grid(row=4,column=0,sticky="ew",pady=(8,0))
         self._simple_step4=step4
         self._simple_step4_label=ttk.Label(step4,text="④ 録画と楽曲を選ぶ")
         self._simple_step4_label.grid(row=0,column=0,sticky="w")
@@ -752,10 +1119,22 @@ class Studio:
             "music",(("音声","*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.mp4"),))).pack(side="left")
         # Step 5: orientation, effect preset, start / one-click / stop.
         step5=ttk.Frame(frame)
-        step5.grid(row=4,column=0,sticky="ew",pady=(8,0))
+        step5.grid(row=5,column=0,sticky="ew",pady=(8,0))
         self._simple_step5=step5
         ttk.Label(step5,text="⑤ 制作する").pack(anchor="w")
-        ori=ttk.Frame(step5);ori.pack(fill="x")
+        out_row=ttk.Frame(step5);out_row.pack(fill="x",pady=(2,0))
+        self._simple_output_row=out_row
+        ttk.Label(out_row,text="出力先（保存場所）").pack(side="left")
+        self._simple_output_entry=ttk.Entry(
+            out_row,textvariable=self.fields["output"])
+        self._simple_output_entry.pack(side="left",fill="x",expand=True,padx=6)
+        self._simple_output_btn=ttk.Button(
+            out_row,text="選択",command=self.pick_output)
+        self._simple_output_btn.pack(side="left")
+        ttk.Label(step5,
+            text="ワンクリック制作では、前回の保存場所に自動で番号を付けて保存します（上書きしません）。",
+            wraplength=740).pack(anchor="w",pady=(2,0))
+        ori=ttk.Frame(step5);ori.pack(fill="x",pady=(4,0))
         ttk.Label(ori,text="向き").pack(side="left")
         for value,label in (("horizontal","横"),("vertical","縦"),("both","両方")):
             ttk.Radiobutton(ori,text=label,variable=self.output_mode,
@@ -776,10 +1155,13 @@ class Studio:
         self.simple_cancel_btn=ttk.Button(btns,text="停止予約",command=self.cancel,state="disabled")
         self.simple_cancel_btn.pack(side="left")
         ttk.Label(step5,textvariable=self.oneclick_status,wraplength=740).pack(anchor="w",pady=(2,0))
+        # dor sync basis line (design 4.2 step 5): packed only while
+        # the dor material is loaded; see _refresh_simple_material.
+        self._simple_dor_sync_label=ttk.Label(step5,text="",wraplength=740)
         # Auto-sync failure -> detailed manual anchors (design 5.3).
         # Packed only when an auto-sync failure is shown.
         self._simple_sync_fail_btn=ttk.Button(
-            step5,text="詳細に切り替えて手動アンカーを入れる",
+            step5,text="詳細に切り替えて手動で時刻合わせを入れる",
             command=self._goto_manual_anchors)
         self._refresh_simple_recent()
         self._refresh_oneclick_button()
@@ -814,16 +1196,18 @@ class Studio:
             frame.pack_forget()
         self._simple_frame.pack_forget()
         self._status_label.pack_forget()
+        self._progress_row.pack_forget()
         self.log.pack_forget()
         if self._is_simple_mode():
             self._simple_frame.pack(fill="x")
             self._preview_frame.pack(fill="x",pady=(8,0))
-            self._edit_hint.configure(text="リプレイ→対象選択→自動作成。難しい設定は隠れています。")
+            self._edit_hint.configure(text="素材を選んで対象を選ぶだけ。難しい設定は隠れています。")
         else:
             for frame,pady in order:
                 frame.pack(fill="x",pady=pady)
             self._edit_hint.configure(text="シーン・タイムライン・キーフレーム・カラーまで調整できます。")
         self._status_label.pack(anchor="w")
+        self._progress_row.pack(fill="x",pady=(4,0))
         self.log.pack(fill="x",expand=False,pady=(6,0))
         self._refresh_main_scroll()
         self._hide_simple_sync_fail()
@@ -835,7 +1219,7 @@ class Studio:
         """Auto-sync failed in simple mode: show the way to manual anchors."""
         if not self._is_simple_mode():
             return
-        self.simple_status.set(f"自動同期に失敗しました：{reason}。手動アンカーを入れる場合は、詳細に切り替えてください")
+        self.simple_status.set(f"自動同期に失敗しました：{reason}。手動で時刻合わせを入れる場合は、詳細に切り替えてください")
         self._simple_sync_fail_btn.pack(anchor="w",pady=(4,0))
 
     def _goto_manual_anchors(self):
@@ -845,8 +1229,8 @@ class Studio:
         # Manual anchors only show when neither OCR mode is on.
         self.auto_sync.set(False)
         self.toggle_sync_mode()
-        self.sync_status.set("自動同期が失敗したため、手動アンカーを入力してください。試合時刻 A/B・録画時刻 A/B を入れてから制作開始してください")
-        self.append("詳細画面に切り替えました。同期アンカーを手動で入力してください")
+        self.sync_status.set("自動同期が失敗したため、手動で時刻合わせを入力してください。「試合の時刻○○秒のとき、録画の○○秒」をAとBの2か所入れてから制作開始してください")
+        self.append("詳細画面に切り替えました。試合の時刻と録画の時刻の対応を手動で入力してください")
 
     # ------------------------------------------------------------------
     # Replay loading / player pick / kill scan (design 2 / 3 / 4).
@@ -993,11 +1377,24 @@ class Studio:
         self._mark_preview_stale()
 
     def _on_simple_include_assists(self):
-        self.replay_flow.set_include_assists(self.simple_include_assists.get())
+        # One checkbox variable, two widgets (replay/dor groups):
+        # both flows follow it so switching materials keeps the choice.
+        include=self.simple_include_assists.get()
+        self.replay_flow.set_include_assists(include)
+        self.dor_flow.set_include_assists(include)
         self._refresh_simple_kill_list()
         self._mark_preview_stale()
 
     def _refresh_simple_kill_list(self):
+        """Refresh both materials' kill lists (hidden one included).
+
+        Keeping the hidden list current means a material switch never
+        shows stale rows, and each flow's checkbox state is preserved.
+        """
+        self._refresh_replay_kill_list()
+        self._refresh_dor_kill_list()
+
+    def _refresh_replay_kill_list(self):
         """Rebuild the simple kill list from the cached scan (design 6.2).
 
         Rows mirror the Trial's format (Trial _fill_kills): checkbox,
@@ -1028,36 +1425,261 @@ class Studio:
                 f"{mark}  {int(k.time//60):02d}:{k.time%60:04.1f}  [{role}] {k.killer} → {k.victim}{multi}")
         self.simple_scan_status.set(f"キル {len(kills)}件（対象：{self.replay_flow.selected.name}）")
 
-    def _on_simple_kill_click(self, event):
-        """Only a click inside the checkbox column toggles it (Trial _on_kill_list_click)."""
-        kills=self._simple_kills
+    def _kill_list_click(self, event, flow, listbox, kills):
+        """Only a click inside the checkbox column toggles it.
+
+        Shared by the replay and dor kill lists (Trial
+        _on_kill_list_click); each flow keeps its own checkbox state.
+        """
         if not kills:
             return
-        idx=self._simple_kill_list.nearest(event.y)
+        idx=listbox.nearest(event.y)
         if not 0<=idx<len(kills):
             return
-        bbox=self._simple_kill_list.bbox(idx)
+        bbox=listbox.bbox(idx)
         if not bbox or not (bbox[1]<=event.y<=bbox[1]+bbox[3]):
             return
         import tkinter.font as tkfont
-        width=tkfont.Font(font=self._simple_kill_list.cget("font")).measure("☑")+13
+        width=tkfont.Font(font=listbox.cget("font")).measure("☑")+13
         if event.x<0 or event.x>width:
             return
         kill=kills[idx]
-        self.replay_flow.set_checked(kill.event_id,not self.replay_flow.is_checked(kill.event_id))
+        flow.set_checked(kill.event_id,not flow.is_checked(kill.event_id))
         self._refresh_simple_kill_list()
         self._mark_preview_stale()
         return "break"
 
+    def _on_simple_kill_click(self, event):
+        return self._kill_list_click(event,self.replay_flow,
+                                     self._simple_kill_list,
+                                     self._simple_kills)
+
+    def _on_dor_kill_click(self, event):
+        return self._kill_list_click(event,self.dor_flow,
+                                     self._dor_kill_list,self._dor_kills)
+
+    # ------------------------------------------------------------------
+    # dor.gg recording + JSON loading (dor-json-design.md 4.2 / 4.3).
+    # ------------------------------------------------------------------
+
+    def _load_dor_dialog(self):
+        """Pick the full recording; JSONs auto-detect beside it.
+
+        When TotalEvents.json / ClipEvents.json are not beside the
+        recording, each missing file is picked individually. Cancelling
+        either pick aborts the load with the reason shown -- the load
+        never guesses a JSON from elsewhere.
+        """
+        if self.running or self._dor_loading or self._scanning \
+                or self._replay_loading:
+            return
+        path=filedialog.askopenfilename(
+            title="dor.ggの全体録画を選択",
+            filetypes=[("動画","*.mp4 *.mkv *.mov *.avi *.webm"),
+                       ("すべて","*.*")])
+        if not path:
+            return
+        recording=Path(path)
+        picked={}
+        for key,name in (("total",DOR_TOTAL_EVENTS_NAME),
+                         ("clip",DOR_CLIP_EVENTS_NAME)):
+            candidate=recording.with_name(name)
+            if candidate.is_file():
+                picked[key]=candidate
+                continue
+            chosen=filedialog.askopenfilename(
+                title=f"{name} を選択",initialdir=str(recording.parent),
+                filetypes=[("JSON","*.json"),("すべて","*.*")])
+            if not chosen:
+                msg=(f"{name} が見つかりません。録画と同じフォルダに"
+                     "TotalEvents.json と ClipEvents.json があるか"
+                     "確認してください")
+                self.dor_status.set(msg)
+                self.append(msg)
+                return
+            picked[key]=Path(chosen)
+        self._start_dor_load(recording,picked["total"],picked["clip"])
+
+    @staticmethod
+    def _probe_recording_duration(recording):
+        """Recording length via ffprobe, same definition as prepare().
+
+        media.duration(info, "video") -- the offset must use exactly
+        the duration prepare() will use, or a definition difference
+        becomes a systematic sync error (design 1.5).
+        """
+        from . import media
+        from .project import VIDEO
+        try:
+            _ffmpeg,ffprobe=media.tools()
+            video=media.local_file(str(recording),VIDEO)
+            info=media.probe(video,ffprobe)
+            return media.duration(info,"video")
+        except Exception as e:
+            raise PlanError(
+                f"録画の長さを確認できませんでした：{e}") from e
+
+    def _start_dor_load(self, recording, total_path, clip_path,
+                        duration=None):
+        """Load dor recording + JSON in a worker (ffprobe + parse).
+
+        A fresh DorFlow is built off-thread and swapped in only on
+        success, so a failed load leaves the previous state untouched.
+        ``duration`` is injectable for tests; normally ffprobe fills it.
+        """
+        if self.running or self._dor_loading:
+            return
+        recording=Path(recording)
+        self._dor_loading=True
+        self.dor_status.set(f"dor.gg録画とJSONを読み込み中…：{recording.name}")
+        # Snapshot Tk state on the main thread: worker threads must
+        # never read Tk variables.
+        include_assists=self.simple_include_assists.get()
+        def worker():
+            try:
+                flow=DorFlow()
+                flow.set_include_assists(include_assists)
+                dur=duration if duration is not None else \
+                    self._probe_recording_duration(recording)
+                flow.load(recording,total_path,clip_path,dur)
+                written=dor_write_export(flow.export,
+                                         dor_export_path(recording))
+                self.messages.put(("dor_loaded",(flow,str(written))))
+            except Exception as e:
+                self.messages.put(("dor_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _finish_dor_load(self, flow, export_path):
+        """Adopt a loaded DorFlow: fill shared fields, show roster/kills."""
+        self.dor_flow=flow
+        self._dor_export_path=str(export_path)
+        self._dor_offset_confirmed=False
+        self._preset_manual_ok=False
+        # Loading dor data makes dor the active material; the outgoing
+        # material's fields are snapshotted first (design 4.3).
+        if self._material_current!="dor":
+            self._material_snapshots[self._material_current]= \
+                self._material_snapshot()
+            self._material_current="dor"
+            self.material_source.set("dor")
+        if self.input_mode.get()!="both":
+            self.input_mode.set("both")
+        self.fields["recording"].set(flow.recording_path)
+        self.fields["events_json"].set(str(export_path))
+        self.fields["aliases"].set(flow.aliases_text())
+        for k in ("match0","video0","match1","video1"):
+            self.fields[k].set(f"{flow.anchors[k]:.6f}")
+        self.auto_clock.set(False);self.auto_sync.set(False)
+        self.same_match.set(False)
+        self.derived_sync.clear()
+        self.sync_status.set(
+            f"同期：dor.gg JSON（ずれ {flow.offset:+.2f}秒、連続録画として計算）")
+        self._dor_player_list.delete(0,"end")
+        for player in flow.players:
+            self._dor_player_list.insert("end",player.label())
+        if flow.selected is not None:
+            self._dor_player_list.selection_set(
+                flow.players.index(flow.selected))
+            note=f"対象：{flow.selected.label()}"
+            if flow.auto_selected:
+                note+="（自動選択）"
+            self._dor_player_note.configure(text=note)
+        else:
+            self._dor_player_note.configure(
+                text="対象を1人クリックして選んでください")
+        minutes,seconds=divmod(int(flow.game_length or 0),60)
+        status=(f"{flow.status}／試合{minutes}分{seconds:02d}秒")
+        self.dor_status.set(status)
+        self.append(status)
+        warnings=list(dict.fromkeys(flow.warnings))
+        self._dor_warnings_label.configure(
+            text="\n".join(f"注意：{w}" for w in warnings))
+        for warning in warnings:
+            self.append(f"注意：{warning}")
+        self.toggle_input_mode()
+        self._refresh_dor_kill_list()
+        self._mark_preview_stale()
+        if self._ensure_manual_loaded():
+            self.refresh_manual_list()
+
+    def _on_dor_player_selected(self, _event=None):
+        """A dor roster row was clicked: fix target, auto-fill aliases."""
+        selection=self._dor_player_list.curselection()
+        if not selection:
+            return
+        idx=selection[0]
+        if not 0<=idx<len(self.dor_flow.players):
+            return
+        player=self.dor_flow.players[idx]
+        aliases=self.dor_flow.select_player(player)
+        self.fields["aliases"].set(aliases)
+        self._dor_player_note.configure(text=f"対象：{player.label()}")
+        self.append(f"対象を選びました：{player.label()}")
+        self._refresh_dor_kill_list()
+        self._mark_preview_stale()
+
+    def _refresh_dor_kill_list(self):
+        """Rebuild the dor kill list from the loaded JSON events.
+
+        Same row format as the replay list; kills outside the
+        recording range stay visible, marked 録画範囲外, because
+        checking them cannot put them into the plan (design 4.2).
+        """
+        if getattr(self,"_dor_kill_list",None) is None:
+            return
+        self._dor_kills=[]
+        self._dor_kill_list.delete(0,"end")
+        flow=self.dor_flow
+        if flow.export is None:
+            self.dor_scan_status.set("まだ読み込んでいません")
+            return
+        if flow.selected is None:
+            self.dor_scan_status.set("対象を選んでください")
+            return
+        try:
+            kills=flow.filtered_kills()
+        except PlanError as e:
+            self.dor_scan_status.set(str(e))
+            self.append(str(e))
+            return
+        self._dor_kills=kills
+        outside=0
+        for k in kills:
+            mark="☑" if flow.is_checked(k.event_id) else "☐"
+            multi={1:"",2:" ダブルキル",3:" トリプルキル",
+                   4:" クアドラキル"}.get(
+                       k.multikill," ペンタキル" if k.multikill>=5 else "")
+            role="⚔ キル" if k.role=="kill" else "＋ アシスト"
+            suffix=""
+            if not flow.is_in_recording_range(k):
+                suffix="（録画範囲外）"
+                outside+=1
+            self._dor_kill_list.insert(
+                "end",
+                f"{mark}  {int(k.time//60):02d}:{k.time%60:04.1f}  "
+                f"[{role}] {k.killer} → {k.victim}{multi}{suffix}")
+        status=f"キル {len(kills)}件（対象：{flow.selected.name}）"
+        if outside:
+            status+=f"／録画範囲外 {outside}件は入りません"
+        self.dor_scan_status.set(status)
+
     def _on_auto_clock(self):
         if self.auto_clock.get():
             self.auto_sync.set(False)
+            self._note_dor_sync_replaced()
         self.toggle_sync_mode()
 
     def _on_auto_sync(self):
         if self.auto_sync.get():
             self.auto_clock.set(False)
+            self._note_dor_sync_replaced()
         self.toggle_sync_mode()
+
+    def _note_dor_sync_replaced(self):
+        """OCR selected over a loaded dor sync: say so (design 3.2)."""
+        if self.dor_flow.export is not None and self._dor_fields_match():
+            self.sync_status.set(
+                "自動同期を選択しました（dor.gg JSONの同期は使いません）")
 
     def toggle_input_mode(self):
         """Show only the inputs the selected production mode needs.
@@ -1092,25 +1714,15 @@ class Studio:
         elif rep_only:
             self.manual_status.set("リプレイモード：録画が無いため、映像は3D撮影で作ります。キルは試合時刻で入力します")
         else:
-            self.manual_status.set(f"手動追加：{len(self.manual_events)}件")
-        # Simple frame (design 6.4): recording_only hides the replay
-        # steps (1-3) and shows the notice instead; replay_only hides
-        # the recording picker in step 4 (music is still picked there,
-        # it is required in every mode). grid_remove keeps the row
-        # order, so no repacking is needed.
-        if getattr(self,"_simple_replay_group",None) is not None:
-            if rec_only:
-                self._simple_replay_group.grid_remove()
-                self._simple_recording_only_note.grid()
-            else:
-                self._simple_recording_only_note.grid_remove()
-                self._simple_replay_group.grid()
-            if rep_only:
-                self._simple_rec_row.grid_remove()
-                self._simple_step4_label.configure(text="④ 楽曲を選ぶ")
-            else:
-                self._simple_rec_row.grid()
-                self._simple_step4_label.configure(text="④ 録画と楽曲を選ぶ")
+            self.manual_status.set(
+                f"任意：スキャンしたキルは自動で入ります。手動追加：{len(self.manual_events)}件")
+        # Simple frame (design 6.4 + dor 4.3): recording_only hides
+        # both material step groups and shows the notice instead;
+        # replay_only always shows the replay steps; both shows the
+        # selected material's steps. Step 4 hides the recording
+        # picker when there is no recording to pick there (replay_only,
+        # or dor material whose recording was chosen in step 1).
+        self._refresh_simple_material()
 
     def toggle_sync_mode(self):
         """Show only the controls for the selected sync mode.
@@ -1120,15 +1732,23 @@ class Studio:
         Manual anchors show only when neither OCR mode is on; the ROI
         fields show only for clock OCR; the same-match confirmation
         shows for either OCR mode; the auto-detect button shows only
-        for auto sync. Music start/duration (row 3) always show.
+        for auto sync. Music start/duration always show.
 
         In recording-only / replay-only mode there is no sync to enter
         (the identity sync is built by prepare()), so every
         sync-specific control is hidden -- including the two mode
-        checkboxes themselves. Aliases / music / deaths (rows 0, 3, 4)
-        are not part of this method and stay visible.
+        checkboxes themselves. Aliases / music / deaths are not part
+        of this method and stay visible.
         """
         show_sync=self.input_mode.get()=="both"
+        for widget in getattr(self,"_sync_help_widgets",[]):
+            if show_sync: widget.grid()
+            else: widget.grid_remove()
+        for widget in getattr(self,"_ocr_help_widgets",[]):
+            if show_sync and (self.auto_clock.get() or self.auto_sync.get()):
+                widget.grid()
+            else:
+                widget.grid_remove()
         for widget in self._sync_mode_widgets:
             if show_sync: widget.grid()
             else: widget.grid_remove()
@@ -1209,7 +1829,7 @@ class Studio:
             self._show_derived_sync(cached)
             return
         self._detecting = True
-        self.sync_status.set("同期を自動検出中…（時計OCR、最大1〜2分かかります）")
+        self.sync_status.set("時刻合わせを自動検出中…（録画画面の試合時計を読み取っています。最大1〜2分かかります）")
         self.detect_btn.configure(state="disabled")
 
         def worker():
@@ -1225,41 +1845,44 @@ class Studio:
         threading.Thread(target=worker, daemon=True).start()
 
     def detect_climax(self):
-        """Run climax/drop detection on the whole music file (display only).
+        """Run climax/BPM/beat detection on the whole music file.
 
-        Decodes the file once (up to 900s) and runs detect_climax() on
-        the energy curve. The result is shown in section 06 only; it
-        does not change the plan until production runs, which detects
-        on the selected section itself. Runs in a worker thread so the
-        GUI stays responsive during the decode.
+        Decodes the file once (up to 900s); the same analysis gives
+        the energy curve, BPM, beat positions and tempo map. Results
+        are display-only in section 06 and do not change the plan
+        until production runs. Runs in a worker thread so the GUI
+        stays responsive during the decode.
         """
         if self.running or self._climax_detecting:
             return
         music = self.fields["music"].get().strip()
         if not music:
-            messagebox.showwarning("盛り上がり", "楽曲を登録してください")
+            messagebox.showwarning("盛り上がり・BPM", "楽曲を登録してください")
             return
         self._climax_detecting = True
         self.climax_status.set("盛り上がりを検出中…（楽曲をデコードしています）")
+        self.beat_status.set("BPM・ビートを検出中…")
         self.climax_detect_btn.configure(state="disabled")
 
         def worker():
             try:
-                result, energy = self._detect_climax_sync(music)
-                self.messages.put(("climax_detected", (result, energy)))
+                result, energy, analysis, total = self._detect_climax_sync(music)
+                self.messages.put(
+                    ("climax_detected",
+                     (result, energy, analysis, music, total)))
             except Exception as e:
                 self.messages.put(("climax_failed", str(e)))
         threading.Thread(target=worker, daemon=True).start()
 
     def _detect_climax_sync(self, music):
-        """Decode the whole music file and detect its climax/drop."""
+        """Decode the whole music file; climax + BPM/beat analysis."""
         from . import media
         ffmpeg, ffprobe = media.tools()
-        result, energy, _seconds, _total = detect_file(music, ffmpeg, ffprobe)
-        return result, energy
+        result, energy, _seconds, total, analysis = detect_file(
+            music, ffmpeg, ffprobe, return_analysis=True)
+        return result, energy, analysis, total
 
-    def _show_climax(self, result, energy):
-        """Show a detection result in section 06 (main thread)."""
+    def _music_section_fields(self):
         try:
             start = float(self.fields["music_start"].get() or 0)
         except ValueError:
@@ -1268,15 +1891,58 @@ class Studio:
             duration = float(self.fields["music_duration"].get() or 0)
         except ValueError:
             duration = 0.0
-        section = (start, duration) if duration > 0 else None
-        self.climax_state.set_detected(result, energy, section)
+        return (start, duration) if duration > 0 else None
+
+    def _show_climax(self, result, energy, analysis=None, music=None, total=None):
+        """Show a detection result in section 06 (main thread)."""
+        if music is not None and self.fields["music"].get().strip() != music:
+            # The file changed while decoding: never show another
+            # song's BPM/beats as if they belonged to this one.
+            self.climax_status.set("盛り上がり：未検出（楽曲が変わりました）")
+            self.beat_status.set("BPM・ビート：未検出（楽曲が変わりました）")
+            return
+        section = self._music_section_fields()
+        self.climax_state.set_detected(
+            result, energy, section, analysis=analysis)
         text = self.climax_state.summary_text()
         note = self.climax_state.section_text()
         self.climax_status.set(f"盛り上がり：{text}" + (f"（{note}）" if note else ""))
+        beat_text = self.climax_state.beat_text()
+        if total is not None and total > 900:
+            beat_text += "\n（先頭900秒のみ分析）"
+        self.beat_status.set(beat_text)
         self._draw_climax_curve()
 
+    def _show_plan_beats(self, plan):
+        """Show BPM/beats from a finished plan's own music analysis.
+
+        Plan beat frames are relative to the selected section, so
+        they are shifted back to file time for display; the section
+        itself is passed so in-section beats are listed too.
+        """
+        if not isinstance(plan, dict):
+            return
+        info = plan.get("music_analysis") or {}
+        if not isinstance(info, dict) or info.get("bpm") is None:
+            return
+        try:
+            start = float(info.get("start_seconds") or 0)
+            bpm = float(info["bpm"])
+            beats = tuple(start + float(frame) / 60
+                          for frame in plan.get("beat_frames") or ())
+            tempo_map = tuple(
+                (start + float(s), float(b))
+                for s, b in info.get("tempo_map") or ())
+            duration = float(plan.get("duration_frames") or 0) / 60
+        except (TypeError, ValueError):
+            return
+        analysis = SimpleNamespace(
+            bpm=bpm, beats=beats, tempo_map=tempo_map)
+        section = (start, duration) if duration > 0 else None
+        self.beat_status.set(beat_summary_text(analysis, section))
+
     def _draw_climax_curve(self):
-        """Draw the energy curve: climax section shaded, drop in red."""
+        """Draw the energy curve, climax, drop and beat ticks."""
         canvas = self.climax_canvas
         if canvas is None:
             return
@@ -1293,6 +1959,15 @@ class Studio:
             canvas.create_rectangle(x(result.climax_start), 0,
                                     x(result.climax_end), h,
                                     fill="#fff3cd", outline="")
+        analysis = self.climax_state.analysis
+        if analysis is not None:
+            for i, beat in enumerate(getattr(analysis, "beats", ()) or ()):
+                if 0 <= beat <= total:
+                    canvas.create_line(
+                        x(beat), h - (14 if i % 4 == 0 else 8),
+                        x(beat), h,
+                        fill="#7aa7c7" if i % 4 == 0 else "#d0d7de",
+                        width=1)
         pts = []
         for i, v in enumerate(energy):
             pts.append(x(i * 0.5)); pts.append(y(v))
@@ -1301,6 +1976,19 @@ class Studio:
         if result is not None and result.drop_time is not None:
             canvas.create_line(x(result.drop_time), 0, x(result.drop_time), h,
                                fill="red", width=2)
+
+    def _on_music_file_changed(self, *_args):
+        """A different song invalidates the displayed detection."""
+        if getattr(self, "climax_state", None) is None:
+            return
+        if self.climax_state.result is None and self.climax_state.analysis is None:
+            return
+        self.climax_state.mark_stale()
+        self.climax_status.set("盛り上がり：未検出（楽曲が変わりました）")
+        self.beat_status.set(
+            "BPM・ビート：未検出（楽曲を選んで検出ボタンを押してください）")
+        if self.climax_canvas is not None:
+            self.climax_canvas.delete("all")
 
     def _on_music_field_edited(self, *_args):
         """The user edited music_start/music_duration by hand: turn
@@ -1313,6 +2001,15 @@ class Studio:
             self.music_section_status.set(
                 self.music_section_state.status)
             self.append("楽曲の区間を手動で編集したため、自動選択をOFFにしました")
+        if getattr(self, "climax_state", None) is not None \
+                and self.climax_state.analysis is not None:
+            section = self._music_section_fields()
+            self.climax_state.section = section
+            self.beat_status.set(self.climax_state.beat_text())
+            note = self.climax_state.section_text()
+            text = self.climax_state.summary_text()
+            self.climax_status.set(
+                f"盛り上がり：{text}" + (f"（{note}）" if note else ""))
 
     def _apply_music_section(self, plan):
         """Fill the music fields and status from a plan's
@@ -1495,13 +2192,13 @@ class Studio:
                 lambda s: (self.sync_status.set(s),
                            self.root.update_idletasks()))
             if error is not None:
-                return None, f"自動同期に失敗しました：{error}。手動アンカーを入力してください"
+                return None, f"自動同期に失敗しました：{error}。手動アンカー（試合の時刻と録画の時刻の対応）を入力してください"
             return asdict(sync), None
         if self.auto_clock.get():
-            return None, f"{action}は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください"
+            return None, f"{action}は手動の時刻合わせが必要です。自動同期をオフにして、試合の時刻と録画の時刻の対応（A/B）を入力してください"
         anchors = self._anchors_dict()
         if anchors is None:
-            return None, "同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください"
+            return None, "試合の時刻と録画の時刻の対応（A/B）を数値で入力してください"
         return anchors, None
 
     def _manual_fail(self,msg,title="手動追加"):
@@ -1801,9 +2498,16 @@ class Studio:
                 self._mark_preview_stale()
             if key=="recording" and self.fields[key].get()!=v:
                 # A new recording invalidates the auto-detected sync:
-                # never apply a sync detected for another file.
+                # never apply a sync detected for another file. It also
+                # ends preset manual-equivalent mode: restored anchors
+                # belong to the preset's recording, not this one. (A
+                # loaded dor state is invalidated by the field-match
+                # decision at start, design 3.2.)
                 self.derived_sync.clear()
                 self.sync_status.set("")
+                self._preset_manual_ok=False
+            if key=="events_json" and self.fields[key].get()!=v:
+                self._preset_manual_ok=False
             self.fields[key].set(v)
             if key in ("events_json","recording"):
                 # A previous session's manual-events file, if any, becomes
@@ -1931,6 +2635,7 @@ class Studio:
         self.simple_btn.configure(state="disabled");self.simple_oneclick_btn.configure(state="disabled")
         self.simple_cancel_btn.configure(state="normal")
         self.result=None;self.status.set("素材を確認しています")
+        self._set_production_progress(0,"準備中")
         def worker():
             try:self.messages.put(("result",job(self.stop,lambda s:self.messages.put(("progress",s)))))
             except Exception as e:self.messages.put(("error",str(e)))
@@ -1977,6 +2682,21 @@ class Studio:
         values["output_mode"]=self.output_mode.get()
         values["project_preset"]=self.selected_preset.get()
         if not self._apply_simple_sync(values):return
+        # dor.gg sync decision (design 3.2): when the dor material /
+        # loaded dor data is active, production uses the JSON offset
+        # anchors -- never OCR, never empty manual anchors. The
+        # precheck (capture guard, extreme-offset confirmation,
+        # producible kills) runs before any filming approval dialog.
+        dor_state,dor_error=self._apply_dor_sync(values)
+        if dor_error:
+            messagebox.showwarning("入力不足",dor_error);return
+        if dor_state:
+            values["allow_event_scan"]=False
+            proceed,precheck_error=self._dor_precheck(dor_state)
+            if not proceed:
+                if precheck_error:
+                    messagebox.showwarning("入力不足",precheck_error)
+                return
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -2036,12 +2756,12 @@ class Studio:
         except (ValueError,TypeError) as e:
             messagebox.showwarning("入力不足",str(e));return
         # Simple mode: unchecked kills in the kill list are excluded
-        # from the plan (ReplayFlow tracks the checkbox state). The
-        # export file itself is never filtered (the filming identity
-        # check needs the full match set); the exclusion is applied
-        # at the plan level by prepare(). Detailed mode has no
+        # from the plan (the active material flow tracks the checkbox
+        # state). The export file itself is never filtered (the filming
+        # identity check needs the full match set); the exclusion is
+        # applied at the plan level by prepare(). Detailed mode has no
         # kill-list checkboxes, so nothing is excluded there.
-        excluded = kill_exclude_event_ids(self.replay_flow,
+        excluded = kill_exclude_event_ids(self._active_kill_flow(),
                                           self._is_simple_mode())
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
                                                   exclude_event_ids=excluded,
@@ -2186,10 +2906,63 @@ class Studio:
         self._refresh_effect_widgets()
         self.approved_blue.set(False)
         self.approved_red.set(False)
+        self._apply_preset_dor_state(values)
         self.toggle_input_mode()
         self.toggle_sync_mode()
         self._on_mode_changed()
         self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'} / モード {MODE_LABELS.get(self.mode.get(),self.mode.get())}")
+
+    def _preset_matches_dor(self,values):
+        """True when preset fields are exactly the loaded dor data."""
+        flow=self.dor_flow
+        if flow.export is None or self._dor_export_path is None:
+            return False
+        if values.get("recording","").strip()!=flow.recording_path:
+            return False
+        if values.get("events_json","").strip()!=self._dor_export_path:
+            return False
+        try:
+            return all(abs(float(values[k])-flow.anchors[k])<=0.001
+                       for k in ("match0","video0","match1","video1"))
+        except (TypeError,ValueError,KeyError):
+            return False
+
+    def _apply_preset_dor_state(self,values):
+        """Reconcile dor state with an applied preset (design 3.3).
+
+        Presets do not store the material source or dor JSON paths.
+        When the preset is exactly the currently loaded dor data
+        (same-session one-click), the dor state is kept. Otherwise it
+        is cleared and the restored anchors run as manual-equivalent;
+        the material display follows the preset's sync kind so the
+        simple screen never claims dor data it does not hold.
+        """
+        if self._preset_matches_dor(values):
+            self._material_snapshots={"dor":None,"replay":None}
+            self.material_source.set("dor")
+            self._material_current="dor"
+            self._preset_manual_ok=False
+            return
+        self.dor_flow=DorFlow()
+        self.dor_flow.set_include_assists(self.simple_include_assists.get())
+        self._dor_export_path=None
+        self._dor_offset_confirmed=False
+        self._material_snapshots={"dor":None,"replay":None}
+        self.material_source.set(
+            "replay" if (values["auto_sync"] or values["auto_clock"])
+            else "dor")
+        self._material_current=self.material_source.get()
+        self._preset_manual_ok=True
+        self.dor_status.set(
+            "前回の設定を読み込みました（時刻合わせは手動アンカー相当です）")
+        self.dor_scan_status.set("まだ読み込んでいません")
+        self._dor_kills=[]
+        if getattr(self,"_dor_player_list",None) is not None:
+            self._dor_player_list.delete(0,"end")
+            self._dor_kill_list.delete(0,"end")
+            self._dor_warnings_label.configure(text="")
+            self._dor_player_note.configure(
+                text="録画とJSONを読み込むと、対象が自動で選ばれます")
 
     def _save_last_preset(self,output):
         """Auto-save the settings of a started production as
@@ -2324,6 +3097,22 @@ class Studio:
         values["output_mode"] = self.output_mode.get()
         if not self._apply_simple_sync(values):
             return None
+        # Same dor sync decision as production start (design 3.3):
+        # the preview must never fall back to OCR/manual anchors when
+        # the dor material is active. Preview films nothing, so the
+        # capture guard is skipped; offset/producible checks apply.
+        dor_state, dor_error = self._apply_dor_sync(values)
+        if dor_error:
+            messagebox.showwarning("入力不足", dor_error)
+            return None
+        if dor_state:
+            values["allow_event_scan"] = False
+            proceed, precheck_error = self._dor_precheck(
+                dor_state, for_preview=True)
+            if not proceed:
+                if precheck_error:
+                    messagebox.showwarning("入力不足", precheck_error)
+                return None
         try:
             project = project_from_fields(values)
             if (project.get("input_mode") == "recording_only"
@@ -2362,7 +3151,7 @@ class Studio:
         # exactly the same simple/detailed decision as production
         # start. The worker must not read the edit-mode var or the
         # checkbox state after the user has moved on.
-        excluded = kill_exclude_event_ids(self.replay_flow,
+        excluded = kill_exclude_event_ids(self._active_kill_flow(),
                                           self._is_simple_mode())
         # A rebuild discards the previous draft: its plan is stale now.
         self._cleanup_preview_draft()
@@ -2377,6 +3166,7 @@ class Studio:
         self.reveventsbtn.configure(state="disabled")
         self.preview_play_btn.configure(state="disabled")
         self.preview_status.set("下書きプレビュー：計画を作成中…")
+        self._set_production_progress(0,"下書きプレビュー準備中")
 
         def worker():
             try:
@@ -2673,12 +3463,48 @@ class Studio:
 
     def append(self,msg):
         self.log.configure(state="normal");self.log.insert("end",msg+"\n");self.log.see("end");self.log.configure(state="disabled")
+
+    def _set_production_progress(self,percent,label):
+        """Update the always-visible encode progress bar (main thread)."""
+        try:
+            value=max(0.,min(100.,float(percent)))
+        except (TypeError,ValueError):
+            value=0.
+        # The bar never runs backwards within one job; a new job
+        # resets it explicitly through _launch/build_preview.
+        if value<self.production_progress_value.get() and value!=0:
+            value=self.production_progress_value.get()
+        self.production_progress_value.set(value)
+        self.production_progress_label.set(
+            f"制作進捗 {value:.0f}%｜{label}")
+        return value
+
+    def _handle_progress_message(self,data):
+        """Consume a percentage progress message; True when handled.
+
+        Production/draft encodes report through the existing string
+        progress protocol as "制作進捗 NN%｜label" (see
+        media.encode_progress_message). Those update the bar and the
+        status line without flooding the log; every other message
+        keeps the previous status+log behaviour.
+        """
+        if not isinstance(data,str):
+            return False
+        match=re.fullmatch(r"制作進捗 (\d+)%｜(.+)",data)
+        if not match:
+            return False
+        percent=int(match.group(1));label=match.group(2)
+        value=self._set_production_progress(percent,label)
+        self.status.set(f"{label}（{value:.0f}%）")
+        return True
+
     def poll(self):
         try:
             while True:
                 tag,data=self.messages.get_nowait()
                 if tag=="progress":
-                    self.status.set(data);self.append(data)
+                    if not self._handle_progress_message(data):
+                        self.status.set(data);self.append(data)
                 elif tag=="sync_detected":
                     self._detecting=False
                     self.detect_btn.configure(state="normal")
@@ -2688,7 +3514,7 @@ class Studio:
                 elif tag=="sync_failed":
                     self._detecting=False
                     self.detect_btn.configure(state="normal")
-                    msg=f"自動同期に失敗しました：{data}。手動アンカーを入力してください"
+                    msg=f"自動同期に失敗しました：{data}。手動アンカー（試合の時刻と録画の時刻の対応）を入力してください"
                     self.sync_status.set(msg);self.append(msg)
                     messagebox.showwarning("自動同期",msg)
                     self._show_simple_sync_fail(data)
@@ -2702,9 +3528,11 @@ class Studio:
                 elif tag=="climax_failed":
                     self._climax_detecting=False
                     self.climax_detect_btn.configure(state="normal")
-                    msg=f"盛り上がりの検出に失敗しました：{data}"
-                    self.climax_status.set(msg);self.append(msg)
-                    messagebox.showwarning("盛り上がり",msg)
+                    msg=f"盛り上がり・BPM・ビートの検出に失敗しました：{data}"
+                    self.climax_status.set(msg)
+                    self.beat_status.set("BPM・ビート：検出できませんでした")
+                    self.append(msg)
+                    messagebox.showwarning("盛り上がり・BPM",msg)
                 elif tag=="replay_players":
                     players,warning,method,rofl=data
                     self._replay_loading=False
@@ -2744,9 +3572,23 @@ class Studio:
                     self.simple_scan_status.set(f"スキャンに失敗しました：{data}")
                     self.append(f"スキャンに失敗しました：{data}")
                     messagebox.showwarning("スキャン",str(data))
+                elif tag=="dor_loaded":
+                    self._dor_loading=False
+                    flow,export_path=data
+                    self._finish_dor_load(flow,export_path)
+                elif tag=="dor_failed":
+                    self._dor_loading=False
+                    self.dor_status.set(
+                        f"dor.gg録画とJSONを読み込めませんでした：{data}")
+                    self.append(
+                        f"dor.gg録画とJSONを読み込めませんでした：{data}")
+                    messagebox.showwarning(
+                        "dor.gg読み込み",
+                        f"dor.gg録画とJSONを読み込めませんでした：{data}")
                 elif tag=="preview_plan":
                     plan, model, key = data
                     self._apply_music_section(plan)
+                    self._show_plan_beats(plan)
                     self.preview_state.set_building(plan, key)
                     self.preview_timeline = model
                     self._preview_selected = model["shots"][0]["shot_id"] if model["shots"] else None
@@ -2756,7 +3598,11 @@ class Studio:
                     self.preview_thumbs = data
                     self._refresh_preview_window()
                 elif tag=="preview_progress":
-                    self.preview_status.set(data)
+                    if self._handle_progress_message(data):
+                        self.preview_status.set(
+                            f"下書きプレビュー：{self.production_progress_label.get()}")
+                    else:
+                        self.preview_status.set(data)
                 elif tag=="preview_ready":
                     self._preview_building=False
                     self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
@@ -2765,6 +3611,7 @@ class Studio:
                         self._preview_root = data["root"]
                         self.preview_state.set_ready(data["draft_path"])
                         qa = data["qa"]
+                        self._set_production_progress(100,"下書きプレビュー完成")
                         self.preview_status.set(f"下書きプレビュー：再生できます（{qa.get('width', 960)}×{qa.get('height', 540)}・60fps・{qa.get('video_seconds', 0):.1f}秒）")
                         self.preview_play_btn.configure(state="normal")
                     else:
@@ -2777,6 +3624,8 @@ class Studio:
                     self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.preview_state.clear()
+                    self.production_progress_label.set(
+                        f"制作進捗 {self.production_progress_value.get():.0f}%｜下書きプレビュー停止")
                     self.preview_status.set(f"下書きプレビューの作成に失敗しました：{data}")
                     self.append(f"下書きプレビューの作成に失敗しました：{data}")
                     self._refresh_preview_window()
@@ -2784,6 +3633,8 @@ class Studio:
                     self._preview_building=False
                     self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
+                    self.production_progress_label.set(
+                        f"制作進捗 {self.production_progress_value.get():.0f}%｜タイムラインのみ")
                     self.preview_status.set(data + "（タイムラインで確認してください）")
                     self._refresh_preview_window()
                 else:
@@ -2792,7 +3643,9 @@ class Studio:
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
+                        self._set_production_progress(100,"制作完了")
                         self._apply_music_section(data.get("plan"))
+                        self._show_plan_beats(data.get("plan"))
                         capture=data["qa"].get("captured_shots",0)
                         self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
                         enc=data["qa"].get("video_encoder","libx264")
@@ -2825,6 +3678,8 @@ class Studio:
                         self._mark_preview_stale()
                     else:
                         self.status.set("HOLD: 出力未確定");self.append(data)
+                        self.production_progress_label.set(
+                            f"制作進捗 {self.production_progress_value.get():.0f}%｜制作停止（HOLD）")
                         # Auto-sync failed at production time (design 5.3):
                         # in simple mode, show the way to manual anchors.
                         if "自動同期に失敗しました" in str(data):

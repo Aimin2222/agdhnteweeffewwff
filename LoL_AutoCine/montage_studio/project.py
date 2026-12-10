@@ -478,13 +478,20 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                     # Never fall back to a guessed sync: a wrong sync shifts
                     # every kill, which is worse than no sync at all. The user
                     # switches to manual anchors instead.
-                    raise PlanError(f"自動同期に失敗しました：{exc}。手動アンカーを入力してください") from exc
+                    raise PlanError(f"自動同期に失敗しました：{exc}。手動アンカー（試合の時刻と録画の時刻の対応）を入力してください") from exc
             else:
                 sync=Sync(**project["sync"])
                 # The GUI may pre-detect the sync and pass it as manual anchors;
                 # sync_method records that honestly instead of MANUAL_TWO_ANCHORS.
-                method=project.get("sync_method") if project.get("sync_method")=="AUTO_CLOCK_OCR" else "MANUAL_TWO_ANCHORS"
+                # DOR_JSON anchors come from the dor.gg recording JSON offset
+                # (dor_flow.compute_sync); the offset is recorded too, and the
+                # match identity stays owner-confirmed, not verified.
+                method=project.get("sync_method") if project.get("sync_method") in ("AUTO_CLOCK_OCR","DOR_JSON") else "MANUAL_TWO_ANCHORS"
                 sync_report={"method":method,"status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
+                if method=="DOR_JSON":
+                    sync_report["status"]="DOR_JSON_OFFSET"
+                    sync_report["match_identity"]="OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED"
+                    sync_report["sync_offset_seconds"]=sync.video0-sync.match0
             if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
             events=scan_rows(load_json(project["events_json"]))
     aliases=project["player_aliases"]

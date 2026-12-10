@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from fractions import Fraction
 from pathlib import Path
 
@@ -101,16 +102,167 @@ def tools(ffmpeg=None,ffprobe=None):
     return tuple(str(local_file(Path(p).resolve(strict=True))) for p in paths)
 
 
-def call(args,timeout=900,stdout=subprocess.PIPE):
+def ffmpeg_progress_fraction(values,total_seconds):
+    """Fraction encoded from one FFmpeg ``-progress`` block.
+
+    ``values`` is the key/value dict FFmpeg prints (``frame``,
+    ``out_time_us``, ``out_time`` and friends). Returns None when the
+    block carries no usable position, otherwise a fraction clamped to
+    0..1. ``out_time_ms`` is accepted as a fallback; despite its name
+    FFmpeg reports it in microseconds, like ``out_time_us``.
+    """
     try:
-        p=subprocess.run([str(a) for a in args],stdout=stdout,stderr=subprocess.PIPE,
-                         stdin=subprocess.DEVNULL,timeout=timeout,check=False)
+        total=float(total_seconds)
+    except (TypeError,ValueError):
+        return None
+    if not np.isfinite(total) or total<=0:
+        return None
+    seconds=None
+    for key in ("out_time_us","out_time_ms"):
+        raw=values.get(key)
+        if raw not in (None,"","N/A"):
+            try:
+                seconds=float(raw)/1_000_000
+                break
+            except (TypeError,ValueError):
+                pass
+    if seconds is None:
+        raw=str(values.get("out_time") or "")
+        match=re.fullmatch(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)",raw)
+        if match:
+            seconds=(int(match.group(1))*3600+int(match.group(2))*60
+                     +float(match.group(3)))
+    if seconds is None:
+        try:
+            seconds=float(values.get("frame"))/FPS
+        except (TypeError,ValueError):
+            return None
+    if not np.isfinite(seconds):
+        return None
+    return max(0.,min(1.,seconds/total))
+
+
+def encode_progress_message(percent,label):
+    """One-line production progress message carrying a percentage.
+
+    The existing progress callback is string-based everywhere (GUI
+    queue, logs, tests), so the percentage travels inside the string
+    with a fixed prefix the GUI can parse for its progress bar. The
+    value is floored and capped at 99: 100% is shown by the GUI only
+    when the finished result actually arrives.
+    """
+    try:
+        value=float(percent)
+    except (TypeError,ValueError):
+        value=0.
+    if not np.isfinite(value):
+        value=0.
+    return f"制作進捗 {max(0,min(99,int(value)))}%｜{label}"
+
+
+def call(args,timeout=900,stdout=subprocess.PIPE,progress_fraction=None,
+         total_seconds=None):
+    """Run FFmpeg/ffprobe, optionally reporting encode progress.
+
+    Without ``progress_fraction`` this is exactly the previous
+    blocking call. With it, FFmpeg is asked for ``-progress pipe:1``
+    and the callback receives a monotonically increasing fraction
+    (0..1) of ``total_seconds`` encoded, ending at 1.0 only after the
+    process exits successfully. The encode output must be a file:
+    stdout carries the progress stream. Callback errors never fail
+    the encode itself.
+    """
+    argv=[str(a) for a in args]
+    if progress_fraction is None:
+        try:
+            p=subprocess.run(argv,stdout=stdout,stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL,timeout=timeout,check=False)
+        except subprocess.TimeoutExpired as e:
+            raise MediaError("メディア処理の時間上限に達しました") from e
+        if p.returncode:
+            error=p.stderr.decode("utf-8","replace")[-2000:]
+            raise MediaError(f"FFmpeg/ffprobe終了コード {p.returncode}: {error}")
+        return p
+    if stdout is not subprocess.PIPE:
+        raise ValueError("progress reporting requires stdout=PIPE")
+    if not argv or argv[-1]=="-":
+        raise ValueError("progress reporting requires a file output")
+    try:
+        total=float(total_seconds)
+    except (TypeError,ValueError):
+        raise ValueError("progress reporting requires total_seconds") from None
+    if not np.isfinite(total) or total<=0:
+        raise ValueError("progress reporting requires total_seconds")
+    if "-progress" not in argv:
+        argv[1:1]=["-progress","pipe:1","-nostats"]
+    last=[-1.0]
+    def emit(fraction):
+        if fraction is None:
+            return
+        fraction=max(0.,min(1.,float(fraction)))
+        # Keep the stream monotonic and quiet: retries at a higher
+        # layer may restart a segment, and the GUI must not see the
+        # bar run backwards or receive hundreds of tiny updates.
+        if fraction<last[0] or fraction-last[0]<.001 and fraction<1:
+            return
+        last[0]=fraction
+        try:
+            progress_fraction(fraction)
+        except Exception:
+            pass
+    emit(0.)
+    proc=subprocess.Popen(argv,stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE,stdin=subprocess.DEVNULL)
+    stderr_chunks=[]
+    def read_progress():
+        values={}
+        try:
+            for raw in proc.stdout:
+                line=raw.decode("utf-8","replace").strip()
+                if "=" not in line:
+                    continue
+                key,value=line.split("=",1)
+                values[key.strip()]=value.strip()
+                if key.strip()=="progress":
+                    emit(ffmpeg_progress_fraction(values,total))
+                    values={}
+        except (OSError,ValueError):
+            pass
+    def read_stderr():
+        try:
+            while True:
+                chunk=proc.stderr.read(65536)
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk)
+        except (OSError,ValueError):
+            pass
+    readers=[threading.Thread(target=read_progress,daemon=True),
+             threading.Thread(target=read_stderr,daemon=True)]
+    for reader in readers:
+        reader.start()
+    try:
+        returncode=proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired as e:
+        proc.kill()
+        proc.wait()
+        for reader in readers:
+            reader.join(timeout=5)
+        for stream in (proc.stdout,proc.stderr):
+            if stream is not None:
+                stream.close()
         raise MediaError("メディア処理の時間上限に達しました") from e
-    if p.returncode:
-        error=p.stderr.decode("utf-8","replace")[-2000:]
-        raise MediaError(f"FFmpeg/ffprobe終了コード {p.returncode}: {error}")
-    return p
+    for reader in readers:
+        reader.join(timeout=5)
+    for stream in (proc.stdout,proc.stderr):
+        if stream is not None:
+            stream.close()
+    stderr=b"".join(stderr_chunks)
+    if returncode:
+        error=stderr.decode("utf-8","replace")[-2000:]
+        raise MediaError(f"FFmpeg/ffprobe終了コード {returncode}: {error}")
+    emit(1.)
+    return subprocess.CompletedProcess(argv,returncode,b"",stderr)
 
 
 _NVENC_PROBE_CACHE={}
@@ -236,7 +388,7 @@ def _validate_plan(plan,source_frames,music_frames):
     return shots
 
 
-def _render_shot(source,shot,dst,ffmpeg):
+def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
     n=shot["source_end"]-shot["source_start"]; d=_sec(n)
     grade=shot["grade"]; contrast=1+grade*.12; sat=1+grade*.08
     vf=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
@@ -249,7 +401,8 @@ def _render_shot(source,shot,dst,ffmpeg):
         "-protocol_whitelist","file,pipe","-i",source,"-t",d,"-map","0:v:0","-map","0:a:0","-vf",vf,"-af",af,
         "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","17",
         "-pix_fmt","yuv420p","-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000",
-        "-ac","2",dst],timeout=1200)
+        "-ac","2",dst],timeout=1200,progress_fraction=progress_fraction,
+        total_seconds=float(d) if progress_fraction is not None else None)
 
 
 def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
@@ -304,10 +457,25 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
     d=_sec(plan["duration_frames"])
     with tempfile.TemporaryDirectory(prefix=".autocine-montage-",dir=out.parent) as tmp:
         root=Path(tmp); entries=[]
+        total_frames=sum(shot["output_end"]-shot["output_start"] for shot in shots)
+        done_frames=0
+        last_percent=[-1]
+        def emit(percent,label):
+            message=encode_progress_message(percent,label)
+            value=int(message.split("%",1)[0].rsplit(" ",1)[1])
+            if value!=last_percent[0]:
+                last_percent[0]=value
+                progress(message)
         for i,shot in enumerate(shots):
             name=f"shot-{i:04d}.mov"
-            progress(f"編集中 {i+1}/{len(shots)}")
-            _render_shot(source,shot,root/name,ffmpeg)
+            frames=shot["output_end"]-shot["output_start"]
+            label=f"編集中 {i+1}/{len(shots)}"
+            emit(85*done_frames/total_frames,label)
+            _render_shot(source,shot,root/name,ffmpeg,
+                progress_fraction=lambda f,base=done_frames,n=frames,label=label:
+                    emit(85*(base+n*f)/total_frames,label))
+            done_frames+=frames
+            emit(85*done_frames/total_frames,label)
             entries.append(f"file '{name}'\nduration {_sec(shot['output_end']-shot['output_start'])}\n")
         lst=root/"segments.ffconcat";lst.write_text("ffconcat version 1.0\n"+"".join(entries),encoding="ascii")
         candidate=root/"candidate.mp4"
@@ -316,12 +484,14 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
             "alimiter=limit=0.94:latency=1[a]")
-        progress("楽曲・ゲーム音を合成中")
+        emit(85,"楽曲・ゲーム音を合成中")
         call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1","-protocol_whitelist","file,pipe","-i",lst,
               "-ss",f"{music_start:.9f}","-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,"-map","0:v:0","-map","[a]",
               "-t",d,"-c:v","copy","-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
-              "-movflags","+faststart",candidate],timeout=1200)
-        progress("出力品質を検証中")
+              "-movflags","+faststart",candidate],timeout=1200,
+             progress_fraction=lambda f:emit(85+10*f,"楽曲・ゲーム音を合成中"),
+             total_seconds=float(d))
+        emit(96,"出力品質を検証中")
         qa=verify_output(candidate,plan["duration_frames"],ffmpeg,ffprobe)
         try:source_fps=float(Fraction(source_video["avg_frame_rate"]))
         except (KeyError,ValueError,ZeroDivisionError):source_fps=None

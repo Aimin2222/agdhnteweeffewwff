@@ -235,7 +235,7 @@ def read_clock_sync_auto(source, source_info, config, ffmpeg, progress=lambda s:
         raise PlanError("unsupported OCR configuration")
     executable = shutil.which("tesseract")
     if not executable:
-        raise PlanError("ローカルの Tesseract がありません")
+        raise PlanError("ローカルの Tesseract（文字読み取りソフト）がありません。インストールするか、手動で時刻合わせを入力してください")
     executable = str(media.local_file(Path(executable).resolve(strict=True)))
     roi = auto_clock_roi(source, source_info, ffmpeg, executable, progress)
     full_config = {"roi": roi, "continuous_same_match": True}

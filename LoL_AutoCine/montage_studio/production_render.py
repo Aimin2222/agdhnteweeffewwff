@@ -338,7 +338,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -364,6 +364,10 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     (NORMALIZE_DRAFT / ENCODE_DRAFT). The draft is a timing/composition
     check, not a quality judgement; draft=False (the default) is
     byte-identical to the previous behaviour.
+
+    Progress: `progress_fraction`, when given, receives the FFmpeg
+    encode fraction (0..1) for this segment; None keeps the previous
+    blocking call with no progress stream.
 
     Encoder: `encoder` is "libx264" (default) or "h264_nvenc".
     Draft is always libx264, whatever `encoder` says (preview must not
@@ -420,7 +424,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
         args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
                "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
-        media.call(args,timeout=1200)
+        media.call(args,timeout=1200,progress_fraction=progress_fraction,
+                   total_seconds=float(d) if progress_fraction is not None else None)
         return encoder
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
@@ -442,7 +447,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
             f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
     args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
            "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
-    media.call(args,timeout=1200)
+    media.call(args,timeout=1200,progress_fraction=progress_fraction,
+               total_seconds=float(d) if progress_fraction is not None else None)
     return encoder
 
 
@@ -501,7 +507,7 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -545,9 +551,13 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
         last_exc=None
         for enc in attempts:
             try:
+                segment_kwargs={}
+                if progress_fraction is not None:
+                    segment_kwargs["progress_fraction"]=progress_fraction
                 rendered=render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
                                         capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
-                                        draft=draft,encoder=enc,aspect=aspect)
+                                        draft=draft,encoder=enc,aspect=aspect,
+                                        **segment_kwargs)
                 break
             except media.MediaError as exc:
                 last_exc=exc
@@ -585,7 +595,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     raise media.MediaError("segment HOLD")
 
 
-def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL):
+def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """Join rendered segments and mix the continuous music track.
 
     Draft preview (draft=True): identical join and mix, but the final
@@ -619,7 +629,9 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
                 "-protocol_whitelist","file,pipe","-i",lst,"-ss",f"{start:.9f}",
                 "-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,
                 "-map","0:v:0","-map","[a]","-t",d,"-c:v","copy","-c:a","aac","-b:a","320k",
-                "-ar","48000","-ac","2","-movflags","+faststart",candidate],timeout=1200)
+                "-ar","48000","-ac","2","-movflags","+faststart",candidate],timeout=1200,
+                progress_fraction=progress_fraction,
+                total_seconds=float(d) if progress_fraction is not None else None)
     progress("下書きの軽い確認中" if draft else "最終MP4の客観品質検査中")
     if draft:
         info=media.probe(candidate,ffprobe)
