@@ -113,12 +113,23 @@ class EffectsState:
     EFFECT_PRESETS so this class stays free of display labels.
     """
     CUSTOM = "カスタム"
+    # Step 4: effects are judged per shot from the music / kills at
+    # plan time (auto_judgment.py).  The stored dict stays empty;
+    # callers must pass effects_auto=True instead of effects_dict().
+    AUTO = "おまかせ"
 
     def __init__(self, presets=None):
         self.presets = {k: dict(v) for k, v in (presets or {}).items()}
-        self.preset_name = "既定" if "既定" in self.presets else ""
+        # おまかせ is the initial value when the caller offers it
+        # (desktop EFFECT_PRESETS); older callers keep 既定.
+        self.preset_name = (self.AUTO if self.AUTO in self.presets else
+                            "既定" if "既定" in self.presets else "")
         self._effects = dict(self.presets.get(self.preset_name, {}))
         self.callout = False
+
+    @property
+    def is_auto(self):
+        return self.preset_name == self.AUTO
 
     def set_preset(self, name):
         if name not in self.presets:

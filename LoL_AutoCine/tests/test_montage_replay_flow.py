@@ -512,10 +512,12 @@ class StudioToggleTests(unittest.TestCase):
         self.assertEqual(self.studio._preview_frame.winfo_manager(), "pack")
 
     def test_toggle_to_detailed_and_back(self):
+        # One-screen spec: the main screen stays visible and the
+        # detailed sections open below it as advanced settings.
         self.studio.edit_mode.set("detailed")
         self.studio.toggle_edit_mode()
         self.root.update_idletasks()
-        self.assertEqual(self.studio._simple_frame.winfo_manager(), "")
+        self.assertEqual(self.studio._simple_frame.winfo_manager(), "pack")
         self.assertEqual(self.studio._files_frame.winfo_manager(), "pack")
         self.assertEqual(self.studio._sync_frame.winfo_manager(), "pack")
         self.assertEqual(self.studio._preview_frame.winfo_manager(), "pack")
@@ -556,6 +558,10 @@ class StudioToggleTests(unittest.TestCase):
         self.assertEqual(self.studio.mode.get(), "auto")
 
     def test_input_mode_changes_simple_steps(self):
+        # This test covers the replay material steps; the initial
+        # material is now "combined", so select replay explicitly.
+        self.studio.material_source.set("replay")
+        self.studio._on_material_source_changed()
         # recording_only: replay steps hidden, notice shown.
         self.studio.input_mode.set("recording_only")
         self.studio.toggle_input_mode()

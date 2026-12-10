@@ -12,6 +12,7 @@ from .climax import (
 )
 from .manual_edit import load_manual_file
 from .manual_events import ManualEventError, merge_events
+from .auto_judgment import build_auto_judgment
 from .reference import analyze_reference
 from .music import energy_curve, supplied_beats
 from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, PlanError
@@ -486,11 +487,17 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                 # DOR_JSON anchors come from the dor.gg recording JSON offset
                 # (dor_flow.compute_sync); the offset is recorded too, and the
                 # match identity stays owner-confirmed, not verified.
-                method=project.get("sync_method") if project.get("sync_method") in ("AUTO_CLOCK_OCR","DOR_JSON") else "MANUAL_TWO_ANCHORS"
+                method=project.get("sync_method") if project.get("sync_method") in ("AUTO_CLOCK_OCR","DOR_JSON","COMBINED_DOR_JSON") else "MANUAL_TWO_ANCHORS"
                 sync_report={"method":method,"status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
-                if method=="DOR_JSON":
-                    sync_report["status"]="DOR_JSON_OFFSET"
-                    sync_report["match_identity"]="OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED"
+                if method in ("DOR_JSON","COMBINED_DOR_JSON"):
+                    sync_report["status"]=method+"_OFFSET"
+                    # Combined identity was verified by the GUI gate
+                    # before production (prepare() itself does not
+                    # re-verify the roster/kill comparison).
+                    sync_report["match_identity"]=(
+                        "SAME_MATCH_VERIFIED_BEFORE_PRODUCTION"
+                        if method=="COMBINED_DOR_JSON" else
+                        "OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED")
                     sync_report["sync_offset_seconds"]=sync.video0-sync.match0
             if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
             events=scan_rows(load_json(project["events_json"]))
@@ -596,6 +603,12 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     plan["reference_analysis"]=reference_report
     plan["scope"]="REPLAY_ONLY_CAPTURE" if replay_only else "RECORDING_PREVIEW_ONLY"
     plan["capture_handoff"]=draft_handoff(plan,sync,bool(replay) and not recording_only)
+    # Step 4: structured rule-based automatic judgment (per-shot
+    # effects / camera policy with reasons).  Attached to every plan
+    # so preview, production and the manifest share one calculation;
+    # it is applied only when effects おまかせ is selected, and a
+    # later AI layer can edit this structure (fallback stays RULES).
+    plan["auto_judgment"]=build_auto_judgment(plan)
     return video,music,plan,ffmpeg,ffprobe,start
 
 

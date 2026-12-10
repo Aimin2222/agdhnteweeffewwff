@@ -240,13 +240,16 @@ class DorDesktopGuiTests(unittest.TestCase):
 
     # -- material switch ---------------------------------------------
 
-    def test_default_material_replay_and_switch_shows_dor(self):
+    def test_default_material_combined_and_switch_shows_dor(self):
         studio = self.studio
-        self.assertEqual(studio.material_source.get(), "replay")
+        # One-screen spec: combined (dor + replay) is the initial
+        # material, so both groups show and the recording is chosen
+        # in the dor step, not step 4.
+        self.assertEqual(studio.material_source.get(), "combined")
         self.assertEqual(studio._simple_replay_group.winfo_manager(),
                          "grid")
-        self.assertEqual(studio._simple_dor_group.winfo_manager(), "")
-        self.assertEqual(studio._simple_rec_row.winfo_manager(), "grid")
+        self.assertEqual(studio._simple_dor_group.winfo_manager(), "grid")
+        self.assertEqual(studio._simple_rec_row.winfo_manager(), "")
 
         self._switch_material("dor")
         self.assertEqual(studio._simple_replay_group.winfo_manager(), "")
@@ -317,12 +320,14 @@ class DorDesktopGuiTests(unittest.TestCase):
         self.assertEqual(studio._simple_dor_sync_label.winfo_manager(),
                          "pack")
 
-    def test_dor_load_from_detailed_activates_dor_material(self):
+    def test_dor_load_from_detailed_keeps_combined_material(self):
         studio = self.studio
         studio.edit_mode.set("detailed")
         studio.toggle_edit_mode()
         self._load_dor()
-        self.assertEqual(studio.material_source.get(), "dor")
+        # Initial material is combined; loading dor data no longer
+        # switches to dor-only on its own.
+        self.assertEqual(studio.material_source.get(), "combined")
         self.assertEqual(studio.input_mode.get(), "both")
         self.assertEqual(studio.fields["aliases"].get(), "Aki, Aki#001")
 
@@ -449,6 +454,8 @@ class DorDesktopGuiTests(unittest.TestCase):
             [3])
 
     def test_detailed_capture_forbidden_on_dor_path(self):
+        # Dor-only path: select it explicitly (initial is combined).
+        self._switch_material("dor")
         self._load_dor()
         studio = self.studio
         studio.edit_mode.set("detailed")
@@ -462,6 +469,7 @@ class DorDesktopGuiTests(unittest.TestCase):
         self.assertEqual(self.confirm_calls, [])
 
     def test_detailed_hand_edited_anchors_become_manual(self):
+        self._switch_material("dor")
         self._load_dor()
         studio = self.studio
         studio.edit_mode.set("detailed")
@@ -486,6 +494,7 @@ class DorDesktopGuiTests(unittest.TestCase):
     # -- preset restore -------------------------------------------------
 
     def test_preset_same_session_keeps_dor_state(self):
+        self._switch_material("dor")
         self._load_dor()
         values = self.studio._collect_preset_values(str(self.output))
         self.studio._apply_preset_values(values)
@@ -494,6 +503,7 @@ class DorDesktopGuiTests(unittest.TestCase):
         self.assertFalse(self.studio._preset_manual_ok)
 
     def test_preset_other_data_clears_dor_manual_equivalent(self):
+        self._switch_material("dor")
         self._load_dor()
         values = self.studio._collect_preset_values(str(self.output))
         values["recording"] = str(self.dir / "other.mp4")

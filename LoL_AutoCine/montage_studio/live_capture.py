@@ -21,7 +21,7 @@ def validate_capture_options(options):
     if options is None:return None
     if not isinstance(options,dict) or set(options)!={"scope","confirmed_same_replay","confirmed_exclusive","approved"}:
         raise PlanError("撮影設定の形式が不正")
-    if options["scope"] not in ("scan","first","all","changed"):
+    if options["scope"] not in ("scan","first","all","auto","changed"):
         raise PlanError("撮影対象が不正")
     if options["confirmed_same_replay"] is not True or options["confirmed_exclusive"] is not True:
         raise PlanError("同一ROFLの再生・他のカメラアプリ停止を本人確認してください")
@@ -173,6 +173,77 @@ def windows_backend(require_capture=True):
     return Backend(ReplayAPI(),WGCWindowSource,scan_kills,parse_players,record_one_clip,PreferredGameAudio)
 
 
+def capture_selection(plan,scope,shot_ids=None,handoff=None):
+    """Per-shot filming decision shared by production and preview.
+
+    ``auto`` （おまかせ, combined design step 2) films only shots whose
+    capture proposal is ready (WAIT_LIVE_EVIDENCE) and which have a
+    cutaway range of at least 12 frames outside the protected kill
+    moment.  Every other shot stays recording footage, with the
+    reason recorded here so the GUI log and the manifest can explain
+    it.  ``first``/``all`` keep their existing meaning: the shots are
+    selected whether or not they are filmable, and capture_shots()
+    still stops loudly when a selected shot cannot be filmed.
+    """
+    if scope not in ("off","scan","first","all","auto","changed"):
+        raise PlanError("撮影対象が不正")
+    shots=plan.get("shots") if isinstance(plan,dict) else None
+    if not isinstance(shots,list) or not shots:
+        raise PlanError("撮影計画にショットがありません")
+    if handoff is None:
+        handoff=plan.get("capture_handoff") or {}
+    status={}
+    if isinstance(handoff,dict):
+        for row in handoff.get("shots") or []:
+            if isinstance(row,dict) and row.get("shot_id") is not None:
+                status[row["shot_id"]]=row
+    changed=set(shot_ids or ())
+    selection=[]
+    for index,shot in enumerate(shots):
+        shot_id=shot.get("shot_id") if isinstance(shot,dict) else None
+        row=status.get(shot_id) or {}
+        try:
+            ranges=[[int(a),int(b)] for a,b in cutaway_ranges(shot)]
+        except Exception:
+            ranges=[]
+        if row.get("status")=="WAIT_REPLAY":
+            reason="リプレイ未登録のため撮影できません"
+        elif row.get("status")!="WAIT_LIVE_EVIDENCE":
+            detail=str(row.get("reason") or row.get("status") or "不明")
+            reason=f"撮影計画HOLD（{detail}）"
+        elif not ranges:
+            reason=("切替区間なし（キル前後の保護区間を除くと"
+                    "12フレーム以上の区間がありません）")
+        else:
+            reason=None
+        filmable=reason is None
+        if scope=="auto":
+            selected=filmable
+        elif scope=="first":
+            selected=index==0
+            if not selected and reason is None:
+                reason="撮影範囲firstのため対象外"
+        elif scope=="all":
+            selected=True
+        elif scope=="changed":
+            selected=shot_id in changed
+            if not selected and reason is None:
+                reason="部分撮影の対象外"
+        elif scope=="scan":
+            selected=False
+            if reason is None:
+                reason="イベント取得のみ（撮影なし）"
+        else:  # off
+            selected=False
+            if reason is None:
+                reason="撮影off"
+        selection.append({"shot_id":shot_id,"selected":bool(selected),
+                          "filmable":bool(filmable),
+                          "reason":None if selected and filmable else reason,
+                          "cutaway_ranges":ranges})
+    return selection
+
+
 def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
@@ -184,16 +255,38 @@ def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=
     media.local_file(project["replay"],{".rofl"})
     sync=Sync(**plan["capture_handoff"]["sync_anchors"])
     handoff=draft_handoff(plan,sync,True)
+    plan["capture_handoff"]=handoff
     shots=plan["shots"]
     if opts["scope"]=="changed":
         if not shot_ids:raise PlanError("部分撮影範囲なし")
-        select=[s for s in shots if s["shot_id"] in shot_ids]
-        if set(shot_ids)!={s["shot_id"] for s in select}:raise PlanError("不明な部分撮影範囲")
     elif shot_ids is not None:raise PlanError("部分撮影にはscope=changedが必要")
-    elif opts["scope"]=="first":select=shots[:1]
-    else:select=shots
-    status={r["shot_id"]:r["status"] for r in handoff["shots"]}
-    if not select or any(status.get(s["shot_id"])!="WAIT_LIVE_EVIDENCE" or not cutaway_ranges(s) for s in select):
+    selection=capture_selection(plan,opts["scope"],shot_ids,handoff)
+    by_id={s["shot_id"]:s for s in shots}
+    select=[by_id[row["shot_id"]] for row in selection if row["selected"]]
+    if opts["scope"]=="changed" and set(shot_ids)!={s["shot_id"] for s in select}:
+        raise PlanError("不明な部分撮影範囲")
+    if opts["scope"]=="auto":
+        # おまかせ (design step 2): film what can be filmed, keep the
+        # rest as recording footage, and say why -- in the log here
+        # and in the manifest via plan["capture_selection"].  When
+        # nothing can be filmed, combined production stops instead
+        # of silently becoming a recording-only production.
+        plan["capture_selection"]={"scope":"auto","shots":selection}
+        skipped=[row for row in selection if not row["selected"]]
+        for row in skipped:
+            progress(f"撮影おまかせ：{row['shot_id']}は録画映像のまま"
+                     f"（{row['reason']}）")
+        if not select:
+            reasons="／".join(f"{row['shot_id']}: {row['reason']}"
+                              for row in skipped)
+            raise PlanError(
+                "撮影できるショットがありません"
+                f"（{reasons}）。録画だけの制作へは自動で切り替えません。"
+                "キルの選択を変えるか、「録画だけ」を明示的に選んでください")
+        progress(f"撮影おまかせ：{len(select)}ショットを3D撮影、"
+                 f"{len(skipped)}ショットは録画映像のまま")
+    elif not select or any(not row["filmable"] for row in selection
+                           if row["selected"]):
         raise PlanError("撮影計画または切替区間にHOLDがあります")
     export=load_json(project["events_json"]);events=scan_rows(export)
     if not isinstance(export,dict) or export.get("complete") is not True or not 0<number(export.get("length"),"export length")<=7200:

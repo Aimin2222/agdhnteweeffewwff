@@ -277,6 +277,34 @@ def beat_summary_text(analysis, section=None, limit=12):
     return "\n".join(lines)
 
 
+def music_auto_summary_text(result, analysis):
+    """One-line main-screen summary after automatic music analysis.
+
+    Example: "BPM 128.0／盛り上がり 0:42.0／ビートに合わせて
+    カットします".  A tempo-changing song shows its tempo map, and a
+    song without a clear climax says so instead of inventing one.
+    """
+    if analysis is None:
+        return "楽曲の解析：BPM・ビートを検出できませんでした"
+    tempo_map = [(float(start), float(bpm))
+                 for start, bpm in (getattr(analysis, "tempo_map", ()) or ())]
+    if len(tempo_map) > 1:
+        bpm_text = "BPM テンポ変化あり（" + " → ".join(
+            f"{_clock_text(start)}〜 {bpm:.1f}"
+            for start, bpm in tempo_map) + "）"
+    else:
+        bpm_text = f"BPM {float(analysis.bpm):.1f}"
+    if result is not None and result.method == "ENERGY_RISE_PLATEAU":
+        target = align_target(result)
+        climax_text = (f"盛り上がり {_clock_text(target)}"
+                       if target is not None else "盛り上がり検出済み")
+    else:
+        climax_text = "はっきりした盛り上がりなし"
+    beats = getattr(analysis, "beats", ()) or ()
+    return (f"{bpm_text}／{climax_text}／ビート {len(beats)}個"
+            "（ビートに合わせてカットします）")
+
+
 def detect_file(path, ffmpeg, ffprobe, max_seconds=900.0,
                 return_analysis=False):
     """Detect the climax over a whole music file (GUI button path).
@@ -462,6 +490,8 @@ class MusicSectionState:
     """
 
     MANUAL_STATUS = "楽曲の区間は手動で指定しています"
+    AUTO_STATUS = ("楽曲の区間を自動選択します"
+                   "（盛り上がりを含む区間。手で編集するとOFFになります）")
     EDITED_STATUS = "楽曲の区間を手動で編集したため、自動選択をOFFにしました"
 
     def __init__(self):

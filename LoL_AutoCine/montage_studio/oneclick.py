@@ -8,8 +8,14 @@ JSON file (schema AC_MONTAGE_PROJECT_PRESET_V1) under the app's
 mode / effects / callout) and the output folder.
 
 What a preset NEVER stores: manual kills (they live in their own
-``*_manual.json`` file), the BLUE/RED filming approvals (re-taken
-every production), and any secret (there is none to store).
+``*_manual.json`` file), the BLUE/RED filming approvals and the
+same-match verification result (both are re-taken every production;
+step 5 of combined-dor-replay-design.md), and any secret (there is
+none to store).  It DOES store the material combination
+(combined / dor / replay), the dor.gg JSON paths, the target
+riot id, the assist toggle and the unchecked kill ids, so loading
+a preset restores the same setup -- verification still has to be
+run again before a combined production can film.
 
 One-click production loads the auto-saved ``_last.json`` (or a
 selected preset), refuses loudly when an asset is missing, decides
@@ -56,21 +62,32 @@ PRESET_DEFAULTS = {
     "encoder_policy": "auto", "output_mode": "horizontal",
     "preset": "auto", "instruction": "", "model": "",
     "capture_scope": "off", "mode": MODE_AUTO,
-    "effects_preset": "既定", "project_preset": "",
+    # Step 4 defaults: effects おまかせ and music-section
+    # auto-selection.  Saved presets keep their explicit values.
+    "effects_preset": "おまかせ", "project_preset": "",
     "include_deaths": False, "auto_clock": False, "auto_sync": False,
     "same_match": False, "climax_align": True,
-    "music_section_auto": False, "callout": False,
+    "music_section_auto": True, "callout": False,
     "effects": {},
+    # Step 5 (combined preset consistency): material combination and
+    # the dor/combined setup.  material_source "" marks a legacy
+    # preset saved before step 5; the GUI then infers the material
+    # the old way instead of guessing a new one.
+    "material_source": "", "dor_total_json": "", "dor_clip_json": "",
+    "target_riot_id": "", "include_assists": False,
+    "excluded_event_ids": [],
 }
-_ASSET_KEYS = ("recording", "replay", "music", "reference", "events_json")
+_ASSET_KEYS = ("recording", "replay", "music", "reference", "events_json",
+               "dor_total_json", "dor_clip_json")
 _ENUMS = {
     "input_mode": ("both", "recording_only", "replay_only"),
     "encoder_policy": ("auto", "nvenc", "cpu"),
     "output_mode": ("horizontal", "vertical", "both"),
     "mode": MODES,
     "preset": ("auto", "clean", "cinematic", "impact"),
-    "capture_scope": ("off", "scan", "first", "all"),
+    "capture_scope": ("off", "scan", "first", "all", "auto"),
     "model": ("", "qwen3:1.7b", "qwen3:4b"),
+    "material_source": ("", "combined", "dor", "replay"),
 }
 
 
@@ -87,6 +104,21 @@ def _validate_effects(value):
     return checked.get("effects", {})
 
 
+def _validate_excluded(value):
+    """Unchecked kill ids: a list of non-negative ints, de-duplicated
+    in first-seen order.  Anything else fails loudly."""
+    if not isinstance(value, list):
+        raise ValueError("プリセットの excluded_event_ids の型が不正です")
+    out = []
+    for item in value:
+        if type(item) is not int or item < 0:
+            raise ValueError(
+                "プリセットの excluded_event_ids の値が不正です")
+        if item not in out:
+            out.append(item)
+    return out
+
+
 def validate_preset_values(values):
     """Return a complete preset values dict.
 
@@ -96,11 +128,14 @@ def validate_preset_values(values):
     """
     if not isinstance(values, dict):
         raise ValueError("プリセットの内容が不正です")
-    out = {k: (dict(v) if isinstance(v, dict) else v)
+    out = {k: (dict(v) if isinstance(v, dict)
+               else list(v) if isinstance(v, list) else v)
            for k, v in PRESET_DEFAULTS.items()}
     for key, value in values.items():
         if key == "effects":
             out["effects"] = _validate_effects(value)
+        elif key == "excluded_event_ids":
+            out["excluded_event_ids"] = _validate_excluded(value)
         elif key in PRESET_DEFAULTS:
             if type(value) is not type(PRESET_DEFAULTS[key]):
                 raise ValueError(f"プリセットの {key} の型が不正です")
@@ -109,6 +144,9 @@ def validate_preset_values(values):
     for key, allowed in _ENUMS.items():
         if out[key] not in allowed:
             raise ValueError(f"プリセットの {key} の値が不正です：{out[key]}")
+    # Same-match confirmation is never restored from a preset, even
+    # a hand-edited one: it is re-taken for every production.
+    out["same_match"] = False
     return out
 
 

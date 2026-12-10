@@ -36,6 +36,7 @@ from pathlib import Path
 
 from . import media
 from .direction import validate_style
+from .live_capture import capture_selection
 from .planner import FPS, PlanError
 from .production import _plan_check
 from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
@@ -57,17 +58,28 @@ def _canonical(value):
                       sort_keys=True, separators=(",", ":"))
 
 
-def timeline_model(plan):
+def timeline_model(plan, capture_scope="off"):
     """Build the timeline display model from a plan dict (no FFmpeg).
 
     Returns {"duration_frames", "duration_seconds", "shots": [...],
-    "beat_frames", "beat_seconds", "kill_marks": [...], "climax": {...} | None}.
+    "beat_frames", "beat_seconds", "kill_marks": [...], "climax": {...} | None,
+    "capture_scope", "capture_summary"}.
     Each shot band carries start/end (frames and seconds), length, kill
     count and the anchor position; each kill mark carries its output
     frame/seconds, role and shot. "climax" carries the drop and climax
     section in output seconds (from plan["climax_analysis"] when
     prepare() ran, else from plan["climax_frame"]), or None when no
     climax was detected. Raises PlanError when the plan shape is invalid.
+
+    capture_scope is the effective filming policy the preview should
+    show (combined design step 2): each band also carries
+    "capture_planned", "capture_ranges" (output-frame ranges where
+    the 3D camera replaces the recording; the whole shot for
+    replay-only) and "capture_reason" (why a shot stays recording
+    footage under auto/first/all).  The decision comes from
+    live_capture.capture_selection(), the same helper production
+    uses, so the preview cannot promise filming production would
+    not do.  The draft video itself stays recording-based.
     """
     if not isinstance(plan, dict) or plan.get("schema") != "AC_MONTAGE_PLAN_V1":
         raise PlanError("プレビューには有効な計画が必要です")
@@ -76,6 +88,16 @@ def timeline_model(plan):
     shots = plan.get("shots")
     if not isinstance(shots, list) or not 1 <= len(shots) <= 200:
         raise PlanError("プレビューには1〜200ショットの計画が必要です")
+    if capture_scope not in ("off", "scan", "first", "all", "auto"):
+        raise PlanError("プレビューの撮影範囲が不正です")
+    try:
+        selection = {row["shot_id"]: row
+                     for row in capture_selection(plan, capture_scope)}
+    except PlanError:
+        # A hand-built plan without a capture handoff still previews;
+        # it just cannot promise any filming.
+        selection = {}
+    replay_only = plan.get("input_mode") == "replay_only"
     bands = []
     marks = []
     for shot in shots:
@@ -107,6 +129,15 @@ def timeline_model(plan):
                           "output_seconds": frame / FPS,
                           "role": role, "shot_id": shot["shot_id"],
                           "event_id": ident})
+        row = selection.get(shot["shot_id"]) or {}
+        planned = bool(row.get("selected") and row.get("filmable"))
+        if planned and replay_only:
+            ranges = [[start, end]]
+        elif planned:
+            ranges = [[start + a, start + b]
+                      for a, b in row.get("cutaway_ranges") or []]
+        else:
+            ranges = []
         bands.append({"shot_id": shot["shot_id"],
                       "output_start": start, "output_end": end,
                       "start_seconds": start / FPS,
@@ -117,15 +148,30 @@ def timeline_model(plan):
                       "event_count": len(shot_events),
                       "anchor_output": anchor,
                       "anchor_seconds": anchor / FPS,
-                      "events": shot_events})
+                      "events": shot_events,
+                      "capture_planned": planned,
+                      "capture_ranges": ranges,
+                      "capture_range_seconds": [
+                          [a / FPS, b / FPS] for a, b in ranges],
+                      "capture_reason": (None if planned
+                                         else row.get("reason"))})
     duration = plan.get("duration_frames")
     if type(duration) is not int or duration <= 0:
         raise PlanError("計画の長さが不正です")
     beats = plan.get("beat_frames", [])
     if not isinstance(beats, list) or any(type(b) is not int for b in beats):
         raise PlanError("計画のビート形式が不正です")
+    planned_count = sum(1 for b in bands if b["capture_planned"])
+    if capture_scope in ("first", "all", "auto"):
+        capture_summary = (
+            f"3D撮影予定 {planned_count}/{len(bands)}ショット"
+            "（緑＝3Dカメラ、灰色＝録画）")
+    else:
+        capture_summary = "3D撮影なし（録画映像）"
     return {"duration_frames": duration,
             "duration_seconds": duration / FPS,
+            "capture_scope": capture_scope,
+            "capture_summary": capture_summary,
             "shots": bands,
             "beat_frames": list(beats),
             "beat_seconds": [b / FPS for b in beats],

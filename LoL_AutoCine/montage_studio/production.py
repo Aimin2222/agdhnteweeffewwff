@@ -16,6 +16,7 @@ import tempfile
 import uuid
 
 from . import media
+from .auto_judgment import auto_judgment_summary, styles_for_plan
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import capture_shots, collect_event_export, validate_capture_options
 from .planner import FPS, PlanError, Sync, number
@@ -554,13 +555,16 @@ def _inherited_effects(old):
     revise()/revise_events() when the caller passes none: a revision
     keeps the parent's effects unless the caller explicitly says
     otherwise (the GUI passes its current section-07 values, which
-    win when given). Returns (effects, callout)."""
-    requested = old.get("direction", {}).get("requested", {}) if isinstance(old, dict) else {}
-    return requested.get("effects"), bool(requested.get("callout"))
+    win when given). Returns (effects, callout, effects_auto); an
+    auto parent stays auto unless the caller explicitly overrides."""
+    direction = old.get("direction", {}) if isinstance(old, dict) else {}
+    requested = direction.get("requested", {})
+    return (requested.get("effects"), bool(requested.get("callout")),
+            direction.get("effects_mode") == "auto")
 
 
 def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",model=None,capture=None,
-            effects=None,callout=False,stop=None,progress=lambda s:None,exclude_event_ids=None):
+            effects=None,callout=False,effects_auto=False,stop=None,progress=lambda s:None,exclude_event_ids=None):
     """Produce one montage MP4 (and its manifest) from a project.
 
     exclude_event_ids (optional): event ids (int or str) the user
@@ -568,12 +572,18 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     never enter the plan. The scanner export file itself is NOT
     filtered (the filming identity check needs the full match set).
     """
-    project=_snapshot(project)
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
     replay_only=project.get("input_mode")=="replay_only"
     if recording_only and opts is not None:
         raise PlanError("録画のみモードでは3D撮影はできません。撮影を「off」にしてください")
+    if opts is not None and project.get("sync_method")=="DOR_JSON":
+        # Dor-only production never films (combined design 5.1):
+        # filming requires the combined same-match verification,
+        # whose projects carry COMBINED_DOR_JSON instead.
+        raise PlanError("dor.gg録画だけの制作では3D撮影はできません。"
+                        "両方使う制作で同じ試合の確認を通してから"
+                        "撮影してください")
     if replay_only:
         # Replay-only has no recording: the filmed take IS the footage.
         # Filming is required, and scope must actually film ("scan"
@@ -584,7 +594,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             raise PlanError("リプレイモードでは3D撮影が必要です。撮影を first / all にしてください")
         if opts["scope"] not in ("first","all"):
             raise PlanError("リプレイモードでは撮影 scope は first / all にしてください（scan だけでは映像ができません）")
-    if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/allのみ")
+    if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/all/autoのみ")
+    project=_snapshot(project)
     if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
     # Shorts: which orientations to render. Validated here (before
     # _output_paths), so a bad output_mode fails fast. "both"
@@ -650,9 +661,16 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # project key -- _snapshot() already passes styles through
             # and _key() hashes the style, so cache separation is
             # automatic. with_effects() is a no-op when nothing was
-            # selected, so the default output is unchanged.
-            style=with_effects(style,effects,callout)
-            styles={s["shot_id"]:shot_style(style,s) for s in plan["shots"]}
+            # selected, so the manual default output is unchanged.
+            # Step 4 おまかせ: per-shot effects from the plan's
+            # structured auto_judgment (same calculation as preview).
+            styles,judgment=styles_for_plan(
+                plan,style,effects=effects,callout=callout,
+                effects_auto=effects_auto)
+            style=with_effects(style,None if effects_auto else effects,
+                               callout)
+            if effects_auto:
+                progress(auto_judgment_summary(judgment))
             _stop(stop)
             raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
             captures=_capture_record(root,raw)
@@ -693,7 +711,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 rows,candidate,qa=_render_bundle(aroot,vproject,plan,styles,acaptures,assets,engine,ffmpeg,ffprobe,start,stop,bundle_progress)
                 manifest={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":assets,"engine":engine,
                           "plan":plan,"styles":styles,"segments":rows,"captures":acaptures,"music_start":start,
-                          "direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},"qa":qa,"parent":None,
+                          "direction":{"requested":style,"instruction":instruction,"preset":preset,
+                                       "effects_mode":"auto" if effects_auto else "manual",**direction},"qa":qa,"parent":None,
                           "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if acaptures else "NOT_RUN",
                           "formal_montage_acceptance":False}
                 results[aspect]=_finish(aroot,aout,candidate,manifest,assets,stop)
@@ -747,7 +766,7 @@ def _load_parent(path,ffmpeg,ffprobe):
 
 
 def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",
-           camera_factor=None,capture=None,effects=None,callout=False,stop=None,progress=lambda s:None):
+           camera_factor=None,capture=None,effects=None,callout=False,effects_auto=None,stop=None,progress=lambda s:None):
     """Whole intersecting shots only, cached bytes for every unchanged shot.
     Recapture is an explicit new operation, never inherited from history.
     """
@@ -759,6 +778,17 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
         p,old_root,old=_load_parent(manifest_path,ffmpeg,ffprobe)
         parent_sha=_sha(p)
+        if opts is not None and (
+                old["project"].get("input_mode")=="recording_only"
+                or old["project"].get("sync_method")=="DOR_JSON"):
+            # Recapture in a revision must not bypass the dor-only
+            # filming ban / combined verification (step 5).  A
+            # combined parent (COMBINED_DOR_JSON) may recapture its
+            # changed shots; capture_shots re-scans and match_scan
+            # re-verifies against the parent combined export.
+            raise PlanError(
+                "dor.gg録画だけの制作の部分修正では3D撮影はできません。"
+                "両方使う制作で同じ試合の確認を通して作り直してください")
         if begin is None and end is None:
             interval=revision_range(instruction)
             if interval is None:raise PlanError("修正範囲を秒または時刻で明示してください")
@@ -787,15 +817,28 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         # the video inconsistent. The GUI does not pass effects here.
         # effects=None inherits; an explicit {} removes them from
         # changed shots. callout=False inherits the parent's value.
-        inherited_effects, inherited_callout = _inherited_effects(old)
-        if effects is None:
+        inherited_effects, inherited_callout, inherited_auto = \
+            _inherited_effects(old)
+        if effects_auto is None:
+            effects_auto = inherited_auto and effects is None
+        if effects is None and not effects_auto:
             effects = inherited_effects
         if not callout:
             callout = inherited_callout
-        style = with_effects(style, effects, callout)
+        auto_styles,judgment=styles_for_plan(
+            plan,style,effects=effects,callout=callout,
+            effects_auto=effects_auto)
+        style = with_effects(style, None if effects_auto else effects,
+                             callout)
+        if effects_auto:
+            progress(auto_judgment_summary(judgment))
+        # Keep the structured auto judgment in step with the
+        # revised plan/styles recorded in the new manifest.
+        plan["auto_judgment"]=judgment
         styles=copy.deepcopy(old["styles"])
         for s in plan["shots"]:
-            if s["shot_id"] in changed:styles[s["shot_id"]]=shot_style(style,s)
+            if s["shot_id"] in changed:
+                styles[s["shot_id"]]=auto_styles[s["shot_id"]]
         plan["revision"]={"changed_shots":sorted(changed),"requested_seconds":[begin,end],
                           "rendered":True,"parent_manifest_sha256":parent_sha}
         # NVENC: resolve the encoder before creating the output dir.
@@ -834,7 +877,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
             if _sha(p)!=parent_sha or not _same(fresh,old):raise PlanError("旧制作履歴の変更HOLD")
             m={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":old["project"],"assets":old["assets"],
                "engine":old["engine"],"plan":plan,"styles":styles,"segments":rows,
-               "captures":captures,"music_start":old["music_start"],"direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},
+               "captures":captures,"music_start":old["music_start"],"direction":{"requested":style,"instruction":instruction,"preset":preset,"effects_mode":"auto" if effects_auto else "manual",**direction},
                "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
                "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if captures else "NOT_RUN",
                "formal_montage_acceptance":False}
@@ -843,7 +886,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
 
 
 def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_json=None,
-                  instruction="",preset="auto",effects=None,callout=False,stop=None,progress=lambda s:None):
+                  instruction="",preset="auto",effects=None,callout=False,effects_auto=None,stop=None,progress=lambda s:None):
     """Re-plan from the CURRENT manual-events file, then re-render.
 
     Step 6 (kill-time edit): after the user adds/edits/deletes manual
@@ -875,9 +918,15 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         p,old_root,old=_load_parent(manifest_path,ffmpeg,ffprobe)
         parent_sha=_sha(p)
         if old.get("captures"):
+            # A re-plan can move/renumber shots, so filmed takes
+            # (including combined dor+replay productions) cannot be
+            # remapped safely: refuse clearly instead of silently
+            # dropping or misattributing the 3D footage.
             raise PlanError("3D撮影ありの制作は、手動イベント修正後の再計画に未対応です。"
-                "手動キルの追加・修正・削除をした制作は、録画のみの制作で再計画してください。"
-                "3D撮影の再計画対応は別工程です")
+                "両方使う制作も含め、撮影済み素材を新しいショット一覧へ"
+                "対応付けられないためです。手動キルを直した場合は、"
+                "通常の制作で作り直してください（同じ試合の確認と"
+                "撮影承認は取り直します）")
         project=copy.deepcopy(old["project"])
         mpath=manual_events_json or project.get("manual_events_json")
         if not mpath:
@@ -904,12 +953,24 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         style,direction=choose_direction(instruction,preset)
         # Effects are inherited from the parent unless the caller
         # explicitly overrides them (same rule as revise()).
-        inherited_effects, inherited_callout = _inherited_effects(old)
-        if effects is None:
+        inherited_effects, inherited_callout, inherited_auto = \
+            _inherited_effects(old)
+        if effects_auto is None:
+            effects_auto = inherited_auto and effects is None
+        if effects is None and not effects_auto:
             effects = inherited_effects
         if not callout:
             callout = inherited_callout
-        style = with_effects(style, effects, callout)
+        # The re-planned plan carries a fresh auto_judgment; auto
+        # styles are computed for every shot so the cache-key change
+        # detection below compares shot + final style, as before.
+        auto_styles,judgment=styles_for_plan(
+            plan,style,effects=effects,callout=callout,
+            effects_auto=effects_auto)
+        style = with_effects(style, None if effects_auto else effects,
+                             callout)
+        if effects_auto:
+            progress(auto_judgment_summary(judgment))
         # NVENC: resolve the encoder before creating the output dir
         # (explicit "nvenc" fails loudly here when unavailable). The
         # engine stays old["engine"], as in revise().
@@ -928,19 +989,25 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
                 changed=set()
                 for i,shot in enumerate(new_shots):
                     sid=shot["shot_id"]
-                    key=_key(shot,styles[sid],None,old["assets"],old["engine"])
+                    # Manual mode keeps the carried style for the key
+                    # check (existing reuse semantics); auto mode
+                    # checks the freshly judged style, so a shot
+                    # whose judgment changed is re-rendered.
+                    check_style=(auto_styles[sid] if effects_auto
+                                 else styles[sid])
+                    key=_key(shot,check_style,None,old["assets"],old["engine"])
                     if key!=old["segments"][i]["cache_key"]:
                         changed.add(sid)
                 for shot in new_shots:
                     if shot["shot_id"] in changed:
-                        styles[shot["shot_id"]]=shot_style(style,shot)
+                        styles[shot["shot_id"]]=auto_styles[shot["shot_id"]]
                 rows,candidate,qa=_render_bundle(root,vproject,plan,styles,{},old["assets"],old["engine"],
                                                 ffmpeg,ffprobe,start,stop,progress,
                                                 parent=old,parent_root=old_root,changed=changed)
             else:
                 # Shot list changed (kill added/deleted): full re-render.
                 # Positional segment reuse cannot apply across renumbering.
-                styles={s["shot_id"]:shot_style(style,s) for s in new_shots}
+                styles=auto_styles
                 changed={s["shot_id"] for s in new_shots}
                 rows,candidate,qa=_render_bundle(root,vproject,plan,styles,{},old["assets"],old["engine"],
                                                 ffmpeg,ffprobe,start,stop,progress)
@@ -955,7 +1022,7 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
             if _sha(p)!=parent_sha or not _same(fresh,old):raise PlanError("旧制作履歴の変更HOLD")
             m={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":old["assets"],
                "engine":old["engine"],"plan":plan,"styles":styles,"segments":rows,
-               "captures":{},"music_start":start,"direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},
+               "captures":{},"music_start":start,"direction":{"requested":style,"instruction":instruction,"preset":preset,"effects_mode":"auto" if effects_auto else "manual",**direction},
                "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
                "windows_replay_capture":"NOT_RUN","formal_montage_acceptance":False}
             return _finish(root,out,candidate,m,old["assets"],stop)
