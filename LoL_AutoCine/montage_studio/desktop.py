@@ -53,15 +53,36 @@ class DerivedSyncCache:
 
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
-    required=("recording","music","aliases") if values.get("allow_event_scan") else ("recording","music","events_json","aliases")
+    input_mode=values.get("input_mode","both")
+    if input_mode not in ("both","recording_only","replay_only"):
+        raise ValueError("制作モードが不正です")
+    if input_mode=="recording_only":
+        # No scanner events, no replay, no sync: the only event source
+        # is the manual-events file, and the identity sync is built by
+        # prepare(). Music and aliases stay required (design section 2.1).
+        required=("recording","music","aliases")
+        message="録画・楽曲・対象名が必要です"
+    elif input_mode=="replay_only":
+        required=("replay","music","aliases")
+        message="リプレイ・楽曲・対象名が必要です"
+    else:
+        required=("recording","music","aliases") if values.get("allow_event_scan") else ("recording","music","events_json","aliases")
+        message="録画・楽曲・イベントJSON・対象名が必要です"
     if any(not values.get(k,"").strip() for k in required):
-        raise ValueError("録画・楽曲・イベントJSON・対象名が必要です")
+        raise ValueError(message)
     project={"schema":"AC_MONTAGE_PROJECT_V1",
         **{k:values.get(k,"").strip() for k in ("recording","music","events_json")},
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
         "music_start":float(values.get("music_start") or 0),
-        "preferences":{"include_deaths":bool(values.get("include_deaths",False))}}
-    if values.get("auto_sync"):
+        "preferences":{"include_deaths":bool(values.get("include_deaths",False))},
+        "input_mode":input_mode}
+    if input_mode in ("recording_only","replay_only"):
+        # No sync keys in either new mode: prepare() builds the identity
+        # sync. Any sync checkboxes left on from another mode are
+        # ignored here, never passed through. (replay_only is rejected
+        # by prepare() until feature 2(b) lands.)
+        pass
+    elif values.get("auto_sync"):
         if not values.get("same_match"):
             raise ValueError("同じ試合の連続録画であることを確認してください")
         project["auto_sync"]=True
@@ -90,6 +111,7 @@ class Studio:
         self.preset=tk.StringVar(value="auto")
         self.instruction=tk.StringVar(value="")
         self.model=tk.StringVar(value="")
+        self.input_mode=tk.StringVar(value="both")
         self.capture_scope=tk.StringVar(value="off")
         self.approved_blue=tk.BooleanVar(value=False);self.approved_red=tk.BooleanVar(value=False)
         self.settings_text=tk.StringVar(value="自動演出 / 録画のみ / AIなし")
@@ -116,15 +138,26 @@ class Studio:
         ttk.Label(p,text="制作候補版：録画編集・任意の3D撮影・区間修正。実機未検証の撮影は本人の事前確認が必要です。",
                   wraplength=740).pack(anchor="w",pady=(0,8))
         files=ttk.LabelFrame(p,text="01   素材登録",padding=8);files.pack(fill="x")
+        ttk.Label(files,text="制作モード").grid(row=0,column=0,sticky="w",pady=2)
+        mode_frame=ttk.Frame(files);mode_frame.grid(row=0,column=1,columnspan=2,sticky="w",pady=2)
+        for value,label in (("both","両方"),("recording_only","録画のみ"),
+                            ("replay_only","リプレイのみ（準備中）")):
+            ttk.Radiobutton(mode_frame,text=label,variable=self.input_mode,
+                            value=value,command=self.toggle_input_mode).pack(side="left",padx=(0,10))
         rows=(("recording","実プレイ動画",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
               ("replay","リプレイ（任意）",(("ROFL","*.rofl"),)),
               ("music","楽曲",(("音声","*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.mp4"),)),
               ("reference","参考動画 / URL",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
               ("events_json","スキャンイベント",(("JSON","*.json"),)))
+        self._file_widgets={}
         for i,(key,label,types) in enumerate(rows):
-            ttk.Label(files,text=label).grid(row=i,column=0,sticky="w",pady=2)
-            ttk.Entry(files,textvariable=self.fields[key]).grid(row=i,column=1,sticky="ew",padx=8,pady=2)
-            ttk.Button(files,text="選択",command=lambda k=key,t=types:self.pick(k,t)).grid(row=i,column=2)
+            r=i+1
+            ttk.Label(files,text=label).grid(row=r,column=0,sticky="w",pady=2)
+            entry=ttk.Entry(files,textvariable=self.fields[key])
+            entry.grid(row=r,column=1,sticky="ew",padx=8,pady=2)
+            button=ttk.Button(files,text="選択",command=lambda k=key,t=types:self.pick(k,t))
+            button.grid(row=r,column=2)
+            self._file_widgets[key]=(entry,button)
         files.columnconfigure(1,weight=1)
         sync=ttk.LabelFrame(p,text="02   試験版の同期情報（秒）",padding=8);sync.pack(fill="x",pady=(8,0))
         ttk.Label(sync,text="対象名（別名はカンマ区切り）").grid(row=0,column=0,columnspan=2,sticky="w")
@@ -135,14 +168,16 @@ class Studio:
             ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=r,column=c+1,sticky="ew",pady=2,padx=(0,8))
         sync.columnconfigure(1,weight=1);sync.columnconfigure(3,weight=1)
         ttk.Checkbutton(sync,text="デスも採用する",variable=self.deaths).grid(row=4,column=0,columnspan=4,sticky="w",pady=(2,0))
-        ttk.Checkbutton(sync,text="試合時計OCRで自動同期（Tesseractが必要）",variable=self.auto_clock,command=self._on_auto_clock).grid(row=5,column=0,columnspan=4,sticky="w")
+        self._auto_clock_check=ttk.Checkbutton(sync,text="試合時計OCRで自動同期（Tesseractが必要）",variable=self.auto_clock,command=self._on_auto_clock)
+        self._auto_clock_check.grid(row=5,column=0,columnspan=4,sticky="w")
         ttk.Label(sync,text="時計範囲 x,y,w,h (0〜1)").grid(row=6,column=0,columnspan=2,sticky="w")
         ttk.Entry(sync,textvariable=self.fields["clock_roi"]).grid(row=6,column=2,columnspan=2,sticky="ew")
         for c,k,label in ((0,"clock_start","OCR開始秒（任意）"),(2,"clock_end","OCR終了秒（任意）")):
             ttk.Label(sync,text=label).grid(row=7,column=c,sticky="w")
             ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=7,column=c+1,sticky="ew")
         ttk.Checkbutton(sync,text="同じ試合の連続録画（途中カット・停止なし）",variable=self.same_match).grid(row=8,column=0,columnspan=4,sticky="w")
-        ttk.Checkbutton(sync,text="自動同期（時計OCR・ROI自動検出）",variable=self.auto_sync,command=self._on_auto_sync).grid(row=9,column=0,columnspan=4,sticky="w")
+        self._auto_sync_check=ttk.Checkbutton(sync,text="自動同期（時計OCR・ROI自動検出）",variable=self.auto_sync,command=self._on_auto_sync)
+        self._auto_sync_check.grid(row=9,column=0,columnspan=4,sticky="w")
         self.detect_btn=ttk.Button(sync,text="同期を自動検出",command=self.detect_sync)
         self.detect_btn.grid(row=10,column=0,sticky="w")
         ttk.Label(sync,textvariable=self.sync_status,wraplength=700).grid(row=10,column=1,columnspan=3,sticky="w")
@@ -150,6 +185,7 @@ class Studio:
         self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (6,7)]
         self.same_match_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==8]
         self.auto_sync_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==10]
+        self._sync_mode_widgets=[self._auto_clock_check,self._auto_sync_check]
         self.toggle_sync_mode()
         out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
@@ -208,6 +244,34 @@ class Studio:
             self.auto_clock.set(False)
         self.toggle_sync_mode()
 
+    def toggle_input_mode(self):
+        """Show only the inputs the selected production mode needs.
+
+        recording_only: events_json and replay are disabled (not
+        required), and the sync-specific controls are hidden (the
+        identity sync needs no anchors). replay_only: recording is
+        disabled. both: everything enabled. Aliases / music start /
+        duration / deaths stay visible in every mode -- they are still
+        required (aliases and music) or still meaningful. The sync
+        section itself is composed inside toggle_sync_mode().
+        """
+        mode=self.input_mode.get()
+        rec_only=mode=="recording_only"
+        rep_only=mode=="replay_only"
+        for key,(entry,button) in self._file_widgets.items():
+            if (rec_only and key in ("events_json","replay")) or \
+                    (rep_only and key=="recording"):
+                entry.configure(state="disabled")
+                button.configure(state="disabled")
+            else:
+                entry.configure(state="normal")
+                button.configure(state="normal")
+        self.toggle_sync_mode()
+        if rec_only:
+            self.manual_status.set("録画のみモード：リプレイが無いため、キルは手動追加のみになります")
+        else:
+            self.manual_status.set(f"手動追加：{len(self.manual_events)}件")
+
     def toggle_sync_mode(self):
         """Show only the controls for the selected sync mode.
 
@@ -217,19 +281,29 @@ class Studio:
         fields show only for clock OCR; the same-match confirmation
         shows for either OCR mode; the auto-detect button shows only
         for auto sync. Music start/duration (row 3) always show.
+
+        In recording-only / replay-only mode there is no sync to enter
+        (the identity sync is built by prepare()), so every
+        sync-specific control is hidden -- including the two mode
+        checkboxes themselves. Aliases / music / deaths (rows 0, 3, 4)
+        are not part of this method and stay visible.
         """
-        show_manual = not self.auto_clock.get() and not self.auto_sync.get()
+        show_sync=self.input_mode.get()=="both"
+        for widget in self._sync_mode_widgets:
+            if show_sync: widget.grid()
+            else: widget.grid_remove()
+        show_manual = show_sync and not self.auto_clock.get() and not self.auto_sync.get()
         for widget in self.manual_anchor_widgets:
             if show_manual: widget.grid()
             else: widget.grid_remove()
         for widget in self.clock_widgets:
-            if self.auto_clock.get(): widget.grid()
+            if show_sync and self.auto_clock.get(): widget.grid()
             else: widget.grid_remove()
         for widget in self.same_match_widgets:
-            if self.auto_clock.get() or self.auto_sync.get(): widget.grid()
+            if show_sync and (self.auto_clock.get() or self.auto_sync.get()): widget.grid()
             else: widget.grid_remove()
         for widget in self.auto_sync_widgets:
-            if self.auto_sync.get(): widget.grid()
+            if show_sync and self.auto_sync.get(): widget.grid()
             else: widget.grid_remove()
 
     def _detect_sync_sync(self, progress=lambda s: None):
@@ -310,15 +384,60 @@ class Studio:
                 self.messages.put(("sync_failed", str(e)))
         threading.Thread(target=worker, daemon=True).start()
 
+    def _recording_only_anchors(self):
+        """Identity anchors for recording-only mode: video time IS match time.
+
+        Probes the recording duration (ffprobe) and builds the same
+        identity anchors prepare() uses (frame-quantized length, via
+        project.recording_only_sync). Returns (anchors, None) or
+        (None, reason). Probed on each call (ffprobe is fast) so a
+        replaced recording can never reuse stale anchors.
+        """
+        from dataclasses import asdict as _asdict
+
+        from . import media
+        from .project import VIDEO, recording_only_sync
+        recording = self.fields["recording"].get().strip()
+        if not recording:
+            return None, "録画を登録してください"
+        try:
+            ffmpeg, ffprobe = media.tools()
+            video = media.local_file(recording, VIDEO)
+            source_info = media.probe(video, ffprobe)
+            sync = recording_only_sync(media.duration(source_info, "video"))
+        except Exception as e:
+            return None, f"録画の長さを確認できませんでした：{e}"
+        return _asdict(sync), None
+
+    def _display_anchors(self):
+        """Anchors for the event-list display (video-time column).
+
+        Recording-only: identity anchors from the recording length
+        (video time IS match time). Otherwise the manual anchors from
+        the fields (None when not entered -- rows show "—" as before).
+        A probe failure also yields None (rows show "—", no crash).
+        """
+        if self.input_mode.get() == "recording_only":
+            anchors, _error = self._recording_only_anchors()
+            return anchors
+        return self._anchors_dict()
+
     def _manual_anchors(self, action="手動追加"):
         """Return (anchors, error) for manual kill add/edit.
 
+        recording_only: identity anchors from the recording length
+        (video time IS match time -- no manual sync to enter).
         auto_sync on: use the cached derived_sync, detecting on demand
         (synchronously; the heavy OCR runs once per project and is
         then cached). auto_clock on: refuse, as before (no manual
         anchor exists). Otherwise: manual anchors from the fields.
         Returns (None, message) on failure.
         """
+        if self.input_mode.get() == "recording_only":
+            anchors, error = self._recording_only_anchors()
+            if error is not None:
+                return None, error
+            return anchors, None
         if self.auto_sync.get():
             sync, error = self._detect_sync_sync(
                 lambda s: (self.sync_status.set(s),
@@ -411,7 +530,7 @@ class Studio:
         """
         for item in self.manual_tree.get_children():
             self.manual_tree.delete(item)
-        rows=list_rows(self.manual_events,self.manual_notes,self._anchors_dict())
+        rows=list_rows(self.manual_events,self.manual_notes,self._display_anchors())
         for row in rows:
             video="—" if row["video_time"] is None else f"{row['video_time']:.3f}"
             match="—" if row["match_time"] is None else f"{row['match_time']:.3f}"
@@ -696,10 +815,23 @@ class Studio:
         values["auto_clock"]=self.auto_clock.get()
         values["auto_sync"]=self.auto_sync.get()
         values["same_match"]=self.same_match.get()
+        values["input_mode"]=self.input_mode.get()
         values["allow_event_scan"]=self.capture_scope.get()!="off"
         try:
             project=project_from_fields(values)
-            if values["auto_sync"]:
+            if project.get("input_mode")=="recording_only":
+                # Manual kills are the only event source: refuse to
+                # start with none (same fail-loud rule as a failed
+                # manual save -- never produce a plan that silently
+                # drops what the user entered, or in this case an
+                # empty plan). 3D capture is not available without a
+                # replay, so a capture scope other than "off" is
+                # refused instead of silently ignored.
+                if not self.manual_events:
+                    raise ValueError("録画のみモードでは手動キルが少なくとも1件必要です。先にキル時刻を追加してください")
+                if self.capture_scope.get()!="off":
+                    raise ValueError("録画のみモードでは3D撮影はできません。撮影を「off」にしてください")
+            if values["auto_sync"] and project.get("input_mode")=="both":
                 # A cached auto-detected Sync is passed as manual anchors
                 # (with sync_method recorded), so prepare() does not run
                 # the heavy OCR a second time. Without a cache the

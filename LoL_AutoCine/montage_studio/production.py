@@ -44,7 +44,7 @@ def _file_info(path):
     return {"bytes":after.st_size,"sha256":digest}
 
 
-def _fingerprints(project,require_events=True):
+def _fingerprints(project,require_events=None):
     result={}
     for name in ("recording","music","events_json","replay","reference"):
         p=project.get(name)
@@ -54,6 +54,13 @@ def _fingerprints(project,require_events=True):
             continue
         path=media.local_file(p)
         result[name]={"path":str(path),**_file_info(path)}
+    # require_events=None means "decide from the mode": a recording-only
+    # production has no scanner events (the manual-events file is the
+    # only event source, and it is deliberately not fingerprinted --
+    # see _snapshot), so events_json is not required. Other modes keep
+    # the old default (required). Explicit True/False still wins.
+    if require_events is None:
+        require_events=project.get("input_mode")!="recording_only"
     required={"recording","music"}|({"events_json"} if require_events else set())
     if not required<=set(result):raise PlanError("素材不足")
     return result
@@ -121,8 +128,15 @@ def _snapshot(project):
     # deliberately NOT fingerprinted (_fingerprints covers only the
     # immutable inputs): the user edits this file between produce() and
     # revise_events(), so a hash check would wrongly block the revision.
+    # input_mode / auto_sync / sync_method are kept too: they are mode
+    # flags, not authorization, and prepare() needs them after the
+    # snapshot (dropping input_mode would make a recording-only project
+    # fall back to both-mode requirements; dropping auto_sync would make
+    # prepare() fail with "choose exactly one..." when no sync was
+    # pre-detected by the GUI).
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
-             "player_aliases","music_start","music_duration","preferences","beats","manual_events_json")
+             "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
+             "input_mode","auto_sync","sync_method")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -252,6 +266,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             stop=None,progress=lambda s:None):
     project=_snapshot(project)
     opts=validate_capture_options(capture)
+    recording_only=project.get("input_mode")=="recording_only"
+    if recording_only and opts is not None:
+        raise PlanError("録画のみモードでは3D撮影はできません。撮影を「off」にしてください")
     if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/allのみ")
     if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
     out,root=_output_paths(output)
@@ -260,7 +277,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
         try:
             _stop(stop)
             progress("素材の原本とツールを確認中")
-            if not project.get("events_json"):
+            if not project.get("events_json") and not recording_only:
                 if opts is None:raise PlanError("イベントJSONまたは本人確認したROFLイベント取得が必要")
                 preexisting=_fingerprints(project,require_events=False)
                 # Deposit the generated source evidence in this immutable bundle.
