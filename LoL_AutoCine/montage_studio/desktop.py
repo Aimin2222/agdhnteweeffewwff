@@ -6,6 +6,7 @@ import os
 import queue
 import threading
 import tkinter as tk
+from dataclasses import asdict
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
 from .manual_add import build_manual_add, manual_events_path_for
@@ -21,6 +22,35 @@ from .production import produce, revise, revise_events
 from .direction import revision_range
 
 
+class DerivedSyncCache:
+    """Cache for a GUI auto-detected Sync, keyed by recording path.
+
+    Pure logic, no tkinter: testable headlessly. Auto-detection
+    (clock OCR) is heavy (up to ~180 Tesseract calls, worst 1-2 min),
+    so it runs once per project and the result is reused for manual
+    kill add/edit. The cache is keyed by the recording file path:
+    get() returns None when the recording differs, so a stale sync is
+    never applied to another file. Use clear() to discard explicitly
+    (e.g. when the recording is replaced).
+    """
+    def __init__(self):
+        self.recording = None
+        self.sync = None
+
+    def store(self, recording, sync):
+        self.recording = str(recording)
+        self.sync = sync
+
+    def get(self, recording):
+        if self.sync is None:
+            return None
+        return self.sync if self.recording == str(recording) else None
+
+    def clear(self):
+        self.recording = None
+        self.sync = None
+
+
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
     required=("recording","music","aliases") if values.get("allow_event_scan") else ("recording","music","events_json","aliases")
@@ -31,7 +61,11 @@ def project_from_fields(values):
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
         "music_start":float(values.get("music_start") or 0),
         "preferences":{"include_deaths":bool(values.get("include_deaths",False))}}
-    if values.get("auto_clock"):
+    if values.get("auto_sync"):
+        if not values.get("same_match"):
+            raise ValueError("同じ試合の連続録画であることを確認してください")
+        project["auto_sync"]=True
+    elif values.get("auto_clock"):
         if not values.get("same_match"):
             raise ValueError("同じ試合の連続録画であることを確認してください")
         project["clock_ocr"]={"roi":[float(x.strip()) for x in values.get("clock_roi","").split(",")],
@@ -64,6 +98,10 @@ class Studio:
         self.deaths=tk.BooleanVar(value=False)
         self.auto_clock=tk.BooleanVar(value=False)
         self.same_match=tk.BooleanVar(value=False)
+        self.auto_sync=tk.BooleanVar(value=False)
+        self.derived_sync=DerivedSyncCache()
+        self._detecting=False
+        self.sync_status=tk.StringVar(value="")
         self.manual_events=[]
         self.manual_notes={}
         self._manual_loaded_path=None
@@ -97,15 +135,22 @@ class Studio:
             ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=r,column=c+1,sticky="ew",pady=2,padx=(0,8))
         sync.columnconfigure(1,weight=1);sync.columnconfigure(3,weight=1)
         ttk.Checkbutton(sync,text="デスも採用する",variable=self.deaths).grid(row=4,column=0,columnspan=4,sticky="w",pady=(2,0))
-        ttk.Checkbutton(sync,text="試合時計OCRで自動同期（Tesseractが必要）",variable=self.auto_clock,command=self.toggle_clock).grid(row=5,column=0,columnspan=4,sticky="w")
+        ttk.Checkbutton(sync,text="試合時計OCRで自動同期（Tesseractが必要）",variable=self.auto_clock,command=self._on_auto_clock).grid(row=5,column=0,columnspan=4,sticky="w")
         ttk.Label(sync,text="時計範囲 x,y,w,h (0〜1)").grid(row=6,column=0,columnspan=2,sticky="w")
         ttk.Entry(sync,textvariable=self.fields["clock_roi"]).grid(row=6,column=2,columnspan=2,sticky="ew")
         for c,k,label in ((0,"clock_start","OCR開始秒（任意）"),(2,"clock_end","OCR終了秒（任意）")):
             ttk.Label(sync,text=label).grid(row=7,column=c,sticky="w")
             ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=7,column=c+1,sticky="ew")
         ttk.Checkbutton(sync,text="同じ試合の連続録画（途中カット・停止なし）",variable=self.same_match).grid(row=8,column=0,columnspan=4,sticky="w")
-        self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])>=6]
-        self.toggle_clock()
+        ttk.Checkbutton(sync,text="自動同期（時計OCR・ROI自動検出）",variable=self.auto_sync,command=self._on_auto_sync).grid(row=9,column=0,columnspan=4,sticky="w")
+        self.detect_btn=ttk.Button(sync,text="同期を自動検出",command=self.detect_sync)
+        self.detect_btn.grid(row=10,column=0,sticky="w")
+        ttk.Label(sync,textvariable=self.sync_status,wraplength=700).grid(row=10,column=1,columnspan=3,sticky="w")
+        self.manual_anchor_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (1,2)]
+        self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (6,7)]
+        self.same_match_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==8]
+        self.auto_sync_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==10]
+        self.toggle_sync_mode()
         out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
@@ -153,10 +198,140 @@ class Studio:
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="both",expand=True,pady=(6,0))
         root.after(150,self.poll)
 
-    def toggle_clock(self):
+    def _on_auto_clock(self):
+        if self.auto_clock.get():
+            self.auto_sync.set(False)
+        self.toggle_sync_mode()
+
+    def _on_auto_sync(self):
+        if self.auto_sync.get():
+            self.auto_clock.set(False)
+        self.toggle_sync_mode()
+
+    def toggle_sync_mode(self):
+        """Show only the controls for the selected sync mode.
+
+        The three modes are mutually exclusive: manual anchors,
+        clock OCR (ROI entered by hand), auto sync (ROI auto-detected).
+        Manual anchors show only when neither OCR mode is on; the ROI
+        fields show only for clock OCR; the same-match confirmation
+        shows for either OCR mode; the auto-detect button shows only
+        for auto sync. Music start/duration (row 3) always show.
+        """
+        show_manual = not self.auto_clock.get() and not self.auto_sync.get()
+        for widget in self.manual_anchor_widgets:
+            if show_manual: widget.grid()
+            else: widget.grid_remove()
         for widget in self.clock_widgets:
-            if self.auto_clock.get():widget.grid()
-            else:widget.grid_remove()
+            if self.auto_clock.get(): widget.grid()
+            else: widget.grid_remove()
+        for widget in self.same_match_widgets:
+            if self.auto_clock.get() or self.auto_sync.get(): widget.grid()
+            else: widget.grid_remove()
+        for widget in self.auto_sync_widgets:
+            if self.auto_sync.get(): widget.grid()
+            else: widget.grid_remove()
+
+    def _detect_sync_sync(self, progress=lambda s: None):
+        """Detect the sync by auto clock-OCR (synchronous core).
+
+        Returns (sync, error): sync is a planner.Sync, or None when
+        detection failed (error is the Japanese reason). Uses the
+        cached derived_sync when it belongs to the current recording;
+        otherwise runs read_clock_sync_auto() once and caches it.
+        progress is a plain callback (no tkinter use here) so the
+        caller can show progress on its own thread.
+        """
+        from . import media
+        from .project import VIDEO
+        from .sync_ocr import read_clock_sync_auto
+        recording = self.fields["recording"].get().strip()
+        if not recording:
+            return None, "録画を登録してください"
+        cached = self.derived_sync.get(recording)
+        if cached is not None:
+            return cached, None
+        if not self.same_match.get():
+            return None, "同じ試合の連続録画であることを確認してください"
+        try:
+            ffmpeg, _ffprobe = media.tools()
+            video = media.local_file(recording, VIDEO)
+            source_info = media.probe(video, _ffprobe)
+            sync, _report = read_clock_sync_auto(
+                video, source_info, {"continuous_same_match": True},
+                ffmpeg, progress)
+        except Exception as e:
+            return None, str(e)
+        self.derived_sync.store(recording, sync)
+        return sync, None
+
+    def _show_derived_sync(self, sync):
+        """Display a detected Sync (read-only anchors) in the status line."""
+        self.sync_status.set(
+            f"自動同期を検出しました：試合 {sync.match0:.3f}秒＝録画 {sync.video0:.3f}秒、"
+            f"試合 {sync.match1:.3f}秒＝録画 {sync.video1:.3f}秒")
+        self.append(f"自動同期を検出しました：{sync}")
+
+    def detect_sync(self):
+        """Run auto clock-OCR sync detection in a background thread.
+
+        The result (Sync or a clear failure reason) arrives through
+        poll() as ("sync_detected", ...) / ("sync_failed", ...), so
+        the GUI stays responsive during the heavy OCR work (up to
+        ~180 Tesseract calls, worst 1-2 min). Detection runs once per
+        project; the result is cached in derived_sync.
+        """
+        if self.running or self._detecting:
+            return
+        recording = self.fields["recording"].get().strip()
+        if not recording:
+            messagebox.showwarning("自動同期", "録画を登録してください")
+            return
+        if not self.same_match.get():
+            messagebox.showwarning("自動同期", "同じ試合の連続録画であることを確認してください")
+            return
+        cached = self.derived_sync.get(recording)
+        if cached is not None:
+            self._show_derived_sync(cached)
+            return
+        self._detecting = True
+        self.sync_status.set("同期を自動検出中…（時計OCR、最大1〜2分かかります）")
+        self.detect_btn.configure(state="disabled")
+
+        def worker():
+            try:
+                sync, error = self._detect_sync_sync(
+                    lambda s: self.messages.put(("progress", s)))
+                if error is not None:
+                    self.messages.put(("sync_failed", error))
+                else:
+                    self.messages.put(("sync_detected", sync))
+            except Exception as e:
+                self.messages.put(("sync_failed", str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _manual_anchors(self, action="手動追加"):
+        """Return (anchors, error) for manual kill add/edit.
+
+        auto_sync on: use the cached derived_sync, detecting on demand
+        (synchronously; the heavy OCR runs once per project and is
+        then cached). auto_clock on: refuse, as before (no manual
+        anchor exists). Otherwise: manual anchors from the fields.
+        Returns (None, message) on failure.
+        """
+        if self.auto_sync.get():
+            sync, error = self._detect_sync_sync(
+                lambda s: (self.sync_status.set(s),
+                           self.root.update_idletasks()))
+            if error is not None:
+                return None, f"自動同期に失敗しました：{error}。手動アンカーを入力してください"
+            return asdict(sync), None
+        if self.auto_clock.get():
+            return None, f"{action}は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください"
+        anchors = self._anchors_dict()
+        if anchors is None:
+            return None, "同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください"
+        return anchors, None
 
     def _manual_fail(self,msg,title="手動追加"):
         self.manual_status.set(msg);self.append(msg)
@@ -271,11 +446,9 @@ class Studio:
         try:video_time=float(raw)
         except (TypeError,ValueError):
             self._manual_fail(f"録画時刻は数値で入力してください（入力：{raw!r}）");return
-        if self.auto_clock.get():
-            self._manual_fail("手動追加は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください");return
-        try:anchors={k:float(self.fields[k].get()) for k in ("match0","video0","match1","video1")}
-        except (TypeError,ValueError):
-            self._manual_fail("同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください");return
+        anchors,error=self._manual_anchors()
+        if error is not None:
+            self._manual_fail(error);return
         aliases=[a.strip() for a in self.fields["aliases"].get().split(",") if a.strip()]
         killer=self.kill_killer.get().strip() or (aliases[0] if aliases else "")
         victim=self.kill_victim.get().strip()
@@ -332,11 +505,9 @@ class Studio:
         if not self._ensure_manual_loaded():return
         entry=self._selected_manual_row()
         if entry is None:return
-        if self.auto_clock.get():
-            self._manual_fail("手動修正は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください","手動修正");return
-        anchors=self._anchors_dict()
-        if anchors is None:
-            self._manual_fail("同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください","手動修正");return
+        anchors,error=self._manual_anchors("手動修正")
+        if error is not None:
+            self._manual_fail(error,"手動修正");return
         rows=list_rows([entry],self.manual_notes,anchors)
         current_video=rows[0]["video_time"] if rows else None
         initial_video=f"{current_video:.3f}" if current_video is not None else ""
@@ -404,11 +575,9 @@ class Studio:
         """Step 4 scanner correction: new time for a scanner event_id."""
         if self.running:return
         if not self._ensure_manual_loaded():return
-        if self.auto_clock.get():
-            self._manual_fail("手動修正は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください","手動修正");return
-        anchors=self._anchors_dict()
-        if anchors is None:
-            self._manual_fail("同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください","手動修正");return
+        anchors,error=self._manual_anchors("手動修正")
+        if error is not None:
+            self._manual_fail(error,"手動修正");return
         values=self._manual_edit_dialog("スキャナ時刻の修正",[
             ("スキャナのイベントID", "",14),
             ("新しい録画時刻（秒）","",14),
@@ -440,6 +609,11 @@ class Studio:
     def pick(self,key,types):
         v=filedialog.askopenfilename(filetypes=[*types,("すべて","*.*")])
         if v:
+            if key=="recording" and self.fields[key].get()!=v:
+                # A new recording invalidates the auto-detected sync:
+                # never apply a sync detected for another file.
+                self.derived_sync.clear()
+                self.sync_status.set("")
             self.fields[key].set(v)
             if key in ("events_json","recording"):
                 # A previous session's manual-events file, if any, becomes
@@ -520,10 +694,21 @@ class Studio:
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
         values["auto_clock"]=self.auto_clock.get()
+        values["auto_sync"]=self.auto_sync.get()
         values["same_match"]=self.same_match.get()
         values["allow_event_scan"]=self.capture_scope.get()!="off"
         try:
             project=project_from_fields(values)
+            if values["auto_sync"]:
+                # A cached auto-detected Sync is passed as manual anchors
+                # (with sync_method recorded), so prepare() does not run
+                # the heavy OCR a second time. Without a cache the
+                # project keeps auto_sync=True and prepare() detects it.
+                cached=self.derived_sync.get(values["recording"])
+                if cached is not None:
+                    project["sync"]=asdict(cached)
+                    project["sync_method"]="AUTO_CLOCK_OCR"
+                    project.pop("auto_sync",None)
             if self.manual_events:
                 mpath=self.save_manual_events()
                 if mpath is None:raise ValueError("手動イベントの保存に失敗したため、制作を開始しません")
@@ -606,6 +791,16 @@ class Studio:
                 tag,data=self.messages.get_nowait()
                 if tag=="progress":
                     self.status.set(data);self.append(data)
+                elif tag=="sync_detected":
+                    self._detecting=False
+                    self.detect_btn.configure(state="normal")
+                    self._show_derived_sync(data)
+                elif tag=="sync_failed":
+                    self._detecting=False
+                    self.detect_btn.configure(state="normal")
+                    msg=f"自動同期に失敗しました：{data}。手動アンカーを入力してください"
+                    self.sync_status.set(msg);self.append(msg)
+                    messagebox.showwarning("自動同期",msg)
                 else:
                     self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
                     if tag=="result":

@@ -175,14 +175,30 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     source_info=media.probe(video,ffprobe);music_info=media.probe(music,ffprobe)
     media.stream(source_info,"audio")  # never silently discard game audio
     vf=int(media.duration(source_info,"video")*FPS+1e-6)
-    if ("sync" in project)==("clock_ocr" in project):
-        raise PlanError("choose exactly one of manual sync or local clock OCR")
+    sync_keys=[k for k in ("sync","clock_ocr","auto_sync") if k in project]
+    if len(sync_keys)!=1:
+        raise PlanError("choose exactly one of manual sync, local clock OCR or auto sync")
     if "clock_ocr" in project:
         from .sync_ocr import read_clock_sync
         sync,sync_report=read_clock_sync(video,source_info,project["clock_ocr"],ffmpeg,progress)
+    elif "auto_sync" in project:
+        if project["auto_sync"] is not True:
+            raise PlanError("auto_sync must be true")
+        from .sync_ocr import read_clock_sync_auto
+        try:
+            sync,sync_report=read_clock_sync_auto(
+                video,source_info,{"continuous_same_match":True},ffmpeg,progress)
+        except PlanError as exc:
+            # Never fall back to a guessed sync: a wrong sync shifts
+            # every kill, which is worse than no sync at all. The user
+            # switches to manual anchors instead.
+            raise PlanError(f"自動同期に失敗しました：{exc}。手動アンカーを入力してください") from exc
     else:
         sync=Sync(**project["sync"])
-        sync_report={"method":"MANUAL_TWO_ANCHORS","status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
+        # The GUI may pre-detect the sync and pass it as manual anchors;
+        # sync_method records that honestly instead of MANUAL_TWO_ANCHORS.
+        method=project.get("sync_method") if project.get("sync_method")=="AUTO_CLOCK_OCR" else "MANUAL_TWO_ANCHORS"
+        sync_report={"method":method,"status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
     if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
     events=scan_rows(load_json(project["events_json"]))
     aliases=project["player_aliases"]

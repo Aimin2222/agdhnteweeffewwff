@@ -84,7 +84,10 @@ def _ocr_variant(source,ffmpeg,tesseract,t,crop,filters):
                   "-map","0:v:0","-vf",f"crop={w}:{h}:{x}:{y},{filters},showinfo",
                   "-frames:v","1","-an","-f","image2pipe","-vcodec","png","-"],timeout=20)
     hits=re.findall(r"\bpts_time:([0-9.eE+-]+)",p.stderr.decode("utf-8","replace"))
-    if len(hits)!=1 or not p.stdout:return None
+    # showinfo may log one extra buffered frame after the -frames:v 1
+    # output limit stops the pipeline; the first hit is the frame that
+    # becomes the PNG, so it is the timestamp to verify.
+    if not hits or not p.stdout:return None
     pts=float(hits[0])
     if not math.isfinite(pts) or abs(pts-t)>.12:
         return None
@@ -146,3 +149,101 @@ def read_clock_sync(source,source_info,config,ffmpeg,progress=lambda s:None):
         if len(rows)<9:raise PlanError("clock OCR recognition insufficient; check ROI or use manual anchors")
         windows.append(rows)
     return infer_sync(windows)
+
+
+# Provisional candidate ROIs for the LoL HUD clock (normalized [x, y, w, h]).
+# The HUD clock sits at the top-center of the screen. These values are
+# provisional and MUST be calibrated against real recordings (PC test):
+# HUD scale changes or other resolutions (e.g. 2560x1440) may move the
+# clock's relative position, so candidates may need to be added per
+# resolution. A candidate that fails _crop for the frame size is skipped,
+# not an error.
+_AUTO_CLOCK_ROIS = (
+    [0.455, 0.002, 0.09, 0.045],
+    [0.43, 0.0, 0.14, 0.05],
+    [0.40, 0.0, 0.20, 0.06],
+    [0.47, 0.005, 0.06, 0.035],
+)
+
+
+def auto_clock_roi(source, source_info, ffmpeg, tesseract, progress=lambda s: None):
+    """Find the HUD clock region (ROI) automatically.
+
+    Tries each candidate ROI in _AUTO_CLOCK_ROIS at three probe times
+    (25% / 50% / 75% of the recording) and counts how often the
+    existing _ocr_frame() reads a valid MM:SS clock. The candidate
+    with the most successful reads wins. Requires at least two probe
+    times with a valid read; otherwise raises PlanError (the user is
+    asked to enter the ROI by hand or use manual anchors).
+
+    Reads must also be strictly increasing with probe time: a crop
+    that cuts the clock can read a wrong-but-valid time, and a
+    monotonic series is a cheap sanity check against such a crop.
+    (A consistently truncated read can still pass this check, so the
+    candidate list itself must be calibrated on real recordings.)
+
+    No new OCR logic: the existing _ocr_frame() / _ocr_variant()
+    (3 preprocessing variants, confidence >= 70, PSM 7) are reused.
+    """
+    v = media.stream(source_info, "video")
+    width, height = int(v["width"]), int(v["height"])
+    duration = media.duration(source_info, "video")
+    if duration < 10:
+        raise PlanError("自動同期には10秒以上の録画が必要です")
+    probes = sorted({duration * f for f in (0.25, 0.5, 0.75)})
+    best = None  # (reads, roi)
+    for roi in _AUTO_CLOCK_ROIS:
+        try:
+            crop = _crop(roi, width, height)
+        except PlanError:
+            continue
+        reads = []  # (probe PTS, clock seconds)
+        for t in probes:
+            row = _ocr_frame(source, ffmpeg, tesseract, t, crop)
+            if row is not None:
+                reads.append(row)
+        if len(reads) < 2:
+            continue
+        if any(reads[i + 1][1] <= reads[i][1]
+               for i in range(len(reads) - 1)):
+            continue
+        progress(f"時計の位置を確認中：候補 {roi} → {len(reads)}回読取")
+        if best is None or len(reads) > best[0]:
+            best = (len(reads), list(roi))
+    if best is None:
+        raise PlanError("時計の位置を自動で特定できませんでした（時計範囲を手入力することもできます）")
+    return best[1]
+
+
+def read_clock_sync_auto(source, source_info, config, ffmpeg, progress=lambda s: None):
+    """Auto-detect the HUD clock ROI, then run the existing clock OCR.
+
+    config is {"continuous_same_match": True} (optionally "start" /
+    "end"). No ROI in config. Returns (sync, sync_report) exactly like
+    read_clock_sync, except sync_report["method"] == "AUTO_CLOCK_OCR"
+    and sync_report["auto_roi"] records the detected ROI.
+
+    continuous_same_match must be True (same as read_clock_sync: never
+    assume a continuous recording without the user's confirmation).
+    Any failure raises PlanError with a clear reason; the caller must
+    fall back to manual anchors, never to a guessed sync.
+    """
+    if not isinstance(config, dict) or config.get("continuous_same_match") is not True:
+        raise PlanError("confirm continuous recording of the same match before OCR")
+    allowed = {"start", "end", "continuous_same_match"}
+    if set(config) - allowed:
+        raise PlanError("unsupported OCR configuration")
+    executable = shutil.which("tesseract")
+    if not executable:
+        raise PlanError("ローカルの Tesseract がありません")
+    executable = str(media.local_file(Path(executable).resolve(strict=True)))
+    roi = auto_clock_roi(source, source_info, ffmpeg, executable, progress)
+    full_config = {"roi": roi, "continuous_same_match": True}
+    for key in ("start", "end"):
+        if key in config:
+            full_config[key] = config[key]
+    sync, report = read_clock_sync(source, source_info, full_config, ffmpeg, progress)
+    report = dict(report)
+    report["method"] = "AUTO_CLOCK_OCR"
+    report["auto_roi"] = roi
+    return sync, report
