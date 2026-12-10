@@ -67,9 +67,53 @@ def effect_filter(style,shot):
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.):
+    """Render one shot segment. Two paths:
+
+    Recording path (source given): the recording is input [0] for video
+    and game audio; `capture` (a filmed MP4) is overlaid only during
+    the safe cutaway ranges (the existing behavior).
+
+    Filming-only path (source is None, replay-only mode): there is no
+    recording. `capture` (the filmed MP4) is the ONLY video input and
+    `capture_audio` (the filmed native WAV) is the ONLY audio input;
+    no cutaway overlay is applied -- the whole shot IS the filmed
+    footage, whose camera plan is the footage. `capture_audio_offset`
+    is the native audio offset (seconds, 0..3) recorded in the capture
+    QA: the game audio inside the WAV starts that far into the file,
+    so the WAV input is seeked by it to align audio with video.
+
+    The filmed MP4 starts at the shot start (validate_take checks its
+    duration against the shot length, allowing up to 6 extra frames);
+    the shared trim=end_frame={n} drops any overshoot, so no -ss seek
+    is applied to the video input.
+    """
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
+    if source is None:
+        # Filming-only: the filmed take is the video, the filmed WAV is
+        # the game audio. Both are required.
+        if capture is None or capture_audio is None:
+            raise media.MediaError("撮影のみの描画には撮影MP4と撮影WAVの両方が必要です")
+        capture=media.local_file(capture)
+        capture_audio=media.local_file(capture_audio)
+        try:
+            offset=float(capture_audio_offset)
+        except (TypeError,ValueError) as exc:
+            raise media.MediaError("撮影音声のオフセットが不正です") from exc
+        if not 0<=offset<=3:
+            raise media.MediaError("撮影音声のオフセットが範囲外です（0〜3秒）")
+        args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+              "-protocol_whitelist","file,pipe","-i",capture,
+              "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
+        graph=(f"[0:v:0]{NORMALIZE},trim=end_frame={n},setpts=PTS-STARTPTS[v];"
+               f"[v]"+effect_filter(style,shot)+"[outv];"
+               f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
+               f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
+        args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
+               "-t",d,"-r","60","-fps_mode","cfr",*ENCODE,dst]
+        media.call(args,timeout=1200)
+        return
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           "-protocol_whitelist","file,pipe","-i",source]
@@ -119,8 +163,14 @@ def verify_segment(path,frames,ffmpeg,ffprobe):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None):
-    """One bounded conservative FX retry; never hide capture or final QA failure."""
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.):
+    """One bounded conservative FX retry; never hide capture or final QA failure.
+
+    Filming-only (source is None, replay-only mode): `capture` (filmed
+    MP4) and `capture_audio` (filmed native WAV) are required, plus the
+    audio offset from the capture QA; all three are passed through to
+    render_segment. The fallback (clean style) retry is unchanged.
+    """
     style=validate_style(style)
     n=shot["output_end"]-shot["output_start"]
     dest=root/filename
@@ -129,7 +179,8 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     for index,actual in enumerate((style,fallback)):
         candidate=root/(filename+f".try{index}.mov")
         try:
-            render_segment(source,shot,candidate,ffmpeg,actual,capture=capture)
+            render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
+                           capture_audio=capture_audio,capture_audio_offset=capture_audio_offset)
             qa=verify_segment(candidate,n,ffmpeg,ffprobe)
         except media.MediaError:
             if candidate.exists():candidate.unlink()

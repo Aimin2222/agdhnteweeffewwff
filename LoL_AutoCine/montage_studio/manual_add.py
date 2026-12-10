@@ -93,11 +93,19 @@ def build_manual_add(existing_entries, video_time, anchors, killer, victim):
     return result.entries, match_time, list(result.warnings)
 
 
-def manual_events_path_for(events_json, recording):
+def manual_events_path_for(events_json, recording, replay=None):
     """File path for the manual-events JSON, beside events_json (or recording).
 
-    events_json, recording: path strings (may be empty). Returns the path
-    string, or None when neither is given (then the list stays in memory only).
+    events_json, recording: path strings (may be empty). replay: the ROFL
+    path (optional, replay-only scan mode). Returns the path string, or
+    None when none is given (then the list stays in memory only).
+
+    Priority: events_json > recording > replay. The replay fallback
+    matters in replay-only scan mode: before the scan runs there is no
+    events_json and no recording, so without it a manual kill added
+    pre-scan would have nowhere to save (and Studio.start() would
+    refuse to start). The file sits beside the ROFL as
+    <replay-stem>_manual.json.
     """
     events_json = events_json.strip() if isinstance(events_json, str) else ""
     if events_json:
@@ -107,4 +115,7 @@ def manual_events_path_for(events_json, recording):
         folder = os.path.dirname(recording)
         name = "manual_events.json"
         return os.path.join(folder, name) if folder else name
+    replay = replay.strip() if isinstance(replay, str) else ""
+    if replay:
+        return os.path.splitext(replay)[0] + "_manual.json"
     return None

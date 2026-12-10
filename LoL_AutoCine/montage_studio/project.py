@@ -179,68 +179,126 @@ def recording_only_sync(duration):
     return Sync(0, 0, end, end)
 
 
+def replay_only_sync(length):
+    """Identity Sync for replay-only mode: match time IS the timeline.
+
+    The sync end is the frame-quantized replay length (vf/FPS, not the
+    raw float length): the planner works in frames, and the anchor-range
+    check requires video1 <= vf/FPS. It differs from the raw length by
+    less than one frame (1/60s); to_video/to_match stay exact identity.
+    A replay under 5 seconds cannot form a Sync (two anchors at least
+    5 seconds apart, same as manual anchors).
+    """
+    length = number(length, "replay length")
+    vf = int(length * FPS + 1e-6)
+    if vf < 5 * FPS:
+        raise PlanError("リプレイモードには5秒以上のリプレイが必要です")
+    end = vf / FPS
+    return Sync(0, 0, end, end)
+
+
+def _replay_length(events_data):
+    """Replay length (seconds) from a scanner export dict.
+
+    Replay-only mode needs the replay length to build the identity sync
+    and the total frame count. The length lives in the export dict
+    ("length", written by collect_event_export). A bare event list
+    carries no length, so it cannot drive replay-only mode.
+    """
+    if isinstance(events_data, dict):
+        length = events_data.get("length")
+        if length is not None:
+            return number(length, "replay length")
+    raise PlanError("リプレイモードではイベント出力にリプレイ長（length）が必要です。"
+                    "スキャンし直すか、length を含むイベントJSONを使ってください")
+
+
 def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     if not isinstance(project,dict) or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
         raise PlanError("unsupported project schema")
     input_mode=project.get("input_mode","both")
     if input_mode not in ("both","recording_only","replay_only"):
         raise PlanError("input_mode must be 'both', 'recording_only' or 'replay_only'")
-    if input_mode=="replay_only":
-        # The next implementation step (feature 2(b) of the design).
-        # Fail loudly instead of silently falling back to "both".
-        raise PlanError("リプレイモードはまだ実装されていません。録画のみモードか両方モードを使ってください")
+    replay_only=input_mode=="replay_only"
     recording_only=input_mode=="recording_only"
     ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
-    video=media.local_file(project["recording"],VIDEO)
     music=media.local_file(project["music"],AUDIO)
     # ROFL is registered only. A local reference is analyzed separately below.
     # Recording-only has no replay: a registered value is ignored (the
     # GUI disables the replay field in this mode), never validated.
+    # Replay-only has no recording: the ROFL is required (it is the only
+    # source of footage, via 3D filming).
     replay=project.get("replay")
-    if replay and not recording_only:media.local_file(replay,{".rofl"})
+    if replay_only:
+        if not replay:
+            raise PlanError("リプレイモードではリプレイ（ROFL）が必要です")
+        media.local_file(replay,{".rofl"})
+    elif replay and not recording_only:
+        media.local_file(replay,{".rofl"})
     reference=project.get("reference","")
     if not isinstance(reference,str):raise PlanError("invalid reference metadata")
-    source_info=media.probe(video,ffprobe);music_info=media.probe(music,ffprobe)
-    media.stream(source_info,"audio")  # never silently discard game audio
-    duration=media.duration(source_info,"video")
-    vf=int(duration*FPS+1e-6)
-    if recording_only:
-        # No sync is needed or allowed: the identity sync makes video
-        # time and match time the same. A sync specification alongside
-        # this mode is a contradiction, rejected early instead of
-        # silently ignored.
+    music_info=media.probe(music,ffprobe)
+    if replay_only:
+        # No recording to probe. Events and the replay length come from
+        # the scanner export; the sync is the identity sync (match time
+        # IS the timeline). A sync specification alongside this mode is
+        # a contradiction, rejected early instead of silently ignored
+        # (same rule as recording-only).
         if any(k in project for k in ("sync","clock_ocr","auto_sync")):
-            raise PlanError("録画のみモードでは同期の指定（sync / clock_ocr / auto_sync）は不要です。指定を外してください")
-        sync=recording_only_sync(duration)
-        sync_report={"method":"RECORDING_ONLY_IDENTITY","status":"VIDEO_TIME_IS_MATCH_TIME"}
-        events=[]
+            raise PlanError("リプレイモードでは同期の指定（sync / clock_ocr / auto_sync）は不要です。指定を外してください")
+        if not project.get("events_json"):
+            raise PlanError("リプレイモードではスキャンイベント（events_json）が必要です。"
+                            "イベントJSONを登録するか、撮影スキャンで取得してください")
+        events_data=load_json(project["events_json"])
+        length=_replay_length(events_data)
+        sync=replay_only_sync(length)
+        sync_report={"method":"REPLAY_ONLY_IDENTITY","status":"MATCH_TIME_IS_TIMELINE"}
+        events=scan_rows(events_data)
+        vf=int(length*FPS+1e-6)
+        video=None
     else:
-        sync_keys=[k for k in ("sync","clock_ocr","auto_sync") if k in project]
-        if len(sync_keys)!=1:
-            raise PlanError("choose exactly one of manual sync, local clock OCR or auto sync")
-        if "clock_ocr" in project:
-            from .sync_ocr import read_clock_sync
-            sync,sync_report=read_clock_sync(video,source_info,project["clock_ocr"],ffmpeg,progress)
-        elif "auto_sync" in project:
-            if project["auto_sync"] is not True:
-                raise PlanError("auto_sync must be true")
-            from .sync_ocr import read_clock_sync_auto
-            try:
-                sync,sync_report=read_clock_sync_auto(
-                    video,source_info,{"continuous_same_match":True},ffmpeg,progress)
-            except PlanError as exc:
-                # Never fall back to a guessed sync: a wrong sync shifts
-                # every kill, which is worse than no sync at all. The user
-                # switches to manual anchors instead.
-                raise PlanError(f"自動同期に失敗しました：{exc}。手動アンカーを入力してください") from exc
+        video=media.local_file(project["recording"],VIDEO)
+        source_info=media.probe(video,ffprobe)
+        media.stream(source_info,"audio")  # never silently discard game audio
+        duration=media.duration(source_info,"video")
+        vf=int(duration*FPS+1e-6)
+        if recording_only:
+            # No sync is needed or allowed: the identity sync makes video
+            # time and match time the same. A sync specification alongside
+            # this mode is a contradiction, rejected early instead of
+            # silently ignored.
+            if any(k in project for k in ("sync","clock_ocr","auto_sync")):
+                raise PlanError("録画のみモードでは同期の指定（sync / clock_ocr / auto_sync）は不要です。指定を外してください")
+            sync=recording_only_sync(duration)
+            sync_report={"method":"RECORDING_ONLY_IDENTITY","status":"VIDEO_TIME_IS_MATCH_TIME"}
+            events=[]
         else:
-            sync=Sync(**project["sync"])
-            # The GUI may pre-detect the sync and pass it as manual anchors;
-            # sync_method records that honestly instead of MANUAL_TWO_ANCHORS.
-            method=project.get("sync_method") if project.get("sync_method")=="AUTO_CLOCK_OCR" else "MANUAL_TWO_ANCHORS"
-            sync_report={"method":method,"status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
-        if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
-        events=scan_rows(load_json(project["events_json"]))
+            sync_keys=[k for k in ("sync","clock_ocr","auto_sync") if k in project]
+            if len(sync_keys)!=1:
+                raise PlanError("choose exactly one of manual sync, local clock OCR or auto sync")
+            if "clock_ocr" in project:
+                from .sync_ocr import read_clock_sync
+                sync,sync_report=read_clock_sync(video,source_info,project["clock_ocr"],ffmpeg,progress)
+            elif "auto_sync" in project:
+                if project["auto_sync"] is not True:
+                    raise PlanError("auto_sync must be true")
+                from .sync_ocr import read_clock_sync_auto
+                try:
+                    sync,sync_report=read_clock_sync_auto(
+                        video,source_info,{"continuous_same_match":True},ffmpeg,progress)
+                except PlanError as exc:
+                    # Never fall back to a guessed sync: a wrong sync shifts
+                    # every kill, which is worse than no sync at all. The user
+                    # switches to manual anchors instead.
+                    raise PlanError(f"自動同期に失敗しました：{exc}。手動アンカーを入力してください") from exc
+            else:
+                sync=Sync(**project["sync"])
+                # The GUI may pre-detect the sync and pass it as manual anchors;
+                # sync_method records that honestly instead of MANUAL_TWO_ANCHORS.
+                method=project.get("sync_method") if project.get("sync_method")=="AUTO_CLOCK_OCR" else "MANUAL_TWO_ANCHORS"
+                sync_report={"method":method,"status":"USER_SUPPLIED","match_identity":"NOT_VERIFIED"}
+            if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
+            events=scan_rows(load_json(project["events_json"]))
     aliases=project["player_aliases"]
     if not isinstance(aliases,list) or not all(isinstance(a,str) for a in aliases):
         raise PlanError("player_aliases must be a list of strings")
@@ -262,6 +320,15 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
             t=row.get("time")
             if isinstance(t,(int,float)) and t==sync.match1:
                 raise PlanError(f"手動キル（試合時刻{t}秒）が録画の終わり（{sync.match1}秒）とちょうど同じ時刻です。録画の長さより前にしてください")
+    if replay_only:
+        # Same boundary guard as recording-only: a manual kill exactly
+        # at the replay end maps to frame == total_frames, which
+        # impacts() rejects with a generic error. Kills past the end
+        # keep the normal warn-and-drop path (_manual_outcome).
+        for row in manual_rows:
+            t=row.get("time")
+            if isinstance(t,(int,float)) and t==sync.match1:
+                raise PlanError(f"手動キル（試合時刻{t}秒）がリプレイの終わり（{sync.match1}秒）とちょうど同じ時刻です。リプレイの長さより前にしてください")
     progress("イベントと録画時刻を対応付け中")
     selected=impacts(events,aliases,sync,vf)
     manual_applied, manual_dropped=_manual_outcome(
@@ -302,12 +369,16 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     plan["registered_replay"]=bool(replay) and not recording_only
     plan["registered_reference"]=bool(reference)
     plan["reference_analysis"]=reference_report
-    plan["scope"]="RECORDING_PREVIEW_ONLY"
+    plan["scope"]="REPLAY_ONLY_CAPTURE" if replay_only else "RECORDING_PREVIEW_ONLY"
     plan["capture_handoff"]=draft_handoff(plan,sync,bool(replay) and not recording_only)
     return video,music,plan,ffmpeg,ffprobe,start
 
 
 def create(project,output,ffmpeg=None,ffprobe=None,progress=lambda s:None):
+    # Recording preview needs a recording. Replay-only has none, so
+    # there is no preview to render; produce() is the only entry point.
+    if project.get("input_mode")=="replay_only":
+        raise PlanError("リプレイモードにプレビューはありません。produce() を使ってください")
     video,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress)
     qa=media.render(video,music,output,plan,ffmpeg,ffprobe,music_start=start,progress=progress)
     return {"status":"PASS_RECORDING_PREVIEW_ONLY","plan":plan,"qa":qa,

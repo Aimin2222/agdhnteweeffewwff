@@ -59,9 +59,19 @@ def _fingerprints(project,require_events=None):
     # only event source, and it is deliberately not fingerprinted --
     # see _snapshot), so events_json is not required. Other modes keep
     # the old default (required). Explicit True/False still wins.
+    # Replay-only has no recording: the required set is music + replay
+    # (+ events_json when require_events). The pre-scan call passes
+    # require_events=False (events_json is about to be created by
+    # collect_event_export), so only music + replay are required there.
     if require_events is None:
-        require_events=project.get("input_mode")!="recording_only"
-    required={"recording","music"}|({"events_json"} if require_events else set())
+        if project.get("input_mode")=="replay_only":
+            require_events=True
+        else:
+            require_events=project.get("input_mode")!="recording_only"
+    if project.get("input_mode")=="replay_only":
+        required={"music","replay"}|({"events_json"} if require_events else set())
+    else:
+        required={"recording","music"}|({"events_json"} if require_events else set())
     if not required<=set(result):raise PlanError("素材不足")
     return result
 
@@ -146,13 +156,26 @@ def _snapshot(project):
 
 
 def _plan_check(plan,source,music,start,ffprobe):
-    source_info=media.probe(source,ffprobe);music_info=media.probe(music,ffprobe)
-    media.stream(source_info,"audio");media.stream(music_info,"audio")
-    # Ensure original audio covers the used recording interval, not just a
-    # present stream. Don't silently pad a truncated source track.
-    sv=media.duration(source_info,"video");sa=media.duration(source_info,"audio")
-    shots=media._validate_plan(plan,int(sv*FPS+1e-6),int((media.duration(music_info,"audio")-start)*FPS+1e-6))
-    if any(s["source_end"]/FPS>sa+.01 for s in shots):raise PlanError("録画の音声範囲が不足")
+    music_info=media.probe(music,ffprobe)
+    media.stream(music_info,"audio")
+    if not source:
+        # Replay-only: no recording to probe. The source length is the
+        # replay length from the plan's sync anchors (identity sync:
+        # video1 == match1 == replay length, frame-quantized). There is
+        # no whole-source game audio to check -- the game audio comes
+        # from the per-shot filmed WAV, verified per segment by
+        # verify_segment. The shot/frame checks below are shared.
+        anchors=plan.get("capture_handoff",{}).get("sync_anchors",{})
+        sv=number(anchors.get("video1"),"replay length anchor")
+        shots=media._validate_plan(plan,int(sv*FPS+1e-6),int((media.duration(music_info,"audio")-start)*FPS+1e-6))
+    else:
+        source_info=media.probe(source,ffprobe);music_info=media.probe(music,ffprobe)
+        media.stream(source_info,"audio");media.stream(music_info,"audio")
+        # Ensure original audio covers the used recording interval, not just a
+        # present stream. Don't silently pad a truncated source track.
+        sv=media.duration(source_info,"video");sa=media.duration(source_info,"audio")
+        shots=media._validate_plan(plan,int(sv*FPS+1e-6),int((media.duration(music_info,"audio")-start)*FPS+1e-6))
+        if any(s["source_end"]/FPS>sa+.01 for s in shots):raise PlanError("録画の音声範囲が不足")
     ids=[s.get("shot_id") for s in shots]
     if (len(set(ids))!=len(ids) or any(not isinstance(s,str) or not s.startswith("shot-") or
         not s[5:].isascii() or not s[5:].isdigit() or len(s)>16 for s in ids)):
@@ -164,8 +187,15 @@ def _plan_check(plan,source,music,start,ffprobe):
 
 
 def _key(shot,style,capture,assets,engine):
+    # Replay-only productions have no "recording" asset; the filmed
+    # take is the input instead. Use .get() so the hash input is
+    # identical for both-mode (recording sha present) and well-defined
+    # for replay-only (recording None, capture record carries the take
+    # video/audio hashes). Changing the both-mode dict would break
+    # cache reuse for every existing parent manifest, so the both-mode
+    # shape is untouched.
     v={"shot":shot,"style":style,"capture":capture,
-       "recording":assets["recording"]["sha256"],"engine":engine}
+       "recording":assets.get("recording",{}).get("sha256"),"engine":engine}
     return hashlib.sha256(_canonical(v).encode()).hexdigest()
 
 
@@ -199,7 +229,8 @@ def _verify_capture_entries(root,entries,ids):
 
 def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
                    *,parent=None,parent_root=None,changed=None):
-    shots=_plan_check(plan,project["recording"],project["music"],start,ffprobe)
+    replay_only=project.get("input_mode")=="replay_only"
+    shots=_plan_check(plan,project.get("recording") if not replay_only else None,project["music"],start,ffprobe)
     ids=[s["shot_id"] for s in shots]
     _verify_capture_entries(root,captures,ids)
     if set(styles)!=set(ids):raise PlanError("演出計画の対応不一致")
@@ -217,6 +248,21 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             _copy_verified(parent_root/name,root/name,old["file"])
             qa=verify_segment(root/name,n,ffmpeg,ffprobe)
             row={**old,"qa":qa,"reused":True}
+        elif replay_only:
+            # Filming-only: every shot must have a filmed take (there is
+            # no recording to fall back to). A missing take stops the
+            # production instead of silently rendering a wrong shot.
+            # The game audio comes from the filmed WAV, aligned by the
+            # native audio offset recorded in the capture QA.
+            if capture is None:
+                raise PlanError(f"リプレイモードでは全ショットの3D撮影が必要です（{sid} の撮影がありません）")
+            progress(f"撮影素材で描画 {i+1}/{len(shots)}")
+            offset=capture.get("qa",{}).get("native_audio_offset",0.)
+            row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
+                               capture=root/capture["video"],
+                               capture_audio=root/capture["audio"],
+                               capture_audio_offset=offset)
+            row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         else:
             progress(f"編集・区間品質検査 {i+1}/{len(shots)}")
             row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
@@ -267,8 +313,19 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     project=_snapshot(project)
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
+    replay_only=project.get("input_mode")=="replay_only"
     if recording_only and opts is not None:
         raise PlanError("録画のみモードでは3D撮影はできません。撮影を「off」にしてください")
+    if replay_only:
+        # Replay-only has no recording: the filmed take IS the footage.
+        # Filming is required, and scope must actually film ("scan"
+        # only acquires events, no footage). The events_json flow
+        # below still applies: with no events_json, collect_event_export
+        # runs first (scope first/all), then prepare() + capture_shots.
+        if opts is None:
+            raise PlanError("リプレイモードでは3D撮影が必要です。撮影を first / all にしてください")
+        if opts["scope"] not in ("first","all"):
+            raise PlanError("リプレイモードでは撮影 scope は first / all にしてください（scan だけでは映像ができません）")
     if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/allのみ")
     if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
     out,root=_output_paths(output)
@@ -307,7 +364,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             _stop(stop)
             raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
             captures=_capture_record(root,raw)
-            plan["scope"]="HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION"
+            plan["scope"]="REPLAY_ONLY_CAPTURE" if replay_only else ("HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION")
             rows,candidate,qa=_render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress)
             manifest={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":assets,"engine":engine,
                       "plan":plan,"styles":styles,"segments":rows,"captures":captures,"music_start":start,
@@ -332,7 +389,7 @@ def _load_parent(path,ffmpeg,ffprobe):
             not _same(_engine(ffmpeg,ffprobe),m["engine"])):
         raise PlanError("旧出力・素材・レンダラーの同一性HOLD")
     plan=m["plan"]
-    shots=_plan_check(plan,m["project"]["recording"],m["project"]["music"],m["music_start"],ffprobe)
+    shots=_plan_check(plan,m["project"].get("recording"),m["project"]["music"],m["music_start"],ffprobe)
     ids=[s["shot_id"] for s in shots]
     _verify_capture_entries(root,m["captures"],ids)
     rows=m["segments"]
@@ -398,7 +455,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
                 raw=capture_shots(old["project"],plan,opts,root,ffmpeg,ffprobe,shot_ids=changed,
                                   stop=stop,progress=progress)
                 captures.update(_capture_record(root,raw))
-            plan["scope"]="HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION"
+            plan["scope"]="REPLAY_ONLY_CAPTURE" if old["project"].get("input_mode")=="replay_only" else ("HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION")
             rows,candidate,qa=_render_bundle(root,old["project"],plan,styles,captures,old["assets"],old["engine"],
                                             ffmpeg,ffprobe,old["music_start"],stop,progress,
                                             parent=old,parent_root=old_root,changed=changed)

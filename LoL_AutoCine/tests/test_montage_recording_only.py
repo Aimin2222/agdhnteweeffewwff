@@ -281,12 +281,16 @@ class RecordingOnlyPrepareTestCase(unittest.TestCase):
                          "MANUAL_TWO_ANCHORS")
         self.assertEqual(plan["input_mode"], "both")
 
-    def test_replay_only_not_implemented_yet(self):
+    def test_replay_only_without_replay_fails_loudly(self):
+        # Feature 2(b) has landed (replay-only is implemented), so the
+        # old "not implemented yet" assertion is obsolete. The same
+        # degenerate project (no replay, no events_json) now fails for
+        # the real reason: replay-only mode needs a ROFL.
         manual = self._manual_kills([20.0])
         proj = self._base_project(manual, input_mode="replay_only")
         with self.assertRaises(PlanError) as ctx:
             self._prepare(proj)
-        self.assertIn("まだ実装されていません", str(ctx.exception))
+        self.assertIn("リプレイ（ROFL）が必要です", str(ctx.exception))
 
     def test_invalid_input_mode_fails(self):
         manual = self._manual_kills([20.0])

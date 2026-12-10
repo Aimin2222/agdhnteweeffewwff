@@ -79,8 +79,7 @@ def project_from_fields(values):
     if input_mode in ("recording_only","replay_only"):
         # No sync keys in either new mode: prepare() builds the identity
         # sync. Any sync checkboxes left on from another mode are
-        # ignored here, never passed through. (replay_only is rejected
-        # by prepare() until feature 2(b) lands.)
+        # ignored here, never passed through.
         pass
     elif values.get("auto_sync"):
         if not values.get("same_match"):
@@ -141,7 +140,7 @@ class Studio:
         ttk.Label(files,text="制作モード").grid(row=0,column=0,sticky="w",pady=2)
         mode_frame=ttk.Frame(files);mode_frame.grid(row=0,column=1,columnspan=2,sticky="w",pady=2)
         for value,label in (("both","両方"),("recording_only","録画のみ"),
-                            ("replay_only","リプレイのみ（準備中）")):
+                            ("replay_only","リプレイのみ")):
             ttk.Radiobutton(mode_frame,text=label,variable=self.input_mode,
                             value=value,command=self.toggle_input_mode).pack(side="left",padx=(0,10))
         rows=(("recording","実プレイ動画",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
@@ -191,7 +190,8 @@ class Studio:
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
         kill=ttk.LabelFrame(p,text="04   キル時刻の手動追加・修正",padding=8);kill.pack(fill="x",pady=(8,0))
-        ttk.Label(kill,text="録画時刻（秒）").grid(row=0,column=0,sticky="w")
+        self.kill_time_label=ttk.Label(kill,text="録画時刻（秒）")
+        self.kill_time_label.grid(row=0,column=0,sticky="w")
         ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=0,column=1,sticky="ew",padx=(0,8),pady=2)
         ttk.Label(kill,text="キラー（空なら対象名）").grid(row=0,column=2,sticky="w")
         ttk.Entry(kill,textvariable=self.kill_killer,width=18).grid(row=0,column=3,sticky="ew",pady=2)
@@ -267,8 +267,15 @@ class Studio:
                 entry.configure(state="normal")
                 button.configure(state="normal")
         self.toggle_sync_mode()
+        # The manual-kill input is a video time in both/recording-only
+        # modes, but a match time in replay-only (there is no recording).
+        # The label follows the mode so the user enters the right clock.
+        self.kill_time_label.configure(
+            text="試合時刻（秒）" if rep_only else "録画時刻（秒）")
         if rec_only:
             self.manual_status.set("録画のみモード：リプレイが無いため、キルは手動追加のみになります")
+        elif rep_only:
+            self.manual_status.set("リプレイモード：録画が無いため、映像は3D撮影で作ります。キルは試合時刻で入力します")
         else:
             self.manual_status.set(f"手動追加：{len(self.manual_events)}件")
 
@@ -384,6 +391,42 @@ class Studio:
                 self.messages.put(("sync_failed", str(e)))
         threading.Thread(target=worker, daemon=True).start()
 
+    def _time_label(self):
+        """The clock the manual-kill input uses: match time in replay-only
+        (no recording exists), video time otherwise."""
+        return "試合時刻" if self.input_mode.get()=="replay_only" else "録画時刻"
+
+    def _replay_only_anchors(self):
+        """Identity anchors for replay-only mode: match time IS the timeline.
+
+        Prefers the replay length from the registered scan events JSON
+        (exact validation). Without events_json (scan mode: the scan has
+        not run yet), falls back to a 2-hour upper bound -- matches are
+        at most ~90 minutes, and prepare() re-validates against the real
+        replay length (out-of-range kills are warned and dropped, never
+        silently kept), so the fallback never produces a wrong plan.
+        Returns (anchors, None) or (None, reason).
+        """
+        from dataclasses import asdict as _asdict
+
+        from .project import load_json, replay_only_sync
+        length=None
+        events_json=self.fields["events_json"].get().strip()
+        if events_json:
+            try:
+                data=load_json(events_json)
+                if isinstance(data,dict) and data.get("length") is not None:
+                    length=float(data["length"])
+            except Exception:
+                length=None
+        if length is None:
+            length=7200.
+        try:
+            sync=replay_only_sync(length)
+        except Exception as e:
+            return None,f"リプレイの長さを確認できませんでした：{e}"
+        return _asdict(sync),None
+
     def _recording_only_anchors(self):
         """Identity anchors for recording-only mode: video time IS match time.
 
@@ -420,11 +463,16 @@ class Studio:
         if self.input_mode.get() == "recording_only":
             anchors, _error = self._recording_only_anchors()
             return anchors
+        if self.input_mode.get() == "replay_only":
+            anchors, _error = self._replay_only_anchors()
+            return anchors
         return self._anchors_dict()
 
     def _manual_anchors(self, action="手動追加"):
         """Return (anchors, error) for manual kill add/edit.
 
+        replay_only: identity anchors from the replay length (match time
+        IS the input -- no recording, no manual sync to enter).
         recording_only: identity anchors from the recording length
         (video time IS match time -- no manual sync to enter).
         auto_sync on: use the cached derived_sync, detecting on demand
@@ -433,6 +481,11 @@ class Studio:
         anchor exists). Otherwise: manual anchors from the fields.
         Returns (None, message) on failure.
         """
+        if self.input_mode.get() == "replay_only":
+            anchors, error = self._replay_only_anchors()
+            if error is not None:
+                return None, error
+            return anchors, None
         if self.input_mode.get() == "recording_only":
             anchors, error = self._recording_only_anchors()
             if error is not None:
@@ -457,7 +510,8 @@ class Studio:
         messagebox.showwarning(title,msg)
 
     def _manual_path(self):
-        return manual_events_path_for(self.fields["events_json"].get(),self.fields["recording"].get())
+        return manual_events_path_for(self.fields["events_json"].get(),self.fields["recording"].get(),
+                                      self.fields["replay"].get())
 
     def _anchors_dict(self):
         """Manual sync anchors from the GUI fields, or None when not numeric."""
@@ -503,7 +557,7 @@ class Studio:
         if self.running:return
         path=self._manual_path()
         if path is None:
-            self._manual_fail("録画またはスキャンイベントを登録してください","手動イベント");return
+            self._manual_fail("録画・リプレイ・スキャンイベントのいずれかを登録してください","手動イベント");return
         if not os.path.exists(path):
             self._manual_fail(f"手動イベントファイルがありません：{path}","手動イベント");return
         if self.manual_events and not messagebox.askyesno(
@@ -561,10 +615,11 @@ class Studio:
         """Step 3 add-only: video time -> match time -> validate -> save. No edit/delete yet."""
         if self.running:return
         if not self._ensure_manual_loaded():return
+        label=self._time_label()
         raw=self.kill_video_time.get().strip()
         try:video_time=float(raw)
         except (TypeError,ValueError):
-            self._manual_fail(f"録画時刻は数値で入力してください（入力：{raw!r}）");return
+            self._manual_fail(f"{label}は数値で入力してください（入力：{raw!r}）");return
         anchors,error=self._manual_anchors()
         if error is not None:
             self._manual_fail(error);return
@@ -577,7 +632,10 @@ class Studio:
             self._manual_fail(str(e));return
         self.manual_events=entries
         path=self.save_manual_events()
-        msg=(f"手動キルを追加しました：録画 {video_time}秒 → 試合 {match_time:.3f}秒（{killer} → {victim}）／計 {len(self.manual_events)}件")
+        if self.input_mode.get()=="replay_only":
+            msg=(f"手動キルを追加しました：試合 {match_time:.3f}秒（{killer} → {victim}）／計 {len(self.manual_events)}件")
+        else:
+            msg=(f"手動キルを追加しました：録画 {video_time}秒 → 試合 {match_time:.3f}秒（{killer} → {victim}）／計 {len(self.manual_events)}件")
         if warnings:msg+="／注意："+"；".join(warnings)
         if path:msg+=f"／保存：{path}"
         else:msg+="／保存先が決まらずメモリのみに保持しています（録画またはスキャンイベントを登録してください）"
@@ -631,15 +689,16 @@ class Studio:
         current_video=rows[0]["video_time"] if rows else None
         initial_video=f"{current_video:.3f}" if current_video is not None else ""
         note=self.manual_notes.get(entry["id"],"")
+        label=self._time_label()
         if entry.get("action")=="edit":
             values=self._manual_edit_dialog("手動イベントの修正（スキャナ時刻の訂正）",[
-                ("新しい録画時刻（秒）",initial_video,14),
+                (f"新しい{label}（秒）",initial_video,14),
                 ("備考",note,40)])
             if values is None:return
             killer=victim=None
         else:
             values=self._manual_edit_dialog("手動イベントの修正",[
-                ("新しい録画時刻（秒）",initial_video,14),
+                (f"新しい{label}（秒）",initial_video,14),
                 ("キラー",entry.get("killer",""),18),
                 ("ビクティム",entry.get("victim",""),18),
                 ("備考",note,40)])
@@ -647,7 +706,7 @@ class Studio:
             killer,victim=values[1],values[2]
         try:video_time=float(values[0].strip())
         except (TypeError,ValueError):
-            self._manual_fail(f"録画時刻は数値で入力してください（入力：{values[0]!r}）","手動修正");return
+            self._manual_fail(f"{label}は数値で入力してください（入力：{values[0]!r}）","手動修正");return
         try:
             entries,notes_update,match_time,warnings=build_manual_edit(
                 self.manual_events,entry["id"],video_time,anchors,
@@ -660,7 +719,10 @@ class Studio:
             if text:self.manual_notes[ident]=text
             else:self.manual_notes.pop(ident,None)
         path=self.save_manual_events()
-        msg=(f"手動イベントを修正しました：{entry['id']} 録画 {video_time}秒 → 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
+        if self.input_mode.get()=="replay_only":
+            msg=(f"手動イベントを修正しました：{entry['id']} 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
+        else:
+            msg=(f"手動イベントを修正しました：{entry['id']} 録画 {video_time}秒 → 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
         if warnings:msg+="／注意："+"；".join(warnings)
         if path:msg+=f"／保存：{path}"
         self.manual_status.set(msg);self.append(msg)
@@ -699,7 +761,7 @@ class Studio:
             self._manual_fail(error,"手動修正");return
         values=self._manual_edit_dialog("スキャナ時刻の修正",[
             ("スキャナのイベントID", "",14),
-            ("新しい録画時刻（秒）","",14),
+            (f"新しい{self._time_label()}（秒）","",14),
             ("備考","",40)])
         if values is None:return
         try:event_id=int(values[0].strip())
@@ -707,7 +769,7 @@ class Studio:
             self._manual_fail(f"イベントIDは0以上の整数で入力してください（入力：{values[0]!r}）","手動修正");return
         try:video_time=float(values[1].strip())
         except (TypeError,ValueError):
-            self._manual_fail(f"録画時刻は数値で入力してください（入力：{values[1]!r}）","手動修正");return
+            self._manual_fail(f"{self._time_label()}は数値で入力してください（入力：{values[1]!r}）","手動修正");return
         try:
             entries,notes_update,match_time,warnings=build_scanner_edit(
                 self.manual_events,event_id,video_time,anchors,note=values[2])
@@ -719,7 +781,10 @@ class Studio:
             if text:self.manual_notes[ident]=text
             else:self.manual_notes.pop(ident,None)
         path=self.save_manual_events()
-        msg=(f"スキャナイベント #{event_id} の時刻を修正しました：録画 {video_time}秒 → 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
+        if self.input_mode.get()=="replay_only":
+            msg=(f"スキャナイベント #{event_id} の時刻を修正しました：試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
+        else:
+            msg=(f"スキャナイベント #{event_id} の時刻を修正しました：録画 {video_time}秒 → 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
         if warnings:msg+="／注意："+"；".join(warnings)
         if path:msg+=f"／保存：{path}"
         self.manual_status.set(msg);self.append(msg)
@@ -831,6 +896,15 @@ class Studio:
                     raise ValueError("録画のみモードでは手動キルが少なくとも1件必要です。先にキル時刻を追加してください")
                 if self.capture_scope.get()!="off":
                     raise ValueError("録画のみモードでは3D撮影はできません。撮影を「off」にしてください")
+            if project.get("input_mode")=="replay_only":
+                # Replay-only has no recording: the filmed take IS the
+                # footage, so filming is required. Scope "scan" only
+                # acquires events (no footage) and is refused here with
+                # a clear message instead of failing later in rendering.
+                if self.capture_scope.get()=="off":
+                    raise ValueError("リプレイモードでは3D撮影が必要です。撮影を first / all にしてください")
+                if self.capture_scope.get()=="scan":
+                    raise ValueError("リプレイモードでは撮影 scope は first / all にしてください（scan だけでは映像ができません）")
             if values["auto_sync"] and project.get("input_mode")=="both":
                 # A cached auto-detected Sync is passed as manual anchors
                 # (with sync_method recorded), so prepare() does not run
