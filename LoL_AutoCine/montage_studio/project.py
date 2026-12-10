@@ -2,15 +2,18 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from . import media
 from .capture_bridge import draft_handoff
-from .climax import ClimaxResult, align_target, climax_to_dict, detect_climax
+from .climax import (
+    ClimaxResult, align_target, choose_music_section, climax_to_dict,
+    detect_climax, estimate_want_seconds,
+)
 from .manual_edit import load_manual_file
 from .manual_events import ManualEventError, merge_events
 from .reference import analyze_reference
-from .music import supplied_beats
+from .music import energy_curve, supplied_beats
 from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, PlanError
 
 VIDEO={".mp4",".mov",".mkv",".avi",".webm"}
@@ -263,6 +266,117 @@ def _climax_frame(result, project, sec):
     return int(round(target * FPS))
 
 
+def _mmss(t):
+    """Seconds as M:SS for the section-selection reason text."""
+    t = max(0.0, float(t))
+    return f"{int(t // 60)}:{int(t % 60):02d}"
+
+
+def _select_music_section(project, selected, prefs, music, music_info, ffmpeg, progress):
+    """Choose the music section: auto (from the whole-file climax) or manual.
+
+    Returns (start, sec, section_result). Called from prepare() after
+    prefs are final (the reference block may rescale pre/post, which
+    the want estimate uses) and just before the manual music_start /
+    music_duration are read. Auto-selection is advisory: any detection
+    failure falls back to the manual section and prepare() continues;
+    only a manual section that is itself invalid (outside the file or
+    under 4s) is rejected by the existing validation after this
+    function returns.
+    """
+    file_duration = media.duration(music_info, "audio")
+    manual_start = number(project.get("music_start", 0.), "music_start")
+    manual_available = file_duration - manual_start
+    manual_sec = number(project.get("music_duration", min(manual_available, 900)), "music_duration")
+
+    def _manual(reason):
+        return manual_start, manual_sec, {
+            "mode": "MANUAL", "start": manual_start,
+            "duration": manual_sec, "reason": reason}
+
+    def _auto_fallback(reason, climax_dict, want):
+        return manual_start, manual_sec, {
+            "mode": "AUTO", "start": manual_start, "duration": manual_sec,
+            "want_seconds": want, "climax": climax_dict,
+            "reason": reason, "fallback": True}
+
+    if not project.get("music_section_auto"):
+        return _manual("楽曲の区間は手動で指定しています")
+    if "beats" in project:
+        return _manual("ビートマップ指定時は自動選択できません。手動の区間を使います")
+    if not selected:
+        return _manual("イベントが無いため、自動選択しませんでした。手動の区間を使います")
+    # Wanted length: the "music limit" field wins when set (the user's
+    # length wish); otherwise estimate it from the kill range. A limit
+    # under 4s is invalid, so fall back to manual and let the existing
+    # validation reject it exactly as it would a manual 3s section.
+    limit = project.get("music_duration")
+    if limit is not None:
+        want = number(limit, "music_duration")
+        if want < 4:
+            return _manual("楽曲上限が4秒未満のため、自動選択できません。手動の区間を使います")
+        want = max(4.0, min(want, 900.0, file_duration))
+    else:
+        try:
+            want = estimate_want_seconds(selected, prefs, file_duration)
+        except PlanError:
+            return _manual("イベントが無いため、自動選択しませんでした。手動の区間を使います")
+    # Whole-file energy (up to 900s), decoded on its own path so a low
+    # beat confidence never blocks it. Any failure here falls back to
+    # the manual section; prepare() continues.
+    progress("楽曲の区間を自動で選択中")
+    try:
+        seconds = min(file_duration, 900.0)
+        energy = energy_curve(media.decode_pcm(music, ffmpeg, seconds, 0.0))
+        result = detect_climax(energy)
+    except Exception:
+        reason = "楽曲の音量変化を読み取れませんでした。手動の区間を使います"
+        progress(reason)
+        return _auto_fallback(reason, asdict(ClimaxResult(
+            method="ENERGY_UNAVAILABLE",
+            reason="楽曲のエネルギー曲線を取得できませんでした")), want)
+    # Manual climax override (section 06): when auto-selection is on,
+    # the override is read as seconds from the FILE start (there is no
+    # selected section yet for it to be relative to) and used as the
+    # drop for the section choice. The method is upgraded too, so a
+    # user-asserted drop is honoured even when detection found no
+    # clear climax.
+    overridden = project.get("climax_override") is not None
+    if overridden:
+        try:
+            t = float(project["climax_override"])
+        except (TypeError, ValueError):
+            raise PlanError("クライマックス時刻は秒数で入力してください")
+        if not 0 <= t < file_duration:
+            raise PlanError("クライマックス時刻は楽曲の範囲内で入力してください")
+        result = replace(result, method="ENERGY_RISE_PLATEAU", drop_time=t)
+    start, sec = choose_music_section(file_duration, result, want)
+    fallback = result.method != "ENERGY_RISE_PLATEAU"
+    if fallback:
+        if result.method == "TOO_SHORT":
+            reason = "楽曲が短いため、先頭からの区間を使いました"
+        else:
+            reason = "はっきりした盛り上がりが見つからなかったため、先頭からの区間を使いました"
+    else:
+        target = result.drop_time if result.drop_time is not None else result.climax_start
+        reason = (f"楽曲 {_mmss(start)}〜{_mmss(start + sec)}"
+                  f"（ドロップ {_mmss(target)} を含む区間）")
+        if overridden:
+            reason += "（手動で指定したクライマックス時刻を使用）"
+    if file_duration > 900:
+        reason += "（楽曲の先頭900秒までしか分析していません）"
+    if fallback:
+        progress(reason)
+    return start, sec, {
+        "mode": "AUTO", "start": start, "duration": sec,
+        "want_seconds": want, "climax": asdict(result),
+        "reason": reason, "fallback": fallback,
+        # True when the section was chosen around the manual override:
+        # prepare() must not apply the same override again as a
+        # section-relative time for the finale (it is file-absolute).
+        "override_used": overridden}
+
+
 def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     if not isinstance(project,dict) or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
         raise PlanError("unsupported project schema")
@@ -398,9 +512,9 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
                 pace=max(.80,min(1.30,stats.median_candidate_interval/(prefs.pre+prefs.post)))
                 prefs=replace(prefs,pre=round(prefs.pre*pace,3),post=round(prefs.post*pace,3))
                 reference_report["pace_scale"]=round(pace,3)
-    start=number(project.get("music_start",0.),"music_start")
+    start, sec, section_result=_select_music_section(
+        project,selected,prefs,music,music_info,ffmpeg,progress)
     available=media.duration(music_info,"audio")-start
-    sec=number(project.get("music_duration",min(available,900)),"music_duration")
     if start<0 or sec<4 or sec>min(available,900)+1e-6:raise PlanError("music section outside file / 4–900s")
     progress("楽曲のビート・音量変化を分析中")
     if "beats" in project:
@@ -408,7 +522,16 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     else:
         analysis=media.decode_music(music,ffmpeg,sec,start);method="HEURISTIC_SPECTRAL_FLUX"
     climax_result, climax_energy = _detect_climax(music, ffmpeg, sec, start, analysis, method)
-    climax_frame = _climax_frame(climax_result, project, sec)
+    finale_project = project
+    if section_result.get("mode") == "AUTO" and section_result.get("override_used"):
+        # The override was already consumed as a file-absolute drop
+        # for the section choice; it is not a section-relative time,
+        # so the finale uses the section detection instead of
+        # re-applying it (re-applying would raise PlanError whenever
+        # the override lies outside the short auto-selected section).
+        finale_project = {k: v for k, v in project.items()
+                          if k != "climax_override"}
+    climax_frame = _climax_frame(climax_result, finale_project, sec)
     plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at,
                    climax_frame=climax_frame)
     plan["climax_analysis"]=climax_to_dict(climax_result, climax_energy)
@@ -419,6 +542,7 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
             round(float(v), 3) for v in plan["climax_analysis"]["energy"]]
     plan["climax_analysis"]["used_for_finale"]=plan["climax_finale"]["used"]
     plan["climax_analysis"]["finale_beat"]=plan["climax_finale"]["finale_beat"]
+    plan["music_section"]=section_result
     plan["manual_events_applied"]=manual_applied
     plan["manual_events_dropped"]=manual_dropped
     plan["music_analysis"]={"method":method,"bpm":analysis.bpm,"periodicity":analysis.confidence,

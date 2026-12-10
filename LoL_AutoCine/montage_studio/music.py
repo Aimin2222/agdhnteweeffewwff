@@ -21,6 +21,31 @@ class MusicAnalysis:
         return self.energy[min(len(self.energy)-1,max(0,int(time/self.energy_step)))]
 
 
+def energy_curve(pcm, rate: int = 11025):
+    """Energy curve only (0.5s RMS, p90-normalized, 0..1).
+
+    The energy part of analyze_pcm(), without the beat inference:
+    a low beat confidence must never block the energy curve (music
+    section auto-selection reads the whole file's energy, and a song
+    with unreadable beats still has a readable energy curve). Pure
+    function. Empty or non-finite PCM raises PlanError; silent PCM
+    returns an all-zero curve (detect_climax() turns that into
+    NO_CLEAR_CLIMAX, never an error).
+    """
+    y = np.asarray(pcm, dtype=np.float32)
+    if y.ndim != 1 or len(y) == 0 or not np.isfinite(y).all():
+        raise PlanError("energy curve requires non-empty finite mono PCM")
+    if np.max(np.abs(y)) < 1e-4:
+        block = round(rate * .5)
+        return tuple(0.0 for _ in range(1 + (len(y) - 1) // block))
+    e = []
+    block = round(rate * .5)
+    for i in range(0, len(y), block):
+        e.append(float(np.sqrt(np.mean(y[i:i + block] ** 2))))
+    cap = max(1e-5, float(np.percentile(e, 90)))
+    return tuple(min(1., v / cap) for v in e)
+
+
 def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
     """Spectral flux and periodicity, with explicit low-confidence refusal.
 

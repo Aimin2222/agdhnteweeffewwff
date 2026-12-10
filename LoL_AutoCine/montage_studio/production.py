@@ -147,9 +147,14 @@ def _snapshot(project):
     # climax_override / climax_align are kept too (climax feature):
     # revise_events() re-plans with the current manual file, and the
     # finale must keep the same climax alignment the user chose.
+    # music_section_auto is kept too (music-section feature): without
+    # it, a re-plan would silently fall back to the manual section
+    # instead of re-selecting the section from the (possibly changed)
+    # kills. The selection is deterministic, so a re-plan only changes
+    # the section when the kills changed.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)

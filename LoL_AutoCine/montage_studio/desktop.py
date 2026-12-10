@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
-from .climax import ClimaxState, detect_file
+from .climax import ClimaxState, MusicSectionState, detect_file
 from .manual_add import build_manual_add, manual_events_path_for
 from .manual_edit import (
     apply_manual_delete,
@@ -123,6 +123,11 @@ def project_from_fields(values):
             project["climax_override"]=float(override)
         except ValueError:
             raise ValueError("クライマックス時刻は秒数で入力してください") from None
+    # Music-section auto-selection (section 06). Default OFF: only
+    # pass the flag when the checkbox is on, so prepare() keeps the
+    # manual section unless the user asked for auto-selection.
+    if values.get("music_section_auto"):
+        project["music_section_auto"]=True
     return project
 
 
@@ -166,6 +171,14 @@ class Studio:
         self.climax_state=ClimaxState()
         self._climax_detecting=False
         self.climax_canvas=None
+        # Music-section auto-selection (section 06). Default OFF. The
+        # state object is the headless-testable logic (status text,
+        # fill guard, edit-turns-off); the BooleanVar is the checkbox.
+        self.music_section_auto=tk.BooleanVar(value=False)
+        self.music_section_status=tk.StringVar(value=MusicSectionState.MANUAL_STATUS)
+        self.music_section_state=MusicSectionState()
+        for key in ("music_start","music_duration"):
+            self.fields[key].trace_add("write",self._on_music_field_edited)
         self.preview_window=None
         self.preview_timeline=None
         self.preview_thumbs={}
@@ -284,6 +297,8 @@ class Studio:
         ttk.Entry(climax,textvariable=self.climax_override,width=10).grid(row=2,column=3,sticky="ew")
         ttk.Label(climax,text="検出は表示のみです。楽曲全体のエネルギー曲線から一番の盛り上がりと、その直前のドロップを探します。"
                   "ドロップがはっきりしない曲では、最後のキルは従来どおりビートに合わせます。",wraplength=740).grid(row=3,column=0,columnspan=4,sticky="w")
+        ttk.Checkbutton(climax,text="楽曲の区間を自動選択する（盛り上がりを含む）",variable=self.music_section_auto).grid(row=4,column=0,columnspan=4,sticky="w")
+        ttk.Label(climax,textvariable=self.music_section_status,wraplength=740).grid(row=5,column=0,columnspan=4,sticky="w")
         climax.columnconfigure(1,weight=1)
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
@@ -537,6 +552,38 @@ class Studio:
         if result is not None and result.drop_time is not None:
             canvas.create_line(x(result.drop_time), 0, x(result.drop_time), h,
                                fill="red", width=2)
+
+    def _on_music_field_edited(self, *_args):
+        """The user edited music_start/music_duration by hand: turn
+        auto-selection off so the next run does not overwrite their
+        edit. Programmatic fills (from _apply_music_section) are
+        guarded by the state object and do not trigger this."""
+        if self.music_section_state.on_field_edited(
+                self.music_section_auto.get()):
+            self.music_section_auto.set(False)
+            self.music_section_status.set(
+                self.music_section_state.status)
+            self.append("楽曲の区間を手動で編集したため、自動選択をOFFにしました")
+
+    def _apply_music_section(self, plan):
+        """Fill the music fields and status from a plan's
+        music_section (called on the main thread when a production
+        or a draft preview finishes). Manual sections leave the
+        fields untouched; auto-selected sections (including
+        fallbacks) are written into them, guarded so the edit trace
+        does not turn auto off."""
+        filled = self.music_section_state.apply_section(
+            plan.get("music_section") if isinstance(plan, dict) else None)
+        self.music_section_status.set(self.music_section_state.status)
+        if filled is None:
+            return
+        start_text, duration_text = filled
+        self.music_section_state.begin_fill()
+        try:
+            self.fields["music_start"].set(start_text)
+            self.fields["music_duration"].set(duration_text)
+        finally:
+            self.music_section_state.end_fill()
 
     def _time_label(self):
         """The clock the manual-kill input uses: match time in replay-only
@@ -1041,6 +1088,7 @@ class Studio:
         values["allow_event_scan"]=self.capture_scope.get()!="off"
         values["climax_align"]=self.climax_align.get()
         values["climax_override"]=self.climax_override.get()
+        values["music_section_auto"]=self.music_section_auto.get()
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -1173,6 +1221,7 @@ class Studio:
         values["allow_event_scan"] = self.capture_scope.get() != "off"
         values["climax_align"] = self.climax_align.get()
         values["climax_override"] = self.climax_override.get()
+        values["music_section_auto"] = self.music_section_auto.get()
         try:
             project = project_from_fields(values)
             if (project.get("input_mode") == "recording_only"
@@ -1538,6 +1587,7 @@ class Studio:
                     messagebox.showwarning("盛り上がり",msg)
                 elif tag=="preview_plan":
                     plan, model, key = data
+                    self._apply_music_section(plan)
                     self.preview_state.set_building(plan, key)
                     self.preview_timeline = model
                     self._preview_selected = model["shots"][0]["shot_id"] if model["shots"] else None
@@ -1582,6 +1632,7 @@ class Studio:
                     self.preview_build_btn.configure(state="normal")
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
+                        self._apply_music_section(data.get("plan"))
                         capture=data["qa"].get("captured_shots",0)
                         self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
                         self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))

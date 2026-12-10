@@ -143,23 +143,27 @@ def detect_climax(energy, energy_step=0.5):
     baseline = float(np.median(outside)) if len(outside) else best_mean
     confidence = min(1.0, max(0.0, (best_mean - baseline) / CONFIDENCE_SCALE))
     # Drop: the steepest 2s rise starting within 10s before the climax.
-    # On a tie (a sharp step has constant slope after smoothing) the
-    # LAST window wins, so the drop lands at the step itself rather
-    # than at the start of the smoothed rise (~2.5s early). The 1e-9
-    # tolerance makes float noise unable to pick an arbitrary early
-    # window among exactly-tied rises.
+    # Two passes: the smoothed rise of a sharp step has (nearly)
+    # constant slope, so the 2s rises are near-tied across the whole
+    # smeared rise (they differ by ~1e-6, far above the 1e-9 epsilon
+    # a single pass used). Taking the first max window put the drop
+    # at the START of the smeared rise, 2.5s before the actual step
+    # (measured: a step at 30s was reported at 27.5s, outside the
+    # design's +-2s acceptance). The drop is the step itself, so the
+    # LAST window within 1% of the max rise wins.
     rise_bins = max(1, int(round(2.0 / step)))
     search_bins = max(1, int(round(DROP_SEARCH_SECONDS / step)))
-    drop_time = None
-    best_rise = None
+    rises = {}
     for i in range(max(0, a - search_bins), a + 1):
         j = min(i + rise_bins, len(s) - 1)
-        rise = float(s[j] - s[i])
-        if best_rise is None or rise >= best_rise - 1e-9:
-            best_rise = rise
-            best_i = i
-    if best_rise is not None and best_rise >= MIN_RISE:
-        drop_time = best_i * step
+        rises[i] = float(s[j] - s[i])
+    drop_time = None
+    if rises:
+        best_rise = max(rises.values())
+        if best_rise >= MIN_RISE:
+            best_i = max(i for i, rise in rises.items()
+                         if rise >= best_rise * 0.99)
+            drop_time = best_i * step
     if best_mean - baseline < MIN_SEPARATION:
         return ClimaxResult(
             method="NO_CLEAR_CLIMAX", drop_time=None, climax_start=None,
@@ -297,6 +301,139 @@ class ClimaxState:
         if inside:
             return "選択中の区間に盛り上がりが含まれています"
         return "選択中の区間に盛り上がりが含まれていません"
+
+
+# Music-section auto-selection (music-section-design.md).
+# The drop sits at ~75% of the chosen section: the first half holds
+# the buildup, the drop lands in the second half, and a short outro
+# follows. The final kill rides the drop and the montage ends shortly
+# after. 75% is the design's starting point; tune the constant only
+# after checking real songs.
+MUSIC_SECTION_DROP_POSITION = 0.75
+
+
+def choose_music_section(file_duration, climax, want_seconds):
+    """Choose which part of the uploaded song to use.
+
+    Pure function. file_duration is the whole file length (seconds),
+    climax is the whole-file ClimaxResult (times from the file start),
+    want_seconds is the wanted section length. Returns (start,
+    duration): start >= 0, start + duration <= file_duration,
+    duration <= want_seconds, duration >= 4 (unless the file itself
+    is shorter than 4s, in which case (0, file_duration) is returned
+    and the caller's section validation rejects it as usual).
+    The drop (or the climax start when there is no drop) is placed
+    at ~75% of the section. No climax means (0, min(want,
+    file_duration)): the current behaviour, the start of the song.
+    want_seconds under 4s raises PlanError (the function's contract;
+    the caller clamps first, so this is normally unreachable).
+    """
+    from .planner import PlanError  # lazy: planner -> climax (CLIMAX_WEIGHT)
+
+    file_duration = float(file_duration)
+    want = float(want_seconds)
+    if want < 4:
+        raise PlanError("楽曲区間は4秒以上が必要です")
+    if file_duration < 4:
+        return (0.0, file_duration)
+    if file_duration <= want:
+        return (0.0, file_duration)
+    target = None
+    if climax is not None and climax.method == "ENERGY_RISE_PLATEAU":
+        target = (climax.drop_time if climax.drop_time is not None
+                  else climax.climax_start)
+    if target is None:
+        return (0.0, min(want, file_duration))
+    start = min(max(target - MUSIC_SECTION_DROP_POSITION * want, 0.0),
+                file_duration - want)
+    return (start, min(want, file_duration - start))
+
+
+def estimate_want_seconds(impacts, prefs, file_duration):
+    """Estimate the wanted music-section length from the kill range.
+
+    Pure function. want = (last - first) + n_groups * (pre + post)
+    + 2.0, clamped to [4, min(900, file_duration)]. The grouping rule
+    is make_plan()'s (same group_gap split, deaths filtered the same
+    way). The estimate is deliberately generous: a section that is too
+    long only leaves unused music at render time, while one that is
+    too short cannot hold the plan. Raises PlanError when no
+    candidate event survives the death filter.
+    """
+    from .planner import PlanError, frame  # lazy: planner -> climax
+
+    candidates = sorted(
+        (e for e in impacts
+         if prefs.include_deaths or e.role != "death"),
+        key=lambda e: e.video_frame)
+    if not candidates:
+        raise PlanError("区間の推定にはイベントが必要です")
+    first = min(e.match_time for e in candidates)
+    last = max(e.match_time for e in candidates)
+    gap = frame(prefs.group_gap)
+    groups = 0
+    last_frame = None
+    for e in candidates:
+        if last_frame is None or e.video_frame - last_frame > gap:
+            groups += 1
+        last_frame = e.video_frame
+    want = (last - first) + groups * (prefs.pre + prefs.post) + 2.0
+    return max(4.0, min(want, 900.0, float(file_duration)))
+
+
+class MusicSectionState:
+    """Auto music-section selection GUI state. Pure logic, no tkinter.
+
+    Mirrors the Studio widgets (the auto checkbox, the result label,
+    the music_start/music_duration fields) so the state machine is
+    testable headlessly. apply_section() decides what the fields
+    should show from a plan["music_section"] dict; on_field_edited()
+    turns auto off when the user edits a field (but not when the
+    program fills it between begin_fill()/end_fill()).
+    """
+
+    MANUAL_STATUS = "楽曲の区間は手動で指定しています"
+    EDITED_STATUS = "楽曲の区間を手動で編集したため、自動選択をOFFにしました"
+
+    def __init__(self):
+        self.status = self.MANUAL_STATUS
+        self._filling = False
+
+    def begin_fill(self):
+        """Programmatic field fill starts; field edits are ignored
+        until end_fill()."""
+        self._filling = True
+
+    def end_fill(self):
+        self._filling = False
+
+    def apply_section(self, section):
+        """Apply a plan["music_section"] dict. Returns (start_text,
+        duration_text) to fill the fields when the section was
+        auto-selected, else None. Always updates the status text."""
+        if not isinstance(section, dict):
+            return None
+        reason = section.get("reason") or ""
+        if section.get("mode") == "AUTO":
+            self.status = (f"自動選択：{reason}" if reason
+                           else "自動選択：区間を選びました")
+            start = section.get("start")
+            duration = section.get("duration")
+            if start is None or duration is None:
+                return None
+            return (str(round(float(start), 3)),
+                    str(round(float(duration), 3)))
+        self.status = reason or self.MANUAL_STATUS
+        return None
+
+    def on_field_edited(self, auto_on):
+        """A music field was edited. Returns True when auto should
+        turn off (user edit while auto is on). Programmatic fills
+        and edits while auto is off return False."""
+        if self._filling or not auto_on:
+            return False
+        self.status = self.EDITED_STATUS
+        return True
 
 
 # choose_music_section() is SPEC ONLY (climax-drop-design.md section 5).

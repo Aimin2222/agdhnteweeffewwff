@@ -73,6 +73,24 @@ def duration(data,kind=None):
     return d
 
 
+def decode_pcm(path, ffmpeg, seconds, start=0.):
+    """Raw PCM decode only (11025Hz mono float32), no beat analysis.
+
+    Same FFmpeg call as decode_music(), but analyze_pcm() is not
+    called: section auto-selection needs the whole file's energy
+    curve, and a low beat confidence must not block it (a song with
+    unreadable beats still has a readable energy curve). Range
+    0.5-900 seconds (at least one energy bin). Decode failure and
+    out-of-range requests raise MediaError.
+    """
+    if not 0.5 <= seconds <= 900 or start < 0:
+        raise MediaError("PCMデコード範囲は0.5〜900秒です")
+    p = call([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-ss", f"{start:.9f}", "-protocol_whitelist", "file,pipe", "-i", path,
+              "-t", f"{seconds:.9f}", "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "11025",
+              "-f", "f32le", "-"], timeout=180)
+    return np.frombuffer(p.stdout, dtype="<f4")
+
+
 def decode_music(path,ffmpeg,seconds,start=0.):
     if not 4<=seconds<=900 or start<0:raise MediaError("楽曲分析範囲は4〜900秒です")
     p=call([ffmpeg,"-hide_banner","-v","error","-nostdin","-ss",f"{start:.9f}","-protocol_whitelist","file,pipe","-i",path,
