@@ -228,9 +228,13 @@ def _snapshot(project):
     # _render_bundle needs it after the snapshot.
     # output_mode is kept too (Shorts feature): produce() needs it
     # after the snapshot to decide which orientations to render.
+    # project_preset is kept too (one-click feature): the name of the
+    # preset the values came from, recorded in the manifest only.
+    # produce() never uses it; it is not fingerprinted and does not
+    # affect the cache key.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)

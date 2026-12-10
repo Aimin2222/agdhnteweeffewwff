@@ -37,6 +37,13 @@ from .preview import (
 from .production import _fingerprints, produce, revise, revise_events
 from .direction import (ADOPTED_EFFECTS, EFFECT_DEFAULTS, EffectsState,
                         revision_range, with_effects)
+from .oneclick import (LAST_PRESET_NAME, MODE_AUTO, MODE_INSTRUCTED,
+                       MODE_LABELS, MODE_PARTIAL, MODES, PRESETS_DIRNAME,
+                       instruction_for_mode, list_presets, load_preset,
+                       mode_allows_production, one_click_output_path,
+                       preset_path, resolve_one_click_source, restore_values,
+                       save_preset)
+from .planner import PlanError
 
 # Effect presets (design section 3.4): named "effects" dicts. These
 # live on the desktop side, not in direction.py. "既定" is the current
@@ -163,11 +170,30 @@ def project_from_fields(values):
     if mode not in ("horizontal","vertical","both"):
         raise ValueError("出力モードが不正です")
     project["output_mode"]=mode
+    # Project preset (one-click, design section 5.2): the name of the
+    # preset the values came from, recorded in the manifest only.
+    # produce() never uses it; it is not fingerprinted and does not
+    # affect the cache key.
+    project["project_preset"]=str(values.get("project_preset","") or "")
     return project
 
 
 class Studio:
-    def __init__(self,root):
+    def __init__(self,root,projects_dir=None):
+        self.root=root
+        # Project presets (one-click, design section 5.2): JSON files
+        # under <cwd>/projects/ by default. The folder is injectable
+        # so tests can point it at a temp dir; the GUI never writes
+        # presets anywhere else.
+        self.projects_dir=Path(projects_dir) if projects_dir else Path.cwd()/PRESETS_DIRNAME
+        # Production mode (design section 5.4): おまかせ / 指示する /
+        # 部分修正. Default おまかせ; the instruction entry is disabled
+        # while it is selected, so an instruction is never silently
+        # ignored (it can only be typed in 指示する mode).
+        self.mode=tk.StringVar(value=MODE_AUTO)
+        self.preset_name=tk.StringVar(value="")
+        self.selected_preset=tk.StringVar(value="")
+        self.oneclick_status=tk.StringVar(value="")
         self.root=root
         root.title("AutoCine | Montage Studio（制作候補版）")
         root.geometry("960x820");root.minsize(780,680);root.protocol("WM_DELETE_WINDOW",self.close)
@@ -402,6 +428,17 @@ class Studio:
                             value=value).pack(side="left",padx=(0,10))
         ttk.Label(output,text="縦は中央を切り抜いた 1080×1920 です。60秒を超えると Shorts には分割が必要です。",
                   wraplength=740).grid(row=4,column=0,columnspan=4,sticky="w")
+        # One-click production (design section 5.3): start with the
+        # previous settings. Loads _last.json (or the selected preset),
+        # refuses loudly on a missing asset, decides the output path
+        # with create-only numbering, then runs the ordinary start()
+        # flow -- including the 3D filming confirmation dialogs.
+        # Disabled on first run (no _last.json yet).
+        self.oneclick_btn=ttk.Button(output,text="ワンクリック制作（前回と同じ設定）",
+                                     command=self.start_one_click)
+        self.oneclick_btn.grid(row=5,column=0,columnspan=2,sticky="w",pady=(6,0))
+        ttk.Label(output,textvariable=self.oneclick_status,wraplength=480).grid(row=5,column=2,columnspan=2,sticky="w",pady=(6,0))
+        self._refresh_oneclick_button()
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
@@ -1170,28 +1207,76 @@ class Studio:
         if self.running:return
         dlg=tk.Toplevel(self.root);dlg.title("制作設定");dlg.transient(self.root)
         panel=ttk.Frame(dlg,padding=12);panel.pack(fill="both",expand=True)
-        ttk.Label(panel,text="演出プリセット").grid(row=0,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.preset,state="readonly",values=("auto","clean","cinematic","impact")).grid(row=0,column=1,sticky="ew")
-        ttk.Label(panel,text="希望する演出（任意）").grid(row=1,column=0,sticky="w")
-        ttk.Entry(panel,textvariable=self.instruction,width=46).grid(row=1,column=1,sticky="ew")
-        ttk.Label(panel,text="任意の導入済みOllama").grid(row=2,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.model,state="readonly",values=("","qwen3:1.7b","qwen3:4b")).grid(row=2,column=1,sticky="ew")
-        ttk.Label(panel,text="3D撮影（実機候補）").grid(row=3,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("off","scan","first","all")).grid(row=3,column=1,sticky="ew")
-        ttk.Checkbutton(panel,text="BLUE側 thirdを実機目視で承認済み",variable=self.approved_blue).grid(row=4,column=0,columnspan=2,sticky="w")
-        ttk.Checkbutton(panel,text="RED側 thirdを実機目視で承認済み",variable=self.approved_red).grid(row=5,column=0,columnspan=2,sticky="w")
+        # Production mode (design section 5.4): おまかせ / 指示する /
+        # 部分修正, shown explicitly. In おまかせ the instruction entry
+        # is disabled, so an instruction is never silently ignored.
+        # 部分修正 is a導線 to the revision buttons on the main window.
+        ttk.Label(panel,text="制作モード").grid(row=0,column=0,sticky="w")
+        mode_frame=ttk.Frame(panel);mode_frame.grid(row=0,column=1,sticky="w")
+        for value,label in ((MODE_AUTO,"おまかせ"),(MODE_INSTRUCTED,"指示する"),(MODE_PARTIAL,"部分修正")):
+            ttk.Radiobutton(mode_frame,text=label,variable=self.mode,
+                            value=value,command=self._on_mode_changed).pack(side="left",padx=(0,10))
+        ttk.Label(panel,text="演出プリセット").grid(row=1,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=self.preset,state="readonly",values=("auto","clean","cinematic","impact")).grid(row=1,column=1,sticky="ew")
+        ttk.Label(panel,text="希望する演出（任意）").grid(row=2,column=0,sticky="w")
+        self._instruction_entry=ttk.Entry(panel,textvariable=self.instruction,width=46)
+        self._instruction_entry.grid(row=2,column=1,sticky="ew")
+        ttk.Label(panel,text="任意の導入済みOllama").grid(row=3,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=self.model,state="readonly",values=("","qwen3:1.7b","qwen3:4b")).grid(row=3,column=1,sticky="ew")
+        ttk.Label(panel,text="3D撮影（実機候補）").grid(row=4,column=0,sticky="w")
+        ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("off","scan","first","all")).grid(row=4,column=1,sticky="ew")
+        ttk.Checkbutton(panel,text="BLUE側 thirdを実機目視で承認済み",variable=self.approved_blue).grid(row=5,column=0,columnspan=2,sticky="w")
+        ttk.Checkbutton(panel,text="RED側 thirdを実機目視で承認済み",variable=self.approved_red).grid(row=6,column=0,columnspan=2,sticky="w")
         ttk.Label(panel,text="off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補。事前に対応リプレイを1xで一時停止・俯瞰対象固定し、他のカメラアプリを閉じてください。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
-                  wraplength=530).grid(row=6,column=0,columnspan=2,sticky="w",pady=8)
+                  wraplength=530).grid(row=7,column=0,columnspan=2,sticky="w",pady=8)
+        # Partial-mode guidance: shown only when 部分修正 is selected.
+        self._mode_note=ttk.Label(panel,text="",wraplength=530)
+        self._mode_note.grid(row=8,column=0,columnspan=2,sticky="w")
+        # Project presets (design section 5.2): save the current
+        # settings under a name, or load a saved one. Approvals are
+        # never saved (they are re-taken every production).
+        ttk.Label(panel,text="プリセット名").grid(row=9,column=0,sticky="w")
+        preset_row=ttk.Frame(panel);preset_row.grid(row=9,column=1,sticky="ew")
+        ttk.Entry(preset_row,textvariable=self.preset_name,width=20).pack(side="left")
+        ttk.Button(preset_row,text="保存",command=self._save_preset_from_dialog).pack(side="left",padx=(6,0))
+        ttk.Label(panel,text="プリセット読込").grid(row=10,column=0,sticky="w")
+        load_row=ttk.Frame(panel);load_row.grid(row=10,column=1,sticky="ew")
+        self._preset_combo=ttk.Combobox(load_row,textvariable=self.selected_preset,
+                                        state="readonly",width=20)
+        self._preset_combo.pack(side="left")
+        ttk.Button(load_row,text="読込",command=lambda:self._load_preset_from_dialog(dlg)).pack(side="left",padx=(6,0))
+        self._refresh_preset_list()
+        self._preset_status=tk.StringVar(value="")
+        ttk.Label(panel,textvariable=self._preset_status,wraplength=530).grid(row=11,column=0,columnspan=2,sticky="w")
+        self._on_mode_changed()
         def close_settings():
-            self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'}")
+            self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'} / モード {MODE_LABELS.get(self.mode.get(),self.mode.get())}")
             dlg.destroy()
-        ttk.Button(panel,text="確定",command=close_settings).grid(row=7,column=1,sticky="e")
+        ttk.Button(panel,text="確定",command=close_settings).grid(row=12,column=1,sticky="e")
         dlg.protocol("WM_DELETE_WINDOW",close_settings)
         panel.columnconfigure(1,weight=1)
         dlg.grab_set()
 
+    def _on_mode_changed(self):
+        """Mode radio changed: enable/disable the instruction entry and
+        show the partial-mode guidance. In おまかせ the entry is
+        disabled so an instruction can never be typed and then
+        silently ignored; it is re-enabled in 指示する / 部分修正."""
+        entry=getattr(self,"_instruction_entry",None)
+        note=getattr(self,"_mode_note",None)
+        mode=self.mode.get()
+        if entry is not None:
+            entry.configure(state="disabled" if mode==MODE_AUTO else "normal")
+        if note is not None:
+            note.configure(text=("部分修正はメイン画面の「部分修正」"
+                                 "「手動イベントで再計画」ボタンから行います。"
+                                 "「Montage制作開始」は部分修正モードでは始まりません。"
+                                 if mode=="partial" else ""))
+
     def settings(self,revision=False):
-        opts={"instruction":self.instruction.get(),"preset":self.preset.get()}
+        # Production mode (design section 5.4): おまかせ ignores the
+        # instruction field; 指示する / 部分修正 use it as-is.
+        opts={"instruction":instruction_for_mode(self.mode.get(),self.instruction.get()),"preset":self.preset.get()}
         if self.model.get():
             if revision:raise ValueError("部分修正ではルール演出を使用します。AIをなしにしてください")
             if self.capture_scope.get()!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
@@ -1214,7 +1299,7 @@ class Studio:
     def _launch(self,job):
         self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled");self.reveventsbtn.configure(state="disabled")
         self.cancelbtn.configure(state="normal");self.savebtn.configure(state="disabled")
-        self.preview_build_btn.configure(state="disabled")
+        self.preview_build_btn.configure(state="disabled");self.oneclick_btn.configure(state="disabled")
         self.result=None;self.status.set("素材を確認しています")
         def worker():
             try:self.messages.put(("result",job(self.stop,lambda s:self.messages.put(("progress",s)))))
@@ -1230,6 +1315,11 @@ class Studio:
         if self.running:return
         if self._preview_building:
             messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから制作を開始してください");return
+        # Production mode (design section 5.4): 部分修正 is a導線 to
+        # the revision buttons and never starts a full production.
+        ok,msg=mode_allows_production(self.mode.get())
+        if not ok:
+            messagebox.showwarning("制作モード",msg);return
         # Load a previous session's manual-events file before deciding
         # whether one exists: pick() only auto-loads when the path comes
         # from the file dialog, so a typed-in path would otherwise leave
@@ -1249,6 +1339,7 @@ class Studio:
         values["music_section_auto"]=self.music_section_auto.get()
         values["encoder_policy"]=self.encoder_policy.get()
         values["output_mode"]=self.output_mode.get()
+        values["project_preset"]=self.selected_preset.get()
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -1289,6 +1380,10 @@ class Studio:
             if not values["output"]:raise ValueError("新規出力先を選択してください")
             opts=self.settings()
             if opts is None:return
+            # One-click: auto-save the started settings as _last.json
+            # (design section 5.2). A save failure is logged, never
+            # blocks the production itself.
+            self._save_last_preset(values["output"])
         except (ValueError,TypeError) as e:
             messagebox.showwarning("入力不足",str(e));return
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
@@ -1363,6 +1458,180 @@ class Studio:
             stop=stop,progress=progress))
 
     # ------------------------------------------------------------------
+    # Project presets and one-click production (design section 5)
+    # ------------------------------------------------------------------
+
+    def _collect_preset_values(self,output=""):
+        """Plain-dict snapshot of the current GUI settings, in the
+        preset payload shape (oneclick.validate_preset_values). The
+        output folder comes from the chosen output path when given.
+        Approvals are deliberately absent: they are re-taken every
+        production and must never be saved or restored."""
+        values={k:self.fields[k].get() for k in ("recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","music_start","music_duration","clock_roi","clock_start","clock_end")}
+        out=output or self.fields["output"].get()
+        values["output_dir"]=str(Path(out).parent) if out else ""
+        values.update({
+            "include_deaths":self.deaths.get(),"auto_clock":self.auto_clock.get(),
+            "auto_sync":self.auto_sync.get(),"same_match":self.same_match.get(),
+            "input_mode":self.input_mode.get(),
+            "climax_align":self.climax_align.get(),"climax_override":self.climax_override.get(),
+            "music_section_auto":self.music_section_auto.get(),
+            "encoder_policy":self.encoder_policy.get(),"output_mode":self.output_mode.get(),
+            "preset":self.preset.get(),"instruction":self.instruction.get(),
+            "model":self.model.get(),"capture_scope":self.capture_scope.get(),
+            "mode":self.mode.get(),"project_preset":self.selected_preset.get(),
+            "effects_preset":self.effects_state.preset_name,
+            "effects":self.effects_state.effects_dict(),
+            "callout":self.effects_state.callout})
+        return values
+
+    def _apply_preset_values(self,values):
+        """Write validated preset values into the GUI fields. Asset
+        fields were already emptied for missing files by
+        restore_values(); approvals are reset to False here (they are
+        never stored in a preset). The music fields are filled under
+        the fill guard so the edit trace does not turn auto-selection
+        off, and the auto checkbox is set after the fields."""
+        for key in ("recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","clock_roi","clock_start","clock_end"):
+            self.fields[key].set(values[key])
+        self.music_section_state.begin_fill()
+        try:
+            self.fields["music_start"].set(values["music_start"])
+            self.fields["music_duration"].set(values["music_duration"])
+        finally:
+            self.music_section_state.end_fill()
+        self.deaths.set(values["include_deaths"])
+        self.auto_clock.set(values["auto_clock"])
+        self.auto_sync.set(values["auto_sync"])
+        self.same_match.set(values["same_match"])
+        self.input_mode.set(values["input_mode"])
+        self.climax_align.set(values["climax_align"])
+        self.climax_override.set(values["climax_override"])
+        self.music_section_auto.set(values["music_section_auto"])
+        self.music_section_status.set(self.music_section_state.MANUAL_STATUS
+            if not values["music_section_auto"] else "楽曲の区間を自動選択します")
+        self.encoder_policy.set(values["encoder_policy"])
+        self.output_mode.set(values["output_mode"])
+        self.preset.set(values["preset"])
+        self.instruction.set(values["instruction"])
+        self.model.set(values["model"])
+        self.capture_scope.set(values["capture_scope"])
+        self.mode.set(values["mode"])
+        self.selected_preset.set(values["project_preset"])
+        # Effects: apply per-effect so the preset display is derived
+        # (it becomes "カスタム" unless the result matches a preset
+        # exactly). The callout flag is restored, the approvals are not.
+        for name in ADOPTED_EFFECTS:
+            self.effects_state.set_effect(name,name in values["effects"],
+                                          values["effects"].get(name,0))
+        self.effects_state.callout=bool(values["callout"])
+        self._refresh_effect_widgets()
+        self.approved_blue.set(False)
+        self.approved_red.set(False)
+        self.toggle_input_mode()
+        self.toggle_sync_mode()
+        self._on_mode_changed()
+        self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'} / モード {MODE_LABELS.get(self.mode.get(),self.mode.get())}")
+
+    def _save_last_preset(self,output):
+        """Auto-save the settings of a started production as
+        _last.json, so one-click production can reuse them. A save
+        failure is logged, never blocks the production itself."""
+        try:
+            save_preset(self.projects_dir/(LAST_PRESET_NAME+".json"),
+                        self._collect_preset_values(output))
+            self._refresh_oneclick_button()
+        except (ValueError,OSError) as e:
+            self.append(f"前回設定の保存に失敗しました：{e}")
+
+    def _refresh_preset_list(self):
+        """Refresh the preset-load combobox from the projects folder."""
+        combo=getattr(self,"_preset_combo",None)
+        if combo is not None:
+            combo["values"]=list_presets(self.projects_dir)
+
+    def _refresh_oneclick_button(self):
+        """Enable the one-click button only when a preset exists to
+        load (_last.json, or the selected named preset)."""
+        btn=getattr(self,"oneclick_btn",None)
+        if btn is None:
+            return
+        source=resolve_one_click_source(self.projects_dir,self.selected_preset.get())
+        btn.configure(state="normal" if source is not None else "disabled")
+        self.oneclick_status.set("前回の設定で制作できます" if source is not None
+                                 else "前回の設定がありません（初回は通常の制作を行ってください）")
+
+    def _save_preset_from_dialog(self):
+        """Save the current settings under the typed preset name."""
+        name=self.preset_name.get()
+        try:
+            path=preset_path(self.projects_dir,name)
+            save_preset(path,self._collect_preset_values())
+        except (ValueError,OSError) as e:
+            messagebox.showwarning("プリセット保存",str(e));return
+        self.selected_preset.set(path.stem)
+        self._refresh_preset_list()
+        self._preset_status.set(f"プリセット「{path.stem}」を保存しました")
+
+    def _load_preset_from_dialog(self,dlg):
+        """Load the selected preset into the fields. Missing assets
+        are emptied with a warning (design section 5.6-1); the rest
+        is applied, then the dialog closes."""
+        name=self.selected_preset.get().strip()
+        if not name:
+            messagebox.showwarning("プリセット読込","読込むプリセットを選んでください");return
+        try:
+            values=load_preset(preset_path(self.projects_dir,name))
+        except FileNotFoundError:
+            messagebox.showwarning("プリセット読込",f"プリセット「{name}」が見つかりません");return
+        except (ValueError,OSError) as e:
+            messagebox.showwarning("プリセット読込",str(e));return
+        values,missing=restore_values(values)
+        self._apply_preset_values(values)
+        if missing:
+            labels={"recording":"実プレイ動画","replay":"リプレイ","music":"楽曲",
+                    "reference":"参考動画 / URL","events_json":"スキャンイベント"}
+            messagebox.showwarning("プリセット読込",
+                "次の素材が見つからないため欄を空にしました："+", ".join(labels.get(k,k) for k in missing))
+        self._preset_status.set(f"プリセット「{name}」を読込みました")
+        dlg.destroy()
+
+    def start_one_click(self):
+        """One-click production (design section 5.3): load _last.json
+        (or the selected preset), refuse loudly on a missing asset,
+        decide the output path with create-only numbering, then run
+        the ordinary start() flow -- including the 3D filming
+        confirmation dialogs, which are never skipped."""
+        if self.running:return
+        if self._preview_building:
+            messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから制作を開始してください");return
+        source=resolve_one_click_source(self.projects_dir,self.selected_preset.get())
+        if source is None:
+            messagebox.showwarning("ワンクリック制作","前回の設定がありません。先に通常の制作を行ってください");return
+        try:
+            values=load_preset(source)
+        except (ValueError,OSError) as e:
+            messagebox.showwarning("ワンクリック制作",str(e));return
+        values,missing=restore_values(values)
+        if missing:
+            labels={"recording":"実プレイ動画","replay":"リプレイ","music":"楽曲",
+                    "reference":"参考動画 / URL","events_json":"スキャンイベント"}
+            messagebox.showwarning("ワンクリック制作",
+                "次の素材が見つからないため開始できません："+", ".join(labels.get(k,k) for k in missing));return
+        ok,msg=mode_allows_production(values["mode"])
+        if not ok:
+            messagebox.showwarning("制作モード",msg);return
+        self._apply_preset_values(values)
+        try:
+            output=one_click_output_path(values["output_dir"],values["recording"],
+                                         values["output_mode"])
+        except (PlanError,ValueError,OSError) as e:
+            messagebox.showwarning("ワンクリック制作",str(e));return
+        self.fields["output"].set(output)
+        self.oneclick_status.set(f"出力先：{output}")
+        self.start()
+
+    # ------------------------------------------------------------------
     # 下書きプレビュー (preview-design.md)
     # ------------------------------------------------------------------
 
@@ -1425,6 +1694,7 @@ class Studio:
         self.stop_preview(silent=True)
         self._preview_building = True
         self.preview_build_btn.configure(state="disabled")
+        self.oneclick_btn.configure(state="disabled")
         self.btn.configure(state="disabled")
         self.revbtn.configure(state="disabled")
         self.reveventsbtn.configure(state="disabled")
@@ -1772,7 +2042,7 @@ class Studio:
                 elif tag=="preview_ready":
                     self._preview_building=False
                     self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
-                    self.preview_build_btn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if self.preview_state.state == "building":
                         self._preview_root = data["root"]
                         self.preview_state.set_ready(data["draft_path"])
@@ -1787,7 +2057,7 @@ class Studio:
                 elif tag=="preview_failed":
                     self._preview_building=False
                     self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
-                    self.preview_build_btn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.preview_state.clear()
                     self.preview_status.set(f"下書きプレビューの作成に失敗しました：{data}")
                     self.append(f"下書きプレビューの作成に失敗しました：{data}")
@@ -1795,12 +2065,12 @@ class Studio:
                 elif tag=="preview_no_draft":
                     self._preview_building=False
                     self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
-                    self.preview_build_btn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.preview_status.set(data + "（タイムラインで確認してください）")
                     self._refresh_preview_window()
                 else:
                     self.running=False;self.btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
-                    self.preview_build_btn.configure(state="normal")
+                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if tag=="result":
                         self.result=data;self.savebtn.configure(state="normal")
                         self._apply_music_section(data.get("plan"))
