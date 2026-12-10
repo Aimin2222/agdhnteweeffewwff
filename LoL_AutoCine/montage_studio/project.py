@@ -6,9 +6,11 @@ from dataclasses import replace
 
 from . import media
 from .capture_bridge import draft_handoff
+from .manual_edit import load_manual_file
+from .manual_events import ManualEventError, merge_events
 from .reference import analyze_reference
 from .music import supplied_beats
-from .planner import FPS, Preferences, Sync, impacts, make_plan, number, PlanError
+from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, PlanError
 
 VIDEO={".mp4",".mov",".mkv",".avi",".webm"}
 AUDIO={".wav",".mp3",".flac",".m4a",".aac",".ogg",".opus",".mp4"}
@@ -42,6 +44,123 @@ def scan_rows(value):
     return rows
 
 
+def _merge_manual_events(project, events):
+    """Merge the registered manual-events file into the scanner events.
+
+    Step 5 integration point (killtime-step1-design-muse.md section 5):
+    called from prepare() right after scan_rows(...) and right before
+    impacts(...). The manual-events JSON file is an INPUT
+    (project["manual_events_json"], set by Studio.start() when manual
+    events exist); scanner output (events_json) is never rewritten and
+    the scanner list/dicts are never mutated (merge_events copies).
+
+    Returns (merged_events, manual_rows): merged is the time-ordered list
+    for impacts(); manual_rows is the list of merged manual rows
+    (source "manual"/"manual_edit") for the post-impacts outcome check
+    (_manual_outcome). When manual_events_json is absent or empty,
+    returns (events, []) and planning proceeds exactly as before.
+
+    Missing/corrupt file: raises PlanError (fail loudly). The file is
+    registered only when the user has manual events, so a file that
+    cannot be read means the user's manual kills would silently vanish
+    from the plan. This matches step 3 (save failure aborts production)
+    and step 4 (load failure blocks the GUI operation): never produce a
+    plan that silently drops what the user entered. The notes field of
+    the file is loaded by load_manual_file but never passed to the
+    merge -- notes are for GUI display only and never reach the planner.
+
+    Merge rejections (duplicate time against a scanner event, unknown
+    edit target, stale edit) also raise PlanError with the reason.
+    Out-of-range manual events are NOT rejected here: they are warned
+    about in _manual_outcome and left for impacts() to drop, so one
+    stale entry (e.g. after re-anchoring between sessions) never blocks
+    the whole production.
+    """
+    manual_path = project.get("manual_events_json")
+    if not manual_path:
+        return events, []
+    if not isinstance(manual_path, str):
+        raise PlanError("manual_events_json must be a file path string")
+    try:
+        entries, _notes = load_manual_file(manual_path)
+    except (OSError, ValueError) as exc:
+        raise PlanError(
+            "手動イベントファイルが読めません："
+            f"{manual_path} ({exc})。"
+            "手動キルが計画から消えるのを防ぐため、制作を中止します。"
+            "ファイルを修復するか、manual_events_jsonを外してください") from exc
+    if not entries:
+        return events, []
+    try:
+        merged = merge_events(events, entries)
+    except ManualEventError as exc:
+        raise PlanError(f"手動イベントの統合に失敗しました：{exc}") from exc
+    manual_rows = [r for r in merged
+                   if r.get("source") in ("manual", "manual_edit")]
+    return merged, manual_rows
+
+
+def _manual_outcome(manual_rows, selected, aliases, sync, progress):
+    """Check which merged manual events made it into the plan.
+
+    Called from prepare() right after impacts(...). selected is the list
+    of Impact objects (event_id is a string there). Returns
+    (applied, dropped): applied is the list of manual event_ids (int)
+    present in the plan; dropped is a list of
+    {"event_id": int, "time": float, "reason": str} for manual events
+    that were merged but dropped by impacts(). Every dropped manual
+    event is warned about through progress() with a clear reason, so it
+    never vanishes silently:
+
+    * "outside_sync_anchors" -- time outside [match0, match1]; impacts
+      drops it without a word, so the warning names the anchor range.
+    * "no_matching_alias" -- killer/victim/assisters match no
+      player_aliases, so impacts() assigns no role and skips it.
+    * "dropped_by_planner" -- a role matched, but the event was dropped
+      anyway (same killer/victim pair within 1.5s, or a duplicate id).
+
+    The caller records both lists in the plan, so the outcome is visible
+    in the manifest, not only in the transient progress log.
+    """
+    names = {norm(a) for a in aliases if norm(a)}
+    selected_ids = {e.event_id for e in selected}
+    applied = []
+    dropped = []
+    for row in manual_rows:
+        event_id = row.get("event_id")
+        t = row.get("time")
+        if str(event_id) in selected_ids:
+            applied.append(event_id)
+            continue
+        if isinstance(t, (int, float)) \
+                and not (sync.match0 <= t <= sync.match1):
+            reason = "outside_sync_anchors"
+            detail = (f"同期アンカー[{sync.match0}, {sync.match1}]"
+                      "の範囲外です")
+        else:
+            killer = norm(row.get("killer"))
+            victim = norm(row.get("victim"))
+            assists = row.get("assisters", [])
+            role = ("kill" if killer in names else "death" if victim in names
+                    else "assist" if isinstance(assists, list)
+                    and names.intersection(norm(a) for a in assists)
+                    else "")
+            if not role:
+                reason = "no_matching_alias"
+                detail = ("対象プレイヤー（player_aliases）と一致する"
+                          "キラー／ビクティム／アシストがありません")
+            else:
+                reason = "dropped_by_planner"
+                detail = ("同じキラー／ビクティムの組み合わせが1.5秒以内に"
+                          "重なったか、イベントIDが重複しています")
+        dropped.append({"event_id": event_id, "time": t, "reason": reason})
+        progress(
+            "警告：手動イベント（試合時刻"
+            f"{t}秒、event_id {event_id}）は計画に入りませんでした。"
+            f"{detail}。一覧で修正するか、削除してください")
+    return applied, dropped
+
+
 def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     if not isinstance(project,dict) or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
         raise PlanError("unsupported project schema")
@@ -69,8 +188,11 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     aliases=project["player_aliases"]
     if not isinstance(aliases,list) or not all(isinstance(a,str) for a in aliases):
         raise PlanError("player_aliases must be a list of strings")
+    events, manual_rows=_merge_manual_events(project,events)
     progress("イベントと録画時刻を対応付け中")
     selected=impacts(events,aliases,sync,vf)
+    manual_applied, manual_dropped=_manual_outcome(
+        manual_rows,selected,aliases,sync,progress)
     overrides=project.get("preferences",{})
     prefs=Preferences(**overrides)
     reference_report={"status":"NOT_REGISTERED"}
@@ -96,6 +218,8 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
     else:
         analysis=media.decode_music(music,ffmpeg,sec,start);method="HEURISTIC_SPECTRAL_FLUX"
     plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at)
+    plan["manual_events_applied"]=manual_applied
+    plan["manual_events_dropped"]=manual_dropped
     plan["music_analysis"]={"method":method,"bpm":analysis.bpm,"periodicity":analysis.confidence,
                              "instrument_separation":"NOT_RUN","start_seconds":start}
     plan["sync_analysis"]=sync_report

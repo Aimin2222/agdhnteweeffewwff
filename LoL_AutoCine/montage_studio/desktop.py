@@ -508,6 +508,13 @@ class Studio:
 
     def start(self):
         if self.running:return
+        # Load a previous session's manual-events file before deciding
+        # whether one exists: pick() only auto-loads when the path comes
+        # from the file dialog, so a typed-in path would otherwise leave
+        # the saved file silently ignored by prepare(). A load failure
+        # aborts here (fail loudly) instead of producing a plan without
+        # the user's manual kills.
+        if not self._ensure_manual_loaded():return
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
         values["auto_clock"]=self.auto_clock.get()
