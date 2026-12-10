@@ -2,13 +2,21 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import threading
 import tkinter as tk
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
 from .manual_add import build_manual_add, manual_events_path_for
-from .manual_events import SCHEMA
+from .manual_edit import (
+    apply_manual_delete,
+    build_manual_edit,
+    build_scanner_edit,
+    list_rows,
+    load_manual_file,
+    save_manual_file,
+)
 from .production import produce, revise
 from .direction import revision_range
 
@@ -57,6 +65,8 @@ class Studio:
         self.auto_clock=tk.BooleanVar(value=False)
         self.same_match=tk.BooleanVar(value=False)
         self.manual_events=[]
+        self.manual_notes={}
+        self._manual_loaded_path=None
         self.kill_video_time=tk.StringVar(value="")
         self.kill_killer=tk.StringVar(value="")
         self.kill_victim=tk.StringVar(value="敵")
@@ -99,7 +109,7 @@ class Studio:
         out=ttk.LabelFrame(p,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
         ttk.Entry(out,textvariable=self.fields["output"]).pack(side="left",fill="x",expand=True)
         ttk.Button(out,text="新規MP4",command=self.pick_output).pack(side="right",padx=(8,0))
-        kill=ttk.LabelFrame(p,text="04   キル時刻の手動追加（追加のみ）",padding=8);kill.pack(fill="x",pady=(8,0))
+        kill=ttk.LabelFrame(p,text="04   キル時刻の手動追加・修正",padding=8);kill.pack(fill="x",pady=(8,0))
         ttk.Label(kill,text="録画時刻（秒）").grid(row=0,column=0,sticky="w")
         ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=0,column=1,sticky="ew",padx=(0,8),pady=2)
         ttk.Label(kill,text="キラー（空なら対象名）").grid(row=0,column=2,sticky="w")
@@ -108,6 +118,22 @@ class Studio:
         ttk.Entry(kill,textvariable=self.kill_victim,width=18).grid(row=1,column=1,sticky="ew",padx=(0,8),pady=2)
         ttk.Button(kill,text="追加",command=self.add_manual_kill).grid(row=1,column=2,columnspan=2,sticky="ew",pady=2)
         ttk.Label(kill,textvariable=self.manual_status,wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
+        cols=("video_time","match_time","killer","victim","kind","note")
+        self.manual_tree=ttk.Treeview(kill,columns=cols,show="headings",height=6,selectmode="browse")
+        for key,label,width in (("video_time","録画時刻（秒）",110),("match_time","試合時刻（秒）",110),
+                                ("killer","キラー",130),("victim","ビクティム",130),
+                                ("kind","区分",110),("note","備考",200)):
+            self.manual_tree.heading(key,text=label)
+            self.manual_tree.column(key,width=width,stretch=True)
+        self.manual_tree.grid(row=3,column=0,columnspan=4,sticky="ew",pady=(6,2))
+        tree_scroll=ttk.Scrollbar(kill,orient="vertical",command=self.manual_tree.yview)
+        tree_scroll.grid(row=3,column=4,sticky="ns",pady=(6,2))
+        self.manual_tree.configure(yscrollcommand=tree_scroll.set)
+        listbtns=ttk.Frame(kill);listbtns.grid(row=4,column=0,columnspan=5,sticky="ew",pady=(2,0))
+        ttk.Button(listbtns,text="選択を修正",command=self.edit_manual_kill).pack(side="left",padx=(0,6))
+        ttk.Button(listbtns,text="選択を削除",command=self.delete_manual_kill).pack(side="left",padx=(0,6))
+        ttk.Button(listbtns,text="スキャナ時刻を修正",command=self.add_scanner_edit).pack(side="left",padx=(0,6))
+        ttk.Button(listbtns,text="一覧を読み込み",command=self.load_manual_events).pack(side="left")
         kill.columnconfigure(1,weight=1);kill.columnconfigure(3,weight=1)
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
@@ -130,26 +156,115 @@ class Studio:
             if self.auto_clock.get():widget.grid()
             else:widget.grid_remove()
 
-    def _manual_fail(self,msg):
+    def _manual_fail(self,msg,title="手動追加"):
         self.manual_status.set(msg);self.append(msg)
-        messagebox.showwarning("手動追加",msg)
+        messagebox.showwarning(title,msg)
+
+    def _manual_path(self):
+        return manual_events_path_for(self.fields["events_json"].get(),self.fields["recording"].get())
+
+    def _anchors_dict(self):
+        """Manual sync anchors from the GUI fields, or None when not numeric."""
+        try:
+            return {k:float(self.fields[k].get()) for k in ("match0","video0","match1","video1")}
+        except (TypeError,ValueError):
+            return None
+
+    def _ensure_manual_loaded(self):
+        """Load the saved manual-events file once per path, before mutating.
+
+        Step 3 never loaded the file, so a new session would silently
+        overwrite the previous session's file on the next save. This loads
+        it the first time the list is needed (when the in-memory list is
+        empty and a file exists for the current path). Returns True when the
+        in-memory list is safe to use, False when loading failed.
+        """
+        path=self._manual_path()
+        if path is None or path==self._manual_loaded_path:
+            return True
+        if self.manual_events:
+            # Unsaved in-memory entries for another path: keep them, do not
+            # silently replace. The user can reload explicitly.
+            self._manual_loaded_path=path
+            return True
+        if not os.path.exists(path):
+            self._manual_loaded_path=path
+            return True
+        try:
+            entries,notes=load_manual_file(path)
+        except (OSError,ValueError) as e:
+            self._manual_fail(f"手動イベントの読み込みに失敗しました：{e}","手動イベント")
+            return False
+        self.manual_events=entries
+        self.manual_notes=notes
+        self._manual_loaded_path=path
+        self.refresh_manual_list()
+        self.manual_status.set(f"手動イベントを読み込みました：{len(entries)}件")
+        return True
+
+    def load_manual_events(self):
+        """Explicit reload of the saved manual-events file for the current path."""
+        if self.running:return
+        path=self._manual_path()
+        if path is None:
+            self._manual_fail("録画またはスキャンイベントを登録してください","手動イベント");return
+        if not os.path.exists(path):
+            self._manual_fail(f"手動イベントファイルがありません：{path}","手動イベント");return
+        if self.manual_events and not messagebox.askyesno(
+                "一覧を読み込み","編集中の手動イベント一覧を破棄して、保存済みのファイルを読み込みますか？"):
+            return
+        try:
+            entries,notes=load_manual_file(path)
+        except (OSError,ValueError) as e:
+            self._manual_fail(f"手動イベントの読み込みに失敗しました：{e}","手動イベント");return
+        self.manual_events=entries
+        self.manual_notes=notes
+        self._manual_loaded_path=path
+        self.refresh_manual_list()
+        msg=f"手動イベントを読み込みました：{len(entries)}件／{path}"
+        self.manual_status.set(msg);self.append(msg)
+
+    def refresh_manual_list(self):
+        """Rebuild the event-list display from the in-memory entries.
+
+        Does not touch manual_status: callers set their own message (add /
+        edit / delete / load) and the row count is visible in the tree.
+        Out-of-range rows (a stale entry after re-anchoring) are flagged
+        in the kind column.
+        """
+        for item in self.manual_tree.get_children():
+            self.manual_tree.delete(item)
+        rows=list_rows(self.manual_events,self.manual_notes,self._anchors_dict())
+        for row in rows:
+            video="—" if row["video_time"] is None else f"{row['video_time']:.3f}"
+            match="—" if row["match_time"] is None else f"{row['match_time']:.3f}"
+            killer=row["killer"] or "—"
+            victim=row["victim"] or "—"
+            kind=row["kind"]
+            if row["action"]=="edit" and row["event_id"] is not None:
+                kind=f"修正 #{row['event_id']}"
+            if row["out_of_range"]:
+                kind+="（範囲外）"
+            self.manual_tree.insert("", "end", iid=row["id"], values=(
+                video,match,killer,victim,kind,row["note"]))
 
     def save_manual_events(self):
-        """Write the in-memory manual-events list to its JSON file. Returns the path, or None."""
-        path=manual_events_path_for(self.fields["events_json"].get(),self.fields["recording"].get())
+        """Write the in-memory manual-events list (+ notes) to its JSON file. Returns the path, or None."""
+        path=self._manual_path()
         if path is None:return None
         try:
-            with open(path,"w",encoding="utf-8") as f:
-                json.dump({"schema":SCHEMA,"events":self.manual_events},f,ensure_ascii=False,indent=2)
+            save_manual_file(path,self.manual_events,self.manual_notes)
         except OSError as e:
             msg=f"手動イベントの保存に失敗しました：{e}"
             self.manual_status.set(msg);self.append(msg)
             return None
+        self._manual_loaded_path=path
         return path
 
     def add_manual_kill(self):
         """Step 3 add-only: video time -> match time -> validate -> save. No edit/delete yet."""
         if self.running:return
+        if not self._ensure_manual_loaded():return
         raw=self.kill_video_time.get().strip()
         try:video_time=float(raw)
         except (TypeError,ValueError):
@@ -173,11 +288,162 @@ class Studio:
         if path:msg+=f"／保存：{path}"
         else:msg+="／保存先が決まらずメモリのみに保持しています（録画またはスキャンイベントを登録してください）"
         self.manual_status.set(msg);self.append(msg)
+        self.refresh_manual_list()
         self.kill_video_time.set("")
+
+    def _selected_manual_row(self):
+        """The selected list row's entry dict, or None (with a warning)."""
+        selected=self.manual_tree.selection()
+        if not selected:
+            self._manual_fail("一覧から修正・削除するイベントを選択してください","手動修正");return None
+        entry_id=selected[0]
+        for entry in self.manual_events:
+            if isinstance(entry,dict) and entry.get("id")==entry_id:
+                return entry
+        self._manual_fail(f"手動イベント {entry_id!r} が見つかりません","手動修正");return None
+
+    def _manual_edit_dialog(self,title,rows):
+        """Small edit dialog. rows: [(label, initial, width)]. Returns the
+        entered values as a list, or None when cancelled."""
+        dlg=tk.Toplevel(self.root);dlg.title(title);dlg.transient(self.root)
+        panel=ttk.Frame(dlg,padding=12);panel.pack(fill="both",expand=True)
+        variables=[]
+        for i,(label,initial,width) in enumerate(rows):
+            ttk.Label(panel,text=label).grid(row=i,column=0,sticky="w",pady=2)
+            var=tk.StringVar(value=initial)
+            ttk.Entry(panel,textvariable=var,width=width).grid(row=i,column=1,sticky="ew",pady=2)
+            variables.append(var)
+        result={"values":None}
+        def ok():
+            result["values"]=[v.get() for v in variables]
+            dlg.destroy()
+        ttk.Button(panel,text="確定",command=ok).grid(row=len(rows),column=1,sticky="e",pady=(8,0))
+        ttk.Button(panel,text="キャンセル",command=dlg.destroy).grid(row=len(rows),column=0,sticky="w",pady=(8,0))
+        panel.columnconfigure(1,weight=1)
+        dlg.protocol("WM_DELETE_WINDOW",dlg.destroy)
+        dlg.grab_set();self.root.wait_window(dlg)
+        return result["values"]
+
+    def edit_manual_kill(self):
+        """Step 4 edit: change the selected manual event's time/names/note."""
+        if self.running:return
+        if not self._ensure_manual_loaded():return
+        entry=self._selected_manual_row()
+        if entry is None:return
+        if self.auto_clock.get():
+            self._manual_fail("手動修正は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください","手動修正");return
+        anchors=self._anchors_dict()
+        if anchors is None:
+            self._manual_fail("同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください","手動修正");return
+        rows=list_rows([entry],self.manual_notes,anchors)
+        current_video=rows[0]["video_time"] if rows else None
+        initial_video=f"{current_video:.3f}" if current_video is not None else ""
+        note=self.manual_notes.get(entry["id"],"")
+        if entry.get("action")=="edit":
+            values=self._manual_edit_dialog("手動イベントの修正（スキャナ時刻の訂正）",[
+                ("新しい録画時刻（秒）",initial_video,14),
+                ("備考",note,40)])
+            if values is None:return
+            killer=victim=None
+        else:
+            values=self._manual_edit_dialog("手動イベントの修正",[
+                ("新しい録画時刻（秒）",initial_video,14),
+                ("キラー",entry.get("killer",""),18),
+                ("ビクティム",entry.get("victim",""),18),
+                ("備考",note,40)])
+            if values is None:return
+            killer,victim=values[1],values[2]
+        try:video_time=float(values[0].strip())
+        except (TypeError,ValueError):
+            self._manual_fail(f"録画時刻は数値で入力してください（入力：{values[0]!r}）","手動修正");return
+        try:
+            entries,notes_update,match_time,warnings=build_manual_edit(
+                self.manual_events,entry["id"],video_time,anchors,
+                killer=killer,victim=victim,note=values[-1])
+        except ValueError as e:
+            self._manual_fail(str(e),"手動修正");return
+        self.manual_events=entries
+        if notes_update is not None:
+            ident,text=notes_update
+            if text:self.manual_notes[ident]=text
+            else:self.manual_notes.pop(ident,None)
+        path=self.save_manual_events()
+        msg=(f"手動イベントを修正しました：{entry['id']} 録画 {video_time}秒 → 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
+        if warnings:msg+="／注意："+"；".join(warnings)
+        if path:msg+=f"／保存：{path}"
+        self.manual_status.set(msg);self.append(msg)
+        self.refresh_manual_list()
+
+    def delete_manual_kill(self):
+        """Step 4 delete: remove the selected manual event from the list/file."""
+        if self.running:return
+        if not self._ensure_manual_loaded():return
+        entry=self._selected_manual_row()
+        if entry is None:return
+        if entry.get("action")=="edit":
+            summary=f"スキャナイベント #{entry.get('event_id')} の時刻訂正（{entry['id']}）"
+        else:
+            summary=f"{entry.get('killer')} → {entry.get('victim')}（試合 {entry.get('time')}秒、{entry['id']}）"
+        if not messagebox.askyesno("手動イベントの削除",f"次の手動イベントを削除しますか？\n{summary}"):
+            return
+        try:
+            entries=apply_manual_delete(self.manual_events,entry["id"])
+        except ValueError as e:
+            self._manual_fail(str(e),"手動削除");return
+        self.manual_events=entries
+        self.manual_notes.pop(entry["id"],None)
+        path=self.save_manual_events()
+        msg=f"手動イベントを削除しました：{entry['id']}／残り {len(self.manual_events)}件"
+        if path:msg+=f"／保存：{path}"
+        self.manual_status.set(msg);self.append(msg)
+        self.refresh_manual_list()
+
+    def add_scanner_edit(self):
+        """Step 4 scanner correction: new time for a scanner event_id."""
+        if self.running:return
+        if not self._ensure_manual_loaded():return
+        if self.auto_clock.get():
+            self._manual_fail("手動修正は手動同期アンカーが必要です。試合時計OCRをオフにして、同期アンカー（試合時刻A/B・録画時刻A/B）を入力してください","手動修正");return
+        anchors=self._anchors_dict()
+        if anchors is None:
+            self._manual_fail("同期アンカー（試合時刻A/B・録画時刻A/B）を数値で入力してください","手動修正");return
+        values=self._manual_edit_dialog("スキャナ時刻の修正",[
+            ("スキャナのイベントID", "",14),
+            ("新しい録画時刻（秒）","",14),
+            ("備考","",40)])
+        if values is None:return
+        try:event_id=int(values[0].strip())
+        except (TypeError,ValueError):
+            self._manual_fail(f"イベントIDは0以上の整数で入力してください（入力：{values[0]!r}）","手動修正");return
+        try:video_time=float(values[1].strip())
+        except (TypeError,ValueError):
+            self._manual_fail(f"録画時刻は数値で入力してください（入力：{values[1]!r}）","手動修正");return
+        try:
+            entries,notes_update,match_time,warnings=build_scanner_edit(
+                self.manual_events,event_id,video_time,anchors,note=values[2])
+        except ValueError as e:
+            self._manual_fail(str(e),"手動修正");return
+        self.manual_events=entries
+        if notes_update is not None:
+            ident,text=notes_update
+            if text:self.manual_notes[ident]=text
+            else:self.manual_notes.pop(ident,None)
+        path=self.save_manual_events()
+        msg=(f"スキャナイベント #{event_id} の時刻を修正しました：録画 {video_time}秒 → 試合 {match_time:.3f}秒／計 {len(self.manual_events)}件")
+        if warnings:msg+="／注意："+"；".join(warnings)
+        if path:msg+=f"／保存：{path}"
+        self.manual_status.set(msg);self.append(msg)
+        self.refresh_manual_list()
 
     def pick(self,key,types):
         v=filedialog.askopenfilename(filetypes=[*types,("すべて","*.*")])
-        if v:self.fields[key].set(v)
+        if v:
+            self.fields[key].set(v)
+            if key in ("events_json","recording"):
+                # A previous session's manual-events file, if any, becomes
+                # visible in the list as soon as the path is known.
+                if self._ensure_manual_loaded():
+                    self.refresh_manual_list()
     def pick_output(self):
         v=filedialog.asksaveasfilename(defaultextension=".mp4",filetypes=[("MP4","*.mp4")],confirmoverwrite=False)
         if v:self.fields["output"].set(v)
