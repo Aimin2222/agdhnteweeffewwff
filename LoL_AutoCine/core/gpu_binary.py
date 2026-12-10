@@ -7,9 +7,9 @@ import shutil
 import sys
 from functools import lru_cache
 
-GPU_BUILD_URL = ('https://github.com/BtbN/FFmpeg-Builds/releases/download/'
-                 'autobuild-2026-10-08-13-05/ffmpeg-n8.1.3-14-g330caae0c1-win64-gpl-8.1.zip')
-GPU_ARCHIVE_SHA256 = '6e63b4f8aae35949f4a5b471784f97a51b29b2466038769e3f8ecf513316ec6c'
+GPU_BUILD_URL = ('https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/'
+                 'autobuild-2026-12-09-12-43/ffmpeg-n8.1.4-6-gb017be31ff-win64-gpl-8.1.zip')
+GPU_ARCHIVE_SHA256 = '2ae8b48ef406864f9863d2a5b3037550afd9c4fd8cfff3ce730c198582f0a576'
 GPU_CACHE = Path(__file__).resolve().parent.parent/'tools'/'bin'/'ffmpeg_gpu'
 
 

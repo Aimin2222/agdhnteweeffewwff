@@ -33,8 +33,69 @@ def local_file(value, suffixes=None):
     return p
 
 
+def _gpu_cache_tools():
+    """Return (ffmpeg, ffprobe) from the verified GPU cache, or None.
+
+    The GPU setup (tools/setup_gpu_ffmpeg.py) installs ffmpeg.exe and
+    ffprobe.exe into tools/bin/ffmpeg_gpu/<archive-sha256>/ with an
+    installed.json recording both binaries' SHA256. Only a fully
+    verified pair is returned: a half pair (ffmpeg without ffprobe, a
+    ffprobe whose SHA does not match installed.json, or a cache without
+    a recorded ffprobe SHA) falls through to the next lookup. Never
+    raises and never downloads; a missing/unreadable cache is None.
+    """
+    try:
+        from core.gpu_binary import verified_gpu_binary
+    except Exception:
+        return None
+    try:
+        ffmpeg = verified_gpu_binary()
+    except Exception:
+        return None
+    if not ffmpeg:
+        return None
+    ffmpeg_p = Path(ffmpeg)
+    ffprobe_p = ffmpeg_p.with_name("ffprobe.exe")
+    if not ffprobe_p.is_file():
+        return None
+    try:
+        import hashlib
+        info = json.loads((ffmpeg_p.parent.parent / "installed.json").read_text(encoding="utf-8"))
+        want = info.get("ffprobe_sha256")
+        if not want:
+            return None
+        digest = hashlib.sha256()
+        with ffprobe_p.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        if digest.hexdigest() != want:
+            return None
+    except (OSError, ValueError, TypeError):
+        return None
+    return (str(ffmpeg_p), str(ffprobe_p))
+
+
+def _c_ffmpeg_tools():
+    """Return (ffmpeg, ffprobe) from C:\\ffmpeg\\bin on Windows, or None."""
+    if os.name != "nt":
+        return None
+    base = Path("C:/ffmpeg/bin")
+    ffmpeg_p = base / "ffmpeg.exe"
+    ffprobe_p = base / "ffprobe.exe"
+    if ffmpeg_p.is_file() and ffprobe_p.is_file():
+        return (str(ffmpeg_p), str(ffprobe_p))
+    return None
+
+
 def tools(ffmpeg=None,ffprobe=None):
     paths=[ffmpeg or shutil.which("ffmpeg"),ffprobe or shutil.which("ffprobe")]
+    if not all(paths):
+        # A half pair is unusable: fall back to a complete verified pair.
+        # Order: explicit args / PATH first, then the GPU cache, then
+        # C:\ffmpeg\bin on Windows. Never auto-downloads.
+        pair = _gpu_cache_tools() or _c_ffmpeg_tools()
+        if pair:
+            paths = list(pair)
     if not all(paths):
         raise MediaError("既存のFFmpegとffprobeをPATHに用意してください（自動DLなし）")
     return tuple(str(local_file(Path(p).resolve(strict=True))) for p in paths)
