@@ -9,7 +9,7 @@ import re
 
 from . import media
 from .direction import validate_style
-from .planner import FPS
+from .planner import FPS, PlanError
 
 NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
            "force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
@@ -18,10 +18,45 @@ NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
 ENCODE=["-c:v","libx264","-preset","fast","-crf","17","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
+# NVENC (Trial encoder_args, ported): same tail as ENCODE so only the
+# codec head differs. CQ 18 is roughly comparable to CRF 17 for game
+# footage (Trial comment, effects.py:694-695). -r is not added: the
+# NORMALIZE fps=60 filter already fixes the frame rate, same as ENCODE.
+ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
+              "-cq","18","-b:v","0","-threads","4",
+              "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
+              "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 ENCODE_DRAFT=["-c:v","libx264","-preset","ultrafast","-crf","28","-threads","4",
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 RENDERER_VERSION="AC_STUDIO_SEGMENTS_V1"
+
+ENCODER_POLICIES=("auto","nvenc","cpu")
+
+
+def resolve_encoder(policy, ffmpeg):
+    """Resolve an encoder policy to the encoder name. Returns (name, reason).
+
+    - "cpu" -> ("libx264", "") without probing.
+    - "auto" (default) -> probe; ("h264_nvenc", "") on success,
+      ("libx264", reason) on failure (silent fallback is fine here).
+    - "nvenc" -> probe; ("h264_nvenc", "") on success, PlanError on
+      failure: an explicit request silently falling back to libx264
+      would be a lie.
+    - Any other policy value raises PlanError.
+    The probe result is cached per ffmpeg path inside media.probe_nvenc.
+    """
+    if policy not in ENCODER_POLICIES:
+        raise PlanError("エンコーダの指定が不正です（auto / nvenc / cpu）")
+    if policy=="cpu":
+        return "libx264",""
+    ok,reason=media.probe_nvenc(ffmpeg)
+    if ok:
+        return "h264_nvenc",""
+    if policy=="nvenc":
+        raise PlanError("NVENC を指定しましたが、NVENC が使えません"
+                        +(f"（{reason}）" if reason else "")+"。CPU（libx264）にするか、自動にしてください")
+    return "libx264",reason
 
 
 def sec(n): return f"{n/FPS:.9f}"
@@ -72,7 +107,7 @@ def effect_filter(style,shot):
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264"):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -98,9 +133,20 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     (NORMALIZE_DRAFT / ENCODE_DRAFT). The draft is a timing/composition
     check, not a quality judgement; draft=False (the default) is
     byte-identical to the previous behaviour.
+
+    Encoder: `encoder` is "libx264" (default) or "h264_nvenc".
+    Draft is always libx264, whatever `encoder` says (preview must not
+    depend on a GPU). Returns the encoder actually used. The policy
+    resolution (auto/nvenc/cpu) and the NVENC->libx264 retry live in
+    render_checked, not here; this function renders with exactly the
+    encoder it is given, and raises MediaError on an unknown one.
     """
+    if encoder not in ("libx264","h264_nvenc"):
+        raise media.MediaError("エンコーダの指定が不正です")
+    if draft:
+        encoder="libx264"
     normalize=NORMALIZE_DRAFT if draft else NORMALIZE
-    encode=ENCODE_DRAFT if draft else ENCODE
+    encode=ENCODE_DRAFT if draft else (ENCODE_NVENC if encoder=="h264_nvenc" else ENCODE)
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     if source is None:
@@ -126,7 +172,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
                "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
         media.call(args,timeout=1200)
-        return
+        return encoder
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           "-protocol_whitelist","file,pipe","-i",source]
@@ -148,6 +194,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
            "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
     media.call(args,timeout=1200)
+    return encoder
 
 
 def verify_segment(path,frames,ffmpeg,ffprobe):
@@ -199,7 +246,7 @@ def verify_segment_light(path,frames,ffprobe):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder_policy="auto"):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -210,18 +257,46 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     Draft preview (draft=True): renders at 960x540 / ultrafast / CRF 28
     and checks the segment with the light readback only (no black-frame
     or freeze pass). draft=False is the previous behaviour.
+
+    Encoder (draft=False only): `encoder_policy` is resolved once per
+    segment via resolve_encoder. When NVENC is selected and the segment
+    render fails, the same segment is retried once with libx264
+    (Trial's performance_diagnostics retry idea); the result records
+    "encoder" (the encoder actually used) and "encoder_fallback"
+    (True only when the libx264 retry saved the segment). A second
+    failure raises MediaError (no infinite retry). Draft is always
+    libx264: the policy is ignored and no probe runs.
     """
     style=validate_style(style)
     n=shot["output_end"]-shot["output_start"]
     dest=root/filename
     if dest.exists():raise media.MediaError("segment destination already exists")
     fallback={"style":"clean","grade":0.,"accent":0.}
+    if draft:
+        encoder="libx264"
+    else:
+        encoder,_probe_reason=resolve_encoder(encoder_policy,ffmpeg)
     for index,actual in enumerate((style,fallback)):
         candidate=root/(filename+f".try{index}.mov")
+        attempts=[encoder] if encoder=="libx264" else [encoder,"libx264"]
+        rendered=None
+        last_exc=None
+        for enc in attempts:
+            try:
+                rendered=render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
+                                        capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
+                                        draft=draft,encoder=enc)
+                break
+            except media.MediaError as exc:
+                last_exc=exc
+                if candidate.exists():candidate.unlink()
+                if enc=="libx264":
+                    break
+                # NVENC failed: retry once with libx264, same style.
+        if rendered is None:
+            if index or style==fallback:raise last_exc
+            continue
         try:
-            render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
-                           capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
-                           draft=draft)
             qa=(verify_segment_light(candidate,n,ffprobe) if draft
                 else verify_segment(candidate,n,ffmpeg,ffprobe))
         except media.MediaError:
@@ -230,7 +305,12 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
             continue
         # Candidate is private to this new work directory.
         candidate.rename(dest)
-        return {"style_requested":style,"style_rendered":actual,"automatic_repair":index==1,"qa":qa}
+        # The fallback flag describes the successful render only: True
+        # when NVENC was selected but this segment was saved by the
+        # libx264 retry. A failed NVENC attempt on an earlier style
+        # does not mark a later NVENC success as a fallback.
+        return {"style_requested":style,"style_rendered":actual,"automatic_repair":index==1,"qa":qa,
+                "encoder":rendered,"encoder_fallback":encoder=="h264_nvenc" and rendered=="libx264"}
     raise media.MediaError("segment HOLD")
 
 

@@ -21,7 +21,7 @@ from .live_capture import capture_shots, collect_event_export, validate_capture_
 from .planner import FPS, PlanError, Sync, number
 from .project import prepare, revise_plan
 from .capture_bridge import draft_handoff
-from .production_render import RENDERER_VERSION, assemble, cutaway_ranges, render_checked, verify_segment
+from .production_render import RENDERER_VERSION, assemble, cutaway_ranges, render_checked, resolve_encoder, verify_segment
 
 SCHEMA="AC_MONTAGE_PRODUCTION_V1"
 MAX_MANIFEST=16*1024*1024
@@ -131,6 +131,33 @@ def _engine(ffmpeg,ffprobe):
     return {"renderer":RENDERER_VERSION,"ffmpeg":_file_info(ffmpeg),"ffprobe":_file_info(ffprobe)}
 
 
+def _engine_for_compare(engine):
+    """Engine dict without the encoder keys, for _load_parent identity.
+
+    The encoder keys (encoder / encoder_policy) are part of the engine
+    recorded in a new manifest, but they are NOT part of the
+    renderer/tool identity: _engine() itself never adds them, so a
+    fresh engine has none, while a stored engine may have them.
+    Comparing them directly would HOLD every new manifest. The cache
+    key (_key) still uses the full stored engine, so encoder
+    consistency of the parent's segments is enforced there; this
+    comparison only checks renderer + tools.
+    """
+    return {k:v for k,v in engine.items() if k not in ("encoder","encoder_policy")}
+
+
+def _resolve_production_encoder(project,ffmpeg):
+    """Resolve the encoder for a production, failing early when needed.
+
+    Returns (encoder, probe_reason). An explicit "nvenc" policy raises
+    PlanError here -- before any 3D filming -- when NVENC is
+    unavailable, so the user is not left with filmed footage from a
+    production that cannot use the encoder they asked for. "auto"
+    falls back to libx264 with a reason; "cpu" never probes.
+    """
+    return resolve_encoder(project.get("encoder_policy","auto"),ffmpeg)
+
+
 def _snapshot(project):
     # Capture approval/model options never persist as reusable authorization.
     # manual_events_json is kept (step 6): it is the INPUT file for
@@ -152,9 +179,12 @@ def _snapshot(project):
     # instead of re-selecting the section from the (possibly changed)
     # kills. The selection is deterministic, so a re-plan only changes
     # the section when the kills changed.
+    # encoder_policy is kept too (NVENC feature): the rendering
+    # encoder is a production choice, not authorization, and
+    # _render_bundle needs it after the snapshot.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -242,16 +272,36 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     ids=[s["shot_id"] for s in shots]
     _verify_capture_entries(root,captures,ids)
     if set(styles)!=set(ids):raise PlanError("演出計画の対応不一致")
+    # NVENC: the encoder policy lives in the project dict (kept by
+    # _snapshot), so it is read here instead of a new parameter --
+    # _render_bundle's signature must stay exactly as before, because
+    # existing tests mock it with the old signature. The encoder for
+    # this production is resolved once (the probe is cached, so
+    # render_checked resolves to the same one). It is used only for
+    # the parent-reuse check below and the qa record; the per-segment
+    # render goes through render_checked with the policy, which also
+    # handles the NVENC->libx264 retry.
+    encoder_policy=project.get("encoder_policy","auto")
+    current_encoder,probe_reason=resolve_encoder(encoder_policy,ffmpeg)
     rows=[]
     for i,shot in enumerate(shots):
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
         style=validate_style(styles[sid]);capture=captures.get(sid)
         key=_key(shot,style,capture,assets,engine)
         n=shot["output_end"]-shot["output_start"]
+        # Parent reuse: the cache key must match (as before) AND the
+        # parent segment must have used the same encoder. The encoder
+        # is a new dimension recorded in the segment row, not in _key
+        # (its dict shape must not change). A missing encoder key
+        # (old manifest) is a mismatch -> re-render, never reuse.
+        reuse=False
+        old=None
         if parent is not None and sid not in changed:
             old=parent["segments"][i]
             if old["shot_id"]!=sid or old["filename"]!=name or old["cache_key"]!=key:
                 raise PlanError("未変更区間の依存hash不一致")
+            reuse=(old.get("encoder")==current_encoder)
+        if reuse:
             progress(f"再利用中 {i+1}/{len(shots)}")
             _copy_verified(parent_root/name,root/name,old["file"])
             qa=verify_segment(root/name,n,ffmpeg,ffprobe)
@@ -269,12 +319,14 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"],
                                capture_audio=root/capture["audio"],
-                               capture_audio_offset=offset)
+                               capture_audio_offset=offset,
+                               encoder_policy=encoder_policy)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         else:
             progress(f"編集・区間品質検査 {i+1}/{len(shots)}")
             row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
-                               capture=root/capture["video"] if capture else None)
+                               capture=root/capture["video"] if capture else None,
+                               encoder_policy=encoder_policy)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         row["cutaway_ranges"]=cutaway_ranges(shot) if capture else []
         rows.append(row)
@@ -288,6 +340,17 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     qa["music_used_seconds"]=plan["duration_frames"]/FPS
     qa["music_scope"]="SELECTED_SHOTS_CONTINUOUS_SECTION_NOT_FULL_TRACK_GUARANTEE"
     qa["capture_visual_review"]="NOT_RUN"
+    # NVENC: assemble() hardcodes video_encoder="libx264". Override
+    # from the segment rows: the encoder actually used (all rows agree
+    # in the normal case; a fallback makes it "mixed"). The probe
+    # reason is recorded here in qa, not in the engine: it is free
+    # text, and the engine feeds _key(), so free text there would make
+    # cache keys unstable.
+    encoders={r.get("encoder") for r in rows if r.get("encoder")}
+    qa["video_encoder"]=encoders.pop() if len(encoders)==1 else ("mixed" if encoders else "libx264")
+    qa["encoder_policy"]=encoder_policy
+    qa["encoder_fallback_segments"]=[r["shot_id"] for r in rows if r.get("encoder_fallback")]
+    if probe_reason:qa["encoder_probe_reason"]=probe_reason
     return rows,candidate,qa
 
 
@@ -358,6 +421,18 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 assets=_fingerprints(project)
             source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress)
             engine=_engine(ffmpeg,ffprobe)
+            # NVENC: resolve the encoder before any 3D filming. An
+            # explicit "nvenc" policy raises PlanError here when NVENC
+            # is unavailable (fail before filming, not after). The
+            # resolved encoder is recorded in the engine so the manifest
+            # shows what was used; _key() hashes this engine, so the
+            # encoder becomes part of the cache key consistently.
+            # The probe reason is free text and is NOT put in the
+            # engine (it would make cache keys unstable); it is
+            # recorded in qa by _render_bundle instead.
+            encoder,probe_reason=_resolve_production_encoder(project,ffmpeg)
+            engine["encoder_policy"]=project.get("encoder_policy","auto")
+            engine["encoder"]=encoder
             _plan_check(plan,source,music,start,ffprobe)
             _stop(stop)
             progress("演出を設計中")
@@ -394,7 +469,7 @@ def _load_parent(path,ffmpeg,ffprobe):
         raise PlanError("完成履歴の証拠が不足")
     if (not _same(_file_info(m["output"]["path"]),{k:m["output"][k] for k in ("bytes","sha256")}) or
             not _same(_fingerprints(m["project"]),m["assets"]) or
-            not _same(_engine(ffmpeg,ffprobe),m["engine"])):
+            not _same(_engine_for_compare(_engine(ffmpeg,ffprobe)),_engine_for_compare(m["engine"]))):
         raise PlanError("旧出力・素材・レンダラーの同一性HOLD")
     plan=m["plan"]
     shots=_plan_check(plan,m["project"].get("recording"),m["project"]["music"],m["music_start"],ffprobe)
@@ -450,6 +525,13 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
             if s["shot_id"] in changed:styles[s["shot_id"]]=shot_style(style,s)
         plan["revision"]={"changed_shots":sorted(changed),"requested_seconds":[begin,end],
                           "rendered":True,"parent_manifest_sha256":parent_sha}
+        # NVENC: resolve the encoder before creating the output dir.
+        # An explicit "nvenc" policy raises PlanError here when NVENC
+        # is unavailable. The engine stays old["engine"] (unchanged):
+        # _key() hashes it, so changing it would break the parent's
+        # cache keys. The encoder used for re-rendered segments is
+        # recorded per row.
+        _resolve_production_encoder(old["project"],ffmpeg)
         root.mkdir()
         try:
             _stop(stop)
@@ -540,6 +622,10 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         structure_changed=([s["shot_id"] for s in new_shots]
                            !=[s["shot_id"] for s in old_shots])
         style,direction=choose_direction(instruction,preset)
+        # NVENC: resolve the encoder before creating the output dir
+        # (explicit "nvenc" fails loudly here when unavailable). The
+        # engine stays old["engine"], as in revise().
+        _resolve_production_encoder(project,ffmpeg)
         root.mkdir()
         try:
             _stop(stop)

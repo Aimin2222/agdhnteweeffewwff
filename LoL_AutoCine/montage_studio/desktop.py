@@ -128,6 +128,13 @@ def project_from_fields(values):
     # manual section unless the user asked for auto-selection.
     if values.get("music_section_auto"):
         project["music_section_auto"]=True
+    # Encoder policy (section 08). Default "auto": NVENC when a GPU is
+    # available, libx264 otherwise. "nvenc" fails loudly at production
+    # start when NVENC is unavailable; "cpu" never probes.
+    policy=values.get("encoder_policy","auto")
+    if policy not in ("auto","nvenc","cpu"):
+        raise ValueError("エンコーダの指定が不正です")
+    project["encoder_policy"]=policy
     return project
 
 
@@ -171,6 +178,8 @@ class Studio:
         self.climax_state=ClimaxState()
         self._climax_detecting=False
         self.climax_canvas=None
+        self.encoder_policy=tk.StringVar(value="auto")
+        self.encoder_status=tk.StringVar(value="")
         # Music-section auto-selection (section 06). Default OFF. The
         # state object is the headless-testable logic (status text,
         # fill guard, edit-turns-off); the BooleanVar is the checkbox.
@@ -300,6 +309,20 @@ class Studio:
         ttk.Checkbutton(climax,text="楽曲の区間を自動選択する（盛り上がりを含む）",variable=self.music_section_auto).grid(row=4,column=0,columnspan=4,sticky="w")
         ttk.Label(climax,textvariable=self.music_section_status,wraplength=740).grid(row=5,column=0,columnspan=4,sticky="w")
         climax.columnconfigure(1,weight=1)
+        # Section 08 "出力": encoder policy only in v1 (NVENC). The
+        # aspect (horizontal/vertical/both) and one-click controls are
+        # added by the Shorts and one-click features; the section
+        # number is reserved by the bundle design (07 = effects).
+        output=ttk.LabelFrame(p,text="08   出力",padding=8);output.pack(fill="x",pady=(8,0))
+        ttk.Label(output,text="エンコーダ").grid(row=0,column=0,sticky="w")
+        enc_frame=ttk.Frame(output);enc_frame.grid(row=0,column=1,columnspan=3,sticky="w")
+        for value,label in (("auto","自動（推奨）"),("nvenc","NVENC（NVIDIA GPU）"),("cpu","CPU（libx264）")):
+            ttk.Radiobutton(enc_frame,text=label,variable=self.encoder_policy,
+                            value=value).pack(side="left",padx=(0,10))
+        ttk.Label(output,text="自動：NVIDIA GPU があれば NVENC、無ければ自動で libx264 になります。"
+                  "NVENC を選ぶと、GPU が使えない場合は制作を開始しません。画質・ファイル形式は変わりません。",
+                  wraplength=740).grid(row=1,column=0,columnspan=4,sticky="w")
+        ttk.Label(output,textvariable=self.encoder_status,wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
@@ -1089,6 +1112,7 @@ class Studio:
         values["climax_align"]=self.climax_align.get()
         values["climax_override"]=self.climax_override.get()
         values["music_section_auto"]=self.music_section_auto.get()
+        values["encoder_policy"]=self.encoder_policy.get()
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -1222,6 +1246,7 @@ class Studio:
         values["climax_align"] = self.climax_align.get()
         values["climax_override"] = self.climax_override.get()
         values["music_section_auto"] = self.music_section_auto.get()
+        values["encoder_policy"] = self.encoder_policy.get()
         try:
             project = project_from_fields(values)
             if (project.get("input_mode") == "recording_only"
@@ -1635,6 +1660,16 @@ class Studio:
                         self._apply_music_section(data.get("plan"))
                         capture=data["qa"].get("captured_shots",0)
                         self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
+                        enc=data["qa"].get("video_encoder","libx264")
+                        reason=data["qa"].get("encoder_probe_reason","")
+                        if enc=="h264_nvenc":
+                            self.encoder_status.set("エンコーダ：NVENC で書き出しました")
+                        elif data["qa"].get("encoder_fallback_segments"):
+                            self.encoder_status.set("エンコーダ：NVENC が使えなかったため libx264 で書き出しました"
+                                                    +(f"（{reason}）" if reason else ""))
+                        else:
+                            self.encoder_status.set("エンコーダ：libx264 で書き出しました"
+                                                    +(f"（{reason}）" if reason else ""))
                         self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
                         self.append("制作履歴: "+data["manifest"])
                         if data["qa"].get("freeze_candidate_shots"):

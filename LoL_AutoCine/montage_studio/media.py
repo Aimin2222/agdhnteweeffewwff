@@ -52,6 +52,55 @@ def call(args,timeout=900,stdout=subprocess.PIPE):
     return p
 
 
+_NVENC_PROBE_CACHE={}
+
+
+def probe_nvenc(ffmpeg):
+    """Actually try a short NVENC encode with the real production args.
+
+    An encoder list entry is NOT proof: this VM's FFmpeg lists
+    h264_nvenc but has no NVIDIA GPU, so a list check alone (the
+    Trial app's gpu_encoder_available) would lie. Returns
+    (ok, reason): ok is True when a 30-frame testsrc2 encode with the
+    production NVENC args succeeds; reason is a short explanation
+    when it fails ("" when ok). The result is cached per ffmpeg path
+    for the process lifetime, so a production probes at most once.
+    """
+    path=str(ffmpeg)
+    if path not in _NVENC_PROBE_CACHE:
+        _NVENC_PROBE_CACHE[path]=_probe_nvenc_once(path)
+    return _NVENC_PROBE_CACHE[path]
+
+
+def _probe_nvenc_once(ffmpeg):
+    try:
+        p=subprocess.run([str(ffmpeg),"-hide_banner","-encoders"],
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL,timeout=30,check=False)
+    except (OSError,subprocess.TimeoutExpired):
+        return False,"NVENC のエンコーダ一覧を確認できませんでした"
+    if b"h264_nvenc" not in p.stdout:
+        return False,"h264_nvenc が FFmpeg のエンコーダ一覧にありません"
+    # Actually encode 30 frames with the production NVENC args. The
+    # null muxer discards the output; only the encoder accepting the
+    # render matters. A missing driver/GPU fails here even though the
+    # encoder is listed.
+    try:
+        p=subprocess.run([str(ffmpeg),"-hide_banner","-v","error","-nostdin",
+                          "-f","lavfi","-i","testsrc2=size=1280x720:rate=60:duration=0.5",
+                          "-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
+                          "-cq","18","-b:v","0","-pix_fmt","yuv420p","-f","null","-"],
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL,timeout=60,check=False)
+    except (OSError,subprocess.TimeoutExpired):
+        return False,"NVENC のテストエンコードを実行できませんでした"
+    if p.returncode:
+        detail=p.stderr.decode("utf-8","replace").strip().splitlines()
+        detail="; ".join(detail[-2:])[:300] if detail else ""
+        return False,"NVENC のテストエンコードに失敗しました"+(f": {detail}" if detail else "")
+    return True,""
+
+
 def probe(path, ffprobe, count=False):
     cmd=[ffprobe,"-v","error","-protocol_whitelist","file,pipe","-show_streams","-show_format","-of","json"]
     if count:cmd+=["-count_frames"]
