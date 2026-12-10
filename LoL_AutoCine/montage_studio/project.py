@@ -18,6 +18,21 @@ from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, P
 
 VIDEO={".mp4",".mov",".mkv",".avi",".webm"}
 AUDIO={".wav",".mp3",".flac",".m4a",".aac",".ogg",".opus",".mp4"}
+
+# Output orientation (Shorts, design section 4.2). "horizontal" is
+# the existing 1920x1080 output; "vertical" is 1080x1920 only;
+# "both" renders both files. The default (key absent) is horizontal,
+# so old projects and old callers keep the current output.
+OUTPUT_MODES=("horizontal","vertical","both")
+
+
+def output_mode_of(project):
+    """Validated output_mode for a project dict. Unknown values fail
+    loudly instead of silently rendering the wrong orientation."""
+    mode=project.get("output_mode","horizontal")
+    if mode not in OUTPUT_MODES:
+        raise PlanError("出力モードが不正です（horizontal / vertical / both）")
+    return mode
 MAX_JSON=2*1024*1024
 
 
@@ -549,6 +564,7 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None):
                              "instrument_separation":"NOT_RUN","start_seconds":start}
     plan["sync_analysis"]=sync_report
     plan["input_mode"]=input_mode
+    plan["output_mode"]=output_mode_of(project)
     plan["source_event_count"]=len(selected)
     plan["excluded_death_ids"]=[e.event_id for e in selected if e.role=="death" and not prefs.include_deaths]
     plan["registered_replay"]=bool(replay) and not recording_only

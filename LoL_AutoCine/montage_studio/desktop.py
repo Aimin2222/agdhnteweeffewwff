@@ -156,6 +156,13 @@ def project_from_fields(values):
     if policy not in ("auto","nvenc","cpu"):
         raise ValueError("エンコーダの指定が不正です")
     project["encoder_policy"]=policy
+    # Output mode (section 08, Shorts). Default "horizontal": the
+    # existing 1920x1080 output. "vertical" renders 1080x1920 only;
+    # "both" renders both files (vertical gets a _shorts suffix).
+    mode=values.get("output_mode","horizontal")
+    if mode not in ("horizontal","vertical","both"):
+        raise ValueError("出力モードが不正です")
+    project["output_mode"]=mode
     return project
 
 
@@ -201,6 +208,7 @@ class Studio:
         self.climax_canvas=None
         self.encoder_policy=tk.StringVar(value="auto")
         self.encoder_status=tk.StringVar(value="")
+        self.output_mode=tk.StringVar(value="horizontal")
         # Effects (section 07). EffectsState is the headless logic
         # (preset/toggles/callout); the Tk vars below mirror it.
         # Preset values come from EFFECT_PRESETS; the per-effect
@@ -368,10 +376,10 @@ class Studio:
                   "見つからない環境では出ません（制作は止まりません）。",
                   wraplength=740).grid(row=1+len(ADOPTED_EFFECTS)//2+1,column=0,columnspan=4,sticky="w")
         effects.columnconfigure(1,weight=1);effects.columnconfigure(3,weight=1)
-        # Section 08 "出力": encoder policy only in v1 (NVENC). The
-        # aspect (horizontal/vertical/both) and one-click controls are
-        # added by the Shorts and one-click features; the section
-        # number is reserved by the bundle design (07 = effects).
+        # Section 08 "出力": encoder policy (NVENC) + output mode
+        # (Shorts). The one-click controls are added by the one-click
+        # feature; the section number is reserved by the bundle
+        # design (07 = effects).
         output=ttk.LabelFrame(p,text="08   出力",padding=8);output.pack(fill="x",pady=(8,0))
         ttk.Label(output,text="エンコーダ").grid(row=0,column=0,sticky="w")
         enc_frame=ttk.Frame(output);enc_frame.grid(row=0,column=1,columnspan=3,sticky="w")
@@ -382,6 +390,18 @@ class Studio:
                   "NVENC を選ぶと、GPU が使えない場合は制作を開始しません。画質・ファイル形式は変わりません。",
                   wraplength=740).grid(row=1,column=0,columnspan=4,sticky="w")
         ttk.Label(output,textvariable=self.encoder_status,wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
+        # Shorts: output orientation. "横" is the existing 1920x1080
+        # output; "縦" is 1080x1920 only (the chosen output path);
+        # "両方" also writes <stem>_shorts.mp4. The vertical file is a
+        # fixed centre crop (design section 4.3): framing cannot be
+        # judged here, it needs the PC batch test with real eyes.
+        ttk.Label(output,text="向き").grid(row=3,column=0,sticky="w")
+        mode_frame=ttk.Frame(output);mode_frame.grid(row=3,column=1,columnspan=3,sticky="w")
+        for value,label in (("horizontal","横（1920×1080）"),("vertical","縦（1080×1920・Shorts）"),("both","両方")):
+            ttk.Radiobutton(mode_frame,text=label,variable=self.output_mode,
+                            value=value).pack(side="left",padx=(0,10))
+        ttk.Label(output,text="縦は中央を切り抜いた 1080×1920 です。60秒を超えると Shorts には分割が必要です。",
+                  wraplength=740).grid(row=4,column=0,columnspan=4,sticky="w")
         settings=ttk.Frame(p);settings.pack(fill="x",pady=(8,0))
         ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
         ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
@@ -1228,6 +1248,7 @@ class Studio:
         values["climax_override"]=self.climax_override.get()
         values["music_section_auto"]=self.music_section_auto.get()
         values["encoder_policy"]=self.encoder_policy.get()
+        values["output_mode"]=self.output_mode.get()
         try:
             project=project_from_fields(values)
             if project.get("input_mode")=="recording_only":
@@ -1364,6 +1385,7 @@ class Studio:
         values["climax_override"] = self.climax_override.get()
         values["music_section_auto"] = self.music_section_auto.get()
         values["encoder_policy"] = self.encoder_policy.get()
+        values["output_mode"] = self.output_mode.get()
         try:
             project = project_from_fields(values)
             if (project.get("input_mode") == "recording_only"
@@ -1438,7 +1460,8 @@ class Studio:
             styles = {s["shot_id"]: shot_style(style, s)
                       for s in plan["shots"]}
             assets = _fingerprints(project)
-            key = draft_key(plan, styles, assets)
+            key = draft_key(plan, styles, assets,
+                            project.get("output_mode", "horizontal"))
             self.messages.put(("preview_plan", (plan, model, key)))
             if project.get("input_mode") == "replay_only":
                 # Timeline-only in v1: no recording to draw a draft
@@ -1460,6 +1483,7 @@ class Studio:
                     continue
             self.messages.put(("preview_thumbnails", thumbs))
             result = build_draft(project, plan, styles, root=root,
+                                 output_mode=project.get("output_mode", "horizontal"),
                                  progress=lambda s: self.messages.put(
                                      ("preview_progress", s)))
             self.messages.put(("preview_ready", result))
@@ -1753,7 +1777,7 @@ class Studio:
                         self._preview_root = data["root"]
                         self.preview_state.set_ready(data["draft_path"])
                         qa = data["qa"]
-                        self.preview_status.set(f"下書きプレビュー：再生できます（960×540・60fps・{qa.get('video_seconds', 0):.1f}秒）")
+                        self.preview_status.set(f"下書きプレビュー：再生できます（{qa.get('width', 960)}×{qa.get('height', 540)}・60fps・{qa.get('video_seconds', 0):.1f}秒）")
                         self.preview_play_btn.configure(state="normal")
                     else:
                         # Became stale while building: discard the fresh draft.
@@ -1794,6 +1818,17 @@ class Studio:
                                                     +(f"（{reason}）" if reason else ""))
                         self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
                         self.append("制作履歴: "+data["manifest"])
+                        # Shorts: the vertical file (and its manifest)
+                        # when the production rendered one; the 60s
+                        # warning when the vertical cut is longer than
+                        # a Short (design section 4.3).
+                        if data.get("shorts_output"):
+                            self.append("縦版（Shorts）: "+data["shorts_output"])
+                            self.append("縦版の制作履歴: "+data["shorts_manifest"])
+                            if data.get("shorts_qa",{}).get("shorts_over_60s"):
+                                self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
+                        elif data["qa"].get("shorts_over_60s"):
+                            self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
                         if data["qa"].get("freeze_candidate_shots"):
                             self.append("停止画候補の目視確認が必要です。")
                         self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")

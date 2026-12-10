@@ -19,9 +19,11 @@ from . import media
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import capture_shots, collect_event_export, validate_capture_options
 from .planner import FPS, PlanError, Sync, number
-from .project import prepare, revise_plan
+from .project import output_mode_of, prepare, revise_plan
 from .capture_bridge import draft_handoff
-from .production_render import RENDERER_VERSION, assemble, cutaway_ranges, render_checked, resolve_encoder, verify_segment
+from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
+                                RENDERER_VERSION, assemble, cutaway_ranges,
+                                render_checked, resolve_encoder, verify_segment)
 
 SCHEMA="AC_MONTAGE_PRODUCTION_V1"
 MAX_MANIFEST=16*1024*1024
@@ -127,6 +129,48 @@ def _output_paths(output):
     return out,root
 
 
+def _aspects_for_mode(mode):
+    """Render aspects for an output_mode, in order (horizontal first).
+    "horizontal" -> ["16:9"], "vertical" -> ["9:16"],
+    "both" -> ["16:9", "9:16"]. `mode` is already validated by
+    output_mode_of; an unknown value fails loudly."""
+    if mode=="horizontal":
+        return [ASPECT_HORIZONTAL]
+    if mode=="vertical":
+        return [ASPECT_VERTICAL]
+    if mode=="both":
+        return [ASPECT_HORIZONTAL,ASPECT_VERTICAL]
+    raise PlanError("出力モードが不正です（horizontal / vertical / both）")
+
+
+def _shorts_paths(out):
+    """(output, root) for the vertical file of a "both" production.
+
+    The vertical file is the horizontal file's name with "_shorts"
+    appended (design section 4.2): montage.mp4 -> montage_shorts.mp4,
+    with its own <stem>_shorts.autocine root. Validated the same
+    create-only way as the primary output, so a name clash fails
+    fast before any rendering starts.
+    """
+    shorts=out.with_name(out.stem+"_shorts.mp4")
+    return _output_paths(str(shorts))
+
+
+def _parent_aspect(manifest):
+    """Aspect a revision must render in: the parent manifest's first
+    segment row ("aspect"), or "16:9" for old manifests (no aspect
+    key) and empty segment lists. Unknown values fail loudly.
+    A revision never changes the orientation: a horizontal parent
+    stays horizontal, a vertical parent stays vertical."""
+    rows=manifest.get("segments") or []
+    if rows:
+        aspect=rows[0].get("aspect",ASPECT_HORIZONTAL)
+        if aspect not in (ASPECT_HORIZONTAL,ASPECT_VERTICAL):
+            raise PlanError("旧制作履歴の縦横が不正です")
+        return aspect
+    return ASPECT_HORIZONTAL
+
+
 def _engine(ffmpeg,ffprobe):
     return {"renderer":RENDERER_VERSION,"ffmpeg":_file_info(ffmpeg),"ffprobe":_file_info(ffprobe)}
 
@@ -182,9 +226,11 @@ def _snapshot(project):
     # encoder_policy is kept too (NVENC feature): the rendering
     # encoder is a production choice, not authorization, and
     # _render_bundle needs it after the snapshot.
+    # output_mode is kept too (Shorts feature): produce() needs it
+    # after the snapshot to decide which orientations to render.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -283,6 +329,17 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     # handles the NVENC->libx264 retry.
     encoder_policy=project.get("encoder_policy","auto")
     current_encoder,probe_reason=resolve_encoder(encoder_policy,ffmpeg)
+    # Shorts: the aspect this bundle renders in. Like the encoder
+    # policy, it is read from the project dict instead of a new
+    # parameter -- _render_bundle's signature must stay exactly as
+    # before, because existing tests mock it with the old signature.
+    # produce()/revise() pass it as a transient project key
+    # "_render_aspect" (never persisted in the manifest project).
+    # Default is horizontal; unknown values fail loudly.
+    aspect=project.get("_render_aspect",ASPECT_HORIZONTAL)
+    if aspect not in (ASPECT_HORIZONTAL,ASPECT_VERTICAL):
+        raise PlanError("縦横の指定が不正です（16:9 / 9:16）")
+    tag="縦版 " if aspect==ASPECT_VERTICAL else ""
     rows=[]
     for i,shot in enumerate(shots):
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
@@ -290,21 +347,22 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         key=_key(shot,style,capture,assets,engine)
         n=shot["output_end"]-shot["output_start"]
         # Parent reuse: the cache key must match (as before) AND the
-        # parent segment must have used the same encoder. The encoder
-        # is a new dimension recorded in the segment row, not in _key
-        # (its dict shape must not change). A missing encoder key
-        # (old manifest) is a mismatch -> re-render, never reuse.
+        # parent segment must have used the same encoder AND the same
+        # aspect. Encoder and aspect are new dimensions recorded in
+        # the segment row, not in _key (its dict shape must not
+        # change). A missing encoder/aspect key (old manifest) is a
+        # mismatch -> re-render, never reuse.
         reuse=False
         old=None
         if parent is not None and sid not in changed:
             old=parent["segments"][i]
             if old["shot_id"]!=sid or old["filename"]!=name or old["cache_key"]!=key:
                 raise PlanError("未変更区間の依存hash不一致")
-            reuse=(old.get("encoder")==current_encoder)
+            reuse=(old.get("encoder")==current_encoder and old.get("aspect")==aspect)
         if reuse:
-            progress(f"再利用中 {i+1}/{len(shots)}")
+            progress(f"{tag}再利用中 {i+1}/{len(shots)}")
             _copy_verified(parent_root/name,root/name,old["file"])
-            qa=verify_segment(root/name,n,ffmpeg,ffprobe)
+            qa=verify_segment(root/name,n,ffmpeg,ffprobe,aspect)
             row={**old,"qa":qa,"reused":True}
         elif replay_only:
             # Filming-only: every shot must have a filmed take (there is
@@ -314,24 +372,25 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             # native audio offset recorded in the capture QA.
             if capture is None:
                 raise PlanError(f"リプレイモードでは全ショットの3D撮影が必要です（{sid} の撮影がありません）")
-            progress(f"撮影素材で描画 {i+1}/{len(shots)}")
+            progress(f"{tag}撮影素材で描画 {i+1}/{len(shots)}")
             offset=capture.get("qa",{}).get("native_audio_offset",0.)
             row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"],
                                capture_audio=root/capture["audio"],
                                capture_audio_offset=offset,
-                               encoder_policy=encoder_policy)
+                               encoder_policy=encoder_policy,aspect=aspect)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         else:
-            progress(f"編集・区間品質検査 {i+1}/{len(shots)}")
+            progress(f"{tag}編集・区間品質検査 {i+1}/{len(shots)}")
             row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"] if capture else None,
-                               encoder_policy=encoder_policy)
+                               encoder_policy=encoder_policy,aspect=aspect)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
+        row["aspect"]=aspect
         row["cutaway_ranges"]=cutaway_ranges(shot) if capture else []
         rows.append(row)
     _stop(stop)
-    candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,progress)
+    candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,progress,aspect=aspect)
     qa["segment_count"]=len(rows)
     qa["reused_segments"]=sum(r["reused"] for r in rows)
     qa["repaired_segments"]=sum(bool(r["automatic_repair"]) and not r["reused"] for r in rows)
@@ -351,6 +410,14 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     qa["encoder_policy"]=encoder_policy
     qa["encoder_fallback_segments"]=[r["shot_id"] for r in rows if r.get("encoder_fallback")]
     qa["callout_skipped_no_font_segments"]=[r["shot_id"] for r in rows if r.get("callout_skipped_no_font")]
+    # Shorts: the aspect this bundle rendered, and the cinema-bars
+    # drops (bars are skipped for vertical, design section 4.5).
+    qa["aspect"]=aspect
+    qa["bars_disabled_vertical_segments"]=[r["shot_id"] for r in rows if r.get("bars_disabled_vertical")]
+    # Shorts is a 60-second format: a longer plan still renders in
+    # full (the app must not cut it), but the user is warned
+    # (design section 4.3). The GUI shows the warning from this flag.
+    qa["shorts_over_60s"]=aspect==ASPECT_VERTICAL and plan["duration_frames"]/FPS>60
     if probe_reason:qa["encoder_probe_reason"]=probe_reason
     return rows,candidate,qa
 
@@ -410,9 +477,23 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             raise PlanError("リプレイモードでは撮影 scope は first / all にしてください（scan だけでは映像ができません）")
     if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/allのみ")
     if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
+    # Shorts: which orientations to render. Validated here (before
+    # _output_paths), so a bad output_mode fails fast. "both"
+    # validates the vertical output path upfront too, so a name clash
+    # fails before any rendering starts.
+    mode=output_mode_of(project)
     out,root=_output_paths(output)
+    shorts_out=shorts_root=None
+    if mode=="both":
+        shorts_out,shorts_root=_shorts_paths(out)
     with production_lock():
         root.mkdir()
+        if shorts_root is not None:
+            shorts_root.mkdir()
+        # Roots that finished _finish() (a valid output exists): a
+        # later aspect failure must NOT _hold() them. See the except
+        # handler below.
+        finished=set()
         try:
             _stop(stop)
             progress("素材の原本とツールを確認中")
@@ -465,16 +546,64 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             _stop(stop)
             raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
             captures=_capture_record(root,raw)
+            # "both": the filmed takes live in the horizontal root;
+            # copy them into the vertical root so the vertical bundle
+            # renders from its own root (each bundle is self-contained,
+            # like revise()). The copy is verified against the
+            # recorded file info, like a parent reuse.
+            shorts_captures={}
+            if mode=="both":
+                for sid,record in captures.items():
+                    _copy_verified(root/record["video"],shorts_root/record["video"],record["video_info"])
+                    _copy_verified(root/record["audio"],shorts_root/record["audio"],record["audio_info"])
+                    shorts_captures[sid]=copy.deepcopy(record)
             plan["scope"]="REPLAY_ONLY_CAPTURE" if replay_only else ("HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION")
-            rows,candidate,qa=_render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress)
-            manifest={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":assets,"engine":engine,
-                      "plan":plan,"styles":styles,"segments":rows,"captures":captures,"music_start":start,
-                      "direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},"qa":qa,"parent":None,
-                      "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if captures else "NOT_RUN",
-                      "formal_montage_acceptance":False}
-            return _finish(root,out,candidate,manifest,assets,stop)
+            # Per-aspect render (design section 4.2): each aspect gets
+            # its own root, manifest and finish, so a vertical failure
+            # never marks a finished horizontal output as HOLD (and
+            # vice versa). The plan, styles, engine and captures are
+            # shared (the plan is aspect-independent by design); the
+            # aspect itself travels as a transient project key
+            # "_render_aspect" (never persisted in the manifest
+            # project). Vertical-only writes the vertical file to the
+            # user-chosen output path; "both" writes horizontal to
+            # the chosen path and vertical to <stem>_shorts.mp4.
+            results={}
+            for aspect in _aspects_for_mode(mode):
+                if aspect==ASPECT_HORIZONTAL:
+                    aroot,aout,acaptures=root,out,captures
+                elif mode=="both":
+                    aroot,aout,acaptures=shorts_root,shorts_out,shorts_captures
+                else:  # vertical only: the chosen output IS vertical
+                    aroot,aout,acaptures=root,out,captures
+                vproject=dict(project);vproject["_render_aspect"]=aspect
+                rows,candidate,qa=_render_bundle(aroot,vproject,plan,styles,acaptures,assets,engine,ffmpeg,ffprobe,start,stop,progress)
+                manifest={"schema":SCHEMA,"status":"PASS_LOCAL_MEDIA_CANDIDATE","project":project,"assets":assets,"engine":engine,
+                          "plan":plan,"styles":styles,"segments":rows,"captures":acaptures,"music_start":start,
+                          "direction":{"requested":style,"instruction":instruction,"preset":preset,**direction},"qa":qa,"parent":None,
+                          "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if acaptures else "NOT_RUN",
+                          "formal_montage_acceptance":False}
+                results[aspect]=_finish(aroot,aout,candidate,manifest,assets,stop)
+                finished.add(aroot)
+            if mode=="both":
+                # Horizontal result shape is unchanged; the vertical
+                # result is added under "shorts_*" keys.
+                primary=results[ASPECT_HORIZONTAL]
+                vertical=results[ASPECT_VERTICAL]
+                return {**primary,
+                        "shorts_output":vertical["output"],
+                        "shorts_manifest":vertical["manifest"],
+                        "shorts_qa":vertical["qa"]}
+            return results[_aspects_for_mode(mode)[0]]
         except Exception as exc:
-            _hold(root,exc);raise
+            # A root that finished _finish() keeps its valid output:
+            # only the unfinished roots are held (a shared-work
+            # failure holds both roots; a vertical failure after a
+            # finished horizontal holds only the vertical root).
+            for r in (root,shorts_root):
+                if r is not None and r not in finished:
+                    _hold(r,exc)
+            raise
 
 
 def _load_parent(path,ffmpeg,ffprobe):
@@ -563,6 +692,13 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         # cache keys. The encoder used for re-rendered segments is
         # recorded per row.
         _resolve_production_encoder(old["project"],ffmpeg)
+        # Shorts: a revision keeps the parent's aspect (a horizontal
+        # parent stays horizontal, a vertical parent stays vertical).
+        # The aspect travels as a transient project key on a copy, so
+        # the revised manifest's project is unchanged (no transient
+        # key is persisted).
+        aspect=_parent_aspect(old)
+        vproject=dict(old["project"]);vproject["_render_aspect"]=aspect
         root.mkdir()
         try:
             _stop(stop)
@@ -577,7 +713,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
                                   stop=stop,progress=progress)
                 captures.update(_capture_record(root,raw))
             plan["scope"]="REPLAY_ONLY_CAPTURE" if old["project"].get("input_mode")=="replay_only" else ("HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION")
-            rows,candidate,qa=_render_bundle(root,old["project"],plan,styles,captures,old["assets"],old["engine"],
+            rows,candidate,qa=_render_bundle(root,vproject,plan,styles,captures,old["assets"],old["engine"],
                                             ffmpeg,ffprobe,old["music_start"],stop,progress,
                                             parent=old,parent_root=old_root,changed=changed)
             # Source revision, prior MP4 and all prior cache entries must stay unchanged.
@@ -665,6 +801,9 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         # (explicit "nvenc" fails loudly here when unavailable). The
         # engine stays old["engine"], as in revise().
         _resolve_production_encoder(project,ffmpeg)
+        # Shorts: a revision keeps the parent's aspect (see revise()).
+        aspect=_parent_aspect(old)
+        vproject=dict(project);vproject["_render_aspect"]=aspect
         root.mkdir()
         try:
             _stop(stop)
@@ -682,7 +821,7 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
                 for shot in new_shots:
                     if shot["shot_id"] in changed:
                         styles[shot["shot_id"]]=shot_style(style,shot)
-                rows,candidate,qa=_render_bundle(root,project,plan,styles,{},old["assets"],old["engine"],
+                rows,candidate,qa=_render_bundle(root,vproject,plan,styles,{},old["assets"],old["engine"],
                                                 ffmpeg,ffprobe,start,stop,progress,
                                                 parent=old,parent_root=old_root,changed=changed)
             else:
@@ -690,7 +829,7 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
                 # Positional segment reuse cannot apply across renumbering.
                 styles={s["shot_id"]:shot_style(style,s) for s in new_shots}
                 changed={s["shot_id"] for s in new_shots}
-                rows,candidate,qa=_render_bundle(root,project,plan,styles,{},old["assets"],old["engine"],
+                rows,candidate,qa=_render_bundle(root,vproject,plan,styles,{},old["assets"],old["engine"],
                                                 ffmpeg,ffprobe,start,stop,progress)
             plan["scope"]="RECORDING_PRODUCTION"
             plan["revision"]={"changed_shots":sorted(changed),"replanned":True,

@@ -18,6 +18,23 @@ NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
            "force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
 NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
                  "force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+# Vertical 9:16 (Shorts, design section 4.3): normalize to 1920x1080
+# first (same base as NORMALIZE, so the crop origin is identical for
+# any input resolution), centre-crop the middle 9:16 slice
+# (ih*9/16 wide, 607.5px at 1080p), then upscale to 1080x1920.
+# v1 is a FIXED centre crop: montage_studio does not know where the
+# kill is on screen, so a tracking crop is a v2 task.
+NORMALIZE_VERTICAL=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
+           "force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+           "crop=ih*9/16:ih,scale=1080:1920:flags=lanczos,format=yuv420p")
+NORMALIZE_DRAFT_VERTICAL=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
+                 "force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                 "crop=ih*9/16:ih,scale=540:960:flags=lanczos,format=yuv420p")
+# Aspect of a rendered segment / output. "16:9" is the existing
+# horizontal output; "9:16" is the vertical Shorts output.
+ASPECT_HORIZONTAL="16:9"
+ASPECT_VERTICAL="9:16"
+ASPECTS=(ASPECT_HORIZONTAL,ASPECT_VERTICAL)
 ENCODE=["-c:v","libx264","-preset","fast","-crf","17","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
@@ -63,6 +80,31 @@ def resolve_encoder(policy, ffmpeg):
 
 
 def sec(n): return f"{n/FPS:.9f}"
+
+
+def _normalize_for(draft,aspect):
+    """Normalize filter for a (draft, aspect) combination. Unknown
+    aspect fails loudly: a vertical/horizontal mix-up must never
+    silently render the wrong shape."""
+    if aspect==ASPECT_VERTICAL:
+        return NORMALIZE_DRAFT_VERTICAL if draft else NORMALIZE_VERTICAL
+    if aspect==ASPECT_HORIZONTAL:
+        return NORMALIZE_DRAFT if draft else NORMALIZE
+    raise media.MediaError("縦横の指定が不正です（16:9 / 9:16）")
+
+
+def _size_for(draft,aspect):
+    """(width, height) of a rendered segment for (draft, aspect)."""
+    if aspect==ASPECT_VERTICAL:
+        return (540,960) if draft else (1080,1920)
+    if aspect==ASPECT_HORIZONTAL:
+        return (960,540) if draft else (1920,1080)
+    raise media.MediaError("縦横の指定が不正です（16:9 / 9:16）")
+
+
+def _expected_size(draft,aspect):
+    """Expected (width, height) a verify function checks for."""
+    return _size_for(draft,aspect)
 
 
 def protected_ranges(shot):
@@ -236,7 +278,11 @@ def _effect_filters(effects, shot, size):
     if k:
         f.append(f"noise=alls={int(18 * k)}:allf=t")
     k = e.get("bars")
-    if k:
+    if k and not (w < h):
+        # Cinema bars are meaningless in 9:16 (design section 4.5):
+        # a vertical frame has no top/bottom black bars to add. The
+        # drop is recorded by render_checked ("bars_disabled_vertical");
+        # the production is not stopped.
         bh = 0.12 * k
         f.append(f"drawbox=x=0:y=0:w=iw:h=ih*{bh:.3f}:color=black:t=fill")
         f.append(f"drawbox=x=0:y=ih-ih*{bh:.3f}:w=iw:h=ih*{bh:.3f}:color=black:t=fill")
@@ -276,14 +322,23 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
         if text and anchor is not None:
             t=(anchor-shot["output_start"])/FPS
             fontsize=max(24,size[1]//15)
+            if size[0]<size[1]:
+                # Vertical: OpenShorts safe zone (design section 4.5).
+                # Avoid the top 14%, bottom 24% and right 17%; the
+                # caption sweet spot is 56-74% of the height. The
+                # right edge sits just inside the right 17% margin
+                # and the text sits at 60% of the height.
+                pos=(f"x=w-tw-{int(size[0]*0.17)+6}:y={int(size[1]*0.60)}")
+            else:
+                pos="x=w-tw-40:y=40"
             vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
                  f":fontsize={fontsize}:fontcolor=white:borderw=2:bordercolor=black"
-                 f":x=w-tw-40:y=40:enable='between(t,{t:.3f},{t+1.55:.3f})'"
+                 f":{pos}:enable='between(t,{t:.3f},{t+1.55:.3f})'"
                  f":box=1:boxcolor=black@0.5:boxborderw=16")
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264",fontfile=None):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -317,6 +372,13 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     render_checked, not here; this function renders with exactly the
     encoder it is given, and raises MediaError on an unknown one.
 
+    Aspect: "16:9" (default) renders 1920x1080 (draft 960x540);
+    "9:16" renders 1080x1920 (draft 540x960) through the fixed centre
+    crop NORMALIZE_VERTICAL (design section 4.3). An unknown aspect
+    raises MediaError. The kill callout moves into the OpenShorts safe
+    zone for vertical (see effect_filter); cinema bars are skipped for
+    vertical (see _effect_filters, recorded by render_checked).
+
     Effects: the style's "effects" (if any) are applied by
     effect_filter, at full size (1920x1080) or draft size (960x540).
     Kill callout (style "callout"): fontfile is the drawtext font to
@@ -329,9 +391,9 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         raise media.MediaError("エンコーダの指定が不正です")
     if draft:
         encoder="libx264"
-    normalize=NORMALIZE_DRAFT if draft else NORMALIZE
+    normalize=_normalize_for(draft,aspect)
     encode=ENCODE_DRAFT if draft else (ENCODE_NVENC if encoder=="h264_nvenc" else ENCODE)
-    size=(960,540) if draft else (1920,1080)
+    size=_size_for(draft,aspect)
     font=(fontfile if fontfile is not None
           else (find_jp_font() if validate_style(style).get("callout") else None))
     n=shot["output_end"]-shot["output_start"];d=sec(n)
@@ -384,7 +446,10 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     return encoder
 
 
-def verify_segment(path,frames,ffmpeg,ffprobe):
+def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
+    """Segment readback for a full segment. `aspect` is the expected
+    shape: "16:9" expects 1920x1080, "9:16" expects 1080x1920. An
+    unknown aspect fails loudly."""
     info=media.probe(path,ffprobe,count=True)
     v,a=media.stream(info,"video"),media.stream(info,"audio")
     try:
@@ -393,9 +458,10 @@ def verify_segment(path,frames,ffmpeg,ffprobe):
         vd,ad=media.duration(info,"video"),media.duration(info,"audio")
     except (KeyError,ValueError,ZeroDivisionError) as exc:
         raise media.MediaError("segment timing readback unavailable") from exc
+    ew,eh=_expected_size(False,aspect)
     if not (real==frames and abs(fps-FPS)<.03 and abs(vd-frames/FPS)<=.025 and
             abs(ad-frames/FPS)<=.035 and v.get("codec_name")=="h264" and
-            v.get("pix_fmt")=="yuv420p" and v.get("width")==1920 and v.get("height")==1080 and
+            v.get("pix_fmt")=="yuv420p" and v.get("width")==ew and v.get("height")==eh and
             a.get("codec_name")=="pcm_s16le" and a.get("sample_rate")=="48000" and a.get("channels")==2):
         raise media.MediaError("segment frame/codec/audio duration HOLD")
     q=media.call([ffmpeg,"-hide_banner","-v","info","-nostdin","-xerror","-protocol_whitelist","file,pipe",
@@ -410,11 +476,12 @@ def verify_segment(path,frames,ffmpeg,ffprobe):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def verify_segment_light(path,frames,ffprobe):
+def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
     """Light readback for a draft segment: frame count / fps / duration
     / codec only. No black-frame or freeze detection (a draft is a
     timing check, and the slow second FFmpeg pass would defeat the
-    point of a fast draft). Expects 960x540, not 1920x1080."""
+    point of a fast draft). Expects 960x540 for "16:9" and 540x960
+    for "9:16"."""
     info=media.probe(path,ffprobe,count=True)
     v,a=media.stream(info,"video"),media.stream(info,"audio")
     try:
@@ -423,9 +490,10 @@ def verify_segment_light(path,frames,ffprobe):
         vd,ad=media.duration(info,"video"),media.duration(info,"audio")
     except (KeyError,ValueError,ZeroDivisionError) as exc:
         raise media.MediaError("draft segment timing readback unavailable") from exc
+    ew,eh=_expected_size(True,aspect)
     if not (real==frames and abs(fps-FPS)<.03 and abs(vd-frames/FPS)<=.025 and
             abs(ad-frames/FPS)<=.035 and v.get("codec_name")=="h264" and
-            v.get("pix_fmt")=="yuv420p" and v.get("width")==960 and v.get("height")==540 and
+            v.get("pix_fmt")=="yuv420p" and v.get("width")==ew and v.get("height")==eh and
             a.get("codec_name")=="pcm_s16le" and a.get("sample_rate")=="48000" and a.get("channels")==2):
         raise media.MediaError("draft segment frame/codec/audio duration HOLD")
     return {"frames":real,"fps":fps,"video_seconds":vd,"audio_seconds":ad,
@@ -433,7 +501,7 @@ def verify_segment_light(path,frames,ffprobe):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder_policy="auto"):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -453,6 +521,13 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     (True only when the libx264 retry saved the segment). A second
     failure raises MediaError (no infinite retry). Draft is always
     libx264: the policy is ignored and no probe runs.
+
+    Aspect: "16:9" (default) or "9:16". The aspect is recorded in the
+    result ("aspect") and the vertical size is checked by the verify
+    calls. Cinema bars are skipped for vertical (design section 4.5)
+    and recorded as "bars_disabled_vertical" (True only when the
+    rendered style actually asked for bars); the production is not
+    stopped for it.
     """
     style=validate_style(style)
     n=shot["output_end"]-shot["output_start"]
@@ -472,7 +547,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
             try:
                 rendered=render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
                                         capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
-                                        draft=draft,encoder=enc)
+                                        draft=draft,encoder=enc,aspect=aspect)
                 break
             except media.MediaError as exc:
                 last_exc=exc
@@ -484,8 +559,8 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
             if index or style==fallback:raise last_exc
             continue
         try:
-            qa=(verify_segment_light(candidate,n,ffprobe) if draft
-                else verify_segment(candidate,n,ffmpeg,ffprobe))
+            qa=(verify_segment_light(candidate,n,ffprobe,aspect) if draft
+                else verify_segment(candidate,n,ffmpeg,ffprobe,aspect))
         except media.MediaError:
             if candidate.exists():candidate.unlink()
             if index or style==fallback:raise
@@ -499,19 +574,29 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
         # Kill callout: True when the rendered style wanted a callout
         # but no JP font was found, so the text was skipped (the
         # production is not stopped for a missing font, design 3.5).
+        # Cinema bars: True when the rendered style asked for bars
+        # but the segment is vertical, so the bars were skipped
+        # (design 4.5). Same threshold as _effect_filters (> 0.001).
         return {"style_requested":style,"style_rendered":actual,"automatic_repair":index==1,"qa":qa,
                 "encoder":rendered,"encoder_fallback":encoder=="h264_nvenc" and rendered=="libx264",
+                "aspect":aspect,
+                "bars_disabled_vertical":aspect==ASPECT_VERTICAL and (actual.get("effects") or {}).get("bars",0)>0.001,
                 "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None}
     raise media.MediaError("segment HOLD")
 
 
-def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False):
+def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL):
     """Join rendered segments and mix the continuous music track.
 
     Draft preview (draft=True): identical join and mix, but the final
     objective QA (verify_output, 1080p/h264/aac checks) is skipped --
     a 540p draft cannot pass it. Returns a light qa dict with
     status "DRAFT" instead. draft=False is the previous behaviour.
+
+    Aspect: "16:9" (default) or "9:16". The segments are joined with
+    -c:v copy (resolution-independent); only the final QA
+    (verify_output) takes the aspect, so a vertical output is checked
+    against 1080x1920 instead of 1920x1080.
     """
     n=plan["duration_frames"];d=sec(n)
     # Fixed safe filenames only, 0-based sequential segment ordering.
@@ -550,7 +635,7 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False)
             "gpu_filter_execution":"NOT_USED",
             "video_encoder":"libx264"}
         return candidate,qa
-    qa=media.verify_output(candidate,n,ffmpeg,ffprobe)
+    qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
     qa["gpu_filter_execution"]="NOT_USED"
     qa["video_encoder"]="libx264"

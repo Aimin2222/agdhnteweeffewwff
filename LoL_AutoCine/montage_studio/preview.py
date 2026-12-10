@@ -38,12 +38,17 @@ from . import media
 from .direction import validate_style
 from .planner import FPS, PlanError
 from .production import _plan_check
-from .production_render import assemble, render_checked
+from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
+                                assemble, render_checked)
+from .project import OUTPUT_MODES
 
 DRAFT_PREFIX = "autocine-preview-"
 DRAFT_NAME = "draft.mp4"
 DRAFT_WIDTH = 960
 DRAFT_HEIGHT = 540
+# Vertical draft (Shorts, design section 4.6): 540x960.
+DRAFT_WIDTH_VERTICAL = 540
+DRAFT_HEIGHT_VERTICAL = 960
 FFPLAY_TITLE = "AutoCine プレビュー（下書き）"
 
 
@@ -156,24 +161,33 @@ def _climax_mark(plan):
     return None
 
 
-def draft_key(plan, styles, assets):
+def draft_key(plan, styles, assets, output_mode="horizontal"):
     """Hash identifying the exact plan/styles/assets a draft was built from.
 
     Any change to a shot, a style or an asset hash changes the key, so
     a draft built for an older plan is never mistaken for current.
+    The output_mode is part of the key: a vertical draft (540x960) is
+    not the same draft as a horizontal one (960x540).
     """
-    value = {"shots": plan.get("shots"), "styles": styles, "assets": assets}
+    value = {"shots": plan.get("shots"), "styles": styles, "assets": assets,
+             "output_mode": output_mode}
     return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
 def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
-                root=None, progress=lambda s: None):
+                root=None, output_mode="horizontal", progress=lambda s: None):
     """Render the draft video for a plan. Returns a result dict.
 
     {"draft_path": str, "qa": dict, "root": str} -- draft_path is
     <root>/draft.mp4 (960x540, 60fps, same audio mix as production),
     qa is the light draft QA (status "DRAFT"), root is the disposable
     temp directory (remove it with discard_draft()).
+
+    Shorts (design section 4.6): output_mode="vertical" renders a
+    540x960 vertical draft (the same centre crop as the vertical
+    production, at draft size). "both" previews horizontal (there is
+    one draft path in PreviewState). An unknown output_mode fails
+    loudly.
 
     Replay-only mode has no recording, so there is no footage to draw
     a draft from before filming: raises PlanError telling the user to
@@ -182,6 +196,9 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
     """
     if not isinstance(project, dict) or not isinstance(plan, dict):
         raise PlanError("下書きプレビューには制作と計画が必要です")
+    if output_mode not in OUTPUT_MODES:
+        raise PlanError("出力モードが不正です（horizontal / vertical / both）")
+    aspect=ASPECT_VERTICAL if output_mode=="vertical" else ASPECT_HORIZONTAL
     if project.get("input_mode") == "replay_only":
         raise PlanError("リプレイモードの下書き動画には3D撮影が必要です。"
                         "先に撮影するか、タイムラインで確認してください")
@@ -213,10 +230,10 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
             progress(f"下書き描画中 {i + 1}/{len(shots)}ショット")
             name = f"segment-{i:04d}.mov"
             render_checked(recording, shot, root, name, ffmpeg, ffprobe,
-                           validated[shot["shot_id"]], draft=True)
+                           validated[shot["shot_id"]], draft=True, aspect=aspect)
             names.append(name)
         candidate, qa = assemble(root, names, music, plan, start,
-                                 ffmpeg, ffprobe, progress, draft=True)
+                                 ffmpeg, ffprobe, progress, draft=True, aspect=aspect)
         draft = root / DRAFT_NAME
         os.replace(candidate, draft)
         return {"draft_path": str(draft), "qa": qa, "root": str(root)}

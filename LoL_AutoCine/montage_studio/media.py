@@ -191,15 +191,26 @@ def _render_shot(source,shot,dst,ffmpeg):
         "-ac","2",dst],timeout=1200)
 
 
-def verify_output(path,expected_frames,ffmpeg,ffprobe):
+def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
+    """Final MP4 objective QA. `aspect` is the expected shape:
+    "16:9" expects 1920x1080, "9:16" expects 1080x1920 (Shorts,
+    design section 4.4). Codec (h264), 60fps and AAC checks are
+    shared. An unknown aspect fails loudly. The resolution check key
+    is "resolution" (the old "1080p" key would be wrong for vertical)."""
     p=probe(path,ffprobe,count=True)
     v,a=stream(p,"video"),stream(p,"audio")
     try:
         frames=int(v["nb_read_frames"]); fps=float(Fraction(v["avg_frame_rate"]))
         vd=duration(p,"video");ad=duration(p,"audio")
     except (ValueError,KeyError,ZeroDivisionError) as e:raise MediaError("output timing probe failed") from e
+    if aspect=="9:16":
+        ew,eh=1080,1920
+    elif aspect=="16:9":
+        ew,eh=1920,1080
+    else:
+        raise MediaError("縦横の指定が不正です（16:9 / 9:16）")
     exp=expected_frames/FPS
-    checks={"h264":v.get("codec_name")=="h264", "1080p":v.get("width")==1920 and v.get("height")==1080,
+    checks={"h264":v.get("codec_name")=="h264", "resolution":v.get("width")==ew and v.get("height")==eh,
         "60fps":abs(fps-60)<.03,"frame_count":frames==expected_frames,
         "duration":abs(vd-exp)<=.05,"av_duration":abs(ad-vd)<=.08,
         "aac_stereo":a.get("codec_name")=="aac" and a.get("channels")==2 and a.get("sample_rate")=="48000"}
@@ -214,7 +225,7 @@ def verify_output(path,expected_frames,ffmpeg,ffprobe):
     if not all(checks.values()):raise MediaError("output QA HOLD: "+json.dumps(checks))
     return {"status":"PASS_OBJECTIVE_MEDIA_QA","checks":checks,"frames":frames,
             "fps":fps,"video_seconds":vd,"audio_seconds":ad,"audio_peak_db":peak_db,
-            "audio_mean_db":mean_db,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
+            "audio_mean_db":mean_db,"aspect":aspect,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
 
 def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lambda x:None):
     source=local_file(source);music=local_file(music)
