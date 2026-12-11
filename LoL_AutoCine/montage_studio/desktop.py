@@ -1080,12 +1080,26 @@ class Studio:
                 self.dor_flow.ensure_capture_allowed(scope)
             except PlanError as e:
                 return False,str(e)
-        if self.dor_flow.needs_offset_confirmation \
+        if (self.dor_flow.needs_offset_confirmation
+                or self.dor_flow.needs_filename_confirmation) \
                 and not self._dor_offset_confirmed:
+            reasons=[]
+            if self.dor_flow.needs_filename_confirmation:
+                rec_name,full_name=self.dor_flow.filename_mismatch
+                reasons.append(
+                    f"選んだ録画（{rec_name}）と、JSONが指す全体録画"
+                    f"（{full_name}）が違います。\n"
+                    "JSONは別の試合のものかもしれません。"
+                    "同じフォルダで後の試合を録画すると、"
+                    "dor.ggのJSONは後の試合のものに上書きされます。\n"
+                    "録画ファイル名を変えただけなら進めます。")
+            if self.dor_flow.needs_offset_confirmation:
+                reasons.append(
+                    f"録画と試合のずれが大きいです"
+                    f"（{self.dor_flow.offset:+.1f}秒）。")
             if not messagebox.askyesno(
                     "同期の確認",
-                    f"録画と試合のずれが大きいです"
-                    f"（{self.dor_flow.offset:+.1f}秒）。\n"
+                    "\n".join(reasons)+"\n"
                     "同じ試合の録画とJSONですか？"
                     "違う組み合わせではキルと映像がずれます。"):
                 self.status.set("制作を開始しませんでした（同期の確認でキャンセル）")
@@ -1094,7 +1108,7 @@ class Studio:
         if self._is_simple_mode():
             try:
                 warnings=self.dor_flow.ensure_producible(
-                    offset_confirmed=True)
+                    offset_confirmed=True,filename_confirmed=True)
             except PlanError as e:
                 return False,str(e)
         else:

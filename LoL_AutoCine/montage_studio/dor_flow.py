@@ -28,13 +28,19 @@ existing AC_MONTAGE_EVENT_EXPORT_V1 shape (ALL ChampionKills, never
 filtered to the target), so planner.py / production.py need no change
 and the kill-list checkbox exclusion (exclude_event_ids) works as-is.
 
-Failure policy (design section 5): never guess. Inconsistent JSON,
-a recording filename that does not match the Full entry, duplicate
-tag-less player names, a missing GameEnd and similar problems raise
-PlanError with a clear Japanese reason. Recoverable oddities (recording
-ended before GameEnd, recording started after match start, unknown
-dor.gg version, assist-list differences in highlight clips) are
-collected as warnings instead.
+Failure policy (design section 5): never guess. Inconsistent JSON and
+duplicate tag-less player names raise PlanError with a clear Japanese
+reason and the next action to take. Recoverable oddities are warnings:
+a missing GameEnd (match length falls back to basicGameData
+gameDuration or the Full clipEndTime), a recording filename that does
+not match the Full entry when the sync offset is still plausible
+(renamed recording; production needs an explicit confirmation because
+the JSON may be from another match -- dor.gg overwrites the JSON in
+the same folder on the next match), recording ended before GameEnd,
+recording started after match start, unknown dor.gg version and
+assist-list differences in highlight clips. A filename mismatch whose
+sync offset is implausible stops: the combination cannot be the same
+match.
 
 3D filming (capture) is not allowed on the dor path in v1: the
 generated export is for recording editing and has not passed the ROFL
@@ -173,8 +179,11 @@ def _parse_total_events(data):
     """Validate TotalEvents.json.
 
     Returns (players, kill_rows, all_events_by_id, game_end_time,
-    warnings). kill_rows are normalized AC_MONTAGE_EVENT_EXPORT_V1
-    event dicts for ALL ChampionKills. playerPuuidMap is ignored.
+    warnings). game_end_time is None when the JSON has no GameEnd
+    (dor.gg sometimes writes the JSON before the end event lands);
+    the caller then falls back to gameDuration / Full clipEndTime.
+    kill_rows are normalized AC_MONTAGE_EVENT_EXPORT_V1 event dicts
+    for ALL ChampionKills. playerPuuidMap is ignored.
     """
     _require(isinstance(data, dict),
              "TotalEvents.json を読み取れませんでした。"
@@ -232,12 +241,17 @@ def _parse_total_events(data):
                 "victim": victim,
                 "assisters": deduped,
             })
-    _require(len(game_starts) == 1 and len(game_ends) == 1,
-             "試合終了までのイベントがありません。"
-             "試合終了後に作られた JSON か確認してください")
-    game_end = game_ends[0]
-    _require(game_end > 0 and previous_time <= game_end, _INCONSISTENT)
-    _require(bool(kill_rows), "この試合にキルがありませんでした")
+    _require(len(game_starts) == 1 and len(game_ends) <= 1,
+             "イベント情報に不整合があります（試合開始／終了が複数）。"
+             "同じ試合の TotalEvents.json と ClipEvents.json か"
+             "確認してください")
+    game_end = game_ends[0] if game_ends else None
+    if game_end is not None:
+        _require(game_end > 0 and previous_time <= game_end,
+                 _INCONSISTENT)
+    _require(bool(kill_rows),
+             "この試合にキルがありませんでした。"
+             "別の試合の録画と JSON を選んでください")
     return players, kill_rows, by_id, game_end, warnings
 
 
@@ -453,6 +467,37 @@ def _mark_multikills(kills):
         runs[name] = (kill.time, run)
 
 
+def _filename_mismatch_message(recording_name, full_filename):
+    """Concrete guidance when recording and JSON names differ."""
+    return (f"選んだ録画（{recording_name}）と、JSONが指す全体録画"
+            f"（{full_filename}）が違います。"
+            "JSONは別の試合のものかもしれません。"
+            "同じフォルダで後の試合を録画すると、dor.ggのJSONは"
+            "後の試合のものに上書きされます。"
+            f"対処：{full_filename} の録画を選ぶか、"
+            "選んだ録画と同じ試合のJSON（TotalEvents.json／"
+            "ClipEvents.json）を置き直してください")
+
+
+def _fallback_game_length(basic, full_clip_end, last_kill_time):
+    """Match length when GameEnd is missing.
+
+    Prefer basicGameData.gameDuration (the match length dor.gg
+    recorded); fall back to the Full clipEndTime (match time when
+    recording stopped, so >= the real end in the usual case). A
+    candidate shorter than the last kill cannot be the match length.
+    Returns (length, source_label) or (None, None).
+    """
+    duration = basic.get("gameDuration") if isinstance(basic, dict) \
+        else None
+    if _is_number(duration) and float(duration) >= last_kill_time \
+            and float(duration) > 0:
+        return float(duration), "basicGameDataの試合時間（gameDuration）"
+    if full_clip_end >= last_kill_time and full_clip_end > 0:
+        return float(full_clip_end), "全体録画の終了時刻（clipEndTime）"
+    return None, None
+
+
 class DorFlow:
     """Headless state for the dor.gg simple flow (design 2.2).
 
@@ -482,6 +527,7 @@ class DorFlow:
         self.app_version = None
         self.match_id = None
         self.warnings = []
+        self.filename_mismatch = None  # (recording, full) or None
         self.status = ""
         self._checked = {}
 
@@ -503,12 +549,42 @@ class DorFlow:
         full_filename, full_clip_end, basic, clip_warnings = \
             _parse_clip_events(clip_data, players, by_id)
         warnings = warnings + clip_warnings
+        filename_mismatch = None
         if recording.name.casefold() != full_filename.casefold():
-            raise PlanError(
-                "選んだ録画と JSON の全体録画が一致しません。"
-                "同じ試合の録画を選んでください")
+            filename_mismatch = (recording.name, full_filename)
         offset, sync, anchors = compute_sync(recording_duration,
                                              full_clip_end)
+        if filename_mismatch is not None:
+            # A renamed recording still syncs; a different match
+            # usually does not. Only a plausible offset may proceed,
+            # and then only with a strong warning plus an explicit
+            # confirmation before production (ensure_producible).
+            if offset > OFFSET_CONFIRM_BEFORE_SECONDS \
+                    or offset < -OFFSET_CONFIRM_AFTER_SECONDS:
+                raise PlanError(
+                    _filename_mismatch_message(*filename_mismatch)
+                    + f"。同期ずれも {offset:+.1f}秒 と大きく、"
+                    "同じ試合の組み合わせとは考えられません")
+            warnings.append(
+                _filename_mismatch_message(*filename_mismatch)
+                + f"。同期ずれは {offset:+.2f}秒 で計算は成立する"
+                "ため読み込みましたが、制作前に確認が必要です。"
+                "録画ファイル名を変えただけならそのまま進めます")
+        if game_end is None:
+            last_kill_time = max(row["time"] for row in kill_rows)
+            game_end, source = _fallback_game_length(
+                basic, full_clip_end, last_kill_time)
+            if game_end is None:
+                raise PlanError(
+                    "試合終了までのイベントがなく、試合長も"
+                    "分かりませんでした。試合終了後に作られた "
+                    "JSON か確認するか、別の試合の録画と JSON を"
+                    "選んでください")
+            warnings.append(
+                "試合終了イベント（GameEnd）がJSONにありません。"
+                f"試合長は{source}から {game_end:.1f}秒 として"
+                "読み込みました。試合終了直後の場面が入らない"
+                "場合があります")
         app_version = basic.get("appVersion")
         app_version = app_version if isinstance(app_version, str) \
             and app_version else None
@@ -549,6 +625,7 @@ class DorFlow:
         self.app_version = app_version
         self.match_id = match_id
         self.warnings = warnings
+        self.filename_mismatch = filename_mismatch
         self._checked = {}
         target = f"／対象：{selected.label()}" if selected else ""
         self.status = (f"dor.gg JSONを読み込みました：キル{len(kill_rows)}件"
@@ -698,6 +775,12 @@ class DorFlow:
             self.offset > OFFSET_CONFIRM_BEFORE_SECONDS
             or self.offset < -OFFSET_CONFIRM_AFTER_SECONDS)
 
+    @property
+    def needs_filename_confirmation(self):
+        """Recording/JSON name mismatch: GUI must confirm the pair
+        really is the same match before producing."""
+        return self.filename_mismatch is not None
+
     def sync_project_fields(self):
         """project fragment: sync anchors + sync_method="DOR_JSON"."""
         if self.anchors is None:
@@ -707,7 +790,8 @@ class DorFlow:
     def ensure_capture_allowed(self, capture_scope):
         ensure_capture_allowed(capture_scope)
 
-    def ensure_producible(self, offset_confirmed=False):
+    def ensure_producible(self, offset_confirmed=False,
+                          filename_confirmed=False):
         """Pre-production checks the GUI runs before starting.
 
         Stops when nothing is loaded, no target is selected, an extreme
@@ -723,6 +807,10 @@ class DorFlow:
             raise PlanError(
                 f"録画と試合のずれが大きいです（{self.offset:+.1f}秒）。"
                 "同じ試合の録画と JSON か確認してください")
+        if self.needs_filename_confirmation and not filename_confirmed:
+            raise PlanError(
+                _filename_mismatch_message(*self.filename_mismatch)
+                + "。同じ試合だと確認できたら制作を続けてください")
         kills = self.filtered_kills()
         in_range = [k for k in kills if self.is_in_recording_range(k)]
         if not in_range:

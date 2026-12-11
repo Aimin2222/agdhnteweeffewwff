@@ -255,10 +255,15 @@ class FailureTests(DorFlowTestCase):
                            self.clip_path, DURATION)
 
     def test_recording_filename_mismatch_stops(self):
+        # Plausible offset: loads with a warning, but production is
+        # gated until the user confirms it is the same match.
         other = self.root / "other-match.mp4"
         other.write_bytes(b"")
+        flow = self._load(recording=other)
+        self.assertTrue(flow.needs_filename_confirmation)
         with self.assertRaises(PlanError):
-            self._load(recording=other)
+            flow.ensure_producible()
+        flow.ensure_producible(filename_confirmed=True)
 
     def test_missing_or_multiple_full_stops(self):
         clip = clip_events()
@@ -273,11 +278,14 @@ class FailureTests(DorFlowTestCase):
             self._load(clip=clip)
 
     def test_missing_game_end_stops(self):
+        # No GameEnd: match length falls back to gameDuration /
+        # clipEndTime and the load succeeds with a warning.
         total = total_events()
         total["totalEvents"] = [e for e in total["totalEvents"]
                                 if e["EventName"] != "GameEnd"]
-        with self.assertRaises(PlanError):
-            self._load(total=total)
+        flow = self._load(total=total)
+        self.assertTrue(any("GameEnd" in w for w in flow.warnings),
+                        flow.warnings)
 
     def test_duplicate_tagless_name_stops(self):
         total = total_events()
