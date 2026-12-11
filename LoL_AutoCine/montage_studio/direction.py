@@ -67,7 +67,8 @@ def validate_style(value):
     # applies to "callout" (default False = absent).
     if (not isinstance(value, dict)
             or not {"style", "grade", "accent"} <= set(value)
-            <= {"style", "grade", "accent", "effects", "callout"}):
+            <= {"style", "grade", "accent", "effects", "callout",
+                "presentation"}):
         raise PlanError("制作演出の形式が不正です")
     if value["style"] not in STYLES:
         raise PlanError("未対応の演出です")
@@ -83,6 +84,12 @@ def validate_style(value):
         if not isinstance(value["callout"], bool):
             raise PlanError("キル表示は true/false で指定してください")
         result["callout"] = value["callout"]
+    if "presentation" in value:
+        # Auto-mode presentation vocabulary (presentation.py).
+        # Absent in manual/old styles, so old hashes are unchanged.
+        from .presentation import validate_presentation
+        result["presentation"] = validate_presentation(
+            value["presentation"])
     return result
 
 

@@ -1,0 +1,240 @@
+"""Presentation vocabulary tests (Aimin 2026-12-11, all six).
+
+New tests only; existing test files are untouched.  Covers:
+- speed ramp breakpoints (kill/endpoints fixed, slow-in/fast-out)
+- per-scene grade cycling, beat motion, animated callout,
+  music duck/stop + synthesized SFX events, energy structure
+- real synthetic render: segment with speed warp + grade + beat
+  motion + callout, and assemble() with ducking/SFX mix
+Synthetic media only; no real player names.
+"""
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from montage_studio.auto_judgment import build_auto_judgment, styles_for_plan
+from montage_studio.direction import validate_style
+from montage_studio.planner import PlanError
+from montage_studio.presentation import (
+    GRADE_PALETTES, PRESENTATION_INTENSITY, speed_breakpoints,
+    validate_presentation)
+from montage_studio.production_render import (
+    _music_presentation, assemble, effect_filter, render_segment)
+
+BASE_STYLE = {"style": "cinematic", "grade": 0.38, "accent": 0.34}
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+
+def _shot(index, start, length=216, kill_at=120, roles=("kill",)):
+    events = [{"id": str(index * 10 + j + 1), "role": role,
+               "match_time": float(index * 10 + j),
+               "source_frame": start + kill_at,
+               "output_frame": start + kill_at}
+              for j, role in enumerate(roles)]
+    return {"shot_id": f"shot-{index + 1:03d}",
+            "source_start": start, "source_end": start + length,
+            "output_start": start, "output_end": start + length,
+            "anchor_event": events[-1]["id"],
+            "anchor_output": start + kill_at,
+            "events": events, "camera": {"scene_keyframes": []},
+            "grade": 0.28, "climax_aligned": index == 2}
+
+
+def _plan():
+    energy = [0.15] * 8 + [0.55] * 8 + [0.95] * 12
+    return {"schema": "AC_MONTAGE_PLAN_V1", "fps": 60,
+            "duration_frames": 648, "output_mode": "horizontal",
+            "shots": [_shot(0, 0), _shot(1, 216),
+                      _shot(2, 432, roles=("kill", "kill"))],
+            "beat_frames": list(range(0, 648, 26)),
+            "music_analysis": {"bpm": 140.0,
+                               "tempo_map": [[0.0, 140.0]]},
+            "climax_analysis": {"method": "ENERGY_RISE_PLATEAU",
+                                "drop_time": 9.0, "climax_start": 9.5,
+                                "peak_energy": 0.95, "confidence": 0.9,
+                                "used_for_finale": True,
+                                "energy": energy},
+            "music_section": {"mode": "AUTO", "start": 0.0,
+                              "duration": 20.0, "reason": "自動選択"}}
+
+
+class SpeedRampTests(unittest.TestCase):
+    def test_kill_and_endpoints_fixed_slow_in_fast_out(self):
+        points = speed_breakpoints(216, 120, 1.0)
+        self.assertIsNotNone(points)
+        self.assertEqual(points[0], [0, 0])
+        self.assertEqual(points[-1], [216, 216])
+        self.assertIn([120, 120], points)
+        slopes = [(points[i + 1][1] - points[i][1])
+                  / (points[i + 1][0] - points[i][0])
+                  for i in range(len(points) - 1)]
+        # Slow glide into the kill, fast burst out of it.
+        kill_idx = points.index([120, 120])
+        self.assertLess(slopes[kill_idx - 1], 0.75)
+        self.assertGreater(slopes[kill_idx], 1.3)
+        # Source consumed equals output on each side (sync kept).
+        self.assertEqual(points[kill_idx][1], 120)
+
+    def test_short_shot_and_zero_factor_have_no_ramp(self):
+        self.assertIsNone(speed_breakpoints(90, 45, 1.0))
+        self.assertIsNone(speed_breakpoints(216, 120, 0.0))
+        self.assertIsNone(speed_breakpoints(216, 20, 1.0))
+
+
+class PresentationBuildTests(unittest.TestCase):
+    def test_all_six_families_present_and_structure_scales(self):
+        judgment = build_auto_judgment(_plan())
+        rows = judgment["shots"]
+        for row in rows:
+            pres = row["presentation"]
+            self.assertIn("grade", pres)
+            self.assertIn("audio_events", pres)
+            validate_presentation(pres)
+        quiet, _medium, hot = (r["presentation"] for r in rows)
+        # Music structure: quiet section weaker than the climax.
+        self.assertLess(quiet["factor"], hot["factor"])
+        self.assertLess(abs(quiet["grade"]["hue"]),
+                        abs(hot["grade"]["hue"]) + 12)
+        # Finale multi-kill: music stop + stronger SFX.
+        finale_event = hot["audio_events"][0]
+        self.assertTrue(finale_event["stop"])
+        self.assertGreater(finale_event["depth"], 0.5)
+        self.assertGreater(finale_event["sfx_volume"], 0.1)
+        # Beat motion on medium/hot, not on quiet.
+        self.assertNotIn("beat_motion", quiet)
+        self.assertIn("beat_motion", hot)
+        self.assertAlmostEqual(hot["beat_motion"]["period"],
+                               60 / 140, places=3)
+        # Speed ramp + callout on kill shots.
+        self.assertIn("speed", hot)
+        self.assertIn("callout", hot)
+
+    def test_grade_cycles_per_scene(self):
+        judgment = build_auto_judgment(_plan())
+        names = [r["presentation"]["grade"]["name"]
+                 for r in judgment["shots"]]
+        self.assertEqual(names, [p["name"] for p in GRADE_PALETTES[:3]])
+
+    def test_styles_carry_presentation_and_callout(self):
+        plan = _plan()
+        styles, _ = styles_for_plan(plan, BASE_STYLE, effects_auto=True)
+        for style in styles.values():
+            self.assertIn("presentation", style)
+            self.assertTrue(style.get("callout"))
+            validate_style(style)
+        # Manual mode unchanged: no presentation injected.
+        manual, _ = styles_for_plan(plan, BASE_STYLE)
+        for style in manual.values():
+            self.assertNotIn("presentation", style)
+
+    def test_validate_presentation_rejects_bad_values(self):
+        with self.assertRaises(PlanError):
+            validate_presentation({"grade": {"name": "x", "hue": 99,
+                                             "saturation": 1.0,
+                                             "contrast": 1.0,
+                                             "balance": [0, 0, 0]}})
+        with self.assertRaises(PlanError):
+            validate_presentation({"unknown": 1})
+        with self.assertRaises(PlanError):
+            validate_style(dict(BASE_STYLE, presentation={"factor": 9}))
+
+    def test_intensity_single_tuning_point(self):
+        self.assertEqual(set(PRESENTATION_INTENSITY),
+                         {"speed", "music_duck", "sfx", "grade",
+                          "callout", "beat_motion", "structure"})
+
+    def test_music_presentation_expression_and_sfx(self):
+        plan = _plan()
+        plan["auto_judgment"] = build_auto_judgment(plan)
+        expr, sfx = _music_presentation(plan)
+        self.assertIsNotNone(expr)
+        self.assertIn("exp(-pow", expr)          # duck/stop dips
+        self.assertIn("if(lt(t,", expr)          # energy envelope
+        self.assertEqual(len(sfx), 4)            # 1+1+2 kills
+        manual = _plan()
+        self.assertEqual(_music_presentation(manual), (None, []))
+
+    def test_effect_filter_has_grade_beat_and_animated_callout(self):
+        plan = _plan()
+        styles, _ = styles_for_plan(plan, BASE_STYLE, effects_auto=True)
+        shot = plan["shots"][2]
+        vf = effect_filter(styles[shot["shot_id"]], shot,
+                           fontfile="/usr/share/fonts/truetype/dejavu/"
+                                    "DejaVuSans-Bold.ttf",
+                           size=(1920, 1080))
+        self.assertIn("hue=h=", vf)
+        self.assertIn("colorbalance=", vf)
+        self.assertIn("mod(t-", vf)              # beat pulse
+        self.assertIn("fontsize='", vf)          # animated callout
+        self.assertIn("DOUBLE KILL", vf)
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg required")
+class SyntheticRenderTests(unittest.TestCase):
+    def _make(self, path, seconds=4):
+        subprocess.run(
+            [FFMPEG, "-y", "-v", "error",
+             "-f", "lavfi", "-i",
+             f"testsrc2=s=640x360:r=60:d={seconds}",
+             "-f", "lavfi", "-i",
+             f"sine=frequency=440:d={seconds}",
+             "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", str(path)], check=True)
+
+    def test_segment_with_speed_warp_and_presentation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "source.mp4"
+            self._make(source)
+            plan = _plan()
+            styles, _ = styles_for_plan(plan, BASE_STYLE,
+                                        effects_auto=True)
+            shot = dict(plan["shots"][2])
+            shot["source_start"] = 0
+            dst = root / "segment-0000.mov"
+            render_segment(str(source), shot, dst, FFMPEG,
+                           styles[shot["shot_id"]], draft=True)
+            probe = subprocess.run(
+                [FFPROBE, "-v", "error", "-count_frames",
+                 "-select_streams", "v:0", "-show_entries",
+                 "stream=nb_read_frames", "-of", "csv=p=0", str(dst)],
+                capture_output=True, text=True, check=True)
+            self.assertEqual(int(probe.stdout.strip()), 216)
+
+    def test_assemble_with_ducking_and_sfx(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = _plan()
+            plan["auto_judgment"] = build_auto_judgment(plan)
+            styles, _ = styles_for_plan(plan, BASE_STYLE,
+                                        effects_auto=True)
+            source = root / "source.mp4"
+            self._make(source, seconds=5)
+            music = root / "music.wav"
+            subprocess.run(
+                [FFMPEG, "-y", "-v", "error", "-f", "lavfi", "-i",
+                 "sine=frequency=220:d=12", "-c:a", "pcm_s16le",
+                 str(music)], check=True)
+            names = []
+            for i, shot in enumerate(plan["shots"]):
+                local = dict(shot)
+                local["source_start"] = 0
+                name = f"segment-{i:04d}.mov"
+                render_segment(str(source), local, root / name, FFMPEG,
+                               styles[shot["shot_id"]], draft=True)
+                names.append(name)
+            candidate, qa = assemble(
+                root, names, str(music), plan, 0.0, FFMPEG, FFPROBE,
+                lambda _msg: None, draft=True)
+            self.assertTrue(candidate.exists())
+            self.assertAlmostEqual(qa["video_seconds"], 648 / 60,
+                                   delta=0.1)
+            self.assertAlmostEqual(qa["audio_seconds"], 648 / 60,
+                                   delta=0.1)
+
+
+if __name__ == "__main__":
+    unittest.main()

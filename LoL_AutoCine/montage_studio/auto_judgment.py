@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from .direction import EFFECT_DEFAULTS, shot_style, validate_style, with_effects
 from .planner import FPS, PlanError, number
+from .presentation import build_presentation
 
 AUTO_EFFECTS_NAME = "おまかせ"
 SCHEMA = "AC_MONTAGE_AUTO_JUDGMENT_V1"
@@ -240,6 +241,7 @@ def build_auto_judgment(plan):
             "tier_label": TIER_LABELS[tier],
             "effects": _shot_effects(tier, energy, index,
                                      multi_kill, is_final),
+            "presentation": None,  # filled below (needs the row)
             "reasons": reasons,
             "camera": {
                 "multi_kill": multi_kill,
@@ -255,6 +257,8 @@ def build_auto_judgment(plan):
                            if is_final else "通常の対象ロック"),
             },
         })
+        judged[-1]["presentation"] = build_presentation(
+            shot, judged[-1], plan.get("beat_frames") or ())
     summary_text = (
         f"エフェクトおまかせ：{len(judged)}ショット"
         f"（静か{tier_counts['quiet']}／中程度{tier_counts['medium']}／"
@@ -332,6 +336,11 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
         if row is None:
             raise PlanError("自動判断とショット計画の対応が合いません")
         style["effects"] = _round_effects(dict(row.get("effects") or {}))
+        presentation = row.get("presentation")
+        if presentation:
+            style["presentation"] = presentation
+            if presentation.get("callout"):
+                style["callout"] = True
         if callout:
             style["callout"] = True
         styles[shot["shot_id"]] = validate_style(style)

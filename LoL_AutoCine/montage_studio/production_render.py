@@ -419,6 +419,32 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
     extra=_effect_filters(settings.get("effects",{}),shot,size)
     if extra:
         vf+=","+",".join(extra)
+    # Presentation vocabulary (auto mode, presentation.py):
+    # per-scene colour grade and beat-synced zoom/shake.  Both are
+    # mild and smooth; the kill moment stays readable.
+    pres=settings.get("presentation") or {}
+    grade=pres.get("grade")
+    if grade:
+        bal=grade["balance"]
+        vf+=(f",hue=h={grade['hue']:.3f}"
+             f",eq=saturation={grade['saturation']:.4f}"
+             f":contrast={grade['contrast']:.4f}"
+             f",colorbalance=rm={bal[0]:.4f}:gm={bal[1]:.4f}"
+             f":bm={bal[2]:.4f}")
+    beat=pres.get("beat_motion")
+    if beat:
+        # Smooth pulse on each beat: exp decay from the beat, so
+        # the zoom/shake eases in and out -- never a jump (the
+        # jerk Aimin reported must not come back through here).
+        period=beat["period"]; phase=beat["phase"]
+        pulse=(f"exp(-5*mod(t-{phase:.4f}+{period:.4f},{period:.4f}))")
+        zoom=beat["zoom"]; shake=beat["shake_px"]
+        vf+=(f",scale=w='{size[0]}*(1+{zoom:.4f}*{pulse})'"
+             f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame"
+             f",crop={size[0]}:{size[1]}"
+             f":x='(iw-ow)/2+{shake:.2f}*{pulse}*sin(2*PI*t/{period:.4f})'"
+             f":y='(ih-oh)/2+{shake*0.6:.2f}*{pulse}"
+             f"*cos(2*PI*t/{period:.4f})'")
     # Transition variety (Aimin 2026-12-11: same expression every
     # scene is monotonous): deterministic per-shot fades.  Only when
     # effects are in play (auto mode) or on the finale tail, so the
@@ -461,10 +487,27 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
                 pos=(f"x=w-tw-{int(size[0]*0.17)+6}:y={int(size[1]*0.60)}")
             else:
                 pos="x=w-tw-40:y=40"
-            vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
-                 f":fontsize={fontsize}:fontcolor=white:borderw=2:bordercolor=black"
-                 f":{pos}:enable='between(t,{t:.3f},{t+1.55:.3f})'"
-                 f":box=1:boxcolor=black@0.5:boxborderw=16")
+            anim=(settings.get("presentation") or {}).get("callout")
+            if anim and size[0]>=size[1]:
+                # Big animated callout: pops in large at the kill,
+                # settles, slides from the right edge, fades out.
+                # Corner placement keeps the kill scene visible.
+                scale=anim["scale"]
+                big=max(28,int(size[1]//9*scale))
+                vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}'"
+                     f":text='{text}'"
+                     f":fontsize='{big}*(1+0.7*exp(-6*max(0,t-{t:.3f})))'"
+                     f":fontcolor=white:borderw=3:bordercolor=black"
+                     f":x='w-tw-40+120*exp(-5*max(0,t-{t:.3f}))':y=48"
+                     f":alpha='if(lt(t,{t+1.1:.3f}),1,"
+                     f"max(0,1-(t-{t+1.1:.3f})/0.45))'"
+                     f":enable='between(t,{t:.3f},{t+1.55:.3f})'"
+                     f":box=1:boxcolor=black@0.45:boxborderw=18")
+            else:
+                vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
+                     f":fontsize={fontsize}:fontcolor=white:borderw=2:bordercolor=black"
+                     f":{pos}:enable='between(t,{t:.3f},{t+1.55:.3f})'"
+                     f":box=1:boxcolor=black@0.5:boxborderw=16")
     return vf
 
 
@@ -477,6 +520,76 @@ def _capture_offset(value):
     if not 0<=offset<=1:
         raise media.MediaError("撮影映像のオフセットが範囲外です（0〜1秒）")
     return offset
+
+
+def _speed_points(style, n):
+    """Validated speed-ramp breakpoints for this segment, or None.
+
+    The map must cover exactly [0, n] on both axes (kill frame and
+    endpoints fixed); anything else is ignored rather than warping
+    the shot length or the beat alignment."""
+    pres = (validate_style(style).get("presentation") or {})
+    speed = pres.get("speed") or {}
+    points = speed.get("breakpoints")
+    if not points or points[0] != [0, 0] or points[-1] != [n, n]:
+        return None
+    return points
+
+
+def _warp_video(label, points, tag):
+    """Filter fragment time-warping [label] (n frames) per points.
+
+    Each piece is trimmed by SOURCE frames, retimed to its output
+    length and resampled to 60fps; pieces concat to exactly n
+    frames.  Output label [tag]."""
+    pieces = len(points) - 1
+    if pieces == 1:
+        return f"[{label}]null[{tag}];"
+    labels = "".join(f"[{tag}s{i}]" for i in range(pieces))
+    parts = [f"[{label}]split={pieces}{labels}"]
+    for i in range(pieces):
+        out_len = points[i + 1][0] - points[i][0]
+        src_len = points[i + 1][1] - points[i][1]
+        parts.append(
+            f"[{tag}s{i}]trim=start_frame={points[i][1]}"
+            f":end_frame={points[i + 1][1]},setpts=PTS-STARTPTS,"
+            f"setpts=PTS*{out_len / src_len:.6f},fps=60,"
+            f"tpad=stop_mode=clone:stop_duration=1,"
+            f"trim=end_frame={out_len},setpts=PTS-STARTPTS[{tag}p{i}]")
+    concat_in = "".join(f"[{tag}p{i}]" for i in range(pieces))
+    parts.append(f"{concat_in}concat=n={pieces}:v=1:a=0[{tag}]")
+    return ";".join(parts) + ";"
+
+
+def _warp_audio(label, points, tag):
+    """Audio twin of _warp_video: atrim by source seconds and
+    atempo per piece, so game audio follows the picture and sync
+    at the kill (a fixed point of the map) is preserved."""
+    pieces = len(points) - 1
+    if pieces == 1:
+        return f"[{label}]anull[{tag}];"
+    labels = "".join(f"[{tag}s{i}]" for i in range(pieces))
+    parts = [f"[{label}]asplit={pieces}{labels}"]
+    for i in range(pieces):
+        out_len = (points[i + 1][0] - points[i][0]) / FPS
+        src_len = (points[i + 1][1] - points[i][1]) / FPS
+        tempo = src_len / out_len
+        # atempo accepts 0.5..100 per instance; the slow glide can
+        # go below 0.5, so split it into two chained instances.
+        if tempo < 0.5:
+            half = tempo ** 0.5
+            tempo_filter = f"atempo={half:.6f},atempo={half:.6f}"
+        else:
+            tempo_filter = f"atempo={tempo:.6f}"
+        parts.append(
+            f"[{tag}s{i}]atrim=start={points[i][1] / FPS:.6f}"
+            f":end={points[i + 1][1] / FPS:.6f},asetpts=PTS-STARTPTS,"
+            f"{tempo_filter},aresample=48000:async=1:first_pts=0,"
+            f"apad,atrim=duration={out_len:.6f},"
+            f"asetpts=PTS-STARTPTS[{tag}p{i}]")
+    concat_in = "".join(f"[{tag}p{i}]" for i in range(pieces))
+    parts.append(f"{concat_in}concat=n={pieces}:v=0:a=1[{tag}]")
+    return ";".join(parts) + ";"
 
 
 def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True):
@@ -566,10 +679,13 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
               "-ss",f"{coff:.9f}","-protocol_whitelist","file,pipe","-i",capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
-        graph=(f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[v];"
-               f"[v]"+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
-               f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
-               f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
+        points=_speed_points(style,n)
+        graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawv];"
+        graph+=_warp_video("rawv",points,"v") if points else "[rawv]null[v];"
+        graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
+        graph+=(f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
+                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
+        graph+=_warp_audio("rawa",points,"outa") if points else "[rawa]anull[outa]" 
         args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
                "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
         media.call(args,timeout=1200,progress_fraction=progress_fraction,
@@ -578,7 +694,9 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           "-protocol_whitelist","file,pipe","-i",source]
-    graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[game];"
+    points=_speed_points(style,n)
+    graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
+    graph+=_warp_video("rawgame",points,"game") if points else "[rawgame]null[game];"
     use_camera=bool(capture is not None)
     if use_camera:
         capture=media.local_file(capture)
@@ -586,14 +704,16 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         if not ranges:raise media.MediaError("No safe camera cutaway interval")
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",
                "-protocol_whitelist","file,pipe","-i",capture]
-        graph+=(f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[cam];"
-                +_cutaway_graph(ranges,n))
+        graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawcam];"
+        graph+=_warp_video("rawcam",points,"cam") if points else "[rawcam]null[cam];"
+        graph+=_cutaway_graph(ranges,n)
         start="[v]"
     else:start="[game]"
     graph+=start+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
     if source_has_audio:
         graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
-                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
+                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
+        graph+=_warp_audio("rawa",points,"outa") if points else "[rawa]anull[outa]" 
     else:
         # Clip without game audio (design 4.1): silence for this
         # shot, music only -- never substitute another file's audio.
@@ -751,6 +871,66 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     raise media.MediaError("segment HOLD")
 
 
+def _music_presentation(plan):
+    """(volume_expression, sfx_events) for assemble(), or (None, []).
+
+    Reads the auto judgment's per-shot presentation: the music
+    envelope follows the energy curve (quiet sections sit lower,
+    the climax at full level -- music structure), and each kill
+    ducks or briefly stops the music.  Manual plans (no judgment)
+    return (None, []) and assemble keeps the old constant mix."""
+    judgment = plan.get("auto_judgment") or {}
+    rows = judgment.get("shots") or []
+    if len(rows) != len(plan.get("shots") or []):
+        return None, []
+    envelope = []
+    sfx = []
+    duck_factors = []
+    for shot, row in zip(plan["shots"], rows):
+        pres = row.get("presentation") or {}
+        if not pres:
+            return None, []
+        energy = pres.get("energy", 0.5)
+        level = 0.32 * (0.72 + 0.5 * energy)
+        end = shot["output_end"] / FPS
+        envelope.append((end, level))
+        for event in pres.get("audio_events") or []:
+            t = event["time"]; depth = event["depth"]
+            if depth > 0.01:
+                # Smooth dip centred just before the kill: the
+                # music stops, the kill lands, the music returns.
+                width = 0.10 if event["stop"] else 0.16
+                duck_factors.append(
+                    f"(1-{depth:.3f}*exp(-pow((t-{t - 0.03:.4f})"
+                    f"/{width:.3f},2)))")
+            if event["sfx_volume"] > 0.01:
+                sfx.append(event)
+    if not envelope:
+        return None, []
+    expr = f"{envelope[-1][1]:.4f}"
+    for end, level in reversed(envelope[:-1]):
+        expr = f"if(lt(t,{end:.4f}),{level:.4f},{expr})"
+    if duck_factors:
+        expr = f"({expr})*" + "*".join(duck_factors[:32])
+    return expr, sfx[:24]
+
+
+def _sfx_source(event, index):
+    """Synthesized impact sound (no external material): a pitch-
+    dropping thump plus a short noise burst, delayed to the kill.
+    Returns (filter_fragment, label)."""
+    t = event["time"]
+    vol = event["sfx_volume"]
+    base = 150 if event["stop"] else 190
+    expr = (f"{vol:.3f}*(0.85*sin(2*PI*({base}*t-{base * 0.38:.0f}*t*t))"
+            f"*exp(-13*t)+0.35*(random(0)*2-1)*exp(-34*t))")
+    label = f"sfx{index}"
+    frag = (f"aevalsrc='{expr}':s=48000:d=0.6,"
+            f"aformat=channel_layouts=stereo,"
+            f"adelay={int(t * 1000)}|{int(t * 1000)}[{label}]")
+    return frag, label
+
+
 def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """Join rendered segments and mix the continuous music track.
 
@@ -776,10 +956,25 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
         for name,shot in zip(segments,plan["shots"]):
             f.write(f"file '{name}'\nduration {sec(shot['output_end']-shot['output_start'])}\n")
     candidate=root/"candidate.mp4"
-    ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
-        f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
-        "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-        "alimiter=limit=0.94:latency=1[a]")
+    music_expr,sfx_events=_music_presentation(plan)
+    if music_expr is None:
+        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
+            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
+            "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+            "alimiter=limit=0.94:latency=1[a]")
+    else:
+        parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g]",
+               f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
+               f"asetpts=PTS-STARTPTS,volume='{music_expr}':eval=frame[m]"]
+        labels=["[g]","[m]"]
+        for i,event in enumerate(sfx_events):
+            frag,label=_sfx_source(event,i)
+            parts.append(frag); labels.append(f"[{label}]")
+        parts.append("".join(labels)
+                     +f"amix=inputs={len(labels)}:duration=first"
+                     ":dropout_transition=0:normalize=0,"
+                     "alimiter=limit=0.94:latency=1[a]")
+        ag=";".join(parts)
     progress("連続BGMと実プレイ音を合成中")
     media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1",
                 "-protocol_whitelist","file,pipe","-i",lst,"-ss",f"{start:.9f}",

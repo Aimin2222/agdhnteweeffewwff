@@ -335,7 +335,8 @@ class GuiDefaultsTestCase(unittest.TestCase):
         studio._apply_preset_values(values, analyze_music=False)
         self.assertEqual(studio.effects_preset.get(), "既定")
         self.assertFalse(studio.effects_state.is_auto)
-        self.assertFalse(studio.music_section_auto.get())
+        # Detailed UI removed: music section is always auto.
+        self.assertTrue(studio.music_section_auto.get())
         values = validate_preset_values(
             {"effects_preset": AUTO_EFFECTS_NAME, "effects": {},
              "music_section_auto": True})
