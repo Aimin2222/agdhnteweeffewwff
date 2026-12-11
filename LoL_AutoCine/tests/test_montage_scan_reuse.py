@@ -153,7 +153,9 @@ class LoadSavedScanTests(unittest.TestCase):
     def test_duplicate_ids_and_bad_rows_return_none(self):
         dup = [dict(EVENTS[0]), dict(EVENTS[0])]
         write_saved(self.rofl, events=dup)
-        self.assertIsNone(load_saved_scan(str(self.rofl), LENGTH))
+        loaded = load_saved_scan(str(self.rofl), LENGTH)
+        self.assertIsNotNone(loaded)
+        self.assertEqual(len(loaded.events), 1)  # duplicate removed
         write_saved(self.rofl, events=[{"event_id": 1, "time": "soon",
                                         "killer": "Alpha",
                                         "victim": "Bravo",

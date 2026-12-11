@@ -57,6 +57,11 @@ class ScanResult:
     # Set when a saved partial scan was picked up after a crash /
     # stop, so the GUI can log that it did not start over.
     resumed_from: float = 0.0
+    # Content-duplicate events dropped while collecting / loading
+    # (same kill returned again under a different EventID, e.g. after
+    # seeking back and replaying).  The GUI logs this so a doubled
+    # scan is visible instead of silently inflating the kill count.
+    duplicates_removed: int = 0
 
 
 def _norm_event(e: dict) -> Optional[dict]:
@@ -69,6 +74,42 @@ def _norm_event(e: dict) -> Optional[dict]:
         "victim": str(e.get("VictimName", "")),
         "assisters": list(e.get("Assisters", []) or []),
     }
+
+
+# 同一キラーが同一犠牲者をこの秒数以内に再度倒すことはない
+# (リスポーン待ちがある) ため、内容が同じキルは重複とみなす。
+DUPLICATE_KILL_WINDOW = 1.5
+
+
+def dedupe_normalized_events(events, window=DUPLICATE_KILL_WINDOW):
+    """Drop content-duplicate normalized ChampionKill events.
+
+    The Replay API can return the same kill again under a different
+    EventID (seeking back and replaying regenerates events; measured
+    2026-12-11: a 33-kill match scanned as 66).  EventID-only dedupe
+    misses that, so identity is (killer, victim, time within
+    ``window``).  The first copy is kept and assister lists are
+    merged.  Returns (deduped_events, removed_count), time-ordered.
+    """
+    out = []
+    last_by_pair = {}
+    removed = 0
+    for raw in sorted(events, key=lambda e: float(e.get("time", 0.0))):
+        event = dict(raw)
+        event["assisters"] = list(raw.get("assisters", []) or [])
+        pair = (str(event.get("killer", "")).strip().casefold(),
+                str(event.get("victim", "")).strip().casefold())
+        prev = last_by_pair.get(pair)
+        if prev is not None \
+                and abs(float(event["time"]) - float(prev["time"])) <= window:
+            for name in event["assisters"]:
+                if name not in prev["assisters"]:
+                    prev["assisters"].append(name)
+            removed += 1
+            continue
+        out.append(event)
+        last_by_pair[pair] = event
+    return out, removed
 
 
 # 既定は8倍速のまま (Aimin要求: 速度を下げず8倍速で安定させる)。
@@ -182,12 +223,73 @@ def scan_kills(
     resumed_from = partial[0] if partial else 0.0
     seen: dict = {}      # EventID -> raw event
     all_events: list = []
+    # Content identity, not only EventID: seeking back and replaying
+    # regenerates the same events under new EventIDs (measured
+    # 2026-12-11: 33 kills scanned as exactly 66), and a resumed
+    # partial meets the regenerated copies at the resume boundary.
+    kill_pair_times: dict = {}   # (killer, victim) -> [(time, event)]
+    other_content: dict = {}     # (name, time, killer, victim) -> event
+    duplicates_removed = 0
+
+    def _content_duplicate(e):
+        """The already-collected event this raw event duplicates."""
+        if e.get("EventName") == "ChampionKill":
+            pair = (str(e.get("KillerName", "")).strip().casefold(),
+                    str(e.get("VictimName", "")).strip().casefold())
+            t = float(e.get("EventTime", 0.0))
+            for prev_t, prev in kill_pair_times.get(pair, []):
+                if abs(t - prev_t) <= DUPLICATE_KILL_WINDOW:
+                    return prev
+            return None
+        key = (str(e.get("EventName", "")),
+               round(float(e.get("EventTime", 0.0)), 2),
+               str(e.get("KillerName", "")).strip().casefold(),
+               str(e.get("VictimName", "")).strip().casefold())
+        return other_content.get(key)
+
+    def _register(e) -> bool:
+        """Add a raw event unless it is already collected.
+
+        Returns True when appended.  Re-polls of the same EventID are
+        normal (eventdata returns everything so far) and are not
+        counted as duplicates; a content copy under a new EventID is.
+        """
+        nonlocal duplicates_removed
+        key = int(e.get("EventID", len(all_events)))
+        if key in seen:
+            if len(e.get("Assisters", []) or []) \
+                    > len(seen[key].get("Assisters", []) or []):
+                # Some replay events acquire their full assister list
+                # after the first poll.  Refresh without duplicating.
+                seen[key].update(e)
+            return False
+        prev = _content_duplicate(e)
+        if prev is not None:
+            for name in e.get("Assisters", []) or []:
+                if name not in (prev.get("Assisters") or []):
+                    prev.setdefault("Assisters", []).append(name)
+            # Remember this EventID too, so later polls take the
+            # cheap same-ID path instead of re-checking content.
+            seen[key] = prev
+            duplicates_removed += 1
+            return False
+        seen[key] = e
+        all_events.append(e)
+        if e.get("EventName") == "ChampionKill":
+            pair = (str(e.get("KillerName", "")).strip().casefold(),
+                    str(e.get("VictimName", "")).strip().casefold())
+            kill_pair_times.setdefault(pair, []).append(
+                (float(e.get("EventTime", 0.0)), e))
+        else:
+            other_content[(str(e.get("EventName", "")),
+                           round(float(e.get("EventTime", 0.0)), 2),
+                           str(e.get("KillerName", "")).strip().casefold(),
+                           str(e.get("VictimName", "")).strip().casefold())] = e
+        return True
+
     if partial:
         for e in partial[1]:
-            key = int(e.get("EventID", len(all_events)))
-            if key not in seen:
-                seen[key] = e
-                all_events.append(e)
+            _register(e)
 
     api.set_playback(paused=True)
     api.seek(max(0.0, resumed_from - 2.0) if resumed_from else 0.0)
@@ -208,14 +310,7 @@ def scan_kills(
 
     def collect() -> None:
         for e in api.events():
-            key = int(e.get("EventID", len(all_events)))
-            if key not in seen:
-                seen[key] = e
-                all_events.append(e)
-            elif len(e.get("Assisters", []) or []) > len(seen[key].get("Assisters", []) or []):
-                # Some replay events acquire their full assister list after
-                # the first poll. Refresh an existing event without duplicating it.
-                seen[key].update(e)
+            _register(e)
 
     mode = event_mode if event_mode in ("kill", "assist", "both") else "kill"
 
@@ -337,9 +432,12 @@ def scan_kills(
                  "kills": [k.to_dict() for k in kills], "events": all_events},
                 ensure_ascii=False, indent=2),
             encoding="utf-8")
+    normalized, final_removed = dedupe_normalized_events(
+        [ne for e in all_events if (ne := _norm_event(e)) is not None])
     return ScanResult(len(all_events), kills, length, complete,
-                      [ne for e in all_events if (ne := _norm_event(e)) is not None],
-                      resumed_from=resumed_from)
+                      normalized,
+                      resumed_from=resumed_from,
+                      duplicates_removed=duplicates_removed + final_removed)
 
 
 

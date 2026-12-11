@@ -1732,15 +1732,17 @@ class Studio:
         output=self.fields["output"].get().strip()
         dest=self.replay_flow.export_path(output or None)
         written=write_events_json(result,dest)
+        removed=getattr(result,"duplicates_removed",0)
+        dup_note=f"（重複イベント{removed}件を除きました）" if removed else ""
         if getattr(result,"reused",False):
-            self.append(f"保存済みのスキャン結果を再利用しました（再スキャンしていません）：{len(result.events)}件のイベント／{written}")
+            self.append(f"保存済みのスキャン結果を再利用しました（再スキャンしていません）：{len(result.events)}件のイベント／{written}{dup_note}")
         elif reused:
-            self.append(f"スキャン済みの試合イベントを再利用しました：{len(result.events)}件のイベント／{written}")
+            self.append(f"スキャン済みの試合イベントを再利用しました：{len(result.events)}件のイベント／{written}{dup_note}")
         elif getattr(result,"resumed_from",0):
             at=result.resumed_from
-            self.append(f"前回の途中（{int(at//60)}分{int(at%60):02d}秒）から再開してスキャンが完了しました：{len(result.events)}件のイベント／{written}")
+            self.append(f"前回の途中（{int(at//60)}分{int(at%60):02d}秒）から再開してスキャンが完了しました：{len(result.events)}件のイベント／{written}{dup_note}")
         else:
-            self.append(f"スキャンが完了しました：{len(result.events)}件のイベント／{written}")
+            self.append(f"スキャンが完了しました：{len(result.events)}件のイベント／{written}{dup_note}")
         if self.material_source.get()=="combined":
             self._refresh_simple_kill_list()
             self._mark_preview_stale()

@@ -43,6 +43,7 @@ from core.scanner import (
     DEFAULT_SCAN_SPEED,
     Kill,
     ScanResult,
+    dedupe_normalized_events,
     filter_scanned_events,
     scan_kills,
 )
@@ -197,7 +198,6 @@ def load_saved_scan(rofl_path, expected_length=None):
     if not isinstance(raw_events, list) or not raw_events:
         return None
     events = []
-    seen_ids = set()
     for row in raw_events:
         if not isinstance(row, dict):
             return None
@@ -206,8 +206,7 @@ def load_saved_scan(rofl_path, expected_length=None):
         killer = row.get("killer")
         victim = row.get("victim")
         assisters = row.get("assisters")
-        if type(event_id) is not int or event_id < 0 \
-                or event_id in seen_ids:
+        if type(event_id) is not int or event_id < 0:
             return None
         if not isinstance(event_time, (int, float)) \
                 or isinstance(event_time, bool) \
@@ -219,12 +218,22 @@ def load_saved_scan(rofl_path, expected_length=None):
         if not isinstance(assisters, list) \
                 or not all(isinstance(a, str) for a in assisters):
             return None
-        seen_ids.add(event_id)
         events.append({"event_id": event_id, "time": float(event_time),
                        "killer": killer, "victim": victim,
                        "assisters": list(assisters)})
-    events.sort(key=lambda e: e["time"])
-    return ScanResult(len(events), [], length, True, events, reused=True)
+    # A saved scan written before content dedupe existed can hold
+    # every kill twice under different EventIDs (measured
+    # 2026-12-11: 33 kills saved as 66).  Drop the copies instead of
+    # rejecting the file and forcing a re-scan; the GUI logs how
+    # many were removed.  Remaining duplicate EventIDs with
+    # different content are genuinely corrupt: re-scan.
+    events, removed = dedupe_normalized_events(events)
+    if not events:
+        return None
+    if len({e["event_id"] for e in events}) != len(events):
+        return None
+    return ScanResult(len(events), [], length, True, events, reused=True,
+                      duplicates_removed=removed)
 
 
 def scan_partial_path(rofl_path):
@@ -341,9 +350,13 @@ def write_events_json(scan_result, dest):
         raise PlanError("スキャンが完了していません。先にスキャンしてください")
     if not scan_result.events:
         raise PlanError("スキャン結果にイベントがありません")
+    # Never persist a doubled event set: the saved file is reused
+    # across restarts, so a duplicate written here would keep
+    # failing same-match verification until manually deleted.
+    events, _removed = dedupe_normalized_events(scan_result.events)
     result = {"schema": EXPORT_SCHEMA, "complete": True,
               "length": float(scan_result.length),
-              "events": [dict(e) for e in scan_result.events],
+              "events": [dict(e) for e in events],
               "identity": EXPORT_IDENTITY}
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
