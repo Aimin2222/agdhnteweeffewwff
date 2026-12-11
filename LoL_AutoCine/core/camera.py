@@ -463,7 +463,11 @@ class CameraPlan:
             auto_arc, dolly, low = _motion_params(self.motion_profile, self.intensity, multi)
             arc = float(self.motion_arc or auto_arc)
             # キル前に開始→インパクトで最大→終了で基準へ戻る。
-            u = max(0.0, min(1.0, (t - (min(ks)-2.0)) / 4.0))
+            # 回り込みはショット全体（キーフレーム区間）に広げる:
+            # 長いフィナーレの余韻では角速度が下がり、じゃねっとさん
+            # 風のゆっくりした回り込みになる。
+            _start, _length = self._orbit_window(ks)
+            u = max(0.0, min(1.0, (t - _start) / _length))
             arc_wave = math.sin(math.pi * _ease5(u))
             orbit_delta = self._lolnam_orbit(t)
             close_amount = (0.30 * a + dolly / 100.0) * impact * self._director_gain()
@@ -734,6 +738,22 @@ class CameraPlan:
             motion = max(-55.0, min(55.0, motion))
         return self.side_yaw + explicit + motion + (8.0 if getattr(self, "_live_red_normal_reframe", False) else 0.0)
 
+    def _orbit_window(self, ks):
+        """Orbit (start, length) in match seconds.
+
+        With scene keyframes the orbit spans the whole shot (their
+        times are relative to the first kill), so a long finale tail
+        orbits slowly instead of finishing in the old fixed 4s.
+        Without keyframes the legacy kill-2s..kill+2s window stays.
+        """
+        frames = self.scene_keyframes or ()
+        if frames:
+            begin = float(frames[0].get("time", -2.0))
+            finish = float(frames[-1].get("time", 2.0))
+            if finish - begin >= 1.0:
+                return min(ks) + begin, finish - begin
+        return min(ks) - 2.0, 4.0
+
     def _lolnam_orbit(self, t):
         if self.style != 'lolnam_cinema':
             return 0.0
@@ -741,7 +761,8 @@ class CameraPlan:
         auto_arc, _, _ = _motion_params(self.motion_profile, self.intensity, max(1, len(ks)))
         arc = float(self.motion_arc if getattr(self, "_auto_director_strength", None) is not None
                     else self.motion_arc or auto_arc)
-        u = max(0.0, min(1.0, (t - (min(ks) - 2.0)) / 4.0))
+        start, length = self._orbit_window(ks)
+        u = max(0.0, min(1.0, (t - start) / length))
         orbit = arc * math.sin(math.pi * _ease5(u))
         return max(-22.0, min(22.0, orbit)) if self.smart_composition else orbit
 

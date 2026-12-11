@@ -151,7 +151,8 @@ class StylesForPlanTestCase(unittest.TestCase):
         self.assertIs(judgment, plan["auto_judgment"])
         self.assertNotEqual(styles["shot-001"]["effects"],
                             styles["shot-003"]["effects"])
-        self.assertIn("glitch", styles["shot-003"]["effects"])
+        # Finale uses the quiet tail composition, not glitch.
+        self.assertIn("focus_blur", styles["shot-003"]["effects"])
         self.assertTrue(all(s["callout"] for s in styles.values()))
 
     def test_preview_and_production_share_calculation(self):

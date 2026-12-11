@@ -110,12 +110,12 @@ def _expected_size(draft,aspect):
 def protected_ranges(shot):
     """Keep original gameplay around every paired event.
 
-    Protected window is -1.0/+1.0 seconds (Aimin 2026-12-11: the
-    montage was almost all 3D camera with gameplay only for an
-    instant).  With a 3.6s shot the recording now covers ~2.0s
-    around the kill and the filmed cutaway is only the outer
-    ~0.8s on each side -- gameplay is the main footage, the 3D
-    camera is the accent.
+    Protected window is -1.2/+1.4 seconds.  Widened again
+    2026-12-11 (Aimin: the kill scene itself was not visible):
+    the approach, the kill and the immediate aftermath stay on
+    the original gameplay footage, and the filmed 3D camera only
+    accents the outer parts -- or, on the finale, the long tail
+    after the protected window, janetto-style.
     """
     n=shot["output_end"]-shot["output_start"]
     ranges=[]
@@ -123,7 +123,7 @@ def protected_ranges(shot):
         at=event["output_frame"]-shot["output_start"]
         if type(at) is not int or not 0<=at<n:
             raise media.MediaError("event frame outside shot")
-        lo=max(0,at-60);hi=min(n,at+60)
+        lo=max(0,at-72);hi=min(n,at+84)
         if ranges and lo<=ranges[-1][1]:
             ranges[-1]=(ranges[-1][0],max(hi,ranges[-1][1]))
         else:
@@ -156,16 +156,19 @@ def _event_times(shot):
     return times
 
 
-def _gate_expr(shot, before=0.3, after=0.6):
+def _gate_expr(shot, before=-0.15, after=0.75):
     """Numeric 0/1 gate expression for the kill-moment window around
-    each event (anchor -0.3s to +0.6s, design section 3.3; Trial
-    gpu_full.event_gate idea). "0" when the shot has no events."""
+    each event.  The window starts 0.15s AFTER the kill (Aimin
+    2026-12-11: the kill scene was not visible -- flash / blur /
+    glitch used to cover the exact kill moment, anchor -0.3..+0.6).
+    Effects now punctuate the aftermath, never the kill itself.
+    "0" when the shot has no events."""
     parts = [f"between(t,{max(0., t - before):.3f},{t + after:.3f})"
              for t in _event_times(shot)]
     return "+".join(parts) if parts else "0"
 
 
-def _enable_gate(shot, before=0.3, after=0.6):
+def _enable_gate(shot, before=-0.15, after=0.75):
     """FFmpeg enable='...' expression for the kill-moment window.
     None when the shot has no events: kill-moment effects then do
     not apply at all."""
@@ -261,14 +264,22 @@ def _effect_filters(effects, shot, size):
         # max() keeps simultaneous events distinct without adding
         # their brightness. A single event needs no max() wrapper:
         # max() with one argument is an FFmpeg expression error.
-        pulses = [f"if(gte(t,{t:.9f}),{amp:.3f}*exp(-18*(t-{t:.9f})),0)"
+        # Pulse starts after the kill moment (see _gate_expr).
+        pulses = [f"if(gte(t,{t + 0.15:.9f}),{amp:.3f}*exp(-18*(t-{t + 0.15:.9f})),0)"
                   for t in _event_times(shot)]
         expr = pulses[0] if len(pulses) == 1 else "max(" + ",".join(pulses) + ")"
         f.append(f"eq=brightness='{expr}':eval=frame:enable={gate}")
     k = e.get("focus_blur")
     if k:
+        # DOF-style softening only in the aftermath (from 1.0s after
+        # the last event): blurring the whole shot hid the kill.
+        # True subject-sharp DOF needs segmentation, which the plain
+        # FFmpeg chain cannot do; this is the honest approximation.
         sigma = 1.0 + 8.0 * k
-        f.append(f"scale=iw/2:ih/2:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1,scale={w}:{h}:flags=bilinear")
+        times = _event_times(shot)
+        enable = (f":enable='gt(t,{max(times) + 1.0:.3f})'"
+                  if times else "")
+        f.append(f"scale=iw/2:ih/2:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1{enable},scale={w}:{h}:flags=bilinear")
     k = e.get("vignette_fx")
     if k:
         f.append(f"vignette=angle={1.05 - 0.45 * k:.3f}")
@@ -322,6 +333,28 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
     extra=_effect_filters(settings.get("effects",{}),shot,size)
     if extra:
         vf+=","+",".join(extra)
+    # Transition variety (Aimin 2026-12-11: same expression every
+    # scene is monotonous): deterministic per-shot fades.  Only when
+    # effects are in play (auto mode) or on the finale tail, so the
+    # clean/manual path stays byte-identical.  The finale gets the
+    # long janetto-style ease-out fade; other shots cycle
+    # cut / dip / fade-out.  Fades live at the shot edges and never
+    # cover the kill moment in the middle.
+    if extra or shot.get("finale_tail"):
+        n_frames = shot["output_end"] - shot["output_start"]
+        if shot.get("finale_tail") and n_frames > 60:
+            vf += f",fade=t=out:s={n_frames - 48}:n=48"
+        else:
+            try:
+                scene_index = int(str(shot.get("shot_id", "")).split("-")[-1]) - 1
+            except ValueError:
+                scene_index = 0
+            cycle = scene_index % 3
+            if cycle == 1 and n_frames > 36:
+                vf += ",fade=t=in:s=0:n=9"
+                vf += f",fade=t=out:s={n_frames - 9}:n=9"
+            elif cycle == 2 and n_frames > 36:
+                vf += f",fade=t=out:s={n_frames - 12}:n=12"
     # Kill callout (design section 3.5): drawtext, default OFF. One
     # callout per shot at the anchor, shown 1.55s (Trial
     # kill_icons.normalize_options), right-top (Trial position).

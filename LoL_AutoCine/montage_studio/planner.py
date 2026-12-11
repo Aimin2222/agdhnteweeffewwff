@@ -20,6 +20,9 @@ SCHEMA = "AC_MONTAGE_PLAN_V1"
 # shot with a warning instead of omitting the kill.
 EXTENDED_PRE_SECONDS = 5.0
 EXTENSION_PENALTY = 10000
+# Finale linger cap (janetto analysis 2026-12-11): the last shot may
+# run this long past its final kill for the slow ease-out tail.
+FINALE_POST_SECONDS = 4.5
 
 
 class PlanError(ValueError):
@@ -190,6 +193,9 @@ class Shot:
     # True only for the final shot whose anchor beat landed within
     # one beat period of the drop (climax alignment, design sec. 4).
     climax_aligned: bool = False
+    # True for the final shot when it received the long janetto-style
+    # tail (post-kill linger); render uses it for the slow fade-out.
+    finale_tail: bool = False
 
 
 def _camera(group, sync, start, end, intensity, energy, index):
@@ -201,8 +207,14 @@ def _camera(group, sync, start, end, intensity, energy, index):
     finish = sync.to_match(end/FPS)-first
     events = [e.match_time-first for e in group]
     multi = len(group)>1
-    amp = intensity*(.65+.35*energy)*(0.65 if multi else 1)
-    direction = -1 if index % 2 else 1
+    # Janetto-style direction consistency (2026-12-11 analysis): the
+    # orbit direction never reverses between consecutive scenes.
+    # Variety comes from the move size, which cycles per scene,
+    # not from flipping direction every other shot.
+    amp_cycle = (1.0, 0.7, 1.15, 0.85)
+    amp = intensity*(.65+.35*energy)*(0.65 if multi else 1) \
+        * amp_cycle[index % len(amp_cycle)]
+    direction = 1
     # Bounded angles and zoom; leave visibility margin for multi-kill.
     yaw = direction*min(45., 35.*amp)
     zoom = min(12., 12.*amp)*(0.3 if multi else 1)
@@ -283,13 +295,27 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # Prefer final kill for a combo payoff; all events remain represented.
         anchor = next((x for x in reversed(group) if x.role=="kill"),group[-1])
         first,last=group[0].video_frame,group[-1].video_frame
+        is_last_group = i == len(groups) - 1
         lo=max(0,prev_source_end,first-frame(preferences.pre))
-        hi=min(video_frames,last+frame(preferences.post))
+        # Finale long tail (janetto analysis: ~6s linger after the
+        # climax): the final group may run up to FINALE_POST_SECONDS
+        # past its last kill when the recording and the music section
+        # allow it; shorter material simply gives a shorter tail.
+        post_cap = FINALE_POST_SECONDS if is_last_group else preferences.post
+        # Never plan past the verified sync anchors: filming
+        # validation rejects shots outside them, and a finale tail
+        # must not turn the last shot unfilmable.
+        hi=min(video_frames,frame(sync.video1),last+frame(post_cap))
         if first<lo or hi<=last:
             omitted.extend(e.event_id for e in group);continue
-        min_before=anchor.video_frame-first+min(frame(.5),first-lo)
+        # The kill itself must be on screen with room around it
+        # (Aimin 2026-12-11: the kill scene was not visible): keep at
+        # least ~1s of footage on each side of the group whenever
+        # the recording allows, instead of letting beat alignment
+        # push the kill to a shot edge.
+        min_before=anchor.video_frame-first+min(frame(1.0),first-lo)
         max_before=anchor.video_frame-lo
-        min_after=last-anchor.video_frame+min(frame(.5),hi-last)
+        min_after=last-anchor.video_frame+min(frame(1.0),hi-last)
         max_after=hi-anchor.video_frame
         # Tier B reach: pre-roll extended up to EXTENDED_PRE_SECONDS
         # before the group's first event, never overlapping the
@@ -324,9 +350,12 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             # The kill is shown even though it cannot land on a beat;
             # the warning below says so with the numbers.
             before=min(max_before,max(min_before,frame(preferences.pre)))
-            after=min(max_after,max(min_after,frame(preferences.post)))
+            after=min(max_after,max(min_after,frame(post_cap)))
             if cursor+before+after>music_frames:
-                after=min_after
+                # Shrink the tail to fit the music before giving up
+                # on it: a shorter finale linger still beats none,
+                # and dropping the finale shot is never an option.
+                after=max(min_after,music_frames-cursor-before)
             if cursor+before+after>music_frames:
                 before=min_before
             b=cursor+before; end=b+after; extended=False
@@ -347,7 +376,9 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                     "output_frame":cursor+e.video_frame-start} for e in group),
                   _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i),
                   round(preferences.grade*(.7+.3*strength),4),
-                  climax_aligned=aligned)
+                  climax_aligned=aligned,
+                  finale_tail=bool(is_last_group
+                                   and (end-b) >= frame(3.0)))
         shots.append(shot);cursor=end;prev_source_end=source_end
         if not opts:
             unaligned_shots.append(shot_id)

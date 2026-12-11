@@ -184,7 +184,7 @@ class EffectFilterTests(unittest.TestCase):
 
     def test_kill_moment_effects_are_gated_around_the_anchor(self):
         s = shot()
-        gate = "between(t,1.700,2.600)"
+        gate = "between(t,2.150,2.750)"  # delayed past the kill moment
         for name in ("flash", "chroma_leak", "glitch", "zoom_blur", "radial_blur"):
             with self.subTest(effect=name):
                 style = dict(BASE, effects={name: EFFECT_DEFAULTS[name]})
@@ -197,8 +197,10 @@ class EffectFilterTests(unittest.TestCase):
                                     "vr_light_leak": 0.25, "grain": 0.15,
                                     "bars": 0.06})
         vf = effect_filter(style, s)
-        # No enable= at all: none of these effects is gated.
-        self.assertNotIn("enable=", vf)
+        # Only focus_blur is gated now (finale-tail DOF approximation,
+        # after the last event +1.0s); the rest run whole-shot.
+        self.assertEqual(vf.count("enable="), 1)
+        self.assertIn("enable='gt(t,3.000)'", vf)
 
     def test_no_events_skips_kill_moment_effects(self):
         s = shot(events=())
@@ -227,8 +229,8 @@ class EffectFilterTests(unittest.TestCase):
         s = shot(events=(("kill", 120), ("kill", 150)))
         style = dict(BASE, effects={"flash": 0.55})
         vf = effect_filter(style, s)
-        self.assertIn("max(if(gte(t,2.000000000)", vf)
-        self.assertIn("if(gte(t,2.500000000)", vf)
+        self.assertIn("max(if(gte(t,2.150000000)", vf)
+        self.assertIn("if(gte(t,2.650000000)", vf)
 
     def test_handbuilt_shot_without_output_frame_renders(self):
         # Hand-built shots (e.g. replay-only filming tests) have
@@ -257,8 +259,8 @@ class EffectFilterTests(unittest.TestCase):
                         "source_frame": 90})
         style = dict(BASE, effects={"flash": 0.55})
         vf = effect_filter(style, s)
-        self.assertIn("between(t,1.700,2.600)", vf)
-        self.assertIn("if(gte(t,2.000000000)", vf)
+        self.assertIn("between(t,2.150,2.750)", vf)
+        self.assertIn("if(gte(t,2.150000000)", vf)
         # No gate/pulse derived from the unplaced event's source_frame.
         self.assertNotIn("between(t,1.200,2.100)", vf)
         self.assertNotIn("if(gte(t,1.500000000)", vf)

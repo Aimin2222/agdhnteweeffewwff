@@ -393,6 +393,9 @@ class Studio:
         self.simple_status=tk.StringVar(value="")
         self.simple_scan_status=tk.StringVar(value="まだスキャンしていません")
         self.simple_include_assists=tk.BooleanVar(value=False)
+        # Scene scope radio (kill only / kill+assist), always visible
+        # on the simple screen; kept in sync with the checkbox above.
+        self.simple_scene_scope=tk.StringVar(value="kill")
         self._simple_kills=[]
         self._simple_recent_paths={}
         self.sync_status=tk.StringVar(value="")
@@ -1317,6 +1320,23 @@ class Studio:
         self._dor_kill_list.pack(fill="x")
         self._dor_kill_list.bind("<Button-1>",self._on_dor_kill_click,add="+")
         dor_group.grid_remove()
+        # Scene scope: kill scenes only (default) or kill+assist.
+        # Always visible regardless of material/mode so the choice
+        # is never hidden inside a collapsed group (Aimin
+        # 2026-12-11: make kill-only vs assist-included selectable).
+        scene_row=ttk.Frame(frame)
+        scene_row.grid(row=3,column=0,sticky="ew",pady=(8,0))
+        self._simple_scene_row=scene_row
+        ttk.Label(scene_row,text="場面の選び方").pack(side="left")
+        for value,label in (("kill","キルだけ（おすすめ）"),
+                            ("kill_assist","キル＋アシスト")):
+            ttk.Radiobutton(scene_row,text=label,
+                            variable=self.simple_scene_scope,value=value,
+                            command=self._on_simple_scene_scope).pack(
+                                side="left",padx=(0,10))
+        ttk.Label(scene_row,
+                  text="制作ログにもどちらで作るか表示されます").pack(
+                      side="left")
         # Same-match verification (combined path, design 3.3): shown
         # only while both sides are stacked. The button runs roster
         # comparison, then the replay scan if needed, then the full
@@ -1877,10 +1897,19 @@ class Studio:
         except PlanError:
             pass
 
+    def _on_simple_scene_scope(self):
+        # Radio pair -> the shared checkbox variable, then the
+        # common handler (flows, kill lists, preview staleness).
+        self.simple_include_assists.set(
+            self.simple_scene_scope.get()=="kill_assist")
+        self._on_simple_include_assists()
+
     def _on_simple_include_assists(self):
         # One checkbox variable, two widgets (replay/dor groups):
         # both flows follow it so switching materials keeps the choice.
         include=self.simple_include_assists.get()
+        self.simple_scene_scope.set(
+            "kill_assist" if include else "kill")
         self.replay_flow.set_include_assists(include)
         self.dor_flow.set_include_assists(include)
         self._refresh_simple_kill_list()
@@ -3498,6 +3527,9 @@ class Studio:
         self.replay_flow.same_match_confirmed=False
         self.simple_include_assists.set(
             bool(values.get("include_assists",False)))
+        self.simple_scene_scope.set(
+            "kill_assist" if self.simple_include_assists.get()
+            else "kill")
         self.dor_flow.set_include_assists(
             self.simple_include_assists.get())
         self.replay_flow.set_include_assists(

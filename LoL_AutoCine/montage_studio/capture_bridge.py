@@ -39,8 +39,29 @@ _SCENE_PARAMS = {
 _FINALE_PARAMS = {"motion_arc": 14.0, "motion_dolly": 5.0,
                   "motion_profile": "auto", "intensity": "standard"}
 
+# Janetto-style smoothness (research/janetto-camera-analysis.md):
+# the orbit's mean angular speed stays at or below about 2.5 deg/s.
+# The lolnam orbit travels arc degrees out and back over the shot,
+# so mean speed = 2*arc/shot_seconds; short shots therefore get a
+# smaller arc automatically, while the long finale tail can carry
+# the larger Gallery arc.  Direction is always the same sign --
+# consecutive scenes never reverse the orbit.
+ANGULAR_SPEED_CAP = 2.5
 
-def choose_scene_camera(roles, span_seconds, is_finale, approved_styles):
+# Per-scene expression variety (Aimin 2026-12-11: same expression
+# every scene is monotonous).  Deterministic cycle by scene index:
+# orbit-led, dolly-led, orbit-strong, quiet follow.  Direction and
+# the angular-speed cap are not part of the cycle.
+_SCENE_VARIATIONS = (
+    {"arc_scale": 1.0, "dolly_scale": 1.0, "label": "ゆっくり回り込み"},
+    {"arc_scale": 0.75, "dolly_scale": 1.6, "label": "寄り中心"},
+    {"arc_scale": 1.15, "dolly_scale": 0.6, "label": "回り込み中心"},
+    {"arc_scale": 0.6, "dolly_scale": 1.0, "label": "静かな追従"},
+)
+
+
+def choose_scene_camera(roles, span_seconds, is_finale, approved_styles,
+                        scene_index=0, shot_seconds=None):
     """Pick the filming camera for one kill scene.
 
     Returns (style, template_params, reason).  Preference by scene:
@@ -75,6 +96,23 @@ def choose_scene_camera(roles, span_seconds, is_finale, approved_styles):
                   else _SCENE_PARAMS[style])
     if style != preference[0]:
         reason += f"（{preference[0]}未承認のため{style}）"
+    if not is_finale:
+        variation = _SCENE_VARIATIONS[
+            int(scene_index or 0) % len(_SCENE_VARIATIONS)]
+        params["motion_arc"] = round(
+            params["motion_arc"] * variation["arc_scale"], 2)
+        params["motion_dolly"] = round(
+            params["motion_dolly"] * variation["dolly_scale"], 2)
+        reason += f"・{variation['label']}"
+    if shot_seconds:
+        # Mean angular-speed cap; see ANGULAR_SPEED_CAP.  Without a
+        # shot length (legacy callers/tests) the Gallery values are
+        # returned unchanged.
+        window = max(1.0, min(float(shot_seconds), 8.0))
+        arc_cap = ANGULAR_SPEED_CAP * window / 2.0
+        if params["motion_arc"] > arc_cap:
+            params["motion_arc"] = round(arc_cap, 2)
+            reason += f"・角速度上限で回り込み{params['motion_arc']:.1f}°"
     return style, params, reason
 TIME_EPS = 0.00002
 # Same tolerance as the combined same-match verification and
@@ -326,8 +364,14 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
         kills.append(Kill(int(row["event_id"]), t, killer, victim,
                           list(assisters), role=role))
     span = (max(k.time for k in kills) - min(k.time for k in kills)) if kills else 0.0
+    try:
+        scene_index = int(req["shot_id"].split("-")[-1]) - 1
+    except (ValueError, IndexError):
+        scene_index = 0
     style, params, reason = choose_scene_camera(
-        req["event_roles"], span, is_finale, approved_styles)
+        req["event_roles"], span, is_finale, approved_styles,
+        scene_index=scene_index,
+        shot_seconds=req["expected_frames"] / FPS)
     decision = decide_camera("fixed_auto", player.team, style, (k.time for k in kills),
                              approved=approved, excluded=excluded)
     _need(decision.style == style and decision.mode == "fixed_auto" and not decision.fallback,

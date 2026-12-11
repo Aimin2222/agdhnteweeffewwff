@@ -52,11 +52,11 @@ class ProtectedRangeTests(unittest.TestCase):
                 "events": [{"output_frame": 120, "role": "kill"}]}
 
     def test_gameplay_protected_one_second_each_side(self):
-        self.assertEqual(protected_ranges(self._shot()), [(60, 180)])
+        self.assertEqual(protected_ranges(self._shot()), [(48, 204)])  # -1.2s/+1.4s protection
 
     def test_cutaway_only_outer_parts(self):
         ranges = cutaway_ranges(self._shot())
-        self.assertEqual(ranges, [(0, 60), (180, 216)])
+        self.assertEqual(ranges, [(0, 48), (204, 216)])
         gameplay = 120
         filmed = sum(b - a for a, b in ranges)
         self.assertGreater(gameplay, filmed)
