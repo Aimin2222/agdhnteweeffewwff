@@ -23,14 +23,14 @@ SCENE_STYLES = ("lolnam_cinema", "third", "cinema_top")
 # left only the planner keyframe yaw to move the camera in a short
 # clip -- a jerky combination.
 _SCENE_PARAMS = {
-    "lolnam_cinema": {"motion_arc": 8.0, "motion_dolly": 2.0,
+    "lolnam_cinema": {"motion_arc": 4.0, "motion_dolly": 1.0,
                       "motion_profile": "smooth", "intensity": "natural"},
-    "third": {"motion_arc": 6.0, "motion_dolly": 2.0,
+    "third": {"motion_arc": 3.0, "motion_dolly": 1.0,
               "motion_profile": "smooth", "intensity": "natural"},
     "cinema_top": {"motion_arc": 0.0, "motion_dolly": 0.0,
                    "motion_profile": "smooth", "intensity": "natural"},
 }
-_FINALE_PARAMS = {"motion_arc": 14.0, "motion_dolly": 5.0,
+_FINALE_PARAMS = {"motion_arc": 7.0, "motion_dolly": 2.5,
                   "motion_profile": "auto", "intensity": "standard"}
 
 

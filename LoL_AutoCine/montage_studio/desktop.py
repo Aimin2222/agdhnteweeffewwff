@@ -203,7 +203,8 @@ def project_from_fields(values):
         **{k:values.get(k,"").strip() for k in ("recording","music","events_json")},
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
         "music_start":float(values.get("music_start") or 0),
-        "preferences":{"include_deaths":bool(values.get("include_deaths",False))},
+        "preferences":{"include_deaths":bool(values.get("include_deaths",False)),
+                       "include_assists":bool(values.get("include_assists",False))},
         "input_mode":input_mode}
     if input_mode in ("recording_only","replay_only"):
         # No sync keys in either new mode: prepare() builds the identity
@@ -3246,6 +3247,7 @@ class Studio:
         if not self._ensure_manual_loaded():return
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
+        values["include_assists"]=self.simple_include_assists.get()
         values["auto_clock"]=self.auto_clock.get()
         values["auto_sync"]=self.auto_sync.get()
         values["same_match"]=self.same_match.get()
@@ -3950,6 +3952,7 @@ class Studio:
             return None
         values = {k: v.get() for k, v in self.fields.items()}
         values["include_deaths"] = self.deaths.get()
+        values["include_assists"] = self.simple_include_assists.get()
         values["auto_clock"] = self.auto_clock.get()
         values["auto_sync"] = self.auto_sync.get()
         values["same_match"] = self.same_match.get()

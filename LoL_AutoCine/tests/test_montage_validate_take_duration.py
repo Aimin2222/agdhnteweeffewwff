@@ -87,12 +87,12 @@ class ValidateTakeDurationTests(unittest.TestCase):
             root = Path(td)
             raw = self.make_raw(root, FRAMES)
             with self.assertRaises(PlanError) as ctx:
-                validate_take(self.take(root, 2.6), raw,
+                validate_take(self.take(root, 3.1), raw,
                               self.request(), self.ff, self.fp)
             message = str(ctx.exception)
             self.assertIn("撮影実時間超過HOLD", message)
-            self.assertIn("実測2.600秒", message)
-            self.assertIn("+0.60秒", message)
+            self.assertIn("実測3.100秒", message)
+            self.assertIn("+1.0秒", message)
 
     def test_event_sync_hold_shows_measured_values(self):
         with tempfile.TemporaryDirectory() as td:
@@ -117,7 +117,7 @@ class ValidateTakeDurationTests(unittest.TestCase):
                               self.request(), self.ff, self.fp)
             message = str(ctx.exception)
             self.assertIn("撮影フレーム数/速度HOLD", message)
-            self.assertIn(f"期待{FRAMES}〜{FRAMES + 36}フレーム", message)
+            self.assertIn(f"期待{FRAMES}〜{FRAMES + 60}フレーム", message)
             self.assertIn("期待60fps", message)
 
 

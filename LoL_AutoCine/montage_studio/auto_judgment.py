@@ -89,23 +89,25 @@ def _energy_at(climax_analysis, seconds):
 def _shot_effects(tier, energy, index, multi_kill, is_final):
     """Tier recipe.  Quiet shots get no strong kill-moment effect;
     hot shots get zoom / colour-shift / glitch, capped at four."""
-    accent = "glint" if index % 2 == 0 else "vr_light_leak"
+    # vr_light_leak (full-frame orange colorize) is not used as an
+    # automatic accent any more (Aimin 2026-12-11).
+    accent = "glint"
     if tier == "quiet":
         return _round_effects({
             "vignette_fx": 0.12 + 0.08 * energy,
-            accent: 0.12 if accent == "glint" else 0.15,
+            accent: 0.12,
         })
     if tier == "medium":
         effects = {
-            "motion_camera": 0.28,
-            "flash": 0.30 + 0.15 * energy,
+            "motion_camera": 0.15,
+            "flash": 0.18 + 0.10 * energy,
             accent: 0.20,
         }
         if multi_kill:
             effects["chroma_leak"] = 0.25
         return _round_effects(effects)
     effects = {
-        "flash": 0.45 + 0.10 * energy,
+        "flash": 0.28 + 0.08 * energy,
         "zoom_blur": 0.25,
         "chroma_leak": 0.30,
     }

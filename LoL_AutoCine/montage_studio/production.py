@@ -97,6 +97,39 @@ class EncodeProgress:
         self.emit(99,f"{self.tag}最終確認中")
 
 
+def _capture_head_offset(capture):
+    """Recorder head overhead of a filmed take, in seconds.
+
+    validate_take records per-event sync deltas (observed minus
+    planned event position inside the filmed MP4).  Their mean is
+    how far the filmed footage lags the shot timeline; seeking it
+    off keeps 3D -> gameplay -> 3D on one continuous match-time
+    flow with no repeated slice.  Clamped to 0..1s; missing QA
+    (old captures) means no seek, the previous behaviour.
+    """
+    deltas=(capture or {}).get("qa",{}).get("event_offset_seconds") or []
+    values=[]
+    for value in deltas:
+        try:
+            values.append(float(value))
+        except (TypeError,ValueError):
+            continue
+    if not values:
+        return 0.
+    offset=max(0.,min(1.,sum(values)/len(values)))
+    # Never seek past the spare frames: the filmed take must still
+    # cover the whole shot after the head seek, otherwise the
+    # segment renders short and verification fails.
+    qa=(capture or {}).get("qa",{})
+    try:
+        spare=(float(qa["frames"])-float(qa["expected_frames"]))/60.
+    except (KeyError,TypeError,ValueError):
+        spare=None
+    if spare is not None:
+        offset=min(offset,max(0.,spare))
+    return offset
+
+
 def _scaled_progress(progress,base,span):
     """Map one bundle's 0..99% messages into a slice of the whole job.
 
@@ -474,6 +507,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                                capture=root/capture["video"],
                                capture_audio=root/capture["audio"],
                                capture_audio_offset=offset,
+                               capture_offset=_capture_head_offset(capture),
                                encoder_policy=encoder_policy,aspect=aspect,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
             encode_progress.segment_done(i,len(shots),n)
@@ -482,6 +516,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             encode_progress.segment_start(i,len(shots))
             row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"] if capture else None,
+                               capture_offset=_capture_head_offset(capture) if capture else 0.,
                                encoder_policy=encoder_policy,aspect=aspect,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
             encode_progress.segment_done(i,len(shots),n)
@@ -687,6 +722,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             _plan_check(plan,source,music,start,ffprobe)
             _stop(stop)
             progress("演出を設計中")
+            progress("アシスト場面も含めて制作します"
+                     if (project.get("preferences") or {}).get("include_assists")
+                     else "キルシーンのみで制作します（アシスト場面は含めません）")
             style,direction=choose_direction(instruction,preset,model=model,
                summary={"shots":len(plan["shots"]),"duration_frames":plan["duration_frames"],
                         "bpm":plan["music_analysis"].get("bpm"),

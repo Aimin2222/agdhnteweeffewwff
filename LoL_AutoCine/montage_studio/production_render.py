@@ -108,14 +108,22 @@ def _expected_size(draft,aspect):
 
 
 def protected_ranges(shot):
-    """Keep original gameplay during every paired event ±0.28/0.32 seconds."""
+    """Keep original gameplay around every paired event.
+
+    Protected window is -1.0/+1.0 seconds (Aimin 2026-12-11: the
+    montage was almost all 3D camera with gameplay only for an
+    instant).  With a 3.6s shot the recording now covers ~2.0s
+    around the kill and the filmed cutaway is only the outer
+    ~0.8s on each side -- gameplay is the main footage, the 3D
+    camera is the accent.
+    """
     n=shot["output_end"]-shot["output_start"]
     ranges=[]
     for event in shot["events"]:
         at=event["output_frame"]-shot["output_start"]
         if type(at) is not int or not 0<=at<n:
             raise media.MediaError("event frame outside shot")
-        lo=max(0,at-17);hi=min(n,at+20)
+        lo=max(0,at-60);hi=min(n,at+60)
         if ranges and lo<=ranges[-1][1]:
             ranges[-1]=(ranges[-1][0],max(hi,ranges[-1][1]))
         else:
@@ -273,7 +281,10 @@ def _effect_filters(effects, shot, size):
         # Whole shot (design section 3.3 table): Trial gates this one
         # on events, but the design lists it as whole-shot, and the
         # design is authoritative here.
-        f.append(f"colorize=hue=28:saturation=0.85:lightness=0.62:mix={0.10 + 0.28 * k:.3f}")
+        # Capped hard (Aimin 2026-12-11: full-frame orange).  The
+        # old mix 0.10+0.28k tinted the whole shot orange; keep
+        # only a faint warm wash.
+        f.append(f"colorize=hue=28:saturation=0.85:lightness=0.62:mix={0.03 + 0.07 * k:.3f}")
     k = e.get("grain")
     if k:
         f.append(f"noise=alls={int(18 * k)}:allf=t")
@@ -338,7 +349,18 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
     return vf
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+def _capture_offset(value):
+    """Recorder head overhead to seek off the filmed MP4 (0..1s)."""
+    try:
+        offset=float(value)
+    except (TypeError,ValueError) as exc:
+        raise media.MediaError("撮影映像のオフセットが不正です") from exc
+    if not 0<=offset<=1:
+        raise media.MediaError("撮影映像のオフセットが範囲外です（0〜1秒）")
+    return offset
+
+
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -354,10 +376,16 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     QA: the game audio inside the WAV starts that far into the file,
     so the WAV input is seeked by it to align audio with video.
 
-    The filmed MP4 starts at the shot start (validate_take checks its
-    duration against the shot length, allowing recorder overhead
-    overshoot); the shared trim=end_frame={n} drops any overshoot,
-    so no -ss seek is applied to the video input.
+    The filmed MP4 starts near the shot start; recorder head
+    overhead (capture_offset, measured by validate_take as the mean
+    event-sync delta) is seeked off so the filmed footage lines up
+    with the recording underneath.  Without this the cutaway showed
+    match time slightly behind the recording and the switch back
+    repeated a slice of the same moment (Aimin 2026-12-11: 3D ->
+    gameplay -> 3D must keep match time moving forward, never
+    repeat).  Cutaway ranges and the protected recording range
+    partition the shot, so with the offset removed the timeline is
+    one continuous stretch of match time.
 
     Draft preview (draft=True): same shots, same effects, same audio
     mix as the full render, but at 960x540 with ultrafast/CRF 28
@@ -415,8 +443,9 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
             raise media.MediaError("撮影音声のオフセットが不正です") from exc
         if not 0<=offset<=3:
             raise media.MediaError("撮影音声のオフセットが範囲外です（0〜3秒）")
+        coff=_capture_offset(capture_offset)
         args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-              "-protocol_whitelist","file,pipe","-i",capture,
+              "-ss",f"{coff:.9f}","-protocol_whitelist","file,pipe","-i",capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
         graph=(f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[v];"
                f"[v]"+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
@@ -436,7 +465,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         capture=media.local_file(capture)
         ranges=cutaway_ranges(shot)
         if not ranges:raise media.MediaError("No safe camera cutaway interval")
-        args+=["-protocol_whitelist","file,pipe","-i",capture]
+        args+=["-ss",f"{_capture_offset(capture_offset):.9f}",
+               "-protocol_whitelist","file,pipe","-i",capture]
         cond="+".join(f"gte(t,{sec(a)})*lt(t,{sec(b)})" for a,b in ranges)
         graph+=(f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[cam];"
                 f"[game][cam]overlay=shortest=1:eof_action=endall:enable='{cond}'[v];")
@@ -507,7 +537,7 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -556,6 +586,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                     segment_kwargs["progress_fraction"]=progress_fraction
                 rendered=render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
                                         capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
+                                        capture_offset=capture_offset,
                                         draft=draft,encoder=enc,aspect=aspect,
                                         **segment_kwargs)
                 break

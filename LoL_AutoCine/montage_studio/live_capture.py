@@ -284,11 +284,11 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
         raise PlanError(
             f"撮影実時間不足HOLD：実測{measured:.3f}秒／期待{d:.3f}秒"
             f"（{measured-d:+.3f}秒）で、ショットの素材が足りません")
-    if measured>d+.60:
+    if measured>d+1.0:
         raise PlanError(
             f"撮影実時間超過HOLD：実測{measured:.3f}秒／期待{d:.3f}秒"
             f"（{measured-d:+.3f}秒）で、録画オーバーヘッドの許容"
-            f"（+0.60秒）を超えています")
+            f"（+1.0秒）を超えています")
     events=take.qa_event_times
     if not isinstance(events,list) or len(events)!=len(request.kills):
         raise PlanError("撮影イベント時刻の証拠不足")
@@ -307,12 +307,13 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
     try:frames=int(v["nb_read_frames"]);fps=float(Fraction(v["avg_frame_rate"]))
     except (KeyError,ValueError,ZeroDivisionError) as exc:raise PlanError("撮影フレーム計測なし") from exc
     # Frame overshoot matches the duration allowance above
-    # (+0.60s = 36 frames); the renderer trims to n frames.
-    if not (n<=frames<=n+36 and abs(fps-60)<.03 and v.get("codec_name")=="h264" and
+    # (+1.0s = 60 frames; 2026-12-11 PC take overshot +0.742s
+    # with event sync fine); the renderer trims to n frames.
+    if not (n<=frames<=n+60 and abs(fps-60)<.03 and v.get("codec_name")=="h264" and
             abs(media.duration(prob,"video")-frames/FPS)<=.05):
         raise PlanError(
             f"撮影フレーム数/速度HOLD：実測{frames}フレーム／"
-            f"期待{n}〜{n+36}フレーム、{fps:.3f}fps（期待60fps）、"
+            f"期待{n}〜{n+60}フレーム、{fps:.3f}fps（期待60fps）、"
             f"コーデック{v.get('codec_name')}（期待h264）、"
             f"映像長{media.duration(prob,'video'):.3f}秒")
     wav=raw.with_suffix(".wav")

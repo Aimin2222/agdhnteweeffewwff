@@ -189,12 +189,13 @@ class ReplayOnlyPrepareTestCase(unittest.TestCase):
         self.assertEqual(plan["source_event_count"], 3)
         # Identity sync: match time == video time, so source_frame is
         # match_time * 60 exactly (600s -> 36000, 900s -> 54000).
+        # Event 3 is an assist scene: excluded by default (kill scenes
+        # only unless assists are explicitly included).
         self.assertEqual(self._shot_events(plan),
-                         {"1": (600.0, 36000), "2": (900.0, 54000),
-                          "3": (1200.0, 72000)})
+                         {"1": (600.0, 36000), "2": (900.0, 54000)})
         self.assertEqual(
             [s["status"] for s in plan["capture_handoff"]["shots"]],
-            ["WAIT_LIVE_EVIDENCE"] * 3)
+            ["WAIT_LIVE_EVIDENCE"] * 2)
         self.assertEqual(plan["capture_handoff"]["sync_anchors"],
                          {"match0": 0, "video0": 0,
                           "match1": 1800.0, "video1": 1800.0})

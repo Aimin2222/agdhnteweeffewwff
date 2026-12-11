@@ -158,6 +158,11 @@ class Preferences:
     camera_intensity: float = .7
     grade: float = .28
     include_deaths: bool = False
+    # Kill scenes only by default (Aimin 2026-12-11): assist scenes
+    # enter the plan only when explicitly enabled.  The GUI checkbox
+    # previously filtered only the kill list, not the plan, so
+    # assists leaked into production.
+    include_assists: bool = False
 
     def __post_init__(self):
         for name,lo,hi in (("pre",.5,3),("post",.5,3),("group_gap",.5,5),
@@ -166,6 +171,8 @@ class Preferences:
                 raise PlanError(f"{name}: outside supported range")
         if type(self.include_deaths) is not bool:
             raise PlanError("include_deaths must be boolean")
+        if type(self.include_assists) is not bool:
+            raise PlanError("include_assists must be boolean")
 
 
 @dataclass(frozen=True)
@@ -252,7 +259,10 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         raise PlanError("キルの位置が録画の範囲外です")
     beats = sorted(set(frame(x) for x in beat_times))
     beats = [b for b in beats if 0 <= b < music_frames]
-    selected = sorted((e for e in events if preferences.include_deaths or e.role!="death"),key=lambda e:e.video_frame)
+    selected = sorted((e for e in events
+                       if (preferences.include_deaths or e.role!="death")
+                       and (preferences.include_assists or e.role!="assist")),
+                      key=lambda e:e.video_frame)
     music_seconds = music_frames / FPS
     first_beat_seconds = beats[0] / FPS if beats else None
     if not selected:

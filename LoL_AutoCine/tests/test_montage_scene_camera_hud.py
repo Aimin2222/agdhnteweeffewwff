@@ -25,7 +25,7 @@ class SceneCameraTests(unittest.TestCase):
         style, params, reason = choose_scene_camera(
             ["kill"], 0.0, True, SCENE_STYLES)
         self.assertEqual(style, "lolnam_cinema")
-        self.assertGreater(params["motion_arc"], 8.0)
+        self.assertGreater(params["motion_arc"], 4.0)  # stronger than normal 4deg
         self.assertIn("フィナーレ", reason)
 
     def test_long_scene_uses_wide_top(self):
