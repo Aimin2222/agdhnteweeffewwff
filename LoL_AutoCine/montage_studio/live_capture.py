@@ -68,16 +68,52 @@ def _event_map(rows):
     return out
 
 
+# Same tolerance as the combined same-match verification
+# (combined_flow.SAME_MATCH_TIME_TOLERANCE): two separate scans of the
+# same replay can differ by small time/assist notation differences,
+# which must not stop filming when count/order/killer/victim match.
+MATCH_SCAN_TIME_TOLERANCE=0.5
+
+
 def match_scan(export,expected,scan):
-    """Full ChampionKill set + length, not only the planned target's kills."""
+    """Full ChampionKill set + length, not only the planned target's kills.
+
+    Paired by time order (not event_id), aligned with the combined
+    same-match verification: count, killer and victim must match and
+    every time difference must be within 0.5s.  Assist-only
+    differences do not stop filming (they do not change which match
+    this is, and the same-match verification already passed); they
+    are counted in the returned summary for the log.  Replay length
+    agreement and complete scans remain required.
+    """
     if not isinstance(export,dict) or export.get("complete") is not True or scan.complete is not True:
         raise PlanError("元スキャン/新スキャンのcompleteが必要です")
     length=number(export.get("length"),"export length")
     if not 0<length<=7200 or abs(number(scan.length,"fresh length")-length)>.05:
-        raise PlanError("リプレイ長不一致")
-    a,b=_event_map(expected),_event_map(scan.events)
-    if set(a)!=set(b) or any(abs(a[k][0]-b[k][0])>0.00002 or a[k][1:]!=b[k][1:] for k in a):
-        raise PlanError("同一試合イベント確認HOLD")
+        raise PlanError("リプレイ長不一致"
+                        f"（元{length:.2f}秒／新{number(scan.length,'fresh length'):.2f}秒）")
+    a=sorted(_event_map(expected).values(),key=lambda v:v[0])
+    b=sorted(_event_map(scan.events).values(),key=lambda v:v[0])
+    if len(a)!=len(b):
+        raise PlanError("同一試合イベント確認HOLD：キル件数が違います"
+                        f"（元{len(a)}件／新{len(b)}件）。"
+                        "同じ試合のリプレイを開いているか確認してください")
+    diffs=[abs(x[0]-y[0]) for x,y in zip(a,b)]
+    bad=[i+1 for i,(x,y) in enumerate(zip(a,b)) if x[1:3]!=y[1:3]]
+    if bad:
+        i=bad[0]-1
+        raise PlanError("同一試合イベント確認HOLD：キラー／被害者が違う"
+                        f"キルがあります（{len(bad)}件、最初は{bad[0]}件目："
+                        f"元{a[i][1]}→{a[i][2]}／新{b[i][1]}→{b[i][2]}）。"
+                        "同じ試合のリプレイを開いているか確認してください")
+    if diffs and max(diffs)>MATCH_SCAN_TIME_TOLERANCE:
+        i=diffs.index(max(diffs))
+        raise PlanError("同一試合イベント確認HOLD：キル時刻の差が大きすぎます"
+                        f"（最大{max(diffs):.2f}秒、{i+1}件目）。"
+                        "同じ試合のリプレイを開いているか確認してください")
+    return {"events":len(a),
+            "max_time_diff":max(diffs) if diffs else 0.0,
+            "assist_diffs":sum(1 for x,y in zip(a,b) if x[3]!=y[3])}
 
 
 # Camera wording follows the LoL replay screen: the starting state
@@ -490,7 +526,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         progress("LoLリプレイの全イベントを再照合中")
         changed=True
         scan=backend.scan(api,player,stop=stop,scan_speed=8.,progress=lambda *_:None,event_mode="both")
-        _cancel(stop);match_scan(export,events,scan)
+        _cancel(stop);summary=match_scan(export,events,scan)
+        progress("同一試合イベント確認OK"
+                 f"（キル{summary['events']}件／時刻差 最大{summary['max_time_diff']:.3f}秒"
+                 f"／アシスト差{summary['assist_diffs']}件）")
         if target_player(api.playerlist())!=player:raise PlanError("スキャン後の対象変更")
         requests=[bind_capture_arguments(s,sync,events,scan,player,aliases,opts["approved"],
                     same_replay_confirmed=True) for s in select]

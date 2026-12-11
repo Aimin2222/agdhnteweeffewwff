@@ -3,8 +3,9 @@
 Pure logic only: roster comparison, full ChampionKill comparison, a
 measurement report, canonical-event selection and the combined export.
 No tkinter, no replay API calls and no filming here.  The existing
-live_capture.match_scan() check is deliberately not relaxed: a combined
-export is built so that check can still run unchanged before filming.
+live_capture.match_scan() check uses the same order-pairing / 0.5s
+criteria as this verification (aligned 2026-12-11 after separate
+scans of the same replay stopped filming on notation differences).
 
 Canonical selection follows combined-dor-replay-design.md section 3.4,
 with the branch measured on a real same-match pair (2026-12-11:

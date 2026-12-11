@@ -29,7 +29,9 @@ class ReplayConnectionError(ReplayApiError):
 
 CONNECTION_LOST_MESSAGE = (
     "リプレイとの接続が切れました。LoLクライアントが落ちていないか"
-    "確認して、リプレイを再生し直してからもう一度試してください")
+    "確認して、リプレイを再生し直してからもう一度試してください。"
+    "dor.ggなどの録画アプリが起動しているとリプレイが落ちる場合が"
+    "あるので、その場合は録画アプリを終了してから再試行してください")
 
 _CONNECTION_PATTERNS = (
     "remote end closed connection",
