@@ -157,8 +157,20 @@ def _shot_request(shot, sync):
     a, b, c, d = (_int(shot.get(k), k) for k in
                   ("source_start", "source_end", "output_start", "output_end"))
     _need(a < b and c < d and b-a == d-c, "invalid 1x shot interval")
-    _need(sync.video0 <= a/FPS and b/FPS <= sync.video1, "shot extends outside sync anchors")
-    start, end = sync.to_match(a/FPS), sync.to_match(b/FPS)
+    # Clip-folder shots carry file-local source frames (clip or full
+    # recording), so the virtual identity sync cannot map them.
+    # Their match window is derived from the events themselves and
+    # validated for internal consistency below.
+    file_local = shot.get("source_kind") in ("clip", "full")
+    if file_local:
+        ev0 = (shot.get("events") or [{}])[0]
+        t0 = number(ev0.get("match_time"), "event time")
+        sf0 = _int(ev0.get("source_frame"), "source frame")
+        start = t0 - (sf0 - a) / FPS
+        end = start + (b - a) / FPS
+    else:
+        _need(sync.video0 <= a/FPS and b/FPS <= sync.video1, "shot extends outside sync anchors")
+        start, end = sync.to_match(a/FPS), sync.to_match(b/FPS)
     _need(0 <= start < end and abs((end-start)*FPS-(d-c)) <= .5,
           "sync drift exceeds half a capture frame")
     shot_id = shot.get("shot_id")
@@ -181,7 +193,7 @@ def _shot_request(shot, sync):
         role = ev.get("role")
         _need(role in ("kill", "assist", "death"), "unsupported event role")
         _need(prev <= t < end and a <= sf < b and of == c+sf-a and
-              abs(sync.to_video(t)*FPS-sf) <= .500001 and
+              (file_local or abs(sync.to_video(t)*FPS-sf) <= .500001) and
               abs((t-start)*FPS-(sf-a)) <= 1, "event timing does not match capture")
         if eid == shot.get("anchor_event") and of == shot.get("anchor_output"):
             anchor = True

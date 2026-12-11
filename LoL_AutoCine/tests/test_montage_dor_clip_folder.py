@@ -93,7 +93,7 @@ class FolderLoadTests(unittest.TestCase):
 
     def test_folder_load_auto_select_and_assignments(self):
         self._write()
-        flow = DorFlow().load_folder(self.folder, lambda p: 415.0)
+        flow = DorFlow().load_folder(self.folder, lambda p: 415.0 if 'full' in str(p) else 11.56)
         self.assertEqual(flow.selected.name, "P0")
         self.assertTrue(flow.auto_selected)
         self.assertEqual(flow.clip_status(1)[0], "clip_main")

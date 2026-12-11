@@ -872,7 +872,13 @@ class Studio:
             if outside:
                 warnings.append(
                     f"録画範囲外のキル／アシスト{outside}件は入りません")
+        shown = getattr(self, "_dor_warnings_shown", None)
+        if shown is None:
+            shown = self._dor_warnings_shown = set()
         for warning in dict.fromkeys(warnings):
+            if warning in shown:
+                continue
+            shown.add(warning)
             self.append(f"注意：{warning}")
         return True,None
 
@@ -1916,6 +1922,7 @@ class Studio:
         warnings=list(dict.fromkeys(flow.warnings))
         self._dor_warnings_label.configure(
             text="\n".join(f"注意：{w}" for w in warnings))
+        self._dor_warnings_shown = set(warnings)
         for warning in warnings:
             self.append(f"注意：{warning}")
         if self._pending_preset_restore is not None:

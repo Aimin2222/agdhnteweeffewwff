@@ -1,11 +1,16 @@
 """dor.gg highlight-clip material: assignment, sync and shot sources.
 
 Design: dor-clip-folder-design.md.  The kill list stays TotalEvents;
-each DOR clip is footage for the kill(s) it covers.  A clip's start
-in match time comes from ReplayOffsets.json ``offsetSec`` when
-present (precise), otherwise ``recOffsetSec`` (integer seconds,
-about 1.06s later in measured samples) with a warning -- no guessed
-constant correction is applied.
+each DOR clip is footage for the kill(s) it covers.  Measured on PC
+(2026-12-11): clip files run about 33.8s while the declared
+recOffsetSec..clipEndTime window is about 11.6s, and the file's
+savedAt/filename wall time matches clipEndTime (plus the full
+recording offset), not offsetSec+duration.  So a long clip file
+ENDS at clipEndTime and contains a pre-event buffer before the
+declared window: its start is clipEndTime - actual duration, and
+the kill sits near the end of the file.  When the real length
+matches the declared window, the start comes from ReplayOffsets
+``offsetSec`` (precise) or ``recOffsetSec`` with a warning.
 
 Production plans on a virtual match-time timeline (sync identity),
 then apply_clip_sources() rewrites each shot to a concrete source
@@ -81,6 +86,13 @@ def build_clips(highlights, offsets, folder, durations=None):
             start, basis = float(rec_offset), "recOffsetSec"
         path = Path(folder) / filename if folder else Path(filename)
         duration = durations.get(filename)
+        declared_start = float(start)
+        if _is_number(duration) and float(duration) > \
+                (float(clip_end) - declared_start) + 1.5:
+            # Long buffer file ending at clipEndTime (see module
+            # docstring): start from the end, not the window start.
+            start = float(clip_end) - float(duration)
+            basis = "clip_end_minus_duration"
         clips.append({
             "filename": filename,
             "path": str(path),
@@ -88,6 +100,7 @@ def build_clips(highlights, offsets, folder, durations=None):
             "rec_offset": float(rec_offset),
             "clip_end": float(clip_end),
             "start_match": float(start),
+            "declared_start": declared_start,
             "sync_basis": basis,
             "event_ids": [int(i) for i in event_ids],
             "file_exists": path.is_file(),
@@ -258,6 +271,21 @@ def apply_clip_sources(plan, spec):
         anchor = next(e for e in events
                       if e["id"] == shot["anchor_event"])
         shot["anchor_output"] = anchor["output_frame"]
+        camera = shot.get("camera")
+        if isinstance(camera, dict):
+            camera = dict(camera)
+            camera["capture_start_match_time"] = round(lo, 5)
+            camera["capture_end_match_time"] = round(hi, 5)
+            keys = [dict(k) for k in camera.get("scene_keyframes", [])
+                    if lo - first_t - 0.001 <= k.get("time", 0)
+                    <= hi - first_t + 0.001]
+            if len(keys) < 2:
+                keys = [{"time": round(lo - first_t, 5), "yaw": 0.0,
+                         "zoom": 0.0, "fov": 0.0},
+                        {"time": round(hi - first_t, 5), "yaw": 0.0,
+                         "zoom": 0.0, "fov": 0.0}]
+            camera["scene_keyframes"] = keys
+            shot["camera"] = camera
         shot["source_file"] = clip["path"] if kind == "clip" \
             else full["path"]
         shot["source_kind"] = kind

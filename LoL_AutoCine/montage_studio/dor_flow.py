@@ -666,9 +666,15 @@ class DorFlow:
                     "ReplayOffsets.json がないため、クリップ位置は "
                     "recOffsetSec で計算します"
                     "（キル位置が約1秒ずれる場合があります）")
+            buffer_clips = 0
             for clip in clips:
                 if clip["duration"] is not None and clip["file_exists"]:
-                    declared = clip["clip_end"] - clip["start_match"]
+                    if clip["sync_basis"] == \
+                            "clip_end_minus_duration":
+                        buffer_clips += 1
+                        continue
+                    declared = clip["clip_end"] - \
+                        clip.get("declared_start", clip["start_match"])
                     if abs(clip["duration"] - declared) > 1.5:
                         warnings.append(
                             f"クリップ {clip['filename']} の長さが"
@@ -676,6 +682,11 @@ class DorFlow:
                             f"（実長{clip['duration']:.1f}秒／"
                             f"区間{declared:.1f}秒）。"
                             "同期結果を確認してください")
+            if buffer_clips:
+                warnings.append(
+                    f"クリップ{buffer_clips}本は実長がJSON区間より"
+                    "長いため、終了時刻から開始位置を計算しました"
+                    "（キルはクリップの後半にあります）")
         full_available = full_recording_path is not None or \
             folder_path is None
         assignments = assign_clips(kill_rows, clips, full_available)
