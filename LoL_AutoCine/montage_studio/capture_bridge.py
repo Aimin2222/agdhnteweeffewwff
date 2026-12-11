@@ -22,15 +22,21 @@ SCENE_STYLES = ("lolnam_cinema", "third", "cinema_top")
 # template used style=third with motion_arc=0/motion_dolly=0, which
 # left only the planner keyframe yaw to move the camera in a short
 # clip -- a jerky combination.
+# Gallery 20261020 drive parameters (core/effects.py presets), the
+# combination Aimin measured as comparatively smooth on the PC:
+# Lolnam smooth = arc 8 / dolly 2 / smooth / natural, Lolnam cinema
+# (finale) = arc 14 / dolly 5 / auto / standard.  Halving these
+# (fix12) made the move too small to read as an orbit; the Gallery
+# values are the proven ones, so they are used as-is.
 _SCENE_PARAMS = {
-    "lolnam_cinema": {"motion_arc": 4.0, "motion_dolly": 1.0,
+    "lolnam_cinema": {"motion_arc": 8.0, "motion_dolly": 2.0,
                       "motion_profile": "smooth", "intensity": "natural"},
-    "third": {"motion_arc": 3.0, "motion_dolly": 1.0,
+    "third": {"motion_arc": 6.0, "motion_dolly": 2.0,
               "motion_profile": "smooth", "intensity": "natural"},
-    "cinema_top": {"motion_arc": 0.0, "motion_dolly": 0.0,
+    "cinema_top": {"motion_arc": 5.0, "motion_dolly": 2.0,
                    "motion_profile": "smooth", "intensity": "natural"},
 }
-_FINALE_PARAMS = {"motion_arc": 7.0, "motion_dolly": 2.5,
+_FINALE_PARAMS = {"motion_arc": 14.0, "motion_dolly": 5.0,
                   "motion_profile": "auto", "intensity": "standard"}
 
 

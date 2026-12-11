@@ -84,10 +84,12 @@ class OrangeEffectTests(unittest.TestCase):
 
 class CameraAmplitudeTests(unittest.TestCase):
     def test_scene_arc_dolly_reduced(self):
-        self.assertLessEqual(_SCENE_PARAMS["lolnam_cinema"]["motion_arc"], 4.0)
-        self.assertLessEqual(_SCENE_PARAMS["third"]["motion_arc"], 3.0)
-        self.assertLessEqual(_FINALE_PARAMS["motion_arc"], 7.0)
-        self.assertLessEqual(_FINALE_PARAMS["motion_dolly"], 2.5)
+        # Gallery 20261020 proven values (Lolnam smooth 8deg, finale
+        # 14deg): halving them made the orbit unreadable.
+        self.assertLessEqual(_SCENE_PARAMS["lolnam_cinema"]["motion_arc"], 8.0)
+        self.assertLessEqual(_SCENE_PARAMS["third"]["motion_arc"], 6.0)
+        self.assertLessEqual(_FINALE_PARAMS["motion_arc"], 14.0)
+        self.assertLessEqual(_FINALE_PARAMS["motion_dolly"], 5.0)
 
 
 if __name__ == "__main__":
