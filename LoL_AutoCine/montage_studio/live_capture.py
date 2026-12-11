@@ -1,10 +1,20 @@
-"""Explicit, synchronous replay-capture host. No automatic launch or installation."""
+"""Explicit, synchronous replay-capture host. No automatic launch.
+
+The one automatic repair is restoring the bundled LoL audio helper
+(tools/bin/lol_audio_helper.exe) from its base64 bundle when the
+binary itself is missing; see _restore_audio_helper().
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+import base64
+import hashlib
+import os
+import re
 import sys
+import tempfile
 import threading
 import wave
 import math
@@ -70,8 +80,10 @@ def _capture_ready(api):
     if not (pb.get("paused") is True and pb.get("seeking") is False and
             number(pb.get("speed"),"playback speed")==1 and 0<=t<=length<=7200):
         raise PlanError("対応リプレイを一時停止・1xにしてください")
-    # Restore only a known attached top view. Do not try to restore an unknown
-    # free camera position or rewrite arbitrary replay render properties.
+    # Only a known attached top view is accepted as the starting
+    # state.  Nothing here is written back after scan/capture (see
+    # _leave_paused): seek/set_render restore writes are suspected
+    # of crashing the LoL client on the real machine.
     if (not isinstance(state,dict) or state.get("cameraMode")!="top" or state.get("cameraAttached") is not True or
             not isinstance(state.get("selectionName"),str) or not state["selectionName"] or
             not all(k in state for k in CAMERA_KEYS)):
@@ -83,27 +95,23 @@ def _capture_ready(api):
     return t,length,{k:state[k] for k in CAMERA_KEYS}
 
 
-def _restore(api,snapshot):
-    t,length,state=snapshot
-    api.set_playback(paused=True,speed=1.)
-    actual=api.seek(t)
-    if abs(number(actual,"restored seek")-t)>.8:raise PlanError("RESTORE_HOLD: 再生位置")
-    api.set_render(**state)
-    pb=api.playback();now=api.render()
-    if not (pb.get("paused") is True and pb.get("seeking") is False and
-            abs(number(pb.get("time"),"restored time")-t)<=.8 and
-            number(pb.get("speed"),"restored speed")==1 and
-            abs(number(pb.get("length"),"restored length")-length)<=.05 and
-            now.get("cameraMode")==state["cameraMode"] and now.get("cameraAttached") is True and
-            norm(now.get("selectionName"))==norm(state["selectionName"])):
-        raise PlanError("RESTORE_HOLD: Replay状態")
+def _leave_paused(api):
+    """Leave the replay paused at 1x, like the trial scanner does.
+
+    Deliberately no seek back to the pre-scan position and no
+    set_render camera write-back: on the real machine the LoL
+    client crashed outright (no error message) after production
+    started, and those restore writes -- which the trial app never
+    sends -- are the prime suspect.  The scanner itself already
+    ends paused at 1x, so this is only a safety net for paths that
+    may leave playback running (failed scan, filming).  Best
+    effort: if the client is already gone, swallowing the error
+    keeps the production result (or the original failure) intact.
+    """
     try:
-        off=all(abs(float(now["selectionOffset"][k])-float(state["selectionOffset"][k]))<=2 for k in ("x","y","z"))
-        rot=all(abs((float(now["cameraRotation"][k])-float(state["cameraRotation"][k])+180)%360-180)<=.5 for k in ("x","y","z"))
-        fov=abs(float(now["fieldOfView"])-float(state["fieldOfView"]))<=.5
-    except (KeyError,ValueError,TypeError,OverflowError) as e:
-        raise PlanError("RESTORE_HOLD: カメラ状態") from e
-    if not (off and rot and fov):raise PlanError("RESTORE_HOLD: カメラ数値不一致")
+        api.set_playback(paused=True,speed=1.)
+    except Exception:
+        pass
 
 
 def validate_take(take,raw,request,ffmpeg,ffprobe):
@@ -160,6 +168,64 @@ class Backend:
     audio_factory: object
 
 
+def _restore_audio_helper(helper):
+    """Restore a missing lol_audio_helper.exe from its bundled .b64.
+
+    The helper binary cannot travel through the text-only push tool,
+    so the repository carries tools/bin/lol_audio_helper.exe.b64
+    (base64 with ``# size:`` / ``# sha256:`` header lines).  When the
+    helper itself is missing and the bundle is present, decode it,
+    verify size and SHA-256, and install it atomically (tmp file in
+    the same directory + os.replace).  An existing helper is never
+    overwritten.  Returns True when the helper exists afterwards and
+    False when there is no bundle to restore from; a corrupt bundle
+    or a failed write raises PlanError with a Japanese explanation
+    instead of proceeding to filming with a broken helper.
+    """
+    helper=Path(helper)
+    if helper.is_file():return True
+    bundle=helper.parent/(helper.name+".b64")
+    if not bundle.is_file():return False
+    try:
+        text=bundle.read_text(encoding="ascii")
+    except (OSError,UnicodeDecodeError) as exc:
+        raise PlanError(f"音声ヘルパーの復元用ファイルを読めません: {bundle}") from exc
+    size_match=re.search(r"^#\s*size:\s*(\d+)\s*$",text,re.M)
+    sha_match=re.search(r"^#\s*sha256:\s*([0-9a-fA-F]{64})\s*$",text,re.M)
+    if size_match is None or sha_match is None:
+        raise PlanError("音声ヘルパーの復元用ファイルにサイズ/SHA-256の記録がありません")
+    payload="".join(line.strip() for line in text.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#"))
+    try:
+        data=base64.b64decode(payload,validate=True)
+    except ValueError as exc:
+        raise PlanError("音声ヘルパーの復元用ファイルが壊れています（base64を解読できません）") from exc
+    if len(data)!=int(size_match.group(1)):
+        raise PlanError("音声ヘルパーの復元に失敗しました"
+                        f"（サイズ不一致: 記録{size_match.group(1)}バイト／実際{len(data)}バイト）")
+    if hashlib.sha256(data).hexdigest()!=sha_match.group(1).lower():
+        raise PlanError("音声ヘルパーの復元に失敗しました（SHA-256不一致）")
+    tmp=None
+    try:
+        helper.parent.mkdir(parents=True,exist_ok=True)
+        fd,tmp=tempfile.mkstemp(dir=helper.parent,
+                                prefix=helper.name+".",suffix=".tmp")
+        with os.fdopen(fd,"wb") as f:
+            f.write(data);f.flush();os.fsync(f.fileno())
+        if helper.is_file():
+            # Someone restored it meanwhile; never overwrite.
+            os.unlink(tmp);tmp=None
+        else:
+            os.replace(tmp,helper);tmp=None
+    except OSError as exc:
+        raise PlanError(f"音声ヘルパーを復元できませんでした: {helper}") from exc
+    finally:
+        if tmp is not None:
+            try:os.unlink(tmp)
+            except OSError:pass
+    return helper.is_file()
+
+
 def windows_backend(require_capture=True):
     if sys.platform!="win32":raise PlanError("Windows + LoL実リプレイのみ撮影できます")
     from core.audio import PreferredGameAudio
@@ -169,7 +235,12 @@ def windows_backend(require_capture=True):
     from core.replay_api import ReplayAPI
     from core.scanner import scan_kills
     if find_lol_hwnd() is None:raise PlanError("LoLリプレイのウィンドウがありません")
-    if require_capture and not PreferredGameAudio._helper_path().is_file():raise PlanError("既存LoL専用音声ヘルパーがありません（自動導入なし）")
+    if require_capture and not PreferredGameAudio._helper_path().is_file():
+        # The binary is not in the repository; restore it from the
+        # bundled base64 (verified by size/SHA-256) before filming.
+        _restore_audio_helper(PreferredGameAudio._helper_path())
+    if require_capture and not PreferredGameAudio._helper_path().is_file():
+        raise PlanError("LoL専用音声ヘルパーがありません（復元用ファイルも見つかりません）")
     return Backend(ReplayAPI(),WGCWindowSource,scan_kills,parse_players,record_one_clip,PreferredGameAudio)
 
 
@@ -339,7 +410,7 @@ def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=
             if source is not None:source.stop()
         finally:
             try:
-                if changed and state is not None:_restore(api,state)
+                if changed:_leave_paused(api)
             finally:api.close()
     return results
 
@@ -376,7 +447,7 @@ def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None
                 "events":scan.events,"identity":"OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED"}
     finally:
         try:
-            if changed and state is not None:_restore(api,state)
+            if changed:_leave_paused(api)
         finally:api.close()
     import json
     with Path(dest).open("x",encoding="utf-8") as f:

@@ -112,7 +112,11 @@ class CaptureContracts(unittest.TestCase):
             self.assertEqual(result["identity"],"OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED")
             self.assertTrue(result["complete"])
             self.assertEqual(_json_read(dest)["events"],EVENTS)
-            self.assertEqual(pb["time"],1.);self.assertEqual(len(closed),1)
+            # No restore seek/write-back after scan (2026-12-11 client
+            # crash fix, matching Trial behaviour): the replay is left
+            # paused at 1x where the scan ended.
+            self.assertEqual(pb["time"],8.);self.assertTrue(pb["paused"])
+            self.assertEqual(pb["speed"],1.);self.assertEqual(len(closed),1)
 
     def test_production_lock_does_not_remove_foreign_marker(self):
         with tempfile.TemporaryDirectory() as td,patch("montage_studio.production.tempfile.gettempdir",return_value=td):
@@ -280,7 +284,10 @@ class RealProductionTests(unittest.TestCase):
         with patch.object(production,"capture_shots",side_effect=lambda *a,**k:capture_shots(*a,**k,backend=backend)):
             out=produce(project,self.root/"hybrid.mp4",self.ff,self.fp,capture=opts,preset="clean")
         self.assertEqual(log,["scan","source_start","record","source_stop"])
-        self.assertTrue(api.closed);self.assertEqual(api.playback(),old_pb);self.assertEqual(api.render(),old_render)
+        # No restore seek/camera write-back after capture either;
+        # the replay is left paused at 1x (client crash fix).
+        self.assertTrue(api.closed)
+        self.assertTrue(api.playback()["paused"]);self.assertEqual(api.playback()["speed"],1.)
         self.assertEqual(out["qa"]["captured_shots"],1)
         m=_json_read(out["manifest"])
         self.assertEqual(m["captures"]["shot-001"]["qa"]["status"],"PASS_CAPTURE_MEASUREMENT_ONLY")

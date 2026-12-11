@@ -3,6 +3,12 @@
 
 Replay中の /liveclientdata/eventdata は「現在の再生時刻までのイベント」しか返さない。
 そのため手動操作なしで終端まで自動再生しながらイベントを回収し、最後に終端で最終取得する。
+
+終端処理は試験版から意図的に変えている (2026-12-11 実機でクライアントごと
+落ちた対策): 試験版は8倍速のまま終端判定し、seek(length-0.5) 後も再生が
+続いたまま終端へ到達してリプレイが終了し得た。こちらは終端に近づいたら
+1倍速へ落とし、終端到達前に必ず一時停止してから、停止状態で終端付近へ
+seek して最終イベントを取得する。再生状態のまま終端へは進まない。
 """
 from __future__ import annotations
 import json
@@ -67,9 +73,18 @@ def scan_kills(
     if length <= 0:
         raise ReplayApiError("リプレイの長さを取得できません。リプレイが再生中か確認してください。")
 
+    # 終端対策: ポーリング1回で進む試合時間は speed*(poll+API遅延) 程度。
+    # 8倍速・poll 0.4秒では3秒以上飛ぶため、終端手前1秒の判定では
+    # 終端を飛び越えてリプレイが終了し、クライアントごと落ち得る。
+    # 残りが slow_zone を切ったら1倍速へ落とし、end_margin を切ったら
+    # 到達前に一時停止してから停止状態で終端付近へ seek して回収する。
+    slow_zone = max(6.0, scan_speed * (poll + 0.6) + 4.0)
+    end_margin = max(1.5, poll + 1.1)
+    current_speed = scan_speed if length > slow_zone else min(1.0, scan_speed)
+
     api.set_playback(paused=True)
     api.seek(0.0)
-    api.set_playback(speed=scan_speed, paused=False)
+    api.set_playback(speed=current_speed, paused=False)
 
     seen: dict = {}      # EventID -> raw event
     all_events: list = []
@@ -117,22 +132,28 @@ def scan_kills(
             collect()
             if progress:
                 progress(min(100.0, 100.0 * t / length), t, length, len(all_events), count_kills())
-            if t >= length - 1.0:
+            if length - t <= end_margin:
+                # 終端到達前に必ず一時停止する。停止状態で終端付近へ
+                # seek し、再生再開せずに最終イベントを回収する。
                 complete = True
+                api.set_playback(paused=True, speed=1.0)
+                current_speed = 1.0
+                api.seek(max(0.0, length - 0.5))
+                time.sleep(0.3)
+                collect()
                 break
+            if current_speed > 1.0 and length - t <= slow_zone:
+                # ポーリング間隔で終端を飛び越えない速度へ落とす。
+                current_speed = 1.0
+                api.set_playback(paused=False, speed=current_speed)
             # 停止検知 (同じ画面で止まる問題の対策)
             if t > last_t + 0.05:
                 last_t, last_move = t, time.time()
             elif time.time() - last_move > 2.0:
-                api.set_playback(paused=False, speed=scan_speed)
+                api.set_playback(paused=False, speed=current_speed)
                 if time.time() - last_move > stall_limit:
                     raise ReplayApiError("再生が進みません (スキャン中に停止)。LoLが前面で動作しているか確認してください。")
             time.sleep(poll)
-
-        if complete:
-            api.seek(max(0.0, length - 0.5))   # 終端到達後に最終イベント取得
-            time.sleep(0.3)
-            collect()
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
