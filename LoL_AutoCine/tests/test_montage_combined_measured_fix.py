@@ -130,7 +130,9 @@ class MeasuredCompareTests(unittest.TestCase):
 
     def test_count_and_order_mismatch_stop(self):
         dor, scan = measured_pair()
-        self.assertIsNone(compare_events(dor, scan[:20]).canonical)
+        # A subset (20 of 21, all matching) is accepted as the same
+        # match; the fuller side becomes canonical.
+        self.assertEqual(compare_events(dor, scan[:20]).canonical, "dor")
         swapped = list(scan)
         swapped[0], swapped[1] = swapped[1], swapped[0]
         self.assertIsNone(compare_events(dor, swapped).canonical)

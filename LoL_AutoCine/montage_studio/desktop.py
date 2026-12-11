@@ -1897,6 +1897,8 @@ class Studio:
         self._transfer_combined_checks(report.canonical)
         self.combined_status.set("同じ試合の確認：OK／"+report.summary())
         self.append("同じ試合の確認：OK／"+report.summary())
+        for warning in (report.events.warnings if report.events else []):
+            self.append(warning)
         self._refresh_simple_kill_list()
         self._refresh_simple_material()
         return True

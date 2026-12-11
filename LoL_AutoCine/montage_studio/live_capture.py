@@ -143,9 +143,31 @@ def match_scan(export,expected,scan):
     a=sorted(_event_map(expected).values(),key=lambda v:v[0])
     b=sorted(_event_map(scan.events).values(),key=lambda v:v[0])
     if len(a)!=len(b):
-        raise PlanError("同一試合イベント確認HOLD：キル件数が違います"
-                        f"（元{len(a)}件／新{len(b)}件）。"
-                        "同じ試合のリプレイを開いているか確認してください")
+        # Same subset rule as the combined verification: the smaller
+        # side must be an order-preserving subset of the larger
+        # (same killer/victim, <=0.5s) covering at least half of it.
+        smaller,larger=(a,b) if len(a)<len(b) else (b,a)
+        pairs=[];index=0;ok=True
+        for row in smaller:
+            found=None
+            while index<len(larger):
+                other=larger[index];index+=1
+                if row[1:3]==other[1:3] and abs(other[0]-row[0])<=MATCH_SCAN_TIME_TOLERANCE:
+                    found=other;break
+                if other[0]-row[0]>MATCH_SCAN_TIME_TOLERANCE:
+                    break
+            if found is None:
+                ok=False;break
+            pairs.append((row,found))
+        if not ok or len(smaller)<max(3,(len(larger)+1)//2):
+            raise PlanError("同一試合イベント確認HOLD：キル件数が違います"
+                            f"（元{len(a)}件／新{len(b)}件）。"
+                            "同じ試合のリプレイを開いているか確認してください")
+        return {"events":len(larger),
+                "max_time_diff":max(abs(x[0]-y[0]) for x,y in pairs),
+                "assist_diffs":sum(1 for x,y in pairs if x[3]!=y[3]),
+                "subset":True,
+                "missing":len(larger)-len(smaller)}
     diffs=[abs(x[0]-y[0]) for x,y in zip(a,b)]
     bad=[i+1 for i,(x,y) in enumerate(zip(a,b)) if x[1:3]!=y[1:3]]
     if bad:

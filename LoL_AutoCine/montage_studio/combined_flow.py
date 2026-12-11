@@ -89,6 +89,8 @@ class EventReport:
     minor: bool = False
     canonical: str | None = None  # "dor" / "scan" / None
     mismatches: list = field(default_factory=list)
+    warnings: list = field(default_factory=list)
+    subset: bool = False
     time_diffs: list = field(default_factory=list)
     assist_diff_ids: list = field(default_factory=list)
     dor_game_end: float | None = None
@@ -126,6 +128,9 @@ class EventReport:
                 f"{self.scan_length - self.full_clip_end:+.3f}秒")
         if self.exact:
             parts.append("完全一致（dorイベントを正本）")
+        elif self.subset:
+            parts.append("件数は違いますが少ない側は多い側に含まれます"
+                         "（同じ試合として受け入れ、多い側を正本）")
         elif self.minor:
             parts.append("時刻の差は通常の範囲（スキャンイベントを正本）")
         elif self.mismatches:
@@ -147,6 +152,8 @@ class EventReport:
             "full_clip_end": self.full_clip_end,
             "scan_length": self.scan_length,
             "mismatches": list(self.mismatches),
+            "warnings": list(self.warnings),
+            "subset": self.subset,
         }
 
 
@@ -270,6 +277,40 @@ def _normalize_rows(rows, label):
     return out
 
 
+
+def _subset_match(smaller, larger):
+    """Greedy order-preserving subsequence match.
+
+    Every kill in ``smaller`` must match a distinct kill in
+    ``larger`` in sequence order with the same killer/victim and a
+    time difference within SAME_MATCH_TIME_TOLERANCE.  Returns the
+    list of (smaller_row, larger_row) pairs, or None if any smaller
+    kill has no counterpart.  Greedy earliest-match is exact for
+    subsequence matching with pairwise predicates.
+    """
+    pairs = []
+    index = 0
+    for row in smaller:
+        found = None
+        while index < len(larger):
+            other = larger[index]
+            index += 1
+            if (norm(row["killer"]) == norm(other["killer"])
+                    and norm(row["victim"]) == norm(other["victim"])
+                    and abs(other["time"] - row["time"])
+                    <= SAME_MATCH_TIME_TOLERANCE):
+                found = other
+                break
+            if other["time"] - row["time"] > SAME_MATCH_TIME_TOLERANCE:
+                # Larger side has moved past this kill's window; no
+                # later entry can match it (both sides time-ordered).
+                return None
+        if found is None:
+            return None
+        pairs.append((row, found))
+    return pairs
+
+
 def compare_events(dor_events, scan_events, *, dor_game_end=None,
                    full_clip_end=None, scan_length=None):
     """Full ChampionKill comparison (design 3.3 stage 2 / 3.4)."""
@@ -286,9 +327,63 @@ def compare_events(dor_events, scan_events, *, dor_game_end=None,
     if not dor or not scan:
         report.mismatches.append("キルイベントがありません")
         return report
+    # Input order is the sequence order; do not sort, so a genuinely
+    # reordered event list still fails verification.
     if len(dor) != len(scan):
+        # Count mismatch alone is not proof of a different match:
+        # dor.gg sometimes misses kills (measured 2026-12-11: dor 30
+        # vs scan 33, max time diff 0.105s, roster identical).  Accept
+        # when the smaller side is an order-preserving subset of the
+        # larger side.  Evidence-strength floor: the smaller side
+        # must cover at least half of the larger side (and at least
+        # 3 kills), so a handful of coincidental matches in a
+        # different match cannot pass; roster identity is checked
+        # separately before this stage.
+        smaller, larger = ((dor, scan) if len(dor) < len(scan)
+                           else (scan, dor))
+        smaller_label = "dor" if len(dor) < len(scan) else "スキャン"
+        larger_label = "スキャン" if len(dor) < len(scan) else "dor"
+        pairs = _subset_match(smaller, larger)
+        if pairs is not None and len(smaller) >= max(
+                3, (len(larger) + 1) // 2):
+            for row, other in pairs:
+                diff = other["time"] - row["time"]
+                if smaller is dor:
+                    report._signed_diffs.append(diff)
+                else:
+                    report._signed_diffs.append(-diff)
+                report.time_diffs.append(abs(diff))
+                if ({norm(a) for a in row["assisters"]}
+                        != {norm(a) for a in other["assisters"]}):
+                    report.assist_diff_ids.append(row["event_id"])
+            report.subset = True
+            report.minor = True
+            report.canonical = "scan" if larger is scan else "dor"
+            report.warnings.append(
+                f"注意：キル件数が違います（dor{len(dor)}件／"
+                f"スキャン{len(scan)}件）。{smaller_label}側の"
+                f"{len(smaller)}件はすべて{larger_label}側に含まれて"
+                f"いたため、同じ試合として受け入れました。"
+                f"{larger_label}側の{len(larger)}件を正本にします"
+                f"（{smaller_label}側に無い{len(larger)-len(smaller)}件も"
+                "制作に使います）")
+            return report
         report.mismatches.append(
             f"キル件数が違います（dor{len(dor)}件／スキャン{len(scan)}件）")
+        if pairs is None:
+            report.mismatches.append(
+                "少ない側のキルに対応するキルが"
+                "多い側に見つかりません")
+        else:
+            report.mismatches.append(
+                "対応するキルが少なすぎて同じ試合と確認できません")
+        # Still measure the overlapping prefix for the log.
+        for row, other in zip(dor, scan):
+            diff = other["time"] - row["time"]
+            report._signed_diffs.append(diff)
+            report.time_diffs.append(abs(diff))
+        report.canonical = None
+        return report
     # Pair by sequence order (time order), never by event_id: dor ids
     # are sequential, scan ids are API EventIDs that also count
     # non-kill events, so the id spaces normally differ (measured
@@ -310,8 +405,7 @@ def compare_events(dor_events, scan_events, *, dor_game_end=None,
         if ({norm(a) for a in row["assisters"]}
                 != {norm(a) for a in other["assisters"]}):
             report.assist_diff_ids.append(row["event_id"])
-    structural_ok = (len(dor) == len(scan)
-                     and not participant_mismatch)
+    structural_ok = not participant_mismatch
     ids_equal = ([r["event_id"] for r in dor]
                  == [r["event_id"] for r in scan])
     max_diff = report.max_time_diff or 0.0
