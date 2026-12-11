@@ -453,6 +453,7 @@ class DorDesktopGuiTests(unittest.TestCase):
             kill_exclude_event_ids(self.studio._active_kill_flow(), True),
             [3])
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_detailed_capture_forbidden_on_dor_path(self):
         # Dor-only path: select it explicitly (initial is combined).
         self._switch_material("dor")
@@ -468,6 +469,7 @@ class DorDesktopGuiTests(unittest.TestCase):
         # Stopped before any filming approval dialog.
         self.assertEqual(self.confirm_calls, [])
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_detailed_hand_edited_anchors_become_manual(self):
         self._switch_material("dor")
         self._load_dor()

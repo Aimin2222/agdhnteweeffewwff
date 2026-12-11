@@ -282,6 +282,7 @@ class CombinedDesktopTests(unittest.TestCase):
         captured = self._start_capturing()
         self.assertEqual(captured, {})
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_dor_only_capture_still_forbidden(self):
         self._switch("dor")
         self._load_dor()

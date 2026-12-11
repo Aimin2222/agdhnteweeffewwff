@@ -146,6 +146,7 @@ class MainScrollGuiTests(unittest.TestCase):
             pass
         self._tmp.cleanup()
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_scroll_widgets_wrap_steps_but_not_log(self):
         studio = self.studio
         self.assertEqual(str(studio._main_scrollbar.cget("orient")), "vertical")

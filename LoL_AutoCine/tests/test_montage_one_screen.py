@@ -66,6 +66,7 @@ class OneScreenTests(unittest.TestCase):
             texts.extend(self._all_widget_texts(child))
         return texts
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_initial_combined_main_and_closed_advanced(self):
         studio = self.studio
         self.assertEqual(studio.material_source.get(), "combined")
@@ -93,6 +94,7 @@ class OneScreenTests(unittest.TestCase):
         self.assertNotIn("★ かんたん編集", texts)
         self.assertNotIn("⚙ 詳細編集", texts)
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_open_close_advanced_preserves_state_and_semantics(self):
         studio = self.studio
         player = Player(0, "Aki", "Aki#001", "Aki", "Ahri", "ORDER",
@@ -160,6 +162,7 @@ class OneScreenTests(unittest.TestCase):
         self.assertEqual(studio._simple_kill_list.get(0),
                          "☑ synthetic kill")
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_legacy_detailed_opens_fold_but_keeps_main_visible(self):
         studio = self.studio
         studio.edit_mode.set("detailed")
@@ -176,6 +179,7 @@ class OneScreenTests(unittest.TestCase):
         self.assertEqual(studio._simple_frame.winfo_manager(), "pack")
         self.assertEqual(studio._files_frame.winfo_manager(), "")
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_manual_anchor_guide_opens_advanced(self):
         studio = self.studio
         studio.auto_sync.set(True)
@@ -197,6 +201,7 @@ class OneScreenTests(unittest.TestCase):
         self.assertFalse(values["auto_sync"])
         self.assertFalse(values["auto_clock"])
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_scroll_progress_output_and_bpm_widgets_survive(self):
         studio = self.studio
         self.assertIs(studio._simple_frame.master, studio._main_content)

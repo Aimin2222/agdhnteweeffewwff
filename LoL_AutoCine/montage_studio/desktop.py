@@ -45,7 +45,7 @@ from .direction import (ADOPTED_EFFECTS, EFFECT_DEFAULTS, EffectsState,
 from .oneclick import (LAST_PRESET_NAME, MODE_AUTO, MODE_INSTRUCTED,
                        MODE_LABELS, MODE_PARTIAL, MODES, PRESETS_DIRNAME,
                        instruction_for_mode, list_presets, load_preset,
-                       mode_allows_production, one_click_output_path,
+                       auto_output_path, mode_allows_production, one_click_output_path,
                        preset_path, resolve_one_click_source, restore_values,
                        save_preset)
 from .capture_bridge import SCENE_STYLES
@@ -420,7 +420,7 @@ class Studio:
         self.beat_status=tk.StringVar(
             value="BPM・ビート：楽曲を選ぶと自動で検出します")
         # Main-screen music summary (step 4): filled automatically
-        # when a song is selected, without opening 詳しい設定.
+        # when a song is selected.
         self.music_auto_status=tk.StringVar(
             value="楽曲を選ぶとBPM・盛り上がりを自動で解析します")
         self._music_analyzed_path=""
@@ -432,6 +432,9 @@ class Studio:
         self.encoder_policy=tk.StringVar(value="auto")
         self.encoder_status=tk.StringVar(value="")
         self.output_mode=tk.StringVar(value="horizontal")
+        # Destination folder only; the production folder/file name
+        # is decided by the app at start (Aimin 2026-12-11).
+        self.output_dir=tk.StringVar(value="")
         # Effects (section 07). EffectsState is the headless logic
         # (preset/toggles/callout); the Tk vars below mirror it.
         # Preset values come from EFFECT_PRESETS; the per-effect
@@ -472,8 +475,8 @@ class Studio:
         # screen switch. The main production flow is always visible;
         # detailed sections are folded below it and closed at startup.
         self._edit_hint=ttk.Label(
-            p,text="素材を選んで対象とキルを確認し、楽曲を選んで制作します。"
-            "細かい設定は下の「詳しい設定」に折りたたんでいます。",
+            p,text="素材を選んで対象とキルを確認し、楽曲と保存先フォルダを選んで制作します。"
+            "フォルダ名とファイル名はアプリが自動で決めます。",
             wraplength=740)
         self._edit_hint.pack(anchor="w",pady=(0,4))
         # Main content scroll area: the simple steps (including step 5)
@@ -503,131 +506,7 @@ class Studio:
         root.bind_all("<MouseWheel>",self._on_main_mousewheel,add="+")
         root.bind_all("<Button-4>",self._on_main_mousewheel,add="+")
         root.bind_all("<Button-5>",self._on_main_mousewheel,add="+")
-        files=ttk.LabelFrame(content,text="01   素材登録",padding=8);files.pack(fill="x")
-        ttk.Label(files,text="制作モード").grid(row=0,column=0,sticky="w",pady=2)
-        mode_frame=ttk.Frame(files);mode_frame.grid(row=0,column=1,columnspan=2,sticky="w",pady=2)
-        for value,label in (("both","両方"),("recording_only","録画のみ"),
-                            ("replay_only","リプレイのみ")):
-            ttk.Radiobutton(mode_frame,text=label,variable=self.input_mode,
-                            value=value,command=self.toggle_input_mode).pack(side="left",padx=(0,10))
-        rows=(("recording","実プレイ動画",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
-              ("replay","リプレイ（任意）",(("ROFL","*.rofl"),)),
-              ("music","楽曲",(("音声","*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.mp4"),)),
-              ("reference","参考動画 / URL",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),)),
-              ("events_json","スキャンイベント",(("JSON","*.json"),)))
-        self._file_widgets={}
-        for i,(key,label,types) in enumerate(rows):
-            r=i+1
-            ttk.Label(files,text=label).grid(row=r,column=0,sticky="w",pady=2)
-            entry=ttk.Entry(files,textvariable=self.fields[key])
-            entry.grid(row=r,column=1,sticky="ew",padx=8,pady=2)
-            button=ttk.Button(files,text="選択",command=lambda k=key,t=types:self.pick(k,t))
-            button.grid(row=r,column=2)
-            self._file_widgets[key]=(entry,button)
-        # dor.gg JSON load (dor-json-design.md 4.3): one action fills
-        # recording / events_json (generated export) / aliases /
-        # anchors from the recording + TotalEvents/ClipEvents pair.
-        ttk.Label(files,text="dor.gg録画＋JSON").grid(row=6,column=0,sticky="w",pady=2)
-        ttk.Label(files,textvariable=self.dor_status,wraplength=520).grid(
-            row=6,column=1,sticky="ew",padx=8,pady=2)
-        self._dor_load_btn=ttk.Button(files,text="録画とJSONを読み込む",
-                                      command=self._load_dor_dialog)
-        self._dor_load_btn.grid(row=6,column=2)
-        files.columnconfigure(1,weight=1)
-        sync=ttk.LabelFrame(content,text="02   録画と試合の時刻合わせ（同期）",padding=8);sync.pack(fill="x",pady=(8,0))
-        self._sync_frame_title=sync
-        ttk.Label(sync,text="対象名（別名はカンマ区切り）").grid(row=0,column=0,columnspan=2,sticky="w")
-        ttk.Entry(sync,textvariable=self.fields["aliases"]).grid(row=0,column=2,columnspan=2,sticky="ew",pady=2)
-        self._sync_help_label=ttk.Label(sync,
-            text="キルの時刻を、録画のどこかへ合わせるための設定です。dor.gg録画＋JSONを読み込んだ場合は自動で合います。リプレイの場合は通常は下の自動同期でOKです。自動で合わないときだけ、手動で2か所の対応を入れます。",
-            wraplength=740)
-        self._sync_help_label.grid(row=1,column=0,columnspan=4,sticky="w",pady=(2,4))
-        manual_rows=(("match0","A：試合の時刻（秒）"),("video0","A：録画の時刻（秒）"),
-                     ("match1","B：試合の時刻（秒）"),("video1","B：録画の時刻（秒）"))
-        for i,(k,label) in enumerate(manual_rows):
-            r=2+i//2;c=(i%2)*2
-            ttk.Label(sync,text=label).grid(row=r,column=c,sticky="w",padx=(0,5),pady=2)
-            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=r,column=c+1,sticky="ew",pady=2,padx=(0,8))
-        self._manual_sync_help_label=ttk.Label(sync,
-            text="手動の入れ方：同じ場面について「試合の時刻○○秒のとき、録画の○○秒」を、離れた2か所（AとB）入れてください。例：試合60秒の場面が録画125秒なら、Aに60と125を入れます。",
-            wraplength=740)
-        self._manual_sync_help_label.grid(row=4,column=0,columnspan=4,sticky="w",pady=(2,4))
-        for i,(k,label) in enumerate((("music_start","楽曲の使い始め（秒）"),
-                                      ("music_duration","楽曲の長さ上限（秒・任意）"))):
-            c=i*2
-            ttk.Label(sync,text=label).grid(row=5,column=c,sticky="w",padx=(0,5),pady=2)
-            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=5,column=c+1,sticky="ew",pady=2,padx=(0,8))
-        sync.columnconfigure(1,weight=1);sync.columnconfigure(3,weight=1)
-        ttk.Checkbutton(sync,text="デスも採用する",variable=self.deaths).grid(row=6,column=0,columnspan=4,sticky="w",pady=(2,0))
-        self._auto_clock_check=ttk.Checkbutton(sync,
-            text="録画画面の試合時計を読み取って自動で合わせる（時計の場所を手で指定）",
-            variable=self.auto_clock,command=self._on_auto_clock)
-        self._auto_clock_check.grid(row=7,column=0,columnspan=4,sticky="w")
-        self._ocr_help_label=ttk.Label(sync,
-            text="自動同期には Tesseract（文字読み取りソフト）が必要です。入っていないPCでは読み取れません。その場合はチェックを外して、上の手動入力を使ってください。",
-            wraplength=740)
-        self._ocr_help_label.grid(row=8,column=0,columnspan=4,sticky="w",pady=(2,4))
-        ttk.Label(sync,text="試合時計の場所 x,y,w,h（画面に対する割合0〜1）").grid(row=9,column=0,columnspan=2,sticky="w")
-        ttk.Entry(sync,textvariable=self.fields["clock_roi"]).grid(row=9,column=2,columnspan=2,sticky="ew")
-        for c,k,label in ((0,"clock_start","読み取り開始（録画の秒・任意）"),(2,"clock_end","読み取り終了（録画の秒・任意）")):
-            ttk.Label(sync,text=label).grid(row=10,column=c,sticky="w")
-            ttk.Entry(sync,textvariable=self.fields[k],width=14).grid(row=10,column=c+1,sticky="ew")
-        ttk.Checkbutton(sync,
-            text="この録画は、リプレイと同じ試合を途中カットなしで録画したものです",
-            variable=self.same_match).grid(row=11,column=0,columnspan=4,sticky="w")
-        self._auto_sync_check=ttk.Checkbutton(sync,
-            text="録画画面の試合時計を読み取って自動で合わせる（時計の場所も自動で探す・おすすめ）",
-            variable=self.auto_sync,command=self._on_auto_sync)
-        self._auto_sync_check.grid(row=12,column=0,columnspan=4,sticky="w")
-        self.detect_btn=ttk.Button(sync,text="時刻合わせを自動検出",command=self.detect_sync)
-        self.detect_btn.grid(row=13,column=0,sticky="w")
-        ttk.Label(sync,textvariable=self.sync_status,wraplength=700).grid(row=13,column=1,columnspan=3,sticky="w")
-        self.manual_anchor_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (2,3,4)]
-        self.clock_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"]) in (9,10)]
-        self.same_match_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==11]
-        self.auto_sync_widgets=[w for w in sync.grid_slaves() if int(w.grid_info()["row"])==13]
-        self._sync_help_widgets=[self._sync_help_label]
-        self._ocr_help_widgets=[self._ocr_help_label]
-        self._sync_mode_widgets=[self._auto_clock_check,self._auto_sync_check]
-        self.toggle_sync_mode()
-        out=ttk.LabelFrame(content,text="03   制作・出力",padding=8);out.pack(fill="x",pady=(8,0))
-        ttk.Label(out,text="出力先（保存場所）").pack(side="left",padx=(0,6))
-        self._detailed_output_entry=ttk.Entry(out,textvariable=self.fields["output"])
-        self._detailed_output_entry.pack(side="left",fill="x",expand=True)
-        self._detailed_output_btn=ttk.Button(out,text="選択",command=self.pick_output)
-        self._detailed_output_btn.pack(side="right",padx=(8,0))
-        kill=ttk.LabelFrame(content,text="04   キル時刻の手動追加・修正（任意）",padding=8);kill.pack(fill="x",pady=(8,0))
-        self._kill_help_label=ttk.Label(kill,
-            text="通常は入力不要です。キルの時刻はリプレイのスキャンで自動で分かります。ここは、キルを手で追加したいときや、スキャンした時刻を直したいときだけ使います。録画のみモードでは、ここでキル時刻を入れる必要があります。",
-            wraplength=740)
-        self._kill_help_label.grid(row=0,column=0,columnspan=5,sticky="w",pady=(0,4))
-        self.kill_time_label=ttk.Label(kill,text="録画時刻（秒）")
-        self.kill_time_label.grid(row=1,column=0,sticky="w")
-        ttk.Entry(kill,textvariable=self.kill_video_time,width=14).grid(row=1,column=1,sticky="ew",padx=(0,8),pady=2)
-        ttk.Label(kill,text="キラー（空なら対象名）").grid(row=1,column=2,sticky="w")
-        ttk.Entry(kill,textvariable=self.kill_killer,width=18).grid(row=1,column=3,sticky="ew",pady=2)
-        ttk.Label(kill,text="ビクティム（既定：敵）").grid(row=2,column=0,sticky="w")
-        ttk.Entry(kill,textvariable=self.kill_victim,width=18).grid(row=2,column=1,sticky="ew",padx=(0,8),pady=2)
-        ttk.Button(kill,text="追加",command=self.add_manual_kill).grid(row=2,column=2,columnspan=2,sticky="ew",pady=2)
-        ttk.Label(kill,textvariable=self.manual_status,wraplength=740).grid(row=3,column=0,columnspan=4,sticky="w")
-        cols=("video_time","match_time","killer","victim","kind","note")
-        self.manual_tree=ttk.Treeview(kill,columns=cols,show="headings",height=6,selectmode="browse")
-        for key,label,width in (("video_time","録画時刻（秒）",110),("match_time","試合時刻（秒）",110),
-                                ("killer","キラー",130),("victim","ビクティム",130),
-                                ("kind","区分",110),("note","備考",200)):
-            self.manual_tree.heading(key,text=label)
-            self.manual_tree.column(key,width=width,stretch=True)
-        self.manual_tree.grid(row=4,column=0,columnspan=4,sticky="ew",pady=(6,2))
-        tree_scroll=ttk.Scrollbar(kill,orient="vertical",command=self.manual_tree.yview)
-        tree_scroll.grid(row=4,column=4,sticky="ns",pady=(6,2))
-        self.manual_tree.configure(yscrollcommand=tree_scroll.set)
-        listbtns=ttk.Frame(kill);listbtns.grid(row=5,column=0,columnspan=5,sticky="ew",pady=(2,0))
-        ttk.Button(listbtns,text="選択を修正",command=self.edit_manual_kill).pack(side="left",padx=(0,6))
-        ttk.Button(listbtns,text="選択を削除",command=self.delete_manual_kill).pack(side="left",padx=(0,6))
-        ttk.Button(listbtns,text="スキャナ時刻を修正",command=self.add_scanner_edit).pack(side="left",padx=(0,6))
-        ttk.Button(listbtns,text="一覧を読み込み",command=self.load_manual_events).pack(side="left")
-        kill.columnconfigure(1,weight=1);kill.columnconfigure(3,weight=1)
-        preview=ttk.LabelFrame(content,text="05   下書きプレビュー",padding=8);preview.pack(fill="x",pady=(8,0))
+        preview=ttk.LabelFrame(content,text="下書きプレビュー",padding=8);preview.pack(fill="x",pady=(8,0))
         self.preview_build_btn=ttk.Button(preview,text="プレビューを作る",command=self.build_preview)
         self.preview_build_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
         self.preview_open_btn=ttk.Button(preview,text="プレビューを開く",command=self.open_preview_window)
@@ -641,102 +520,6 @@ class Studio:
                   "動画は別ウィンドウ（ffplay）で再生します。プレビューは録画のみで表示しています。3D撮影の切替は最終書き出しで確認してください。"
                   "プレビューはルール演出で表示しています。最終書き出しでは選択中の演出を使います。",
                   wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
-        climax=ttk.LabelFrame(content,text="06   盛り上がり・BPM・音ハメ",padding=8);climax.pack(fill="x",pady=(8,0))
-        self.climax_detect_btn=ttk.Button(climax,text="盛り上がり・BPM・ビートを再検出",command=self.detect_climax)
-        self.climax_detect_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
-        ttk.Label(climax,textvariable=self.climax_status,wraplength=620).grid(row=0,column=1,columnspan=3,sticky="w")
-        self.climax_canvas=tk.Canvas(climax,width=700,height=80,background="white",highlightthickness=1,highlightbackground="gray")
-        self.climax_canvas.grid(row=1,column=0,columnspan=4,sticky="ew",pady=(6,2))
-        self._beat_status_label=ttk.Label(climax,textvariable=self.beat_status,wraplength=740)
-        self._beat_status_label.grid(row=2,column=0,columnspan=4,sticky="w",pady=(2,4))
-        ttk.Checkbutton(climax,text="最後のキルをドロップに合わせる",variable=self.climax_align).grid(row=3,column=0,columnspan=2,sticky="w")
-        ttk.Label(climax,text="クライマックス時刻（秒、選択区間の先頭から、空欄＝自動）").grid(row=3,column=2,sticky="w")
-        ttk.Entry(climax,textvariable=self.climax_override,width=10).grid(row=3,column=3,sticky="ew")
-        ttk.Label(climax,text="楽曲を選ぶと自動で検出します（このボタンは再検出用です）。楽曲全体から一番の盛り上がり、その直前のドロップ、BPMとビート（音ハメできる場所）を探します。グラフ下の細い線がビートです。"
-                  "ドロップがはっきりしない曲では、最後のキルは従来どおりビートに合わせます。",wraplength=740).grid(row=4,column=0,columnspan=4,sticky="w")
-        ttk.Checkbutton(climax,text="楽曲の区間を自動選択する（盛り上がりを含む・初期値ON。区間を手で編集するとOFFになります）",variable=self.music_section_auto).grid(row=5,column=0,columnspan=4,sticky="w")
-        ttk.Label(climax,textvariable=self.music_section_status,wraplength=740).grid(row=6,column=0,columnspan=4,sticky="w")
-        climax.columnconfigure(1,weight=1)
-        # Section 07 "エフェクト" (design section 3.6): preset combo,
-        # per-effect toggle + strength slider, kill-callout checkbox.
-        # A preset fills the toggles/sliders; changing one by hand
-        # switches the preset display to "カスタム" (EffectsState).
-        effects=ttk.LabelFrame(content,text="07   エフェクト",padding=8);effects.pack(fill="x",pady=(8,0))
-        ttk.Label(effects,text="プリセット").grid(row=0,column=0,sticky="w")
-        self.effects_preset_combo=ttk.Combobox(effects,textvariable=self.effects_preset,
-            values=list(EFFECT_PRESETS)+[EffectsState.CUSTOM],state="readonly",width=14)
-        self.effects_preset_combo.grid(row=0,column=1,sticky="w",padx=(0,8))
-        self.effects_preset_combo.bind("<<ComboboxSelected>>",self._on_effects_preset)
-        ttk.Checkbutton(effects,text="キル表示（DOUBLE KILL など）を出す",variable=self.effects_callout,
-                        command=self._on_effects_callout).grid(row=0,column=2,columnspan=2,sticky="w")
-        self.effects_widgets={}
-        for i,name in enumerate(ADOPTED_EFFECTS):
-            r=1+i//2;c=(i%2)*2
-            check=ttk.Checkbutton(effects,text=EFFECT_LABELS[name],variable=self.effects_on[name],
-                                  command=lambda n=name:self._on_effect_toggled(n))
-            check.grid(row=r,column=c,sticky="w")
-            scale=ttk.Scale(effects,from_=0,to=1,length=130,orient="horizontal",
-                            variable=self.effects_strength[name],
-                            command=lambda _v,n=name:self._on_effect_strength(n))
-            scale.grid(row=r,column=c+1,sticky="ew",padx=(0,8))
-            self.effects_widgets[name]=(check,scale)
-        ttk.Label(effects,text="初期値「おまかせ」は、音楽の盛り上がり・BPM・キル数からショットごとに効果を自動で決めます（1ショット最大4効果）。プリセットを選ぶか効果を手で変えると、手動の指定になります。"
-                  "05 プレビューで確認できます。キル瞬間の効果（フラッシュ・色収差・グリッチ・"
-                  "ズームブラー・放射ブラー）はキルの前後だけにかかります。キル表示は日本語フォントが"
-                  "見つからない環境では出ません（制作は止まりません）。",
-                  wraplength=740).grid(row=1+len(ADOPTED_EFFECTS)//2+1,column=0,columnspan=4,sticky="w")
-        effects.columnconfigure(1,weight=1);effects.columnconfigure(3,weight=1)
-        # Section 08 "出力": encoder policy (NVENC) + output mode
-        # (Shorts). The one-click controls are added by the one-click
-        # feature; the section number is reserved by the bundle
-        # design (07 = effects).
-        output=ttk.LabelFrame(content,text="08   出力",padding=8);output.pack(fill="x",pady=(8,0))
-        ttk.Label(output,text="エンコーダ").grid(row=0,column=0,sticky="w")
-        enc_frame=ttk.Frame(output);enc_frame.grid(row=0,column=1,columnspan=3,sticky="w")
-        for value,label in (("auto","自動（推奨）"),("nvenc","NVENC（NVIDIA GPU）"),("cpu","CPU（libx264）")):
-            ttk.Radiobutton(enc_frame,text=label,variable=self.encoder_policy,
-                            value=value).pack(side="left",padx=(0,10))
-        ttk.Label(output,text="自動：NVIDIA GPU があれば NVENC、無ければ自動で libx264 になります。"
-                  "NVENC を選ぶと、GPU が使えない場合は制作を開始しません。画質・ファイル形式は変わりません。",
-                  wraplength=740).grid(row=1,column=0,columnspan=4,sticky="w")
-        ttk.Label(output,textvariable=self.encoder_status,wraplength=740).grid(row=2,column=0,columnspan=4,sticky="w")
-        # Shorts: output orientation. "横" is the existing 1920x1080
-        # output; "縦" is 1080x1920 only (the chosen output path);
-        # "両方" also writes <stem>_shorts.mp4. The vertical file is a
-        # fixed centre crop (design section 4.3): framing cannot be
-        # judged here, it needs the PC batch test with real eyes.
-        ttk.Label(output,text="向き").grid(row=3,column=0,sticky="w")
-        mode_frame=ttk.Frame(output);mode_frame.grid(row=3,column=1,columnspan=3,sticky="w")
-        for value,label in (("horizontal","横（1920×1080）"),("vertical","縦（1080×1920・Shorts）"),("both","両方")):
-            ttk.Radiobutton(mode_frame,text=label,variable=self.output_mode,
-                            value=value).pack(side="left",padx=(0,10))
-        ttk.Label(output,text="縦は中央を切り抜いた 1080×1920 です。60秒を超えると Shorts には分割が必要です。",
-                  wraplength=740).grid(row=4,column=0,columnspan=4,sticky="w")
-        # One-click production (design section 5.3): start with the
-        # previous settings. Loads _last.json (or the selected preset),
-        # refuses loudly on a missing asset, decides the output path
-        # with create-only numbering, then runs the ordinary start()
-        # flow -- including the 3D filming confirmation dialogs.
-        # Disabled on first run (no _last.json yet).
-        self.oneclick_btn=ttk.Button(output,text="ワンクリック制作（前回と同じ設定）",
-                                     command=self.start_one_click)
-        self.oneclick_btn.grid(row=5,column=0,columnspan=2,sticky="w",pady=(6,0))
-        ttk.Label(output,textvariable=self.oneclick_status,wraplength=480).grid(row=5,column=2,columnspan=2,sticky="w",pady=(6,0))
-        self._refresh_oneclick_button()
-        settings=ttk.Frame(content);settings.pack(fill="x",pady=(8,0))
-        ttk.Button(settings,text="演出・3D撮影設定",command=self.configure_production).pack(side="left")
-        ttk.Label(settings,textvariable=self.settings_text,wraplength=610).pack(side="left",padx=8)
-        actions=ttk.Frame(content);actions.pack(fill="x",pady=8)
-        self.savebtn=ttk.Button(actions,text="計画・QA保存",command=self.save_result,state="disabled")
-        self.savebtn.pack(side="right",padx=(8,0))
-        self.revbtn=ttk.Button(actions,text="部分修正",command=self.start_revision)
-        self.revbtn.pack(side="right",padx=(8,0))
-        self.reveventsbtn=ttk.Button(actions,text="手動イベントで再計画",command=self.start_events_revision)
-        self.reveventsbtn.pack(side="right",padx=(8,0))
-        self.cancelbtn=ttk.Button(actions,text="停止予約",command=self.cancel,state="disabled")
-        self.cancelbtn.pack(side="right",padx=(8,0))
-        self.btn=ttk.Button(actions,text="Montage制作開始",command=self.start)
-        self.btn.pack(side="left",fill="x",expand=True)
         self._status_label=ttk.Label(p,textvariable=self.status,wraplength=760)
         self._status_label.pack(anchor="w")
         # Encode progress stays outside the scroll area, so it is
@@ -752,35 +535,8 @@ class Studio:
             variable=self.production_progress_value)
         self.production_progress_bar.pack(side="left",fill="x",expand=True)
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="x",expand=False,pady=(6,0))
-        # Frame references for the simple/detailed layout (design 6.1):
-        # the toggle hides/shows these, never destroys them.
-        self._files_frame=files
-        self._sync_frame=sync
-        self._out_frame=out
-        self._kill_frame=kill
         self._preview_frame=preview
-        self._climax_frame=climax
-        self._effects_frame=effects
-        self._output_frame=output
-        self._settings_frame=settings
-        self._actions_frame=actions
         self._build_simple_frame(content)
-        # Fold header for the detailed sections. The sections remain
-        # direct children of the scroll content and keep their widgets
-        # and shared variables; _apply_edit_mode() only changes which
-        # of them are packed. The preview (05) stays visible between
-        # 04 and 06 when the fold is open, and remains visible as part
-        # of the main screen while the fold is closed.
-        self._advanced_frame=ttk.Frame(content)
-        self._advanced_toggle_btn=ttk.Button(
-            self._advanced_frame,text="▶ 詳しい設定",
-            command=self._toggle_advanced)
-        self._advanced_toggle_btn.pack(anchor="w")
-        ttk.Label(
-            self._advanced_frame,
-            text="素材登録・時刻合わせ・手動キル・盛り上がり/BPM・"
-            "エフェクト・出力などの細かい設定です。",
-            wraplength=740).pack(anchor="w",pady=(2,0))
         self.toggle_input_mode()
         self._apply_edit_mode()
         root.after(150,self.poll)
@@ -801,11 +557,9 @@ class Studio:
         """
         if self.material_source.get() in ("dor","combined"):
             return True
-        # One-screen manual path: anchors entered in 詳しい設定 are an
-        # explicit manual setting, so do not replace them with the
-        # main screen's auto-sync default.
-        if self._advanced_is_open() \
-                and not values.get("auto_clock") \
+        # Anchors restored from a preset are an explicit manual
+        # setting, so do not replace them with auto-sync.
+        if not values.get("auto_clock") \
                 and not values.get("auto_sync") \
                 and all(str(values.get(k,"")).strip()
                         for k in ("match0","video0","match1","video1")):
@@ -1377,7 +1131,7 @@ class Studio:
         combined_group.grid_remove()
         # Recording-only notice (replaces steps 1-3 in that mode).
         note=ttk.Label(frame,
-            text="録画のみモードでは、リプレイの読み込みとスキャンはありません。キル時刻は下の「詳しい設定」で手動で入れてください。",
+            text="録画のみモードでは、リプレイの読み込みとスキャンはありません。キル時刻は保存済みの手動イベントを使います。",
             wraplength=740)
         note.grid(row=4,column=0,sticky="ew",pady=(8,0))
         self._simple_recording_only_note=note
@@ -1417,15 +1171,15 @@ class Studio:
         ttk.Label(step5,text="⑤ 制作する").pack(anchor="w")
         out_row=ttk.Frame(step5);out_row.pack(fill="x",pady=(2,0))
         self._simple_output_row=out_row
-        ttk.Label(out_row,text="出力先（保存場所）").pack(side="left")
+        ttk.Label(out_row,text="保存先フォルダ").pack(side="left")
         self._simple_output_entry=ttk.Entry(
-            out_row,textvariable=self.fields["output"])
+            out_row,textvariable=self.output_dir)
         self._simple_output_entry.pack(side="left",fill="x",expand=True,padx=6)
         self._simple_output_btn=ttk.Button(
             out_row,text="選択",command=self.pick_output)
         self._simple_output_btn.pack(side="left")
         ttk.Label(step5,
-            text="ワンクリック制作では、前回の保存場所に自動で番号を付けて保存します（上書きしません）。",
+            text="フォルダ名とファイル名はアプリが日時と対象チャンピオンで自動で決めます（上書きしません）。",
             wraplength=740).pack(anchor="w",pady=(2,0))
         ori=ttk.Frame(step5);ori.pack(fill="x",pady=(4,0))
         ttk.Label(ori,text="向き").pack(side="left")
@@ -1443,7 +1197,7 @@ class Studio:
         ttk.Label(step5,
             text="エフェクト「おまかせ」は、音楽の盛り上がり・BPM・キル数から"
             "ショットごとに自動で決めます。楽曲の区間も、盛り上がりを含む"
-            "区間を自動で選びます（詳しい設定で変更できます）。",
+            "区間を自動で選びます。",
             wraplength=740).pack(anchor="w",pady=(2,0))
         btns=ttk.Frame(step5);btns.pack(fill="x",pady=(6,0))
         self.simple_btn=ttk.Button(btns,text="Montage制作開始",command=self.start)
@@ -1459,95 +1213,31 @@ class Studio:
         # Auto-sync failure -> detailed manual anchors (design 5.3).
         # Packed only when an auto-sync failure is shown.
         self._simple_sync_fail_btn=ttk.Button(
-            step5,text="詳しい設定を開いて手動で時刻合わせを入れる",
+            step5,text="dor.gg録画＋JSONで同期する",
             command=self._goto_manual_anchors)
         self._refresh_simple_recent()
         self._refresh_oneclick_button()
 
-    def _advanced_is_open(self):
-        """Effective fold state, including legacy detailed mode."""
-        return bool(getattr(self,"advanced_open",None) is not None
-                    and self.advanced_open.get()) \
-            or not self._is_simple_mode()
-
-    def _toggle_advanced(self):
-        """Open/close 詳しい設定 without touching any shared state.
-
-        Opening the fold deliberately does not switch edit_mode to
-        detailed: the main screen keeps its production semantics
-        (おまかせ, kill exclusion, capture policy). If legacy code
-        put the studio in detailed mode, closing the fold returns to
-        the main-screen semantics as well.
-        """
-        if self._advanced_is_open():
-            self.advanced_open.set(False)
-            if not self._is_simple_mode():
-                self.edit_mode.set("simple")
-                self.mode.set(MODE_AUTO)
-        else:
-            self.advanced_open.set(True)
-        self._apply_edit_mode()
-
     def toggle_edit_mode(self):
-        """Compatibility entry point for the old simple/detailed state.
+        """Compatibility entry point; there is one screen only.
 
-        There is no longer a user-facing screen switch. ``simple``
-        means the main screen with the fold as-is; ``detailed`` means
-        the same main screen with 詳しい設定 open. Widgets are only
-        hidden/shown, never destroyed, and shared variables keep
-        every input, selection, scan result and kill list.
+        The detailed-editing fold was removed (Aimin 2026-12-11):
+        production is always the main screen with automatic
+        settings, so this only re-applies the layout.
         """
-        if self._is_simple_mode():
-            self.mode.set(MODE_AUTO)
+        self.edit_mode.set("simple")
+        self.mode.set(MODE_AUTO)
         self._apply_edit_mode()
 
     def _apply_edit_mode(self):
-        """Repack the one-screen layout in canonical order.
-
-        The main production frame and preview are always visible.
-        Detailed sections 01-08, production settings and actions are
-        packed only while 詳しい設定 is open; preview (05) keeps its
-        numeric place between 04 and 06 in that state and stays
-        visible below the fold header while closed. Status, encode
-        progress and log remain fixed outside the scroll area.
-        """
-        before_preview=[(self._files_frame,(8,0)),
-                        (self._sync_frame,(8,0)),
-                        (self._out_frame,(8,0)),
-                        (self._kill_frame,(8,0))]
-        after_preview=[(self._climax_frame,(8,0)),
-                       (self._effects_frame,(8,0)),
-                       (self._output_frame,(8,0)),
-                       (self._settings_frame,(8,0)),
-                       (self._actions_frame,8)]
-        for frame,_pady in before_preview+after_preview:
-            frame.pack_forget()
+        """Repack the one-screen layout in canonical order."""
         self._preview_frame.pack_forget()
         self._simple_frame.pack_forget()
-        if getattr(self,"_advanced_frame",None) is not None:
-            self._advanced_frame.pack_forget()
         self._status_label.pack_forget()
         self._progress_row.pack_forget()
         self.log.pack_forget()
-
         self._simple_frame.pack(fill="x")
-        if getattr(self,"_advanced_frame",None) is not None:
-            self._advanced_frame.pack(fill="x",pady=(8,0))
-        advanced_open=self._advanced_is_open()
-        if advanced_open:
-            for frame,pady in before_preview:
-                frame.pack(fill="x",pady=pady)
         self._preview_frame.pack(fill="x",pady=(8,0))
-        if advanced_open:
-            for frame,pady in after_preview:
-                frame.pack(fill="x",pady=pady)
-        if getattr(self,"_advanced_toggle_btn",None) is not None:
-            self._advanced_toggle_btn.configure(
-                text="▼ 詳しい設定を閉じる" if advanced_open
-                else "▶ 詳しい設定")
-        self._edit_hint.configure(
-            text="素材を選んで対象とキルを確認し、楽曲を選んで制作します。"
-            "細かい設定は下の「詳しい設定」に折りたたんでいます。")
         self._status_label.pack(anchor="w")
         self._progress_row.pack(fill="x",pady=(4,0))
         self.log.pack(fill="x",expand=False,pady=(6,0))
@@ -1559,18 +1249,18 @@ class Studio:
 
     def _show_simple_sync_fail(self, reason):
         """Auto-sync failed: show the way to manual anchors."""
-        self.simple_status.set(f"自動同期に失敗しました：{reason}。手動で時刻合わせを入れる場合は、下の「詳しい設定」を開いてください")
+        self.simple_status.set(f"自動同期に失敗しました：{reason}。dor.gg録画＋JSONを使うと自動で合います")
         self._simple_sync_fail_btn.pack(anchor="w",pady=(4,0))
 
     def _goto_manual_anchors(self):
-        """Open 詳しい設定 at the manual anchor fields."""
-        self.advanced_open.set(True)
-        self._apply_edit_mode()
-        # Manual anchors only show when neither OCR mode is on.
-        self.auto_sync.set(False)
-        self.toggle_sync_mode()
-        self.sync_status.set("自動同期が失敗したため、手動で時刻合わせを入力してください。「試合の時刻○○秒のとき、録画の○○秒」をAとBの2か所入れてから制作開始してください")
-        self.append("詳しい設定を開きました。試合の時刻と録画の時刻の対応を手動で入力してください")
+        """Auto-sync failed: guide to the dor.gg JSON route.
+
+        Manual anchor entry was part of the removed detailed
+        editing UI; the supported sync routes are dor.gg JSON and
+        automatic clock detection.
+        """
+        self.sync_status.set("自動同期が失敗しました。dor.gg録画＋JSONを読み込むと自動で合います")
+        self.append("自動同期が失敗しました。dor.gg録画＋JSONの読み込みを試してください")
 
     # ------------------------------------------------------------------
     # Replay loading / player pick / kill scan (design 2 / 3 / 4).
@@ -2254,89 +1944,24 @@ class Studio:
                 "自動同期を選択しました（dor.gg JSONの同期は使いません）")
 
     def toggle_input_mode(self):
-        """Show only the inputs the selected production mode needs.
-
-        recording_only: events_json and replay are disabled (not
-        required), and the sync-specific controls are hidden (the
-        identity sync needs no anchors). replay_only: recording is
-        disabled. both: everything enabled. Aliases / music start /
-        duration / deaths stay visible in every mode -- they are still
-        required (aliases and music) or still meaningful. The sync
-        section itself is composed inside toggle_sync_mode().
-        """
+        """Refresh the main screen for the selected production mode."""
         mode=self.input_mode.get()
-        rec_only=mode=="recording_only"
-        rep_only=mode=="replay_only"
-        for key,(entry,button) in self._file_widgets.items():
-            if (rec_only and key in ("events_json","replay")) or \
-                    (rep_only and key=="recording"):
-                entry.configure(state="disabled")
-                button.configure(state="disabled")
-            else:
-                entry.configure(state="normal")
-                button.configure(state="normal")
-        self.toggle_sync_mode()
-        # The manual-kill input is a video time in both/recording-only
-        # modes, but a match time in replay-only (there is no recording).
-        # The label follows the mode so the user enters the right clock.
-        self.kill_time_label.configure(
-            text="試合時刻（秒）" if rep_only else "録画時刻（秒）")
-        if rec_only:
-            self.manual_status.set("録画のみモード：リプレイが無いため、キルは手動追加のみになります")
-        elif rep_only:
-            self.manual_status.set("リプレイモード：録画が無いため、映像は3D撮影で作ります。キルは試合時刻で入力します")
+        if mode=="recording_only":
+            self.manual_status.set("録画のみモード：キル時刻は保存済みの手動イベントを使います")
+        elif mode=="replay_only":
+            self.manual_status.set("リプレイモード：録画が無いため、映像は3D撮影で作ります")
         else:
             self.manual_status.set(
-                f"任意：スキャンしたキルは自動で入ります。手動追加：{len(self.manual_events)}件")
-        # Simple frame (design 6.4 + dor 4.3): recording_only hides
-        # both material step groups and shows the notice instead;
-        # replay_only always shows the replay steps; both shows the
-        # selected material's steps. Step 4 hides the recording
-        # picker when there is no recording to pick there (replay_only,
-        # or dor material whose recording was chosen in step 1).
+                f"スキャンしたキルは自動で入ります。手動追加：{len(self.manual_events)}件")
         self._refresh_simple_material()
 
     def toggle_sync_mode(self):
-        """Show only the controls for the selected sync mode.
+        """Sync controls were removed with detailed editing.
 
-        The three modes are mutually exclusive: manual anchors,
-        clock OCR (ROI entered by hand), auto sync (ROI auto-detected).
-        Manual anchors show only when neither OCR mode is on; the ROI
-        fields show only for clock OCR; the same-match confirmation
-        shows for either OCR mode; the auto-detect button shows only
-        for auto sync. Music start/duration always show.
-
-        In recording-only / replay-only mode there is no sync to enter
-        (the identity sync is built by prepare()), so every
-        sync-specific control is hidden -- including the two mode
-        checkboxes themselves. Aliases / music / deaths are not part
-        of this method and stay visible.
+        Sync is automatic (dor.gg JSON offset or clock detection);
+        the state variables keep their defaults.
         """
-        show_sync=self.input_mode.get()=="both"
-        for widget in getattr(self,"_sync_help_widgets",[]):
-            if show_sync: widget.grid()
-            else: widget.grid_remove()
-        for widget in getattr(self,"_ocr_help_widgets",[]):
-            if show_sync and (self.auto_clock.get() or self.auto_sync.get()):
-                widget.grid()
-            else:
-                widget.grid_remove()
-        for widget in self._sync_mode_widgets:
-            if show_sync: widget.grid()
-            else: widget.grid_remove()
-        show_manual = show_sync and not self.auto_clock.get() and not self.auto_sync.get()
-        for widget in self.manual_anchor_widgets:
-            if show_manual: widget.grid()
-            else: widget.grid_remove()
-        for widget in self.clock_widgets:
-            if show_sync and self.auto_clock.get(): widget.grid()
-            else: widget.grid_remove()
-        for widget in self.same_match_widgets:
-            if show_sync and (self.auto_clock.get() or self.auto_sync.get()): widget.grid()
-            else: widget.grid_remove()
-        for widget in self.auto_sync_widgets:
-            if show_sync and self.auto_sync.get(): widget.grid()
-            else: widget.grid_remove()
+        return
 
     def _detect_sync_sync(self, progress=lambda s: None):
         """Detect the sync by auto clock-OCR (synchronous core).
@@ -2402,7 +2027,7 @@ class Studio:
             return
         self._detecting = True
         self.sync_status.set("時刻合わせを自動検出中…（録画画面の試合時計を読み取っています。最大1〜2分かかります）")
-        self.detect_btn.configure(state="disabled")
+        pass
 
         def worker():
             try:
@@ -2444,7 +2069,7 @@ class Studio:
         self.beat_status.set("BPM・ビートを検出中…")
         self.music_auto_status.set(
             "楽曲を解析中…（BPM・盛り上がり・ビート）")
-        self.climax_detect_btn.configure(state="disabled")
+        pass
 
         def worker():
             try:
@@ -2889,6 +2514,9 @@ class Studio:
         Out-of-range rows (a stale entry after re-anchoring) are flagged
         in the kind column.
         """
+        if getattr(self,"manual_tree",None) is None:
+            self.manual_status.set(f"手動追加：{len(self.manual_events)}件")
+            return
         for item in self.manual_tree.get_children():
             self.manual_tree.delete(item)
         rows=list_rows(self.manual_events,self.manual_notes,self._display_anchors())
@@ -2953,6 +2581,8 @@ class Studio:
 
     def _selected_manual_row(self):
         """The selected list row's entry dict, or None (with a warning)."""
+        if getattr(self,"manual_tree",None) is None:
+            self._manual_fail("手動イベントの一覧編集は廃止されました","手動修正");return None
         selected=self.manual_tree.selection()
         if not selected:
             self._manual_fail("一覧から修正・削除するイベントを選択してください","手動修正");return None
@@ -3134,62 +2764,21 @@ class Studio:
                 if self._ensure_manual_loaded():
                     self.refresh_manual_list()
     def pick_output(self):
-        v=filedialog.asksaveasfilename(defaultextension=".mp4",filetypes=[("MP4","*.mp4")],confirmoverwrite=False)
-        if v:self.fields["output"].set(v)
-    def configure_production(self):
-        if self.running:return
-        dlg=tk.Toplevel(self.root);dlg.title("制作設定");dlg.transient(self.root)
-        panel=ttk.Frame(dlg,padding=12);panel.pack(fill="both",expand=True)
-        # Production mode (design section 5.4): おまかせ / 指示する /
-        # 部分修正, shown explicitly. In おまかせ the instruction entry
-        # is disabled, so an instruction is never silently ignored.
-        # 部分修正 is a導線 to the revision buttons on the main window.
-        ttk.Label(panel,text="制作モード").grid(row=0,column=0,sticky="w")
-        mode_frame=ttk.Frame(panel);mode_frame.grid(row=0,column=1,sticky="w")
-        for value,label in ((MODE_AUTO,"おまかせ"),(MODE_INSTRUCTED,"指示する"),(MODE_PARTIAL,"部分修正")):
-            ttk.Radiobutton(mode_frame,text=label,variable=self.mode,
-                            value=value,command=self._on_mode_changed).pack(side="left",padx=(0,10))
-        ttk.Label(panel,text="演出プリセット").grid(row=1,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.preset,state="readonly",values=("auto","clean","cinematic","impact")).grid(row=1,column=1,sticky="ew")
-        ttk.Label(panel,text="希望する演出（任意）").grid(row=2,column=0,sticky="w")
-        self._instruction_entry=ttk.Entry(panel,textvariable=self.instruction,width=46)
-        self._instruction_entry.grid(row=2,column=1,sticky="ew")
-        ttk.Label(panel,text="任意の導入済みOllama").grid(row=3,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.model,state="readonly",values=("","qwen3:1.7b","qwen3:4b")).grid(row=3,column=1,sticky="ew")
-        ttk.Label(panel,text="3D撮影（実機候補）").grid(row=4,column=0,sticky="w")
-        ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("off","scan","first","all","auto")).grid(row=4,column=1,sticky="ew")
-        ttk.Checkbutton(panel,text="BLUE側の撮影カメラ（キルシーンごとに選択）を実機目視で承認済み",variable=self.approved_blue).grid(row=5,column=0,columnspan=2,sticky="w")
-        ttk.Checkbutton(panel,text="RED側の撮影カメラ（キルシーンごとに選択）を実機目視で承認済み",variable=self.approved_red).grid(row=6,column=0,columnspan=2,sticky="w")
-        ttk.Label(panel,text="off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補、auto=おまかせ（撮影できるショットだけ3D撮影し、できないショットは録画映像のまま）。事前に対応リプレイを開いておいてください。一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）は撮影前にアプリが自動で設定し、撮影カメラはキルシーンごとに選びます（lolnamシネマ／三人称追従／手動カメラ上からの視点）。HUDは体力バーだけ残します。他のカメラアプリは閉じてください。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
-                  wraplength=530).grid(row=7,column=0,columnspan=2,sticky="w",pady=8)
-        # Partial-mode guidance: shown only when 部分修正 is selected.
-        self._mode_note=ttk.Label(panel,text="",wraplength=530)
-        self._mode_note.grid(row=8,column=0,columnspan=2,sticky="w")
-        # Project presets (design section 5.2): save the current
-        # settings under a name, or load a saved one. Approvals are
-        # never saved (they are re-taken every production).
-        ttk.Label(panel,text="プリセット名").grid(row=9,column=0,sticky="w")
-        preset_row=ttk.Frame(panel);preset_row.grid(row=9,column=1,sticky="ew")
-        ttk.Entry(preset_row,textvariable=self.preset_name,width=20).pack(side="left")
-        ttk.Button(preset_row,text="保存",command=self._save_preset_from_dialog).pack(side="left",padx=(6,0))
-        ttk.Label(panel,text="プリセット読込").grid(row=10,column=0,sticky="w")
-        load_row=ttk.Frame(panel);load_row.grid(row=10,column=1,sticky="ew")
-        self._preset_combo=ttk.Combobox(load_row,textvariable=self.selected_preset,
-                                        state="readonly",width=20)
-        self._preset_combo.pack(side="left")
-        ttk.Button(load_row,text="読込",command=lambda:self._load_preset_from_dialog(dlg)).pack(side="left",padx=(6,0))
-        self._refresh_preset_list()
-        self._preset_status=tk.StringVar(value="")
-        ttk.Label(panel,textvariable=self._preset_status,wraplength=530).grid(row=11,column=0,columnspan=2,sticky="w")
-        self._on_mode_changed()
-        def close_settings():
-            self.settings_text.set(f"{self.preset.get()} / 撮影 {self.capture_scope.get()} / AI {self.model.get() or 'なし'} / モード {MODE_LABELS.get(self.mode.get(),self.mode.get())}")
-            dlg.destroy()
-        ttk.Button(panel,text="確定",command=close_settings).grid(row=12,column=1,sticky="e")
-        dlg.protocol("WM_DELETE_WINDOW",close_settings)
-        panel.columnconfigure(1,weight=1)
-        dlg.grab_set()
+        """Pick the destination folder; naming is automatic."""
+        v=filedialog.askdirectory(title="保存先フォルダを選択")
+        if v:self.output_dir.set(v)
 
+    def _auto_output(self, values):
+        """App-decided output path inside the chosen folder."""
+        champion=""
+        for flow in (self.dor_flow,self.replay_flow):
+            selected=getattr(flow,"selected",None)
+            if selected is not None and getattr(selected,"champion",""):
+                champion=selected.champion;break
+        return auto_output_path(
+            self.output_dir.get().strip(),champion=champion,
+            recording_path=values.get("recording",""),
+            output_mode=self.output_mode.get())
     def _on_mode_changed(self):
         """Mode radio changed: enable/disable the instruction entry and
         show the partial-mode guidance. In おまかせ the entry is
@@ -3258,9 +2847,8 @@ class Studio:
         return opts
 
     def _launch(self,job):
-        self.running=True;self.stop.clear();self.btn.configure(state="disabled");self.revbtn.configure(state="disabled");self.reveventsbtn.configure(state="disabled")
-        self.cancelbtn.configure(state="normal");self.savebtn.configure(state="disabled")
-        self.preview_build_btn.configure(state="disabled");self.oneclick_btn.configure(state="disabled")
+        self.running=True;self.stop.clear()
+        self.preview_build_btn.configure(state="disabled")
         # The simple frame's start / one-click / stop buttons mirror the
         # detailed actions frame (same job, same states).
         self.simple_btn.configure(state="disabled");self.simple_oneclick_btn.configure(state="disabled")
@@ -3274,7 +2862,7 @@ class Studio:
 
     def cancel(self):
         if self.running:
-            self.stop.set();self.cancelbtn.configure(state="disabled")
+            self.stop.set()
             self.append("停止予約: 実行中のFFmpeg処理が終了した安全境界、または撮影停止時に止めます。")
 
     def start(self):
@@ -3372,7 +2960,11 @@ class Studio:
                 mpath=self.save_manual_events()
                 if mpath is None:raise ValueError("手動イベントの保存に失敗したため、制作を開始しません")
                 project["manual_events_json"]=mpath
-            if not values["output"]:raise ValueError("新規出力先を選択してください")
+            if self.output_dir.get().strip():
+                values["output"]=self._auto_output(values)
+                self.fields["output"].set(values["output"])
+                self.append(f"保存先：{values['output']}")
+            if not values["output"]:raise ValueError("保存先フォルダを選択してください")
             # Simple mode (design 6.5): the capture scope is decided by
             # the input mode -- replay_only films everything ("all"),
             # otherwise no filming ("off"). The stored capture_scope var
@@ -3495,10 +3087,11 @@ class Studio:
         production and must never be saved or restored."""
         values={k:self.fields[k].get() for k in ("recording","replay","music","reference","events_json","aliases","match0","video0","match1","video1","music_start","music_duration","clock_roi","clock_start","clock_end")}
         out=output or self.fields["output"].get()
-        values["output_dir"]=str(Path(out).parent) if out else ""
+        values["output_dir"]=self.output_dir.get().strip() or \
+            (str(Path(out).parent) if out else "")
         material=self.material_source.get()
         # Combined filming policy: the main screen films おまかせ
-        # (auto) unless 詳しい設定 chose first/all, so a combined
+        # (auto), so a combined
         # preset never stores "off" (which could not film at all).
         capture_scope=self.capture_scope.get()
         if material=="combined" and capture_scope not in ("auto","first","all"):
@@ -3580,7 +3173,13 @@ class Studio:
         self.music_section_status.set(self.music_section_state.MANUAL_STATUS
             if not values["music_section_auto"]
             else MusicSectionState.AUTO_STATUS)
-        self.encoder_policy.set(values["encoder_policy"])
+        # Detailed-editing settings are gone: always automatic.
+        self.encoder_policy.set("auto")
+        self.climax_align.set(True);self.climax_override.set("")
+        self.music_section_auto.set(True)
+        self.music_section_status.set(MusicSectionState.AUTO_STATUS)
+        self.deaths.set(False);self.auto_clock.set(False)
+        self.output_dir.set(values.get("output_dir","") or "")
         self.output_mode.set(values["output_mode"])
         self.preset.set(values["preset"])
         self.instruction.set(values["instruction"])
@@ -4001,8 +3600,9 @@ class Studio:
         if self._is_simple_mode():
             self.mode.set(MODE_AUTO)
         try:
-            output=one_click_output_path(values["output_dir"],values["recording"],
-                                         values["output_mode"])
+            output=auto_output_path(values["output_dir"],
+                                    recording_path=values["recording"],
+                                    output_mode=values["output_mode"])
         except (PlanError,ValueError,OSError) as e:
             messagebox.showwarning("ワンクリック制作",str(e));return
         self.fields["output"].set(output)
@@ -4127,11 +3727,9 @@ class Studio:
         self.stop_preview(silent=True)
         self._preview_building = True
         self.preview_build_btn.configure(state="disabled")
-        self.oneclick_btn.configure(state="disabled")
-        self.btn.configure(state="disabled")
+
         self.simple_btn.configure(state="disabled")
         self.simple_oneclick_btn.configure(state="disabled")
-        self.revbtn.configure(state="disabled")
         self.reveventsbtn.configure(state="disabled")
         self.preview_play_btn.configure(state="disabled")
         self.preview_status.set("下書きプレビュー：計画を作成中…")
@@ -4500,27 +4098,27 @@ class Studio:
                         self.status.set(data);self.append(data)
                 elif tag=="sync_detected":
                     self._detecting=False
-                    self.detect_btn.configure(state="normal")
+                    pass
                     self._show_derived_sync(data)
                     # A new sync changes the plan: the draft is stale.
                     self._mark_preview_stale()
                 elif tag=="sync_failed":
                     self._detecting=False
-                    self.detect_btn.configure(state="normal")
+                    pass
                     msg=f"自動同期に失敗しました：{data}。手動アンカー（試合の時刻と録画の時刻の対応）を入力してください"
                     self.sync_status.set(msg);self.append(msg)
                     messagebox.showwarning("自動同期",msg)
                     self._show_simple_sync_fail(data)
                 elif tag=="climax_detected":
                     self._climax_detecting=False
-                    self.climax_detect_btn.configure(state="normal")
+                    pass
                     self._show_climax(*data)
                     # A climax result is display-only here; the plan
                     # detects on its own selected section, so the draft
                     # is not marked stale.
                 elif tag=="climax_failed":
                     self._climax_detecting=False
-                    self.climax_detect_btn.configure(state="normal")
+                    pass
                     error,auto=(data if isinstance(data,tuple)
                                 else (data,False))
                     msg=f"盛り上がり・BPM・ビートの検出に失敗しました：{error}"
@@ -4605,7 +4203,7 @@ class Studio:
                         self.preview_status.set(data)
                 elif tag=="preview_ready":
                     self._preview_building=False
-                    self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.simple_btn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if self.preview_state.state == "building":
                         self._preview_root = data["root"]
@@ -4621,7 +4219,7 @@ class Studio:
                     self._refresh_preview_window()
                 elif tag=="preview_failed":
                     self._preview_building=False
-                    self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.simple_btn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.preview_state.clear()
                     self.production_progress_label.set(
@@ -4631,18 +4229,18 @@ class Studio:
                     self._refresh_preview_window()
                 elif tag=="preview_no_draft":
                     self._preview_building=False
-                    self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal")
+                    self.simple_btn.configure(state="normal")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     self.production_progress_label.set(
                         f"制作進捗 {self.production_progress_value.get():.0f}%｜タイムラインのみ")
                     self.preview_status.set(data + "（タイムラインで確認してください）")
                     self._refresh_preview_window()
                 else:
-                    self.running=False;self.btn.configure(state="normal");self.simple_btn.configure(state="normal");self.revbtn.configure(state="normal");self.reveventsbtn.configure(state="normal");self.cancelbtn.configure(state="disabled")
+                    self.running=False;self.simple_btn.configure(state="normal");pass
                     self.simple_cancel_btn.configure(state="disabled")
                     self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
                     if tag=="result":
-                        self.result=data;self.savebtn.configure(state="normal")
+                        self.result=data
                         self._set_production_progress(100,"制作完了")
                         self._apply_music_section(data.get("plan"))
                         self._show_plan_beats(data.get("plan"))

@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from datetime import datetime
 from pathlib import Path
 
 from .direction import validate_style
@@ -264,6 +266,38 @@ def one_click_output_path(output_dir, recording_path, output_mode="horizontal"):
             return str(candidate)
         number += 1
 
+
+def auto_output_path(output_dir, champion="", recording_path="",
+                     output_mode="horizontal", now=None):
+    """Create-only output path with an app-decided folder/file name.
+
+    The user picks only the destination folder; the app names the
+    production ``<YYYYMMDD-HHMM>_<Champion>_montage.mp4`` (champion
+    omitted when unknown, recording stem as fallback), auto-numbered
+    while the file, its ``.autocine`` root, or the Shorts sibling
+    already exists. Never overwrites.
+    """
+    directory = Path(output_dir) if output_dir else None
+    if directory is None or not directory.is_dir():
+        raise PlanError("保存先フォルダを選択してください")
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M")
+    label = re.sub(r"[^0-9A-Za-z_\-]", "", str(champion or ""))
+    if not label and recording_path:
+        label = re.sub(r"[^0-9A-Za-z_\-]", "",
+                       Path(recording_path).stem)[:40]
+    base = f"{stamp}_{label}_montage" if label else f"{stamp}_montage"
+    number = 0
+    while True:
+        tag = "" if number == 0 else f"_{number + 1}"
+        candidate = directory / f"{base}{tag}.mp4"
+        clashes = [candidate,
+                   candidate.with_name(candidate.stem + ".autocine")]
+        if output_mode == "both":
+            shorts = directory / f"{base}{tag}_shorts.mp4"
+            clashes += [shorts, shorts.with_name(shorts.stem + ".autocine")]
+        if not any(q.exists() or q.is_symlink() for q in clashes):
+            return str(candidate)
+        number += 1
 
 def resolve_one_click_source(projects_dir, selected_name=""):
     """Preset file one-click should load: the selected preset when one
