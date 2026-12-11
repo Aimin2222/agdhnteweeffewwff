@@ -265,7 +265,7 @@ class GPUFullStage:
                 sigma=1+8*k if name=='focus_blur' else 1+7*k if name=='vr_blur' else .8+5*k
                 blur(name,sigma); continue
             elif name=='vignette_fx':
-                body=f'c.xyz*=vignette_factor(uv,size,{number(1.05-.45*k)});'
+                body=f'c.xyz*=vignette_factor(uv,size,{number(0.30+.25*k)});'
             elif name=='glint':
                 body='float3 blur=(float3)(0); const float weights[5]={1,4,6,4,1}; for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++)blur+=weights[x+2]*weights[y+2]*sample_at(src,uv+(float2)(x,y)/size).xyz; c.xyz=clamp(c.xyz+0.45f*(c.xyz-blur/256.0f),0.0f,1.0f);'
                 body+=f'c.xyz=eq_rgb(c.xyz,{number(1+.25*k)},{number(.02+.08*k)},1);'
@@ -303,7 +303,7 @@ class GPUFullStage:
             self.effects.add('bloom')
         body=''
         if t.vignette>0:
-            body+=f'c.xyz*=vignette_factor(uv,size,{number(1.1-.5*min(1,t.vignette))});'
+            body+=f'c.xyz*=vignette_factor(uv,size,{number(0.30+.30*min(1,t.vignette))});'
             self.effects.add('vignette')
         if t.grain>0:
             body+=f'c.xyz+=rgb_noise(p,index,{number(int(18*t.grain)/255)});'

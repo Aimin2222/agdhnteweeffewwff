@@ -56,7 +56,7 @@ class ProtectedRangeTests(unittest.TestCase):
 
     def test_cutaway_only_outer_parts(self):
         ranges = cutaway_ranges(self._shot())
-        self.assertEqual(ranges, [(0, 48), (204, 216)])
+        self.assertEqual(ranges, [(0, 48)])  # short tail blink removed; tail stays recording
         gameplay = 120
         filmed = sum(b - a for a, b in ranges)
         self.assertGreater(gameplay, filmed)
@@ -109,7 +109,7 @@ class MatchTimeContinuityTests(unittest.TestCase):
         for a, b in pieces:
             self.assertEqual(a, cursor)  # no gap, no overlap, no repeat
             cursor = b
-        self.assertEqual(cursor, 216)
+        self.assertEqual(cursor, 204)  # remaining tail frames are recording
 
     def test_head_offset_from_event_deltas(self):
         from montage_studio.production import _capture_head_offset

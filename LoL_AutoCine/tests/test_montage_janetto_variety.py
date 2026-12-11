@@ -56,7 +56,7 @@ class KillVisibleTests(unittest.TestCase):
         # -1.2s / +1.4s around the kill at frame 120.
         self.assertEqual(protected_ranges(_shot()), [(48, 204)])
         ranges = cutaway_ranges(_shot())
-        self.assertEqual(ranges, [(0, 48), (204, 216)])
+        self.assertEqual(ranges, [(0, 48)])  # short tail blink removed; tail stays recording
         # Gameplay covers most of the shot; 3D is the accent.
         filmed = sum(b - a for a, b in ranges)
         self.assertGreater(204 - 48, filmed * 2)

@@ -483,7 +483,9 @@ def _build_video_effect_filters(t: Template, duration: float, events: list[tuple
         sigma=1.0+8.0*e["focus_blur"]
         f.append(f"scale=960:540:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1,scale=1920:1080:flags=bilinear")
     if e.get("vignette_fx"):
-        f.append(f"vignette=angle={1.05-0.45*e['vignette_fx']:.3f}")
+        # Larger FFmpeg vignette angle = far stronger (measured:
+        # corner 186@0.4, 15@1.0); keep it faint and monotonic.
+        f.append(f"vignette=angle={0.30+0.25*e['vignette_fx']:.3f}")
     if e.get("glint"):
         f.append("unsharp=lx=5:ly=5:la=0.45")
         f.append(f"eq=contrast={1.0+0.25*e['glint']:.3f}:brightness={0.02+0.08*e['glint']:.3f}")
@@ -592,7 +594,7 @@ def build_graph(t: Template, duration: float, has_title: bool, still: bool = Fal
                  f"scale=1920:1080:flags=bilinear[gb];"
                  f"[o][gb]blend=all_mode=screen:all_opacity={min(0.6, 0.45 * t.bloom):.3f}")
     if t.vignette > 0:
-        f.append(f"vignette=angle={1.1 - 0.5 * min(1.0, t.vignette):.3f}")
+        f.append(f"vignette=angle={0.30 + 0.30 * min(1.0, t.vignette):.3f}")
     if t.grain > 0:
         f.append(f"noise=alls={int(18 * t.grain)}:allf=t")
     if t.bpm > 0 and not still:

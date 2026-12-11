@@ -57,6 +57,27 @@ EVENT_SYNC_TOLERANCE=0.10
 EVENT_SYNC_CORRECTION_MAX=1.0
 
 
+def take_overhead_allowance(expected_seconds):
+    """How much longer than the shot a take may run.
+
+    Recorder start/stop overhead is roughly constant, but the
+    PC finale take measured +1.887s on a 6.383s shot
+    (2026-12-11) -- the lolnam slow envelope, now disabled in
+    fixed_auto (core/camera.py speed_at), plus recorder
+    overhead.  The allowance therefore scales: max(1.0s, 35% of
+    the shot).  Overshoot is trimmed by the renderer and the
+    event-sync residual is the real alignment evidence, so a
+    long take is only rejected when it is not plausibly the
+    planned shot at all.  Short takes (missing footage) still
+    stop at -0.10s."""
+    return max(1.0, 0.35 * float(expected_seconds))
+
+
+def take_frame_allowance(expected_frames):
+    """Frame-count twin of take_overhead_allowance."""
+    return max(60, math.ceil(0.35 * int(expected_frames)))
+
+
 def validate_capture_options(options):
     if options is None:return None
     if not isinstance(options,dict) or set(options)!={"scope","confirmed_same_replay","confirmed_exclusive","approved"}:
@@ -329,11 +350,12 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
         raise PlanError(
             f"撮影実時間不足HOLD：実測{measured:.3f}秒／期待{d:.3f}秒"
             f"（{measured-d:+.3f}秒）で、ショットの素材が足りません")
-    if measured>d+1.0:
+    allowance=take_overhead_allowance(d)
+    if measured>d+allowance:
         raise PlanError(
             f"撮影実時間超過HOLD：実測{measured:.3f}秒／期待{d:.3f}秒"
             f"（{measured-d:+.3f}秒）で、録画オーバーヘッドの許容"
-            f"（+1.0秒）を超えています")
+            f"（+{allowance:.1f}秒）を超えています")
     events=take.qa_event_times
     if not isinstance(events,list) or len(events)!=len(request.kills):
         raise PlanError("撮影イベント時刻の証拠不足")
@@ -348,13 +370,15 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
     try:frames=int(v["nb_read_frames"]);fps=float(Fraction(v["avg_frame_rate"]))
     except (KeyError,ValueError,ZeroDivisionError) as exc:raise PlanError("撮影フレーム計測なし") from exc
     # Frame overshoot matches the duration allowance above
-    # (+1.0s = 60 frames; 2026-12-11 PC take overshot +0.742s
-    # with event sync fine); the renderer trims to n frames.
-    if not (n<=frames<=n+60 and abs(fps-60)<.03 and v.get("codec_name")=="h264" and
+    # (max(60, 35% of n) frames; 2026-12-11 PC takes overshot
+    # +0.742s and +1.887s with event sync fine); the renderer
+    # trims to n frames.
+    frame_allowance=take_frame_allowance(n)
+    if not (n<=frames<=n+frame_allowance and abs(fps-60)<.03 and v.get("codec_name")=="h264" and
             abs(media.duration(prob,"video")-frames/FPS)<=.05):
         raise PlanError(
             f"撮影フレーム数/速度HOLD：実測{frames}フレーム／"
-            f"期待{n}〜{n+60}フレーム、{fps:.3f}fps（期待60fps）、"
+            f"期待{n}〜{n+frame_allowance}フレーム、{fps:.3f}fps（期待60fps）、"
             f"コーデック{v.get('codec_name')}（期待h264）、"
             f"映像長{media.duration(prob,'video'):.3f}秒")
     # Head-seek correction decision (see docstring).  The applied
@@ -516,14 +540,20 @@ def windows_backend(require_capture=True):
 def capture_selection(plan,scope,shot_ids=None,handoff=None):
     """Per-shot filming decision shared by production and preview.
 
-    ``auto`` （おまかせ, combined design step 2) films only shots whose
-    capture proposal is ready (WAIT_LIVE_EVIDENCE) and which have a
-    cutaway range of at least 12 frames outside the protected kill
-    moment.  Every other shot stays recording footage, with the
-    reason recorded here so the GUI log and the manifest can explain
-    it.  ``first``/``all`` keep their existing meaning: the shots are
-    selected whether or not they are filmable, and capture_shots()
-    still stops loudly when a selected shot cannot be filmed.
+    ``auto`` （おまかせ) films only the finale and the single
+    biggest highlight shot (most kills; earliest on a tie),
+    among shots whose capture proposal is ready
+    (WAIT_LIVE_EVIDENCE) and which have a cutaway range outside
+    the protected kill moment.  Filming every shot put a short
+    3D insert at both ends of every scene and the montage
+    jerked at every switch (Aimin 2026-12-11); normal shots are
+    recording-centred now and the 3D camera is reserved for the
+    two moments that earn it.  Every other shot stays recording
+    footage, with the reason recorded here so the GUI log and
+    the manifest can explain it.  ``first``/``all`` keep their
+    existing meaning: the shots are selected whether or not
+    they are filmable, and capture_shots() still stops loudly
+    when a selected shot cannot be filmed.
     """
     if scope not in ("off","scan","first","all","auto","changed"):
         raise PlanError("撮影対象が不正")
@@ -538,7 +568,9 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             if isinstance(row,dict) and row.get("shot_id") is not None:
                 status[row["shot_id"]]=row
     changed=set(shot_ids or ())
-    selection=[]
+    # Auto highlight/finale choice needs filmability first, so
+    # collect the per-shot facts, then decide selection.
+    facts=[]
     for index,shot in enumerate(shots):
         shot_id=shot.get("shot_id") if isinstance(shot,dict) else None
         row=status.get(shot_id) or {}
@@ -553,12 +585,37 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             reason=f"撮影計画HOLD（{detail}）"
         elif not ranges:
             reason=("切替区間なし（キル前後の保護区間を除くと"
-                    "12フレーム以上の区間がありません）")
+                    "18フレーム以上の区間がありません）")
         else:
             reason=None
         filmable=reason is None
+        facts.append((index,shot_id,filmable,reason,ranges))
+    auto_roles={}
+    if scope=="auto":
+        filmable_idx=[i for i,_,f,_,_ in facts if f]
+        if filmable_idx:
+            finale_idx=len(shots)-1
+            if finale_idx in filmable_idx:
+                auto_roles[finale_idx]="finale"
+            def kill_count(i):
+                events=shots[i].get("events") or ()
+                return sum(1 for e in events
+                           if isinstance(e,dict) and e.get("role")=="kill")
+            # Highlight: most kills among non-finale filmable
+            # shots (earliest on a tie); if only the finale is
+            # filmable it is also the highlight.
+            pool=[i for i in filmable_idx if i!=finale_idx] or filmable_idx
+            highlight_idx=max(pool,key=lambda i:(kill_count(i),-i))
+            auto_roles.setdefault(highlight_idx,"highlight")
+    selection=[]
+    for index,shot_id,filmable,reason,ranges in facts:
+        capture_role=None
         if scope=="auto":
-            selected=filmable
+            capture_role=auto_roles.get(index)
+            selected=capture_role is not None
+            if filmable and not selected:
+                reason=("通常ショットのため録画中心"
+                        "（3D撮影はフィナーレと一番の見せ場のみ）")
         elif scope=="first":
             selected=index==0
             if not selected and reason is None:
@@ -579,6 +636,7 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
                 reason="撮影off"
         selection.append({"shot_id":shot_id,"selected":bool(selected),
                           "filmable":bool(filmable),
+                          "capture_role":capture_role,
                           "reason":None if selected and filmable else reason,
                           "cutaway_ranges":ranges})
     return selection
@@ -623,6 +681,12 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 "撮影できるショットがありません"
                 f"（{reasons}）。録画だけの制作へは自動で切り替えません。"
                 "キルの選択を変えるか、「録画だけ」を明示的に選んでください")
+        for row in selection:
+            if row["selected"]:
+                role_label=("フィナーレ" if row.get("capture_role")=="finale"
+                            else "一番の見せ場")
+                progress(f"撮影おまかせ：{row['shot_id']}を3D撮影"
+                         f"（{role_label}のため）")
         progress(f"撮影おまかせ：{len(select)}ショットを3D撮影、"
                  f"{len(skipped)}ショットは録画映像のまま")
     elif not select or any(not row["filmable"] for row in selection

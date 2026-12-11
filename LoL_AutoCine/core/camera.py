@@ -71,6 +71,42 @@ ZERO = {"x": 0.0, "y": 0.0, "z": 0.0}
 #      orbit move itself -- it cannot make target tracking lag.
 #      Prediction (1) cancels the filter's group delay.
 PREDICT_LEAD_CAP_SECONDS = 0.060
+
+# --- Janetto-style descent + wider framing (2026-12-11) ---
+# Aimin: the switch between the recording's top view and the low
+# 3D camera jumps, and the 3D framing is too tight.  Measured on
+# PC: the recording/manual top camera sits at about 56 degrees
+# elevation and ~2260 units from the champion (height 1912,
+# horizontal offset 1289 in the CAMERA_QA log), while the filmed
+# camera used to start at ~31 degrees / ~950 units -- a 25-degree
+# angle change in one cut.  The filmed shot now STARTS near the
+# recording's overhead angle (52 degrees, 1.5x distance) and
+# descends/closes slowly over the whole shot (janetto: high
+# overhead -> low third-person, one continuous move), so the
+# cutaway boundary is a crossfade between similar angles, not a
+# jump.  Only montage capture carries scene keyframes, so the
+# descent is gated on them and legacy Trial shots are unchanged.
+DESCENT_START_ELEVATION = 52.0
+DESCENT_START_DIST_FACTOR = 1.5
+# Fixed-auto (montage capture) FOV bonus: base 60 narrowed to
+# ~57.6 at the kill cue was too tight (subject at the frame
+# edge); +8 degrees keeps the champion and the fight in frame.
+FIXED_AUTO_FOV_BONUS = 8.0
+
+
+def descent_elevation(u: float, end_elevation: float) -> float:
+    """Elevation along the descent: 52deg at u=0 -> end at u=1.
+
+    Quintic ease, so the descent starts and ends with zero
+    angular velocity (no visible start/stop jerk)."""
+    u = max(0.0, min(1.0, float(u)))
+    return end_elevation + (DESCENT_START_ELEVATION - end_elevation) * (1.0 - _ease5(u))
+
+
+def descent_dist_factor(u: float) -> float:
+    """Distance multiplier along the descent: 1.5x -> 1.0x."""
+    u = max(0.0, min(1.0, float(u)))
+    return 1.0 + (DESCENT_START_DIST_FACTOR - 1.0) * (1.0 - _ease5(u))
 OFFSET_FILTER_TAU = 0.130
 ROTATION_FILTER_TAU = 0.110
 FOV_FILTER_TAU = 0.100
@@ -398,6 +434,15 @@ class CameraPlan:
         return max((window(t, k+a, k+b, k+c, k+d) for k in ks), default=0.0)
 
     def speed_at(self, t: float) -> float:
+        # Montage capture contract is 1x (capture_bridge declares
+        # playback_speed=1.0 and the shot timeline is fixed): the
+        # lolnam slow envelope stretched the filmed wall-clock
+        # duration (+1.887s on a 6.383s finale, PC 2026-12-11),
+        # truncated the production, and made the filmed footage
+        # drift behind the recording timeline.  Slow motion is a
+        # Trial-clip effect; it must not run in fixed_auto.
+        if self.camera_control_mode in ("fixed_auto", "full_auto"):
+            return 1.0
         if self.style not in CINEMA_STYLES:
             return 1.0
         w = self._cue(t, (-1.6, -0.5, 0.3, 1.8))
@@ -416,7 +461,7 @@ class CameraPlan:
         if self.camera_control_mode in ("fixed_auto", "full_auto"):
             if not math.isfinite(base):
                 base = BASE_FOV
-            base = max(32.0, min(100.0, base))
+            base = max(32.0, min(100.0, base + FIXED_AUTO_FOV_BONUS))
             if self.camera_control_mode == "full_auto" and len(self.kill_times) >= 2:
                 base = max(BASE_FOV, base)  # multi-kill: never punch into a narrow FOV
         if not self.scene_keyframes or self.style not in THIRD_STYLES:
@@ -457,6 +502,20 @@ class CameraPlan:
             raise ValueError("Invalid automatic director strength")
         return max(0.0, min(1.5, value))
 
+    def _descent_u(self, t: float):
+        """Shot progress 0..1 for the descent, or None.
+
+        Only montage capture carries scene keyframes (the shot
+        window); without them there is no defined shot start to
+        descend from, so legacy behaviour is kept."""
+        if not self.scene_keyframes:
+            return None
+        ks = tuple(self.kill_times) or (self.kill_time,)
+        start, length = self._orbit_window(ks)
+        if length <= 0:
+            return None
+        return max(0.0, min(1.0, (t - start) / length))
+
     def third_pose_at(self, t: float) -> tuple:
         """確定版Orbitの三人称カメラ。キャラクターを中心に水平公転。"""
         if self.style in ("third", "third_cinema", "geo_aim"):
@@ -491,6 +550,10 @@ class CameraPlan:
                 # recognition cannot be guaranteed by Replay API coordinates.
                 dist = max(dist, self.third_dist * 0.98)
                 e = max(e, math.radians(38.0))
+            u = self._descent_u(t)
+            if u is not None:
+                e = math.radians(descent_elevation(u, math.degrees(e)))
+                dist *= descent_dist_factor(u)
             sin_e = max(math.sin(e), MIN_CAM_HEIGHT / max(dist, 1.0))
             sin_e = min(0.98, sin_e)
             e = math.asin(sin_e)
@@ -545,9 +608,13 @@ class CameraPlan:
         elev = max(12.0, min(58.0, elev))
         if self.smart_composition:
             dist = max(dist, self.third_dist * 0.88)
-            elev = max(elev, 31.0)
+            elev = max(elev, 34.0)
             # Avoid whipping the camera around terrain during a kill.
             orbit_delta = max(-22.0, min(22.0, orbit_delta))
+        u = self._descent_u(t)
+        if u is not None:
+            elev = descent_elevation(u, elev)
+            dist *= descent_dist_factor(u)
         sin_e = max(math.sin(math.radians(elev)), MIN_CAM_HEIGHT / max(dist, 1.0))
         sin_e = min(0.98, sin_e)
         eang = math.asin(sin_e)

@@ -109,7 +109,7 @@ def choose_scene_camera(roles, span_seconds, is_finale, approved_styles,
         # event records carry no champion coordinates, so the
         # camera cannot be aimed at the killer/victim midpoint
         # without a live-position read at filming time.
-        params.update({"third_dist": 1500.0, "third_elev": 38.0,
+        params.update({"third_dist": 1600.0, "third_elev": 44.0,
                        "dist_scale": 1.0})
     if style != preference[0]:
         reason += f"（{preference[0]}未承認のため{style}）"
@@ -400,9 +400,17 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    game_audio=True, motion_arc=params["motion_arc"],
                    motion_dolly=params["motion_dolly"],
                    motion_profile=params["motion_profile"],
-                   third_dist=params.get("third_dist", 950.0),
-                   third_elev=params.get("third_elev", 28.0),
-                   dist_scale=params.get("dist_scale", 0.8),
+                   # Wider framing (Aimin 2026-12-11: the 3D
+                   # angle of view was unusable): 950 units /
+                   # 28 degrees at FOV ~58 put the champion at
+                   # the frame edge with terrain filling the
+                   # shot.  1300 / 38 with the descent start
+                   # (52 degrees, 1.5x distance) and the +8
+                   # degree fixed-auto FOV keeps the target
+                   # near centre with the fight around it.
+                   third_dist=params.get("third_dist", 1300.0),
+                   third_elev=params.get("third_elev", 38.0),
+                   dist_scale=params.get("dist_scale", 1.0),
                    smart_highlight_enabled=False,
                    highlight_pulse=0., encoder_policy="auto",
                    hide_hud=True, keep_champion_bars=True)

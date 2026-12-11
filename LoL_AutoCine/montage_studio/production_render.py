@@ -131,41 +131,93 @@ def protected_ranges(shot):
     return ranges
 
 
+# A cutaway shorter than the crossfade never reaches full 3D and
+# reads as a blink/jump, not a camera move (Aimin 2026-12-11:
+# short 3D inserts at both shot ends made the montage jerk).
+# 18 frames = the 0.30s crossfade at 60fps; the old 12-frame
+# (0.2s) tail insert is dropped and that stretch stays recording.
+MIN_CUTAWAY_FRAMES=18
+# Crossfade half-width at each cutaway boundary (seconds).  The
+# fade is centred on the boundary: 0.15s before it the 3D camera
+# starts mixing in, 0.15s after it is fully 3D (and vice versa
+# on the way back).  The kill is >=1.2s from any boundary, so a
+# crossfade never touches the kill moment.
+CUTAWAY_CROSSFADE_SECONDS=0.30
+
+
 def cutaway_ranges(shot):
     """Filmed-3D ranges: the outer parts outside the protected
     recording window, capped at ~30% of the shot (Aimin
     2026-12-11: recording gameplay is the main footage, about
     7割; the 3D camera is the accent, about 3割, and never
-    replaces the kill moment).  The normal 3.6s shot already
-    sits at 60/216 = 27.8% cutaway; the cap only bites on
-    unusually long non-finale shots.  The finale's long tail
-    is exempt -- that linger is the janetto-style ending.
-    Ranges shrink from the shot edges inward, keeping the part
-    adjacent to the protected window, and never below the
-    12-frame minimum that makes a cutaway readable."""
+    replaces the kill moment).  The normal 3.6s shot sits at
+    48/216 = 22% cutaway once the 0.2s tail blink is dropped;
+    the cap only bites on unusually long non-finale shots.  The
+    finale's long tail is exempt -- that linger is the
+    janetto-style ending.  Ranges shrink from the shot edges
+    inward, keeping the part adjacent to the protected window,
+    and never below MIN_CUTAWAY_FRAMES."""
     n=shot["output_end"]-shot["output_start"]
     keep=protected_ranges(shot); out=[];cursor=0
     for a,b in keep:
-        if a-cursor>=12:out.append((cursor,a))
+        if a-cursor>=MIN_CUTAWAY_FRAMES:out.append((cursor,a))
         cursor=b
-    if n-cursor>=12:out.append((cursor,n))
+    if n-cursor>=MIN_CUTAWAY_FRAMES:out.append((cursor,n))
     if shot.get("finale_tail"):
         return out
     cap=int(n*0.30)
     total=sum(b-a for a,b in out)
     if total<=cap:
         return out
-    # Shrink proportionally, keeping >=12 frames each when the
-    # cap allows; leftover from rounding goes to the last range.
+    # Shrink proportionally, keeping >=MIN_CUTAWAY_FRAMES each
+    # when the cap allows.
     shrunk=[]
     for a,b in out:
-        keep_len=max(12,int((b-a)*cap/total)) if cap>=12*len(out) else (b-a)*cap//total
+        keep_len=(max(MIN_CUTAWAY_FRAMES,int((b-a)*cap/total))
+                  if cap>=MIN_CUTAWAY_FRAMES*len(out) else (b-a)*cap//total)
         keep_len=min(b-a,keep_len)
         if a==0:
             shrunk.append((b-keep_len,b))
         else:
             shrunk.append((a,a+keep_len))
-    return [(a,b) for a,b in shrunk if b-a>=12] or out[:1]
+    return [(a,b) for a,b in shrunk if b-a>=MIN_CUTAWAY_FRAMES] or out[:1]
+
+
+def _cutaway_graph(ranges,n):
+    """Filter fragment mixing the filmed camera over [game].
+
+    Input labels: [game] (recording) and [cam] (filmed 3D), both
+    already normalized/trimmed to n frames.  Output label [v].
+    Each range gets its own alpha-faded branch of [cam] and an
+    overlay whose enable window is widened by the crossfade
+    half-width, so the switch is a 0.30s crossfade centred on
+    the boundary instead of a hard cut between two very
+    different angles (the jerk Aimin reported).  A range touching
+    the shot start/end does not fade at that edge: the descent
+    start already matches the recording angle, and the finale
+    tail should linger, not dissolve away."""
+    half=CUTAWAY_CROSSFADE_SECONDS/2
+    parts=[]
+    if len(ranges)==1:
+        parts.append("[cam]split=1[cam0]")
+    else:
+        labels="".join(f"[cam{i}]" for i in range(len(ranges)))
+        parts.append(f"[cam]split={len(ranges)}{labels}")
+    current="game"
+    for i,(a,b) in enumerate(ranges):
+        fades="format=yuva420p"
+        if a>0:
+            fades+=f",fade=t=in:st={max(0.,a/FPS-half):.6f}:d={CUTAWAY_CROSSFADE_SECONDS:.3f}:alpha=1"
+        if b<n:
+            fades+=f",fade=t=out:st={max(0.,b/FPS-half):.6f}:d={CUTAWAY_CROSSFADE_SECONDS:.3f}:alpha=1"
+        parts.append(f"[cam{i}]{fades}[camf{i}]")
+        lo=max(0.,a/FPS-half) if a>0 else 0.
+        hi=min(n/FPS,b/FPS+half) if b<n else n/FPS
+        out_label="v" if i==len(ranges)-1 else f"mix{i}"
+        parts.append(f"[{current}][camf{i}]overlay=shortest=1:eof_action=endall:"
+                     f"enable='gte(t,{lo:.6f})*lt(t,{hi:.6f})'[{out_label}]")
+        current=out_label
+    return ";".join(parts)+";"
 
 
 def _event_times(shot):
@@ -309,7 +361,14 @@ def _effect_filters(effects, shot, size):
         f.append(f"scale=iw/2:ih/2:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1{enable},scale={w}:{h}:flags=bilinear")
     k = e.get("vignette_fx")
     if k:
-        f.append(f"vignette=angle={1.05 - 0.45 * k:.3f}")
+        # Measured with FFmpeg: vignette angle is NOT a strength
+        # knob that decreases -- larger angle is far stronger
+        # (corner brightness on white: 0.4->186, 0.628->112,
+        # 1.0->15, 1.3->0).  The old 1.05-0.45k put auto shots
+        # (k~0.1-0.2) at angle ~0.96-1.0, i.e. near-black
+        # corners (Aimin 2026-12-11: too dark).  0.30+0.25k is
+        # monotonic in k and stays a faint edge darkening.
+        f.append(f"vignette=angle={0.30 + 0.25 * k:.3f}")
     k = e.get("glint")
     if k:
         f.append("unsharp=lx=5:ly=5:la=0.45")
@@ -527,9 +586,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         if not ranges:raise media.MediaError("No safe camera cutaway interval")
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",
                "-protocol_whitelist","file,pipe","-i",capture]
-        cond="+".join(f"gte(t,{sec(a)})*lt(t,{sec(b)})" for a,b in ranges)
         graph+=(f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[cam];"
-                f"[game][cam]overlay=shortest=1:eof_action=endall:enable='{cond}'[v];")
+                +_cutaway_graph(ranges,n))
         start="[v]"
     else:start="[game]"
     graph+=start+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
