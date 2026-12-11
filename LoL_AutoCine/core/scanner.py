@@ -9,6 +9,13 @@ Replay中の /liveclientdata/eventdata は「現在の再生時刻までのイ�
 続いたまま終端へ到達してリプレイが終了し得た。こちらは終端に近づいたら
 1倍速へ落とし、終端到達前に必ず一時停止してから、停止状態で終端付近へ
 seek して最終イベントを取得する。再生状態のまま終端へは進まない。
+
+開始処理も安全側に倒している (2026-12-11 実機で読み込み直後のスキャン中に
+接続が切れた対策): 読み込み直後はクライアント側でリプレイの初期化が
+終わっていない可能性があり、seek(0) と8倍速をいきなり送るのは避ける。
+seeking が終わるまで待ち、一時停止してから seek(0) し、最初は2倍速で
+流して試合時間10秒を過ぎてから scan_speed へ上げる。スキャン時間への
+影響は、最初の10秒分が 10/2 - 10/8 = 約3.8秒増えるだけである。
 """
 from __future__ import annotations
 import json
@@ -42,6 +49,14 @@ class ScanResult:
     length: float
     complete: bool
     events: list = field(default_factory=list)  # every normalized match event, for later filtering
+    # True when loaded from a saved scan-events.json instead of a fresh
+    # 8x scan (replay_flow.load_saved_scan).  Lets the GUI log the reuse
+    # honestly instead of claiming a scan just ran.
+    reused: bool = False
+    # Match time a resumed scan continued from (0.0 = fresh scan).
+    # Set when a saved partial scan was picked up after a crash /
+    # stop, so the GUI can log that it did not start over.
+    resumed_from: float = 0.0
 
 
 def _norm_event(e: dict) -> Optional[dict]:
@@ -56,16 +71,82 @@ def _norm_event(e: dict) -> Optional[dict]:
     }
 
 
+# 既定は8倍速のまま (Aimin要求: 速度を下げず8倍速で安定させる)。
+# 対策は速度ではなく、API負荷の削減 (eventdata取得と進捗通知の
+# 間引き、不要な書き込みの削減)、開始時の安定待ちと段階的な速度上げ、
+# 落ちても続きから集められる途中保存、完了済みスキャンの再利用。
+DEFAULT_SCAN_SPEED = 8.0
+
+PARTIAL_SCHEMA = "AC_MONTAGE_SCAN_PARTIAL_V1"
+
+
+def _load_partial(partial_path, length):
+    """Saved mid-scan progress, or None.
+
+    Only a partial for the same replay length is resumed; anything
+    missing / corrupt / mismatched is ignored and the scan starts
+    from the beginning (the partial is overwritten as it goes).
+    """
+    if not partial_path:
+        return None
+    try:
+        data = json.loads(Path(partial_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != PARTIAL_SCHEMA:
+        return None
+    saved_length = data.get("length")
+    last_time = data.get("last_time")
+    events = data.get("events")
+    if not isinstance(saved_length, (int, float)) \
+            or abs(float(saved_length) - length) > 0.05:
+        return None
+    if not isinstance(last_time, (int, float)) \
+            or not 0 < float(last_time) < length:
+        return None
+    if not isinstance(events, list) \
+            or not all(isinstance(e, dict) and "EventID" in e
+                       for e in events):
+        return None
+    return float(last_time), events
+
+
+def _save_partial(partial_path, length, last_time, events):
+    """Best-effort atomic save of mid-scan progress."""
+    if not partial_path:
+        return
+    try:
+        path = Path(partial_path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(
+            {"schema": PARTIAL_SCHEMA, "length": length,
+             "last_time": last_time, "events": events},
+            ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _delete_partial(partial_path):
+    if not partial_path:
+        return
+    try:
+        Path(partial_path).unlink()
+    except OSError:
+        pass
+
+
 def scan_kills(
     api: ReplayAPI,
     player: Optional[Player],
     progress: Optional[Callable] = None,
     stop=None,
-    scan_speed: float = 8.0,
-    poll: float = 0.4,
+    scan_speed: float = DEFAULT_SCAN_SPEED,
+    poll: float = 0.5,
     stall_limit: float = 10.0,
     diag_dir: Optional[Path] = None,
     event_mode: str = "kill",  # kill / assist / both
+    partial_path=None,
 ) -> ScanResult:
     """progress(pct, cur_time, length, n_events, n_kills) を随時呼ぶ。"""
     pb = api.playback()
@@ -80,15 +161,49 @@ def scan_kills(
     # 到達前に一時停止してから停止状態で終端付近へ seek して回収する。
     slow_zone = max(6.0, scan_speed * (poll + 0.6) + 4.0)
     end_margin = max(1.5, poll + 1.1)
-    current_speed = scan_speed if length > slow_zone else min(1.0, scan_speed)
+    # 開始直後は2倍速から。終端ゾーン内しかない短いリプレイは1倍速のまま。
+    start_speed = min(2.0, scan_speed)
+    current_speed = start_speed if length > slow_zone else min(1.0, scan_speed)
+    ramp_at = 10.0  # この試合時間を過ぎたら scan_speed へ上げる
 
-    api.set_playback(paused=True)
-    api.seek(0.0)
-    api.set_playback(speed=current_speed, paused=False)
+    # 読み込み直後は seeking 中のことがある。落ち着くまで待ってから
+    # 一時停止・seek(0) する (最大約5秒。終わらなければそのまま進む)。
+    settle_deadline = time.time() + 5.0
+    while pb.get("seeking") and time.time() < settle_deadline:
+        if stop is not None and stop.is_set():
+            break
+        time.sleep(0.25)
+        pb = api.playback()
 
+    # 途中保存があれば続きから集める (接続切れ・停止で捨てない)。
+    # 再開位置の少し前へ戻して境界のイベントを取り直す (EventIDで
+    # 重複除去される)。長さが合わない途中保存は無視して最初から。
+    partial = _load_partial(partial_path, length)
+    resumed_from = partial[0] if partial else 0.0
     seen: dict = {}      # EventID -> raw event
     all_events: list = []
+    if partial:
+        for e in partial[1]:
+            key = int(e.get("EventID", len(all_events)))
+            if key not in seen:
+                seen[key] = e
+                all_events.append(e)
+
+    api.set_playback(paused=True)
+    api.seek(max(0.0, resumed_from - 2.0) if resumed_from else 0.0)
+    api.set_playback(speed=current_speed, paused=False)
+
     last_t, last_move = -1.0, time.time()
+    # 途中保存の再開位置は「最後にイベントを回収した時刻」にする。
+    # 再生位置だけ進んで回収していない区間があると、再開時に
+    # その区間のイベントを取りこぼすため。
+    last_collect_t = resumed_from
+    last_collect_wall = 0.0
+    saved_count = len(all_events)
+    last_save = time.time()
+    last_progress_wall = 0.0
+    last_progress_pct = -1
+    last_stall_write = 0.0
     complete = False
 
     def collect() -> None:
@@ -129,9 +244,31 @@ def scan_kills(
                 break
             pb = api.playback()
             t = float(pb.get("time", 0.0))
-            collect()
+            # API負荷削減: eventdata は全イベントを返す重い取得なので、
+            # 毎ポーリングではなく試合時間10秒ごと (8倍速で約1.25秒
+            # ごと) に間引く。従来は0.4秒ごとに playback+eventdata の
+            # 2取得 (5回/秒) だったのが、playback 2回/秒+eventdata
+            # 約0.8回/秒になる。最終回収は終端で必ず行う。
+            if t - last_collect_t >= 10.0 \
+                    or time.time() - last_collect_wall >= 2.0:
+                collect()
+                last_collect_t = max(last_collect_t, t)
+                last_collect_wall = time.time()
+                if partial_path and len(all_events) != saved_count:
+                    # 落ちても続きから集められるよう途中経過を保存。
+                    _save_partial(partial_path, length,
+                                  last_collect_t, all_events)
+                    saved_count = len(all_events)
+                    last_save = time.time()
             if progress:
-                progress(min(100.0, 100.0 * t / length), t, length, len(all_events), count_kills())
+                # 進捗通知も間引く (GUIキューと再描画の負荷削減)。
+                pct = min(100.0, 100.0 * t / length)
+                if int(pct) != last_progress_pct \
+                        or time.time() - last_progress_wall >= 1.0:
+                    progress(pct, t, length, len(all_events),
+                             count_kills())
+                    last_progress_pct = int(pct)
+                    last_progress_wall = time.time()
             if length - t <= end_margin:
                 # 終端到達前に必ず一時停止する。停止状態で終端付近へ
                 # seek し、再生再開せずに最終イベントを回収する。
@@ -141,7 +278,13 @@ def scan_kills(
                 api.seek(max(0.0, length - 0.5))
                 time.sleep(0.3)
                 collect()
+                last_collect_t = max(last_collect_t, length - 0.5)
                 break
+            if current_speed < scan_speed and t >= ramp_at \
+                    and length - t > slow_zone:
+                # 開始直後の低速区間を抜けたら通常のスキャン速度へ。
+                current_speed = scan_speed
+                api.set_playback(paused=False, speed=current_speed)
             if current_speed > 1.0 and length - t <= slow_zone:
                 # ポーリング間隔で終端を飛び越えない速度へ落とす。
                 current_speed = 1.0
@@ -150,15 +293,27 @@ def scan_kills(
             if t > last_t + 0.05:
                 last_t, last_move = t, time.time()
             elif time.time() - last_move > 2.0:
-                api.set_playback(paused=False, speed=current_speed)
+                # 再開の書き込みは2秒に1回まで (不要な書き込み削減)。
+                if time.time() - last_stall_write >= 2.0:
+                    api.set_playback(paused=False, speed=current_speed)
+                    last_stall_write = time.time()
                 if time.time() - last_move > stall_limit:
                     raise ReplayApiError("再生が進みません (スキャン中に停止)。LoLが前面で動作しているか確認してください。")
             time.sleep(poll)
+    except BaseException:
+        # 接続切れ等で落ちても、集めた分は次回の再開用に残す。
+        if not complete:
+            _save_partial(partial_path, length, last_collect_t, all_events)
+        raise
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
         except ReplayApiError:
             pass
+    if complete:
+        _delete_partial(partial_path)
+    else:
+        _save_partial(partial_path, length, last_collect_t, all_events)
 
     raw_kills = []
     for e in all_events:
@@ -183,7 +338,8 @@ def scan_kills(
                 ensure_ascii=False, indent=2),
             encoding="utf-8")
     return ScanResult(len(all_events), kills, length, complete,
-                      [ne for e in all_events if (ne := _norm_event(e)) is not None])
+                      [ne for e in all_events if (ne := _norm_event(e)) is not None],
+                      resumed_from=resumed_from)
 
 
 

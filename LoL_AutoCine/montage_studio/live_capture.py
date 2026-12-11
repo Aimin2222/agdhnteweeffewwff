@@ -19,6 +19,11 @@ import threading
 import wave
 import math
 
+from core.replay_api import (
+    ReplayApiError,
+    connection_lost_message,
+    is_connection_error,
+)
 from . import media
 from .capture_bridge import bind_capture_arguments, draft_handoff
 from .planner import FPS, PlanError, Sync, norm, number
@@ -315,7 +320,7 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
     return selection
 
 
-def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None):
+def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
     """
@@ -415,7 +420,7 @@ def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=
     return results
 
 
-def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None,backend=None):
+def _collect_event_export_impl(project,options,dest,*,stop=None,progress=lambda s:None,backend=None):
     """Create a source event file on a user-confirmed, already-open replay.
     This is not independent ROFL-content identity proof. For hybrid, capture
     later performs a fresh full scan comparison after analysis.
@@ -453,3 +458,29 @@ def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None
     with Path(dest).open("x",encoding="utf-8") as f:
         json.dump(result,f,ensure_ascii=False,allow_nan=False)
     return result
+
+
+def _convert_replay_error(fn):
+    """Replay API failures become PlanError with Japanese guidance.
+
+    A broken connection (LoL client crashed mid-scan / mid-filming)
+    must not surface as the raw English socket exception; the
+    original message is kept in parentheses for the log.
+    """
+    try:
+        return fn()
+    except ReplayApiError as e:
+        if is_connection_error(e):
+            raise PlanError(connection_lost_message(e)) from e
+        raise PlanError(str(e)) from e
+
+
+def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None):
+    return _convert_replay_error(lambda: _capture_shots_impl(
+        project,plan,options,root,ffmpeg,ffprobe,shot_ids=shot_ids,
+        stop=stop,progress=progress,backend=backend))
+
+
+def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None,backend=None):
+    return _convert_replay_error(lambda: _collect_event_export_impl(
+        project,options,dest,stop=stop,progress=progress,backend=backend))

@@ -33,8 +33,19 @@ import time
 from pathlib import Path
 
 from core.players import Player, parse_players
-from core.replay_api import ReplayAPI, ReplayApiError
-from core.scanner import Kill, ScanResult, filter_scanned_events, scan_kills
+from core.replay_api import (
+    ReplayAPI,
+    ReplayApiError,
+    connection_lost_message,
+    is_connection_error,
+)
+from core.scanner import (
+    DEFAULT_SCAN_SPEED,
+    Kill,
+    ScanResult,
+    filter_scanned_events,
+    scan_kills,
+)
 from .planner import PlanError
 
 EXPORT_SCHEMA = "AC_MONTAGE_EVENT_EXPORT_V1"
@@ -135,6 +146,8 @@ def fetch_players(api, stop=None):
             time.sleep(FETCH_PLAYERLIST_INTERVAL)
         players = parse_players(raw)
     except ReplayApiError as e:
+        if is_connection_error(e):
+            raise PlanError(connection_lost_message(e)) from e
         raise PlanError(f"プレイヤー一覧を取得できませんでした：{e}") from e
     warning = None
     if len(players) < EXPECTED_PLAYERS:
@@ -142,19 +155,137 @@ def fetch_players(api, stop=None):
     return players, warning
 
 
-def scan_match(api, progress=None, stop=None):
+def load_saved_scan(rofl_path, expected_length=None):
+    """Load a complete saved scan export beside the ROFL, or None.
+
+    The scan export (<ROFL-stem>.scan-events.json, scan_events_path's
+    beside-the-ROFL location) survives app restarts, unlike the
+    in-memory cache.  Reusing it avoids re-running the 8x scan --
+    which on the real machine crashed the LoL client mid-playback
+    even for a ROFL that had already been scanned successfully.
+
+    Returns a ScanResult with reused=True only when the file is a
+    complete, well-formed export whose length matches
+    expected_length (the live replay length, same 0.05s tolerance as
+    live_capture.match_scan).  Missing / corrupt / incomplete /
+    length-mismatched files return None and the caller re-scans.
+    Same-match verification is NOT skipped by reuse: the caller still
+    compares roster and kills against the dor side as usual.
+    """
+    if not rofl_path:
+        return None
+    path = scan_events_path(rofl_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema") != EXPORT_SCHEMA or data.get("complete") is not True:
+        return None
+    length = data.get("length")
+    if not isinstance(length, (int, float)) or isinstance(length, bool) \
+            or not 0 < float(length) <= 7200:
+        return None
+    length = float(length)
+    if expected_length is not None \
+            and abs(length - float(expected_length)) > 0.05:
+        return None
+    raw_events = data.get("events")
+    if not isinstance(raw_events, list) or not raw_events:
+        return None
+    events = []
+    seen_ids = set()
+    for row in raw_events:
+        if not isinstance(row, dict):
+            return None
+        event_id = row.get("event_id")
+        event_time = row.get("time")
+        killer = row.get("killer")
+        victim = row.get("victim")
+        assisters = row.get("assisters")
+        if type(event_id) is not int or event_id < 0 \
+                or event_id in seen_ids:
+            return None
+        if not isinstance(event_time, (int, float)) \
+                or isinstance(event_time, bool) \
+                or not 0 <= float(event_time) <= length + 1.0:
+            return None
+        if not isinstance(killer, str) or not killer.strip() \
+                or not isinstance(victim, str) or not victim.strip():
+            return None
+        if not isinstance(assisters, list) \
+                or not all(isinstance(a, str) for a in assisters):
+            return None
+        seen_ids.add(event_id)
+        events.append({"event_id": event_id, "time": float(event_time),
+                       "killer": killer, "victim": victim,
+                       "assisters": list(assisters)})
+    events.sort(key=lambda e: e["time"])
+    return ScanResult(len(events), [], length, True, events, reused=True)
+
+
+def scan_partial_path(rofl_path):
+    """Where mid-scan progress is kept, beside the ROFL."""
+    rofl = Path(rofl_path)
+    return rofl.with_name(rofl.stem + ".scan-partial.json")
+
+
+def scan_match(api, progress=None, stop=None, rofl_path=None,
+               scan_speed=DEFAULT_SCAN_SPEED):
     """Scan the whole match once, without a player filter (design 4.2).
+
+    When rofl_path is given and a complete saved scan export beside
+    the ROFL matches the live replay length, it is loaded and
+    returned (reused=True) instead of re-running the 8x scan; the
+    GUI logs the reuse.  Length mismatch / incomplete / corrupt
+    saved files fall through to a fresh scan.
 
     scan_kills(api, player=None, event_mode="both") collects every
     ChampionKill event; the target filter is applied in memory later,
     so switching targets never re-scans. Only a complete scan is
     returned; a stopped or stalled scan raises PlanError and is never
-    cached. ReplayApiError (stall / no length) is converted to PlanError.
+    cached. ReplayApiError is converted to PlanError; a broken
+    connection becomes Japanese guidance (the raw exception is kept
+    in parentheses for the log).
     """
+    if rofl_path:
+        try:
+            live_length = float(api.playback().get("length", 0.0))
+        except ReplayApiError as e:
+            if is_connection_error(e):
+                raise PlanError(connection_lost_message(e)) from e
+            raise PlanError(str(e)) from e
+        if live_length > 0:
+            saved = load_saved_scan(rofl_path, live_length)
+            if saved is not None:
+                # Complete saved scan wins; any stale partial is moot.
+                try:
+                    scan_partial_path(rofl_path).unlink()
+                except OSError:
+                    pass
+                if progress:
+                    progress(100.0, saved.length, saved.length,
+                             len(saved.events), len(saved.events))
+                return saved
     try:
-        result = scan_kills(api, player=None, progress=progress, stop=stop,
-                            event_mode="both")
+        # Mid-scan progress is kept beside the ROFL so a crash /
+        # stop does not throw away the events already collected;
+        # the next scan resumes from there (scanner partial_path).
+        result = scan_kills(
+            api, player=None, progress=progress, stop=stop,
+            scan_speed=scan_speed, event_mode="both",
+            partial_path=(scan_partial_path(rofl_path)
+                          if rofl_path else None))
     except ReplayApiError as e:
+        if is_connection_error(e):
+            message = connection_lost_message(e)
+            if rofl_path and scan_partial_path(rofl_path).exists():
+                # Collected events are kept; the next scan resumes.
+                message += ("。集めた分は保存してあるので、リプレイを"
+                            "再生し直してスキャンを押すと、続きから"
+                            "集めます")
+            raise PlanError(message) from e
         raise PlanError(str(e)) from e
     if not result.complete:
         raise PlanError("スキャンが完了しませんでした。LoL を前面にして、もう一度スキャンしてください")

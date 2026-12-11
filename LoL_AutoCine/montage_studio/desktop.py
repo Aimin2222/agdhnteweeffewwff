@@ -1658,8 +1658,13 @@ class Studio:
                 from core.replay_api import ReplayAPI
                 api=ReplayAPI()
                 try:
+                    # A complete saved scan beside the ROFL is reused
+                    # instead of re-running the 8x scan (app restarts
+                    # lose the in-memory cache; re-scanning crashed
+                    # the client on the real machine).
                     result=scan_match(api,progress=lambda *a:self.messages.put(("scan_progress",a)),
-                                      stop=self._scan_stop)
+                                      stop=self._scan_stop,
+                                      rofl_path=self.replay_flow.rofl_path)
                 finally:
                     api.close()
                 self.messages.put(("scan_done",result))
@@ -1687,8 +1692,13 @@ class Studio:
         output=self.fields["output"].get().strip()
         dest=self.replay_flow.export_path(output or None)
         written=write_events_json(result,dest)
-        if reused:
+        if getattr(result,"reused",False):
+            self.append(f"保存済みのスキャン結果を再利用しました（再スキャンしていません）：{len(result.events)}件のイベント／{written}")
+        elif reused:
             self.append(f"スキャン済みの試合イベントを再利用しました：{len(result.events)}件のイベント／{written}")
+        elif getattr(result,"resumed_from",0):
+            at=result.resumed_from
+            self.append(f"前回の途中（{int(at//60)}分{int(at%60):02d}秒）から再開してスキャンが完了しました：{len(result.events)}件のイベント／{written}")
         else:
             self.append(f"スキャンが完了しました：{len(result.events)}件のイベント／{written}")
         if self.material_source.get()=="combined":

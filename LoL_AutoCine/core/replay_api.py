@@ -16,6 +16,57 @@ class ReplayApiError(Exception):
     pass
 
 
+class ReplayConnectionError(ReplayApiError):
+    """The Replay API connection itself broke (client gone / crashed).
+
+    Distinct from an HTTP error response: on the real machine this is
+    what a LoL client crash looks like from the API side, e.g.
+    "GET /replay/playback -> Remote end closed connection without
+    response".  Callers convert it to CONNECTION_LOST_MESSAGE so the
+    user sees Japanese guidance instead of the raw English exception.
+    """
+
+
+CONNECTION_LOST_MESSAGE = (
+    "リプレイとの接続が切れました。LoLクライアントが落ちていないか"
+    "確認して、リプレイを再生し直してからもう一度試してください")
+
+_CONNECTION_PATTERNS = (
+    "remote end closed connection",
+    "remote disconnected",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "eof occurred",
+    "timed out",
+    "timeout",
+    "urlopen error",
+    "winerror 10054",
+    "winerror 10061",
+    "errno 104",
+    "errno 111",
+)
+
+
+def is_connection_error(exc) -> bool:
+    """True when exc means the Replay API connection broke.
+
+    Covers ReplayConnectionError plus message patterns, so fakes and
+    other layers that raise a plain ReplayApiError with a socket
+    message are still recognised.
+    """
+    if isinstance(exc, ReplayConnectionError):
+        return True
+    text = str(exc).lower()
+    return any(pattern in text for pattern in _CONNECTION_PATTERNS)
+
+
+def connection_lost_message(exc) -> str:
+    """Japanese guidance with the original exception kept for the log."""
+    return f"{CONNECTION_LOST_MESSAGE}（{exc}）"
+
+
 class ReplayAPI:
     def __init__(self, base: str = "https://127.0.0.1:2999", timeout: float = 3.0):
         self.base = base.rstrip("/")
@@ -68,7 +119,8 @@ class ReplayAPI:
                     try: self._conn.close()
                     except Exception: pass
                     self._conn = None
-                    raise ReplayApiError(f'{method} {path} -> {exc}') from exc
+                    raise ReplayConnectionError(
+                        f'{method} {path} -> {exc}') from exc
         except ReplayApiError:
             raise
         except Exception as exc:
