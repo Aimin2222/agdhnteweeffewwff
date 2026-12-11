@@ -19,7 +19,8 @@ from . import media
 from .auto_judgment import auto_judgment_summary, styles_for_plan
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import capture_shots, collect_event_export, validate_capture_options
-from .planner import FPS, PlanError, Sync, number, truncate_plan
+from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
+                      Sync, number, truncate_plan)
 from .project import output_mode_of, prepare, revise_plan
 from .capture_bridge import draft_handoff
 from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
@@ -503,11 +504,17 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                 raise PlanError(f"リプレイモードでは全ショットの3D撮影が必要です（{sid} の撮影がありません）")
             encode_progress.segment_start(i,len(shots))
             offset=capture.get("qa",{}).get("native_audio_offset",0.)
+            head=_capture_head_offset(capture)
             row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"],
                                capture_audio=root/capture["audio"],
-                               capture_audio_offset=offset,
-                               capture_offset=_capture_head_offset(capture),
+                               # The video head seek (capture_offset)
+                               # shifts the filmed footage earlier by
+                               # `head`; seek the native WAV by the
+                               # same amount or game audio would lead
+                               # the picture by the correction.
+                               capture_audio_offset=min(3.,offset+head),
+                               capture_offset=head,
                                encoder_policy=encoder_policy,aspect=aspect,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
             encode_progress.segment_done(i,len(shots),n)
@@ -706,6 +713,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     f"楽曲が終わるため、{keep}ショット目までで"
                     "終わりにして書き出します"
                     f"（残り{len(dropped)}ショットは切り捨てました）")
+                if plan["truncation"]["events"][-1].get(
+                        "all_kill_scenes_dropped"):
+                    progress(ALL_KILL_SCENES_DROPPED_WARNING)
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
             # explicit "nvenc" policy raises PlanError here when NVENC

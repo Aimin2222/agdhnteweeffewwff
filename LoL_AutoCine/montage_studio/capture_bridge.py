@@ -67,8 +67,9 @@ def choose_scene_camera(roles, span_seconds, is_finale, approved_styles,
     Returns (style, template_params, reason).  Preference by scene:
     finale and single kills use lolnam cinema (smooth orbit),
     multi-kills use the closer third-person follow so successive
-    kills stay framed, assist/death scenes use third, and very long
-    scenes use the wide manual top view.  Only approved styles are
+    kills stay framed, assist/death scenes use a widened third
+    (below), and very long scenes use the wide manual top view.
+    Only approved styles are
     chosen; with the legacy approval of ["third"] alone the result
     is third, exactly the previous behaviour.
     """
@@ -88,12 +89,28 @@ def choose_scene_camera(roles, span_seconds, is_finale, approved_styles,
         reason = "単独キルのためlolnamシネマ（滑らかな回り込み）"
     else:
         preference = ("third", "lolnam_cinema", "cinema_top")
-        reason = "アシスト／デス場面のため三人称追従"
+        reason = ("アシスト／デス場面のため広めの三人称追従"
+                  "（キラーと被害者を画角に入れる）")
     approved = [s for s in (approved_styles or ()) if s in SCENE_STYLES]
     style = next((s for s in preference if s in approved), None)
     _need(style is not None, "side-specific 1x camera approval required")
     params = dict(_FINALE_PARAMS if (is_finale and style == "lolnam_cinema")
                   else _SCENE_PARAMS[style])
+    if kills == 0 and not is_finale:
+        # Assist/death scene: the camera locks onto the target
+        # (the assister, or the victim), but the kill moment is
+        # the killer -> victim pair, who may sit at the frame edge
+        # or outside a close follow.  Pull the camera back and up
+        # (third_dist 950 -> 1500, elevation 28 -> 38 degrees) so
+        # the pair is far more likely to be in frame during the
+        # cutaway; the kill instant itself is additionally
+        # protected on the original gameplay footage
+        # (-1.2/+1.4s).  A hard guarantee is not possible here:
+        # event records carry no champion coordinates, so the
+        # camera cannot be aimed at the killer/victim midpoint
+        # without a live-position read at filming time.
+        params.update({"third_dist": 1500.0, "third_elev": 38.0,
+                       "dist_scale": 1.0})
     if style != preference[0]:
         reason += f"（{preference[0]}未承認のため{style}）"
     if not is_finale:
@@ -383,6 +400,9 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    game_audio=True, motion_arc=params["motion_arc"],
                    motion_dolly=params["motion_dolly"],
                    motion_profile=params["motion_profile"],
+                   third_dist=params.get("third_dist", 950.0),
+                   third_elev=params.get("third_elev", 28.0),
+                   dist_scale=params.get("dist_scale", 0.8),
                    smart_highlight_enabled=False,
                    highlight_pulse=0., encoder_policy="auto",
                    hide_hud=True, keep_champion_bars=True)

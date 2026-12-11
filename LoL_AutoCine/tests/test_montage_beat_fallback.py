@@ -108,8 +108,10 @@ class TestBeatFallback(unittest.TestCase):
                             for w in plan["warnings"]))
 
     def test_multi_kill_group_extended_pre(self):
-        # Two kills 1s apart form one group; first beat at 3.5s.
-        beats = [3.5 + 0.4 * k for k in range(60)]
+        # Two kills 1s apart form one group; first beat at 4.5s
+        # (past the multikill normal pre-roll of 2.5s, inside the
+        # extended pre-roll window).
+        beats = [4.5 + 0.4 * k for k in range(60)]
         plan = make_plan(impacts([250.0, 251.0, 700.0]), SYNC,
                          VIDEO_FRAMES, beats, 30 * FPS)
         self.assertEqual(len(plan["shots"]), 2)

@@ -52,6 +52,57 @@ CINEMA_STYLES = ("cinema", "cinema_top", "third_cinema", "lolnam_cinema", "geo_a
 BASE_FOV = 60.0
 ZERO = {"x": 0.0, "y": 0.0, "z": 0.0}
 
+# --- Smoothness: latency prediction + low-pass filter (2026-12-11) ---
+# The jerk Aimin sees is not the send rate: it is the *variance* of
+# Replay API latency (measured max waits 25-45ms).  A pose computed
+# for time t only reaches the screen one latency later, so the
+# camera trails the plan and then jumps when a slow call lands.
+# Two coupled fixes, both pure functions:
+#   1. Prediction: evaluate the plan pose at t + lead, where lead
+#      is the recently observed API latency, capped so a latency
+#      spike can never fling the camera ahead of the action.  The
+#      offset is target-relative (engine TargetLock follows the
+#      champion), so predicting the analytic pose trajectory is
+#      exactly predicting where the camera must be when the write
+#      lands; no champion-position estimate is needed.
+#   2. Low-pass (EMA) filter on the sent offset/rotation/FOV with
+#      a slightly longer time constant than before.  Because the
+#      offset is target-relative, this filter only smooths the
+#      orbit move itself -- it cannot make target tracking lag.
+#      Prediction (1) cancels the filter's group delay.
+PREDICT_LEAD_CAP_SECONDS = 0.060
+OFFSET_FILTER_TAU = 0.130
+ROTATION_FILTER_TAU = 0.110
+FOV_FILTER_TAU = 0.100
+
+
+def predict_lead_seconds(recent_latency_ms: float) -> float:
+    """How far ahead of the clock to evaluate the camera pose.
+
+    recent_latency_ms is the EMA of observed set_render durations
+    (0 before the first call).  Non-finite/negative input means no
+    prediction; the cap keeps a spike from overshooting.
+    """
+    try:
+        ms = float(recent_latency_ms)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(ms) or ms <= 0.0:
+        return 0.0
+    return min(PREDICT_LEAD_CAP_SECONDS, ms / 1000.0)
+
+
+def ema_alpha(dt: float, tau: float) -> float:
+    """Frame-rate independent EMA coefficient for time constant tau."""
+    if dt <= 0.0 or tau <= 0.0:
+        return 1.0
+    return 1.0 - math.exp(-dt / tau)
+
+
+def ema_step(previous: float, target: float, dt: float, tau: float) -> float:
+    """One low-pass step; a step input reaches 63% in tau seconds."""
+    return previous + (target - previous) * ema_alpha(dt, tau)
+
 
 def _hermite(a: float, b: float, ta: float, tb: float, u: float) -> float:
     """2点間を滑らかにつなぐHermite補間。"""
@@ -928,22 +979,26 @@ class CameraDirector:
                 self._last_speed = current_speed
 
                 body = {}
+                # Prediction: pose for when this write will land,
+                # not for now (see predict_lead_seconds).  Playback
+                # speed stays on the real clock above.
+                t_pose = t + predict_lead_seconds(self._recent_render_ms)
                 if plan.style in CINEMA_STYLES or plan.camera_control_mode in ("fixed_auto", "full_auto"):
-                    target_fov = float(plan.fov_at(t))
-                    alpha = 1.0 - math.exp(-real_dt / 0.075) if self._smooth_fov is not None else 1.0
+                    target_fov = float(plan.fov_at(t_pose))
+                    alpha = ema_alpha(real_dt, FOV_FILTER_TAU) if self._smooth_fov is not None else 1.0
                     self._smooth_fov = target_fov if self._smooth_fov is None else self._smooth_fov + (target_fov - self._smooth_fov) * alpha
                     body["fieldOfView"] = round(self._smooth_fov, 3)
                 if rig is not None and rig.mode == "fps":
-                    target_offset = tuple(float(v) for v in plan.offset_at(t))
-                    smoothing = 0.125 if plan.smart_composition else 0.095
-                    alpha = 1.0 - math.exp(-real_dt / smoothing) if self._smooth_offset is not None else 1.0
+                    target_offset = tuple(float(v) for v in plan.offset_at(t_pose))
+                    smoothing = 0.16 if plan.smart_composition else OFFSET_FILTER_TAU
+                    alpha = ema_alpha(real_dt, smoothing) if self._smooth_offset is not None else 1.0
                     self._smooth_offset = target_offset if self._smooth_offset is None else tuple(a + (b - a) * alpha for a, b in zip(self._smooth_offset, target_offset))
                     x, y, z = self._smooth_offset
                     body["selectionOffset"] = {"x": x, "y": y, "z": z}
                     self.min_cam_height = y if self.min_cam_height is None else min(self.min_cam_height, y)
-                    rot = plan.rotation_at(t)
+                    rot = plan.rotation_at(t_pose)
                     if rot is not None:
-                        alpha_r = 1.0 - math.exp(-real_dt / 0.085) if self._smooth_rot is not None else 1.0
+                        alpha_r = ema_alpha(real_dt, ROTATION_FILTER_TAU) if self._smooth_rot is not None else 1.0
                         if self._smooth_rot is None:
                             self._smooth_rot = {k: float(v) for k, v in rot.items()}
                         else:

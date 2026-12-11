@@ -396,6 +396,10 @@ class Studio:
         # Scene scope radio (kill only / kill+assist), always visible
         # on the simple screen; kept in sync with the checkbox above.
         self.simple_scene_scope=tk.StringVar(value="kill")
+        # Always-visible current scene scope, so kill+assist is
+        # obvious before production starts (never a silent state
+        # inherited from a preset).
+        self.simple_scene_status=tk.StringVar(value="現在：キルだけ")
         self._simple_kills=[]
         self._simple_recent_paths={}
         self.sync_status=tk.StringVar(value="")
@@ -1335,7 +1339,7 @@ class Studio:
                             command=self._on_simple_scene_scope).pack(
                                 side="left",padx=(0,10))
         ttk.Label(scene_row,
-                  text="制作ログにもどちらで作るか表示されます").pack(
+                  textvariable=self.simple_scene_status).pack(
                       side="left")
         # Same-match verification (combined path, design 3.3): shown
         # only while both sides are stacked. The button runs roster
@@ -1910,6 +1914,9 @@ class Studio:
         include=self.simple_include_assists.get()
         self.simple_scene_scope.set(
             "kill_assist" if include else "kill")
+        self.simple_scene_status.set(
+            "⚠ 現在：キル＋アシスト（アシスト場面も入ります）"
+            if include else "現在：キルだけ")
         self.replay_flow.set_include_assists(include)
         self.dor_flow.set_include_assists(include)
         self._refresh_simple_kill_list()
@@ -3379,6 +3386,12 @@ class Studio:
         # kill-list checkboxes, so nothing is excluded there.
         excluded = kill_exclude_event_ids(self._active_kill_flow(),
                                           self._is_simple_mode())
+        # State the scene scope in the log before launching, so it
+        # is visible before production starts, not only inside it.
+        self.append(
+            "場面の選び方：キル＋アシスト（アシスト場面も入ります）"
+            if self.simple_include_assists.get()
+            else "場面の選び方：キルだけ")
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
                                                   exclude_event_ids=excluded,
                                                   effects=self.effects_state.effects_dict(),
@@ -3525,15 +3538,23 @@ class Studio:
         # same-match confirmation and filming approvals are re-taken.
         self.same_match.set(False)
         self.replay_flow.same_match_confirmed=False
-        self.simple_include_assists.set(
-            bool(values.get("include_assists",False)))
-        self.simple_scene_scope.set(
-            "kill_assist" if self.simple_include_assists.get()
-            else "kill")
-        self.dor_flow.set_include_assists(
-            self.simple_include_assists.get())
-        self.replay_flow.set_include_assists(
-            self.simple_include_assists.get())
+        # Scene scope is never restored from a preset: the default
+        # is kill scenes only, and a preset saved with assists must
+        # not silently bring assist scenes back (2026-12-11: the
+        # exported montage was all assist scenes).  The user can
+        # re-select キル＋アシスト explicitly on the main screen,
+        # where the current scope is always displayed.
+        preset_assists=bool(values.get("include_assists",False))
+        self.simple_include_assists.set(False)
+        self.simple_scene_scope.set("kill")
+        self.simple_scene_status.set("現在：キルだけ")
+        self.dor_flow.set_include_assists(False)
+        self.replay_flow.set_include_assists(False)
+        if preset_assists and hasattr(self,"log"):
+            self.append(
+                "プリセットは「キル＋アシスト」でしたが、既定の"
+                "「キルだけ」に戻しました。アシスト場面も入れる場合は"
+                "「場面の選び方」で選んでください")
         self.input_mode.set(values["input_mode"])
         self.climax_align.set(values["climax_align"])
         self.climax_override.set(values["climax_override"])

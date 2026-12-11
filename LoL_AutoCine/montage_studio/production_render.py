@@ -132,13 +132,40 @@ def protected_ranges(shot):
 
 
 def cutaway_ranges(shot):
+    """Filmed-3D ranges: the outer parts outside the protected
+    recording window, capped at ~30% of the shot (Aimin
+    2026-12-11: recording gameplay is the main footage, about
+    7割; the 3D camera is the accent, about 3割, and never
+    replaces the kill moment).  The normal 3.6s shot already
+    sits at 60/216 = 27.8% cutaway; the cap only bites on
+    unusually long non-finale shots.  The finale's long tail
+    is exempt -- that linger is the janetto-style ending.
+    Ranges shrink from the shot edges inward, keeping the part
+    adjacent to the protected window, and never below the
+    12-frame minimum that makes a cutaway readable."""
     n=shot["output_end"]-shot["output_start"]
     keep=protected_ranges(shot); out=[];cursor=0
     for a,b in keep:
         if a-cursor>=12:out.append((cursor,a))
         cursor=b
     if n-cursor>=12:out.append((cursor,n))
-    return out
+    if shot.get("finale_tail"):
+        return out
+    cap=int(n*0.30)
+    total=sum(b-a for a,b in out)
+    if total<=cap:
+        return out
+    # Shrink proportionally, keeping >=12 frames each when the
+    # cap allows; leftover from rounding goes to the last range.
+    shrunk=[]
+    for a,b in out:
+        keep_len=max(12,int((b-a)*cap/total)) if cap>=12*len(out) else (b-a)*cap//total
+        keep_len=min(b-a,keep_len)
+        if a==0:
+            shrunk.append((b-keep_len,b))
+        else:
+            shrunk.append((a,a+keep_len))
+    return [(a,b) for a,b in shrunk if b-a>=12] or out[:1]
 
 
 def _event_times(shot):

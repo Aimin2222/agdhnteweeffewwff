@@ -28,10 +28,33 @@ from core.replay_api import (
 from . import media
 from .capture_bridge import SCENE_STYLES, bind_capture_arguments, draft_handoff
 from .hud import hide_hud, restore_hud
-from .planner import FPS, PlanError, Sync, norm, number, truncate_plan
+from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
+                      Sync, norm, number, truncate_plan)
 from .production_render import cutaway_ranges
 
 CAMERA_KEYS=("selectionName","cameraMode","cameraAttached","selectionOffset","cameraRotation","fieldOfView")
+
+
+class CaptureSyncOffsetError(PlanError):
+    """Event-sync offset that head-seek correction cannot fix.
+
+    Distinct from other filming failures so capture_shots() can
+    retake that one shot once before giving up on it (truncate /
+    stop).  Carries the measured deltas for the log.
+    """
+
+    def __init__(self,message,deltas=()):
+        super().__init__(message)
+        self.deltas=tuple(deltas)
+
+
+# Event-sync tolerance after correction: the residual per-event
+# error must stay within the old +/-0.10s bound.  The mean offset
+# itself may be larger -- it is removed by seeking the filmed MP4
+# head (capture_offset) -- up to EVENT_SYNC_CORRECTION_MAX and up
+# to the spare footage actually present in the take.
+EVENT_SYNC_TOLERANCE=0.10
+EVENT_SYNC_CORRECTION_MAX=1.0
 
 
 def validate_capture_options(options):
@@ -259,19 +282,41 @@ def _leave_paused(api):
         pass
 
 
-def validate_take(take,raw,request,ffmpeg,ffprobe):
+def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
     """Measured capture timing and isolated native WAV; visual QA remains separate.
 
     The event-sync delta is the primary timing evidence: it proves
-    the take starts at the planned replay time.  The recorded
-    wall-clock duration only has to cover the shot -- recorder
-    start/stop overhead makes real takes longer than the shot
-    (2026-12-11 PC measurement: event sync within 0.023s while the
-    duration overshot the old symmetric 0.10s bound), and the
-    renderer trims the filmed MP4 to the shot frame count
-    (trim=end_frame), so overshoot is dropped in editing.  A take
-    that is too SHORT is missing footage and still stops; a take
-    far too long is not the planned shot and also stops.
+    where the take sits relative to the planned replay time.  A
+    positive mean delta (filmed footage lags the shot timeline --
+    recorder head overhead) is not a failure by itself: the
+    renderer seeks that much off the filmed MP4 head
+    (capture_offset), so the take is usable as long as the
+    correction is actually possible:
+
+    * mean offset <= 1.0s -- the same bound as the duration/frame
+      overhead allowance and the renderer's capture_offset range;
+      beyond it the take is not the planned shot;
+    * mean offset <= spare footage in the file, (frames - n - 1)
+      / 60 -- seeking consumes the head, and what remains must
+      still cover the whole shot (one frame of safety for seek
+      rounding).  2026-12-11 PC shot-004 measured +0.342s with
+      about +0.79s of overhead, i.e. well inside its spare;
+    * every event's residual after removing the mean stays within
+      +/-0.10s -- a head seek shifts the whole take, it cannot fix
+      per-event drift, and 0.10s is negligible against the
+      -1.2/+1.4s protected gameplay window around the kill.
+
+    A negative mean beyond -0.10s cannot be corrected by a head
+    seek (there is no footage before the file start), and neither
+    can an offset beyond the spare footage; both raise
+    CaptureSyncOffsetError so the caller retakes that shot once
+    before truncating/stopping.  The recorded wall-clock duration
+    only has to cover the shot -- recorder start/stop overhead
+    makes real takes longer than the shot, and the renderer trims
+    the filmed MP4 to the shot frame count (trim=end_frame), so
+    overshoot is dropped in editing.  A take that is too SHORT is
+    missing footage and still stops; a take far too long is not
+    the planned shot and also stops.
     """
     rig=take.rig
     if (rig is None or rig.mode!="fps" or rig.fell_back or not rig.third or
@@ -292,17 +337,13 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
     events=take.qa_event_times
     if not isinstance(events,list) or len(events)!=len(request.kills):
         raise PlanError("撮影イベント時刻の証拠不足")
-    deltas=[]
-    for index,(ev,kill) in enumerate(zip(events,request.kills),1):
+    observed=[];deltas=[]
+    for ev,kill in zip(events,request.kills):
         if not isinstance(ev,(list,tuple)) or not ev:raise PlanError("撮影イベント時刻不正")
         expected=kill.time-request.start
-        delta=number(ev[0],"event observation")-expected
-        if abs(delta)>.10:
-            raise PlanError(
-                f"撮影イベント同期差HOLD：{index}件目のキルが"
-                f"実測{number(ev[0],'event observation'):.3f}秒／"
-                f"期待{expected:.3f}秒（差{delta:+.3f}秒、許容±0.10秒）")
-        deltas.append(round(delta,6))
+        seen=number(ev[0],"event observation")
+        observed.append((seen,expected))
+        deltas.append(round(seen-expected,6))
     prob=media.probe(raw,ffprobe,count=True);v=media.stream(prob,"video")
     try:frames=int(v["nb_read_frames"]);fps=float(Fraction(v["avg_frame_rate"]))
     except (KeyError,ValueError,ZeroDivisionError) as exc:raise PlanError("撮影フレーム計測なし") from exc
@@ -316,6 +357,50 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
             f"期待{n}〜{n+60}フレーム、{fps:.3f}fps（期待60fps）、"
             f"コーデック{v.get('codec_name')}（期待h264）、"
             f"映像長{media.duration(prob,'video'):.3f}秒")
+    # Head-seek correction decision (see docstring).  The applied
+    # correction is the mean delta, clamped at 0 for a small
+    # negative mean (within tolerance, nothing to seek).
+    mean=sum(deltas)/len(deltas) if deltas else 0.
+    # The correction actually applied is the mean, limited by the
+    # 1.0s cap and by the spare footage (one frame of safety for
+    # seek rounding).  What decides usability is the residual
+    # after that applied correction: a take with no spare and no
+    # offset needs no correction at all, and a partly-applied
+    # correction is fine while the residual stays in tolerance.
+    spare=max(0.,(frames-n-1)/FPS)
+    correction=min(max(0.,mean),EVENT_SYNC_CORRECTION_MAX,spare)
+    residuals=[delta-correction for delta in deltas]
+    residual_max=max((abs(r) for r in residuals),default=0.)
+    correctable=(mean>=-EVENT_SYNC_TOLERANCE and
+                 residual_max<=EVENT_SYNC_TOLERANCE)
+    if not correctable:
+        # Report the worst event (largest absolute delta) with its
+        # measured/expected values, plus why correction cannot fix
+        # this take.
+        index=max(range(len(deltas)),key=lambda i:abs(deltas[i])) if deltas else 0
+        seen,expected=observed[index] if observed else (0.,0.)
+        if mean<-EVENT_SYNC_TOLERANCE:
+            why="撮影映像が計画より進んでいて、頭を切り取る補正では直せません"
+        elif mean>EVENT_SYNC_CORRECTION_MAX:
+            why=(f"ずれが補正上限{EVENT_SYNC_CORRECTION_MAX:.1f}秒を"
+                 "超えています")
+        elif mean>spare:
+            why=(f"補正に必要な{mean:.3f}秒に対して撮影素材の"
+                 f"余裕が{spare:.3f}秒しかありません")
+        else:
+            why=(f"補正後もイベントごとのずれが最大"
+                 f"{residual_max:.3f}秒残ります"
+                 f"（許容±{EVENT_SYNC_TOLERANCE:.2f}秒）")
+        raise CaptureSyncOffsetError(
+            f"撮影イベント同期差HOLD：{index+1}件目のキルが"
+            f"実測{seen:.3f}秒／期待{expected:.3f}秒"
+            f"（差{deltas[index]:+.3f}秒）。{why}",deltas)
+    if correction>EVENT_SYNC_TOLERANCE:
+        progress(
+            "撮影イベント同期差を補正して使います：実測ずれ"
+            + "／".join(f"{delta:+.3f}秒" for delta in deltas)
+            + f"、補正量{correction:.3f}秒（頭を切り取って合わせます）、"
+            f"補正後の残りずれ最大{residual_max:.3f}秒")
     wav=raw.with_suffix(".wav")
     if take.audio_path is None or Path(take.audio_path).resolve()!=wav.resolve() or not wav.is_file():
         raise PlanError("LoL専用WAV未取得")
@@ -330,6 +415,9 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
                 "-i",raw,"-map","0:v:0","-an","-f","null","-"],timeout=1200)
     return {"status":"PASS_CAPTURE_MEASUREMENT_ONLY","frames":frames,"fps":fps,
             "expected_frames":n,"event_offset_seconds":deltas,
+            "event_sync_correction_seconds":round(correction,6),
+            "event_sync_residual_max_seconds":round(residual_max,6),
+            "event_sync_corrected":correction>EVENT_SYNC_TOLERANCE,
             "take_duration_seconds":round(measured,6),
             "expected_duration_seconds":round(d,6),
             "duration_overhead_seconds":round(measured-d,6),
@@ -601,10 +689,34 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             tpl.hide_hud=True; tpl.keep_champion_bars=True
             progress(f"3D撮影中 {i+1}/{len(requests)}")
             try:
-                take=backend.record(api,source,player,tpl,req.start,req.end,list(req.kills),raw,
-                                    stop,progress,backend.audio_factory)
-                _cancel(stop)
-                info=validate_take(take,raw,req,ffmpeg,ffprobe)
+                # One retake, only for an event-sync offset that
+                # head-seek correction cannot fix (validate_take
+                # raises CaptureSyncOffsetError): the filming itself
+                # worked, so a fresh take of this one shot may land
+                # inside the correctable range.  Never more than
+                # once; a second failure falls through to the
+                # truncate/stop handling below.  The failed take's
+                # files are removed so the retake writes the same
+                # output path (no overwrite of a kept take).
+                retaken=False
+                while True:
+                    try:
+                        take=backend.record(api,source,player,tpl,req.start,req.end,list(req.kills),raw,
+                                            stop,progress,backend.audio_factory)
+                        _cancel(stop)
+                        info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
+                        break
+                    except CaptureSyncOffsetError as exc:
+                        if retaken or (stop is not None and stop.is_set()):
+                            raise
+                        retaken=True
+                        progress(
+                            f"{req.shot_id}の撮影イベント同期差が補正"
+                            f"できない範囲でした（{exc}）。"
+                            "このショットだけ1回撮り直します")
+                        for failed in (raw,raw.with_suffix(".wav")):
+                            try:failed.unlink()
+                            except FileNotFoundError:pass
             except Exception as exc:
                 # Aimin's rule: a clip that runs out or a shot that
                 # cannot be filmed ends the montage there and the
@@ -639,6 +751,9 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                     "終わりにして書き出します"
                     f"（理由：{reason}）。"
                     f"残り{len(dropped)}ショットは切り捨てました")
+                if plan["truncation"]["events"][-1].get(
+                        "all_kill_scenes_dropped"):
+                    progress(ALL_KILL_SCENES_DROPPED_WARNING)
                 break
             results[req.shot_id]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
     finally:

@@ -25,6 +25,31 @@ EXTENSION_PENALTY = 10000
 FINALE_POST_SECONDS = 4.5
 
 
+def importance_lengths(roles, preferences, is_finale=False):
+    """(pre, post) seconds for one scene, scaled by importance.
+
+    Aimin 2026-12-11: every shot the same length is monotonous --
+    a great kill gets a longer shot, an ordinary one a shorter
+    shot.  Multi-kills (2+ kill-role events) run longest, a single
+    kill keeps the preference lengths, assist/death-only scenes
+    run shortest.  The finale keeps its long-tail post cap
+    (FINALE_POST_SECONDS) regardless; only its pre-roll scales.
+    Pure function of the group's roles.
+    """
+    roles = list(roles or ())
+    kills = roles.count("kill")
+    if kills >= 2:
+        pre_scale, post_scale = 1.25, 1.5
+    elif kills == 1:
+        pre_scale, post_scale = 1.0, 1.0
+    else:
+        pre_scale, post_scale = 0.8, 0.8
+    pre = preferences.pre * pre_scale
+    post = (FINALE_POST_SECONDS if is_finale
+            else min(3.0, preferences.post * post_scale))
+    return pre, post
+
+
 class PlanError(ValueError):
     """An explicit HOLD, never a guess at missing event/beat evidence."""
 
@@ -296,12 +321,18 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         anchor = next((x for x in reversed(group) if x.role=="kill"),group[-1])
         first,last=group[0].video_frame,group[-1].video_frame
         is_last_group = i == len(groups) - 1
-        lo=max(0,prev_source_end,first-frame(preferences.pre))
+        # Shot length scales with scene importance (multi-kill
+        # longest, assist/death-only shortest; finale tail kept).
+        pre_seconds, post_cap = importance_lengths(
+            [e.role for e in group], preferences,
+            is_finale=is_last_group)
+        lo=max(0,prev_source_end,first-frame(pre_seconds))
         # Finale long tail (janetto analysis: ~6s linger after the
         # climax): the final group may run up to FINALE_POST_SECONDS
         # past its last kill when the recording and the music section
         # allow it; shorter material simply gives a shorter tail.
-        post_cap = FINALE_POST_SECONDS if is_last_group else preferences.post
+        # (post_cap already carries the finale tail / importance
+        # scaling from importance_lengths above.)
         # Never plan past the verified sync anchors: filming
         # validation rejects shots outside them, and a finale tail
         # must not turn the last shot unfilmable.
@@ -349,7 +380,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             # Tier C: plain timing at the normal pre/post lengths.
             # The kill is shown even though it cannot land on a beat;
             # the warning below says so with the numbers.
-            before=min(max_before,max(min_before,frame(preferences.pre)))
+            before=min(max_before,max(min_before,frame(pre_seconds)))
             after=min(max_after,max(min_after,frame(post_cap)))
             if cursor+before+after>music_frames:
                 # Shrink the tail to fit the music before giving up
@@ -442,6 +473,35 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                               "finale_beat": finale.anchor_output if finale.climax_aligned else None}}
 
 
+def _shot_has_kill(shot):
+    events = shot.get("events") if isinstance(shot, dict) else None
+    return isinstance(events, (list, tuple)) and any(
+        isinstance(e, dict) and e.get("role") == "kill" for e in events)
+
+
+def all_kill_scenes_dropped(shots, keep_count):
+    """True when truncating to ``keep_count`` shots removes every
+    target kill scene while assist/death scenes remain.
+
+    2026-12-11 PC: the first three shots were assist scenes and
+    every kill scene sat in the truncated tail, so the exported
+    montage contained no kill scene at all -- that must be shouted
+    in the log, not buried in the truncation record.
+    """
+    if not isinstance(shots, list) or type(keep_count) is not int:
+        return False
+    kept, dropped = shots[:keep_count], shots[keep_count:]
+    return (any(_shot_has_kill(s) for s in dropped)
+            and not any(_shot_has_kill(s) for s in kept))
+
+
+ALL_KILL_SCENES_DROPPED_WARNING = (
+    "⚠ 注意：切り捨てにより、対象自身のキル場面が全部なくなります"
+    "（残るのはアシスト／デス場面のみです）。"
+    "キル場面を入れる場合は「場面の選び方」をキルだけにして"
+    "再制作するか、切り捨ての原因を直してから再制作してください")
+
+
 def truncate_plan(plan, keep_count, event):
     """End the montage after ``keep_count`` shots and record why.
 
@@ -469,6 +529,8 @@ def truncate_plan(plan, keep_count, event):
     kept_ids = [s["shot_id"] for s in kept]
     record = dict(event)
     record.update({
+        "all_kill_scenes_dropped":
+            all_kill_scenes_dropped(shots, keep_count),
         "kept_shots": keep_count,
         "original_shots": len(shots),
         "dropped_shot_ids": [s["shot_id"] for s in dropped],
