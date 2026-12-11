@@ -82,7 +82,10 @@ class CaptureBridgeTests(unittest.TestCase):
         self.bind(excluded=["RED:third"])
 
     def test_event_changes_hold(self):
-        for changes in ({"time":2.1},{"event_id":99},{"victim":"DifferentEnemy"},{"killer":"Enemy","victim":"Owner"}):
+        # Aligned criteria (2026-12-11 PC measurement): time diffs up to
+        # 0.5s and ID-space differences between scans are accepted, so
+        # the hold cases are a >0.5s shift and participant changes.
+        for changes in ({"time":2.6},{"victim":"DifferentEnemy"},{"killer":"Enemy","victim":"Owner"}):
             self.scan.events[0]=dict(EVENTS[0],**changes)
             with self.subTest(changes=changes),self.assertRaises(PlanError):self.bind()
         self.scan.events=copy.deepcopy(EVENTS)+[dict(EVENTS[0])]

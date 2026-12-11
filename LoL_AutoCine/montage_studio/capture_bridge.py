@@ -13,6 +13,12 @@ from .planner import FPS, PlanError, Sync, number, norm
 # third + fixed_auto path: dynamic relative keyframes, engine TargetLock, 1x.
 STYLE = "third"
 TIME_EPS = 0.00002
+# Same tolerance as the combined same-match verification and
+# live_capture.match_scan: two separate scans of the same replay can
+# differ by small time differences (measured max 0.139s on PC) and
+# use different event ID spaces.  Pair by order/killer/victim and
+# allow up to 0.5s; assist-only differences do not stop filming.
+EVENT_TIME_TOLERANCE = 0.5
 MAX_SHOTS = 200
 
 
@@ -177,21 +183,74 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
         return norm(killer), norm(victim), sorted(norm(a) for a in assisters)
 
     original = event_index(source_events)
-    index = event_index(scan.events)
+    event_index(scan.events)  # duplicate live IDs still stop here
+    # Pair source and live events by time order (not event_id), the
+    # same criteria as match_scan: killer/victim must match and the
+    # time difference must be within EVENT_TIME_TOLERANCE.  Assist
+    # differences alone do not stop filming.
+    def checked(rows, label):
+        out = []
+        for row in rows:
+            identity(row)
+            out.append((number(row.get("time"), label), row))
+        return [row for _, row in sorted(out, key=lambda pair: pair[0])]
+
+    source_rows = checked(source_events, "source event time")
+    live_rows = checked(scan.events, "scan time")
+    paired = {}
+    if len(source_rows) == len(live_rows):
+        paired = {id(a): b for a, b in zip(source_rows, live_rows)}
+    used = set()
     kills = []
     names = player.aliases()
-    for eid, t, role in zip(req["event_ids"], req["event_times"], req["event_roles"]):
-        row = index.get(int(eid))
-        _need(row is not None and abs(number(row.get("time"), "scan time")-t) <= TIME_EPS,
-              "live event ID or time differs")
+    for pos, (eid, t, role) in enumerate(
+            zip(req["event_ids"], req["event_times"], req["event_roles"]), 1):
         prior = original.get(int(eid))
-        _need(prior is not None and abs(number(prior.get("time"), "source event time")-t) <= TIME_EPS and
-              identity(prior) == identity(row), "source and live event participants differ")
+        _need(prior is not None,
+              f"撮影対象イベント{pos}件目（ID {eid}）が元のイベント記録に"
+              "ありません。素材を読み直してからもう一度試してください")
+        prior_killer, prior_victim, _ = identity(prior)
+        _need(abs(number(prior.get("time"), "source event time")-t)
+              <= EVENT_TIME_TOLERANCE,
+              f"撮影対象イベント{pos}件目（{prior['killer']}→{prior['victim']}）の"
+              f"時刻が計画と{abs(number(prior.get('time'), 'source event time')-t):.3f}秒"
+              "違います。素材を読み直してからもう一度試してください")
+        row = paired.get(id(prior))
+        if row is None:
+            candidates = [r for r in live_rows if id(r) not in used
+                          and identity(r)[:2] == (prior_killer, prior_victim)
+                          and abs(number(r.get("time"), "scan time")-t)
+                          <= EVENT_TIME_TOLERANCE]
+            row = min(candidates,
+                      key=lambda r: abs(number(r.get("time"), "scan time")-t),
+                      default=None)
+        _need(row is not None and id(row) not in used,
+              f"撮影対象イベント{pos}件目（{prior['killer']}→{prior['victim']}、"
+              f"{t:.2f}秒）に対応するキルが今のリプレイに見つかりません。"
+              "同じ試合のリプレイを開いているか確認してください")
+        used.add(id(row))
         killer, victim, assisters = row["killer"], row["victim"], row["assisters"]
+        live_killer, live_victim, _ = identity(row)
+        _need((live_killer, live_victim) == (prior_killer, prior_victim),
+              f"撮影対象イベント{pos}件目のキラー／被害者が違います"
+              f"（元{prior['killer']}→{prior['victim']}／"
+              f"今{killer}→{victim}）。"
+              "同じ試合のリプレイを開いているか確認してください")
+        diff = abs(number(row.get("time"), "scan time")-t)
+        _need(diff <= EVENT_TIME_TOLERANCE,
+              f"撮影対象イベント{pos}件目（{killer}→{victim}）のキル時刻の差が"
+              f"大きすぎます（{diff:.3f}秒）。"
+              "同じ試合のリプレイを開いているか確認してください")
         actual = ("kill" if norm(killer) in names else "death" if norm(victim) in names else
                   "assist" if names.intersection(norm(a) for a in assisters) else "")
-        _need(actual == role, "live event role differs")
-        kills.append(Kill(int(eid), t, killer, victim, list(assisters), role=role))
+        # Assist notation can differ between scans; an assist-role
+        # event whose killer/victim match is not stopped for that.
+        _need(actual == role or role == "assist",
+              f"撮影対象イベント{pos}件目（{killer}→{victim}）の対象との関係が"
+              f"計画（{role}）と違います。"
+              "対象の選択が合っているか確認してください")
+        kills.append(Kill(int(row["event_id"]), t, killer, victim,
+                          list(assisters), role=role))
     decision = decide_camera("fixed_auto", player.team, STYLE, (k.time for k in kills),
                              approved=approved, excluded=excluded)
     _need(decision.style == STYLE and decision.mode == "fixed_auto" and not decision.fallback,
