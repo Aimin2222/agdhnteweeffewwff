@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import wave
 import math
 
@@ -42,7 +43,7 @@ def validate_capture_options(options):
         raise PlanError("同一ROFLの再生・他のカメラアプリ停止を本人確認してください")
     ledger=options["approved"]
     if not isinstance(ledger,dict) or (options["scope"]!="scan" and not ledger) or any(k not in ("BLUE","RED") or v!=["third"] for k,v in ledger.items()):
-        raise PlanError("実機で承認したサイド別third設定が必要です")
+        raise PlanError("実機で承認したサイド別の自動カメラ・三人称設定が必要です")
     return options
 
 
@@ -79,25 +80,124 @@ def match_scan(export,expected,scan):
         raise PlanError("同一試合イベント確認HOLD")
 
 
-def _capture_ready(api):
+# Camera wording follows the LoL replay screen: the starting state
+# we prepare is the manual camera (top view) locked onto the target
+# player; the filming itself uses the automatic third-person camera
+# that follows the target (capture_bridge STYLE="third").
+MANUAL_CAMERA_LABEL="手動カメラ（上からの視点）"
+FILMING_CAMERA_LABEL="自動カメラ・三人称（対象を追従）"
+
+
+def _target_selection_name(player):
+    """selectionName for the chosen target (same rule as camera.py)."""
+    return (getattr(player,"selection_name","") or
+            getattr(player,"champion","") or "")
+
+
+def _player_aliases(player):
+    if hasattr(player,"aliases"):
+        try:return set(player.aliases())
+        except Exception:pass
+    return {norm(getattr(player,k,"")) for k in
+            ("name","riot_id","summoner","champion","selection_name")
+            if getattr(player,k,"")}
+
+
+def _target_label(player):
+    label=getattr(player,"label",None)
+    if callable(label):
+        try:return label()
+        except Exception:pass
+    return (getattr(player,"champion","") or getattr(player,"name","")
+            or _target_selection_name(player) or "対象")
+
+
+def _capture_ready(api,player=None):
+    """Verify the prepared starting state; never writes anything.
+
+    Paused at 1x, manual camera (top view) attached to the target.
+    Nothing is written back after scan/capture (see _leave_paused):
+    seek/set_render restore writes are suspected of crashing the
+    LoL client on the real machine.  The one set_render we do send
+    is the pre-capture preparation in _prepare_capture_state(),
+    mirroring what camera.attach_to_player() already sends.
+    """
     pb=api.playback();state=api.render()
     t=number(pb.get("time"),"playback time");length=number(pb.get("length"),"replay length")
     if not (pb.get("paused") is True and pb.get("seeking") is False and
             number(pb.get("speed"),"playback speed")==1 and 0<=t<=length<=7200):
-        raise PlanError("対応リプレイを一時停止・1xにしてください")
-    # Only a known attached top view is accepted as the starting
-    # state.  Nothing here is written back after scan/capture (see
-    # _leave_paused): seek/set_render restore writes are suspected
-    # of crashing the LoL client on the real machine.
+        raise PlanError("リプレイを一時停止・1倍速にできませんでした"
+                        f"（一時停止={pb.get('paused')}／速度={pb.get('speed')}"
+                        f"／シーク中={pb.get('seeking')}）")
     if (not isinstance(state,dict) or state.get("cameraMode")!="top" or state.get("cameraAttached") is not True or
             not isinstance(state.get("selectionName"),str) or not state["selectionName"] or
             not all(k in state for k in CAMERA_KEYS)):
-        raise PlanError("元のカメラを俯瞰・対象固定にしてから撮影してください")
+        raise PlanError(f"{MANUAL_CAMERA_LABEL}で対象を追従する状態にできませんでした"
+                        f"（cameraMode={state.get('cameraMode') if isinstance(state,dict) else state}"
+                        f"／cameraAttached={state.get('cameraAttached') if isinstance(state,dict) else '-'}"
+                        f"／selectionName={state.get('selectionName') if isinstance(state,dict) else '-'}）")
+    if player is not None and norm(state["selectionName"]) not in _player_aliases(player):
+        raise PlanError(f"{MANUAL_CAMERA_LABEL}の追従対象が選択した対象"
+                        f"（{_target_label(player)}）になっていません"
+                        f"（現在のselectionName={state['selectionName']}）")
     for key in ("selectionOffset","cameraRotation"):
-        if not isinstance(state[key],dict) or set(state[key])!={"x","y","z"}:raise PlanError("元カメラ状態不明")
+        if not isinstance(state[key],dict) or set(state[key])!={"x","y","z"}:
+            raise PlanError("カメラ状態（selectionOffset/cameraRotation）を読み取れませんでした")
         for v in state[key].values():number(v,key)
-    if not 1<=number(state["fieldOfView"],"FOV")<=180:raise PlanError("元FOV不明")
+    if not 1<=number(state["fieldOfView"],"FOV")<=180:
+        raise PlanError("カメラの視野角（fieldOfView）を読み取れませんでした")
     return t,length,{k:state[k] for k in CAMERA_KEYS}
+
+
+def _prepare_capture_state(api,player,progress=lambda s:None,*,
+                           expected_length=None,attempts=3,interval=.25):
+    """Auto-prepare pause/1x + manual camera following the target.
+
+    The target is the already-selected player, so the user no longer
+    has to set the replay camera by hand before filming.  Writes are
+    sent only for whatever is not already in the desired state (an
+    already-prepared replay gets no set_playback/set_render at all),
+    then the state is read back and verified; only a state that
+    still does not match after retrying stops production, with the
+    actual values in the message.
+    """
+    selection=_target_selection_name(player)
+    if not selection:
+        raise PlanError("選択した対象のカメラ追従名（selectionName）を決められませんでした")
+    aliases=_player_aliases(player)
+    wrote=False
+    for attempt in range(max(1,attempts)):
+        pb=api.playback();state=api.render()
+        if expected_length is not None:
+            length=number(pb.get("length"),"replay length")
+            if abs(length-float(expected_length))>.05:
+                raise PlanError("スキャン前リプレイ長不一致")
+        need_playback=not (pb.get("paused") is True and pb.get("speed")==1)
+        need_render=not (isinstance(state,dict) and
+                         state.get("cameraMode")=="top" and
+                         state.get("cameraAttached") is True and
+                         isinstance(state.get("selectionName"),str) and
+                         norm(state["selectionName"]) in aliases)
+        if not need_playback and not need_render and pb.get("seeking") is False:
+            break
+        if pb.get("seeking") is True:
+            # Wait for the seek to settle before writing/verify.
+            if attempt+1<attempts and interval>0:time.sleep(interval)
+            continue
+        if need_playback:
+            api.set_playback(paused=True,speed=1.);wrote=True
+        if need_render:
+            api.set_render(selectionName=selection,cameraMode="top",
+                           cameraAttached=True);wrote=True
+        if attempt+1<attempts and interval>0:time.sleep(interval)
+    state=_capture_ready(api,player)
+    if wrote:
+        progress(f"リプレイのカメラを自動設定しました：{MANUAL_CAMERA_LABEL}で"
+                 f"{_target_label(player)}を追従、一時停止・1倍速")
+    else:
+        progress(f"リプレイのカメラは設定済みです：{MANUAL_CAMERA_LABEL}で"
+                 f"{_target_label(player)}を追従、一時停止・1倍速")
+    return state
 
 
 def _leave_paused(api):
@@ -124,7 +224,7 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
     rig=take.rig
     if (rig is None or rig.mode!="fps" or rig.fell_back or not rig.third or
             take.cam_errors!=0):
-        raise PlanError("撮影カメラのfallback/エラーHOLD")
+        raise PlanError("撮影カメラ（自動カメラ・三人称）が成立しなかったため停止しました")
     n=request.expected_frames
     d=n/FPS
     if abs(number(take.duration,"take duration")-d)>.10:
@@ -372,8 +472,6 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     backend=backend or windows_backend();api=backend.api
     state=None;source=None;changed=False; results={}
     try:
-        state=_capture_ready(api)
-        if abs(state[1]-float(export["length"]))>.05:raise PlanError("スキャン前リプレイ長不一致")
         aliases=project["player_aliases"]
         def target_player(roster):
             players=backend.players(roster)
@@ -382,8 +480,12 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 raise PlanError("10人のリプレイから対象1名を一意に確認できません")
             return matches[0]
         player=target_player(api.playerlist())
+        # Pause/1x and the manual camera following the selected
+        # target are prepared by the app, not by hand.
+        state=_prepare_capture_state(api,player,progress,
+                                     expected_length=float(export["length"]))
         side="RED" if player.team in ("CHAOS","RED") else "BLUE"
-        if opts["approved"].get(side)!=["third"]:raise PlanError("対象サイドの事前目視QA承認なし")
+        if opts["approved"].get(side)!=["third"]:raise PlanError("対象サイドの自動カメラ・三人称の事前目視承認がありません")
         # No live scan before identity/side/preconditions.
         progress("LoLリプレイの全イベントを再照合中")
         changed=True
@@ -392,6 +494,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         if target_player(api.playerlist())!=player:raise PlanError("スキャン後の対象変更")
         requests=[bind_capture_arguments(s,sync,events,scan,player,aliases,opts["approved"],
                     same_replay_confirmed=True) for s in select]
+        progress(f"撮影カメラ：{FILMING_CAMERA_LABEL}で撮影します"
+                 f"（対象：{_target_label(player)}）")
         source=backend.source_factory()
         source.start()
         for i,req in enumerate(requests):
@@ -433,7 +537,6 @@ def _collect_event_export_impl(project,options,dest,*,stop=None,progress=lambda 
     backend=backend or windows_backend(require_capture=False);api=backend.api
     state=None;changed=False
     try:
-        state=_capture_ready(api)
         aliases=project["player_aliases"]
         def select():
             players=backend.players(api.playerlist())
@@ -441,6 +544,7 @@ def _collect_event_export_impl(project,options,dest,*,stop=None,progress=lambda 
             if len(players)!=10 or len(valid)!=1:raise PlanError("対象プレイヤー一意性HOLD")
             return valid[0]
         player=select()
+        state=_prepare_capture_state(api,player,progress)
         progress("既存LoLスキャナからイベントを取得中")
         changed=True
         scan=backend.scan(api,player,stop=stop,scan_speed=8.,progress=lambda *_:None,event_mode="both")

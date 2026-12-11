@@ -120,6 +120,19 @@ def read_lockfile(lol_dir: Path) -> Optional[dict]:
         return None
 
 
+def league_client_exe(lol_dir: Path) -> Optional[Path]:
+    """LeagueClient.exe の場所。lol_dir 直下にあるのが通常の配置。
+
+    .rofl を関連付け経由で開くと、関連付けがない環境で Windows の
+    「どのアプリで開きますか」ダイアログが出る。直接起動用にここで
+    場所を決める。見つからなければ None。
+    """
+    if lol_dir is None:
+        return None
+    exe = Path(lol_dir) / "LeagueClient.exe"
+    return exe if exe.is_file() else None
+
+
 def replays_dir() -> Path:
     return Path(os.path.expanduser("~")) / "Documents" / "League of Legends" / "Replays"
 

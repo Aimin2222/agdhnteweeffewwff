@@ -108,9 +108,11 @@ def list_recent_replays():
 def launch_replay(rofl_path):
     """Play a ROFL through the LoL client (Trial's watch_replay).
 
-    Returns the launch method ("LCU" or "関連付け起動"). Raises PlanError
-    with a clear reason when the file is missing or the replay cannot be
-    started.
+    Returns the launch method ("LCU", "クライアント直接起動..." or
+    "関連付け起動..."; fallback successes carry the earlier failure
+    reasons, and the association fallback warns about the Windows
+    "which app" dialog). Raises PlanError with a clear reason when
+    the file is missing or the replay cannot be started.
     """
     from core.launcher import watch_replay
     from core.paths import find_lol_dir

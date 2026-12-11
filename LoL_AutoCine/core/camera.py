@@ -2,16 +2,16 @@
 """カメラ演出 v1.2。選択プレイヤーを追従し、キル周辺で 再生速度・FOV・距離・角度 を滑らかに動かす。
 
 スタイル
-  third_cinema / third : 三人称視点 (キャラの斜め上後方・低めの角度)。キル周辺で寄り+ローアングル+スロー
-  cinema / follow      : FPS風 (標準カメラと同じ視線のまま距離だけ調整)
-  cinema_top / top     : 俯瞰 (LoL標準カメラ。FOVでズーム)。最も安全
+  third_cinema / third : 自動カメラ・三人称 (対象を追従、キャラの斜め上後方・低めの角度)。キル周辺で寄り+ローアングル+スロー
+  cinema / follow      : 一人称（FPS）風 (標準カメラと同じ視線のまま距離だけ調整)
+  cinema_top / top     : 手動カメラ・上からの視点 (LoL標準カメラ。FOVでズーム)。最も安全
 どのスタイルも「最初に固定したプレイヤー」を追従し、1秒ごとに追従設定を再送して外れを防ぐ。
 
 座標系を推測しない設計:
-  1. 俯瞰(top)で追従させ、標準カメラ位置 C と回転 R を読む  2. fps(オフセット0)でキャラ位置 P を読む
-  3. v = C - P (キャラ→標準カメラ)。FPS風は offset = v x 係数、回転は R のまま
-  4. 三人称は「R の俯角成分(= v の仰角と一致する成分)」だけを差し替える。水平方向は v と同じ向き。
-  5. 読み戻して検証 (位置が想定通りか / 地面より十分上か)。ダメなら俯瞰へ自動フォールバック
+  1. 手動カメラ(top)で対象を追従させ、標準カメラ位置 C と回転 R を読む  2. 一人称（FPS、オフセット0）でキャラ位置 P を読む
+  3. v = C - P (キャラ→標準カメラ)。一人称（FPS）風は offset = v x 係数、回転は R のまま
+  4. 自動カメラ・三人称は「R の俯角成分(= v の仰角と一致する成分)」だけを差し替える。水平方向は v と同じ向き。
+  5. 読み戻して検証 (位置が想定通りか / 地面より十分上か)。ダメなら手動カメラ（上からの視点）へ自動で切替
 曲線は純関数 (テスト可能)。急変を避けるため smoothstep のみ使用。
 """
 from __future__ import annotations
@@ -30,17 +30,20 @@ import json
 INTENSITY = {"natural": 0.6, "standard": 1.0, "strong": 1.4}
 INTENSITY_JP = {"natural": "自然め", "standard": "標準", "strong": "強め"}
 
+# Display names follow the LoL replay screen wording: 手動カメラ
+# (manual camera, top view) / 自動カメラ (automatic camera following
+# the target) / 一人称（FPS）.  Internal style keys are unchanged.
 STYLES = {
-    "third_cinema": "三人称シネマ (斜め後ろ・寄り＋ローアングル＋スロー)",
-    "third": "三人称 追従のみ",
-    "geo_aim": "座標で主役を追う（実験用）",
-    "cinema": "FPS風シネマ (標準視点でドリーイン＋スロー)",
-    "fps": "FPS視点 (高さ補正)",
-    "orbit": "オービット (実験的)",
-    "lolnam_cinema": "Lolnam風シネマ (自動カメラ移動)",
-    "follow": "FPS風 追従のみ",
-    "cinema_top": "俯瞰シネマ (ズーム＋スロー・安全)",
-    "top": "俯瞰 追従のみ (安全)",
+    "third_cinema": "自動カメラ・三人称シネマ (対象を追従、斜め後ろ・寄り＋ローアングル＋スロー)",
+    "third": "自動カメラ・三人称 (対象を追従のみ)",
+    "geo_aim": "自動カメラ・三人称 (座標で対象を追う・実験用)",
+    "cinema": "一人称（FPS）風シネマ (対象を追従、ドリーイン＋スロー)",
+    "fps": "一人称（FPS）カメラ (対象を追従、高さ補正)",
+    "orbit": "自動カメラ・回り込み (実験的)",
+    "lolnam_cinema": "自動カメラ・三人称シネマ (自動で回り込む)",
+    "follow": "一人称（FPS）風 (対象を追従のみ)",
+    "cinema_top": "手動カメラ・上からの視点シネマ (対象を追従、ズーム＋スロー・安全)",
+    "top": "手動カメラ・上からの視点 (対象を追従のみ・安全)",
 }
 THIRD_STYLES = ("third_cinema", "third", "lolnam_cinema", "geo_aim")
 FPS_STYLES = ("cinema", "follow", "fps", "lolnam_cinema") + THIRD_STYLES
@@ -1028,7 +1031,7 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
     api.set_render(selectionName=sel, cameraMode="top", cameraAttached=True,
                    fieldOfView=base_fov, selectionOffset=ZERO)
     if style not in FPS_STYLES and style != "orbit":
-        return RigInfo(mode="top", note="俯瞰追従")
+        return RigInfo(mode="top", note="手動カメラ（上からの視点）で対象を追従")
 
     time.sleep(settle)
     r_top = api.render()
@@ -1091,7 +1094,7 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
             r_fps = api.render()
             log_read("reacquired_attached_baseline", r_fps, attempt=attempt+1)
         if not coherent_pair(r_top, r_fps):
-            info = _fallback_top(api, sel, base_fov, "同じ対象の基準座標を確認できず、安全な俯瞰へ切替")
+            info = _fallback_top(api, sel, base_fov, "同じ対象の基準座標を確認できず、安全な手動カメラ（上からの視点）へ切替")
             log("カメラ: " + info.note)
             return info
         C, P = _vec(r_top.get("cameraPosition")), _vec(r_fps.get("cameraPosition"))
@@ -1171,9 +1174,9 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
         P = tuple(cached["P"])
         log("カメラ: 保存済み三人称の基準位置を再利用")
 
-    # 通常のFPS/三人称の基準値が作れない場合は従来通り安全に俯瞰へ。
+    # 通常の一人称（FPS）/自動カメラ・三人称の基準値が作れない場合は従来通り安全に手動カメラへ。
     if P is None or v is None or _len(v) < 300 or v[1] < MIN_CLEARANCE:
-        info = _fallback_top(api, sel, base_fov, "カメラ位置が安定せず三人称/FPSを構成できないため俯瞰に切替")
+        info = _fallback_top(api, sel, base_fov, "カメラ位置が安定せず自動カメラ・三人称／一人称（FPS）を構成できないため手動カメラ（上からの視点）に切替")
         log("カメラ: " + info.note)
         return info
 
@@ -1201,9 +1204,9 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
     third = style in THIRD_STYLES and bool(axis)
     if style in THIRD_STYLES and not third:
         log(f"カメラ診断: 三人称キャリブレーション未成立 / "
-            f"仰角={current_phi!s} / 回転API={rot!s}。地形への埋まりを防ぐため安全俯瞰へ切り替えます")
+            f"仰角={current_phi!s} / 回転API={rot!s}。地形への埋まりを防ぐため安全な手動カメラ（上からの視点）へ切り替えます")
         return _fallback_top(api, sel, base_fov,
-                             '三人称角度を取得できず、安全な俯瞰追従へ切替（実際のカメラは三人称ではありません）')
+                             '自動カメラ・三人称の角度を取得できず、安全な手動カメラ（上からの視点）で対象を追従する形へ切替（実際のカメラは三人称ではありません）')
     note_extra = ""
     rot_use = dict(rot) if isinstance(rot, dict) else None
 
@@ -1234,7 +1237,7 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
             rot_use = stabilize_non_pitch_rotation(rot_use, stable, axis, log=log)
     else:
         if style in THIRD_STYLES:
-            note_extra = " (保存済み三人称リグもなく、方向を特定できないためFPS風)"
+            note_extra = " (保存済み三人称リグもなく、方向を特定できないため一人称（FPS）風)"
         off = (v[0] * dist_scale, v[1] * dist_scale, v[2] * dist_scale)
 
     if safe_axes:
@@ -1251,7 +1254,7 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
              planned_selection_offset=off,
              expected_camera_position=tuple(P[i]+off[i] for i in range(3)))
     if Q is None:
-        info = _fallback_top(api, sel, base_fov, "カメラ位置を検証できないため俯瞰に切替")
+        info = _fallback_top(api, sel, base_fov, "カメラ位置を検証できないため手動カメラ（上からの視点）に切替")
         log("カメラ: " + info.note)
         return info
 
@@ -1260,7 +1263,7 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
     clearance = Q[1] - P[1]
 
     # 三人称では地形/遮蔽物によるReplay側の補正をある程度許容する。
-    # 「少し位置がずれた」だけでFPS/俯瞰へ切り替えない。
+    # 「少し位置がずれた」だけで一人称（FPS）/手動カメラへ切り替えない。
     if third:
         max_err = max(260.0, 0.42 * _len(off) + 90.0)
         min_clearance = max(120.0, MIN_CAM_HEIGHT * 0.55)
@@ -1282,15 +1285,15 @@ def attach_to_player(api: ReplayAPI, p: Player, style: str, dist_scale: float = 
                 Q, clearance = Q2, Q2[1] - P[1]
                 err = _len(_sub(Q2, expected))
                 if err <= max_err * 1.25 and clearance >= min_clearance:
-                    note = f"三人称カメラ OK (地面からの高さ {clearance:.0f}) (保存済みリグ再利用)"
+                    note = f"自動カメラ・三人称 OK (地面からの高さ {clearance:.0f}) (保存済みリグ再利用)"
                     return _cache_success(cache_key, P, v, rot_use, h, axis, sign, log, note, pitch_complement)
 
         info = _fallback_top(api, sel, base_fov,
-                             f"カメラが想定位置になりません(誤差{err:.0f}, 高さ{clearance:.0f})。俯瞰に切替")
+                             f"カメラが想定位置になりません(誤差{err:.0f}, 高さ{clearance:.0f})。手動カメラ（上からの視点）に切替")
         log("カメラ: " + info.note)
         return info
 
-    kind = "三人称" if third else "FPS風"
+    kind = "自動カメラ・三人称" if third else "一人称（FPS）風"
     note = f"{kind}カメラ OK (地面からの高さ {clearance:.0f}){note_extra}"
     if third:
         return _cache_success(cache_key, P, v, rot_use, h, axis, sign, log, note, pitch_complement)
