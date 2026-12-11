@@ -58,6 +58,8 @@ from pathlib import Path
 
 from core.players import Player, norm as _player_norm
 from core.scanner import Kill
+from .dor_clips import (REPLAY_OFFSETS_NAME, assign_clips, build_clips,
+                        clip_status_label, parse_replay_offsets)
 from .planner import FPS, PlanError, Sync, norm
 
 EXPORT_SCHEMA = "AC_MONTAGE_EVENT_EXPORT_V1"
@@ -258,7 +260,9 @@ def _parse_total_events(data):
 def _parse_clip_events(data, players, events_by_id):
     """Validate ClipEvents.json against the roster and total events.
 
-    Returns (full_filename, full_clip_end, basic_game_data, warnings).
+    Returns (full_filename, full_clip_end, basic_game_data, warnings,
+    highlights) where highlights are (filename, event_type,
+    rec_offset, clip_end, event_ids) for clip assignment.
     Highlight eventData is cross-checked but never used as the source
     of truth (design section 5: assist lists there can be incomplete).
     """
@@ -288,7 +292,7 @@ def _parse_clip_events(data, players, events_by_id):
                      _PAIR_MISMATCH)
             event_data = entry.get("eventData", [])
             _require(isinstance(event_data, list), _PAIR_MISMATCH)
-            highlights.append((filename, float(rec_offset),
+            highlights.append((filename, event_type, float(rec_offset),
                                float(clip_end), event_data))
     _require(bool(full_entries),
              "全体録画の情報（Full）が見つかりません")
@@ -297,9 +301,9 @@ def _parse_clip_events(data, players, events_by_id):
     full_filename, full_clip_end = full_entries[0]
     warnings = []
     if highlights:
-        last_highlight_end = max(h[2] for h in highlights)
+        last_highlight_end = max(h[3] for h in highlights)
         _require(full_clip_end + 1.0 >= last_highlight_end, _PAIR_MISMATCH)
-    for _filename, rec_offset, clip_end, event_data in highlights:
+    for _filename, _etype, rec_offset, clip_end, event_data in highlights:
         for raw in event_data:
             _require(isinstance(raw, dict), _PAIR_MISMATCH)
             event_id = raw.get("EventID")
@@ -339,7 +343,14 @@ def _parse_clip_events(data, players, events_by_id):
     basic = data.get("basicGameData")
     if basic is not None:
         _require(isinstance(basic, dict), _PAIR_MISMATCH)
-    return full_filename, full_clip_end, basic or {}, warnings
+    clip_highlights = [
+        (filename, event_type, rec_offset, clip_end,
+         [raw["EventID"] for raw in event_data
+          if isinstance(raw, dict) and type(raw.get("EventID")) is int])
+        for filename, event_type, rec_offset, clip_end, event_data
+        in highlights]
+    return (full_filename, full_clip_end, basic or {}, warnings,
+            clip_highlights)
 
 
 def compute_sync(recording_duration, full_clip_end):
@@ -530,11 +541,19 @@ class DorFlow:
         self.filename_mismatch = None  # (recording, full) or None
         self.status = ""
         self._checked = {}
+        # Clip-folder mode (dor-clip-folder-design.md).
+        self.folder_path = None
+        self.clips = []
+        self.clip_assignments = {}
+        self.full_recording_path = None
+        self.recorder_name = None
 
     # -- loading -----------------------------------------------------
 
     def load(self, recording_path, total_events_path, clip_events_path,
-             recording_duration):
+             recording_duration, replay_offsets_path=None,
+             folder_path=None, clip_durations=None,
+             full_recording_path=None, clips_only=False):
         """Load and validate recording + both JSON files.
 
         On success the roster, auto-selected target, all-kill export
@@ -546,11 +565,12 @@ class DorFlow:
         clip_data = load_dor_json(clip_events_path, CLIP_EVENTS_NAME)
         players, kill_rows, by_id, game_end, warnings = \
             _parse_total_events(total_data)
-        full_filename, full_clip_end, basic, clip_warnings = \
-            _parse_clip_events(clip_data, players, by_id)
+        (full_filename, full_clip_end, basic, clip_warnings,
+         highlights) = _parse_clip_events(clip_data, players, by_id)
         warnings = warnings + clip_warnings
         filename_mismatch = None
-        if recording.name.casefold() != full_filename.casefold():
+        if not clips_only and \
+                recording.name.casefold() != full_filename.casefold():
             filename_mismatch = (recording.name, full_filename)
         offset, sync, anchors = compute_sync(recording_duration,
                                              full_clip_end)
@@ -607,6 +627,58 @@ class DorFlow:
             kill_rows, game_end, recording_filename=recording.name,
             full_clip_end=full_clip_end, offset=offset,
             app_version=app_version, match_id=match_id)
+        # Highlight clips (folder mode): resolve each clip's start
+        # from ReplayOffsets offsetSec when available.
+        offsets = {}
+        if replay_offsets_path is not None \
+                and Path(replay_offsets_path).is_file():
+            try:
+                offsets = parse_replay_offsets(load_dor_json(
+                    replay_offsets_path, REPLAY_OFFSETS_NAME))
+            except PlanError:
+                warnings.append(
+                    "ReplayOffsets.json を読み取れなかったため、"
+                    "クリップ位置は recOffsetSec で計算します"
+                    "（約1秒ずれる場合があります）")
+        folder = folder_path or str(recording.parent)
+        clips = build_clips(highlights, offsets, folder,
+                            durations=clip_durations)
+        if folder_path is not None:
+            if not clips:
+                raise PlanError(
+                    "このフォルダにハイライトクリップがありません。"
+                    "dor.ggの試合フォルダを選んでください")
+            if not any(c["file_exists"] for c in clips):
+                raise PlanError(
+                    "クリップのファイルが見つかりません。"
+                    "JSONは別の試合のものかもしれません。"
+                    "同じフォルダで後の試合を録画すると、dor.ggの"
+                    "JSONは後の試合のものに上書きされます")
+            missing = [c["filename"] for c in clips
+                       if not c["file_exists"]]
+            if missing:
+                warnings.append(
+                    f"クリップ{len(missing)}本のファイルがありません"
+                    f"（{missing[0]} など）。"
+                    "その場面は全体録画で補完するか入りません")
+            if not offsets:
+                warnings.append(
+                    "ReplayOffsets.json がないため、クリップ位置は "
+                    "recOffsetSec で計算します"
+                    "（キル位置が約1秒ずれる場合があります）")
+            for clip in clips:
+                if clip["duration"] is not None and clip["file_exists"]:
+                    declared = clip["clip_end"] - clip["start_match"]
+                    if abs(clip["duration"] - declared) > 1.5:
+                        warnings.append(
+                            f"クリップ {clip['filename']} の長さが"
+                            "JSONの区間と合いません"
+                            f"（実長{clip['duration']:.1f}秒／"
+                            f"区間{declared:.1f}秒）。"
+                            "同期結果を確認してください")
+        full_available = full_recording_path is not None or \
+            folder_path is None
+        assignments = assign_clips(kill_rows, clips, full_available)
         # Commit state only after every check passed.
         self.recording_path = str(recording)
         self.total_events_path = str(total_events_path)
@@ -627,10 +699,136 @@ class DorFlow:
         self.warnings = warnings
         self.filename_mismatch = filename_mismatch
         self._checked = {}
+        self.folder_path = folder_path
+        self.clips = clips
+        self.clip_assignments = assignments
+        self.full_recording_path = full_recording_path
+        summoner = basic.get("summonerName")
+        self.recorder_name = summoner if isinstance(summoner, str) \
+            and summoner else None
         target = f"／対象：{selected.label()}" if selected else ""
-        self.status = (f"dor.gg JSONを読み込みました：キル{len(kill_rows)}件"
-                       f"／同期ずれ {offset:+.2f}秒{target}")
+        if folder_path is not None:
+            usable = sum(1 for c in clips if c["file_exists"])
+            self.status = (
+                f"dor.ggフォルダを読み込みました：キル{len(kill_rows)}件"
+                f"／クリップ{usable}本"
+                f"／全体録画{'あり' if full_recording_path else 'なし'}"
+                f"{target}")
+        else:
+            self.status = (f"dor.gg JSONを読み込みました：キル{len(kill_rows)}件"
+                           f"／同期ずれ {offset:+.2f}秒{target}")
         return self
+
+    def load_folder(self, folder_path, duration_probe):
+        """Load a dor.gg match folder (clip mode entry point).
+
+        Auto-detects TotalEvents/ClipEvents/ReplayOffsets, the full
+        recording (Full entry name) and DOR clips by exact filename.
+        duration_probe(path) -> seconds is injected (ffprobe in the
+        GUI).  The full recording is optional: without it, clip
+        footage alone carries the production and the sync anchors
+        become the identity over the match length.
+        """
+        folder = Path(folder_path)
+        if not folder.is_dir():
+            raise PlanError(
+                "dor.ggの試合フォルダを選んでください")
+        total_path = folder / TOTAL_EVENTS_NAME
+        clip_path = folder / CLIP_EVENTS_NAME
+        for path in (total_path, clip_path):
+            if not path.is_file():
+                raise PlanError(
+                    f"{path.name} がこのフォルダにありません。"
+                    "dor.ggの試合フォルダ（TotalEvents.json と "
+                    "ClipEvents.json があるフォルダ）を選んでください")
+        total_data = load_dor_json(total_path, TOTAL_EVENTS_NAME)
+        clip_data = load_dor_json(clip_path, CLIP_EVENTS_NAME)
+        players, kill_rows, by_id, _end, _w = \
+            _parse_total_events(total_data)
+        (full_filename, _full_end, _basic, _cw,
+         highlights) = _parse_clip_events(clip_data, players, by_id)
+        full_path = folder / full_filename
+        full_available = full_path.is_file()
+        clip_durations = {}
+        for filename, *_rest in highlights:
+            candidate = folder / filename
+            if candidate.is_file():
+                try:
+                    clip_durations[filename] = float(
+                        duration_probe(candidate))
+                except Exception:
+                    pass  # length check is advisory only
+        if full_available:
+            recording = full_path
+            duration = duration_probe(recording)
+            return self.load(
+                recording, total_path, clip_path, duration,
+                replay_offsets_path=folder / REPLAY_OFFSETS_NAME,
+                folder_path=str(folder),
+                clip_durations=clip_durations,
+                full_recording_path=str(full_path))
+        # No full recording: clips only.  Anchor the virtual
+        # timeline on the first existing clip; prepare() rebuilds
+        # the plan on match time from the clip spec.
+        existing = [folder / name for name, *_r in highlights
+                    if (folder / name).is_file()]
+        if not existing:
+            raise PlanError(
+                "全体録画もクリップも見つかりません。"
+                "JSONは別の試合のものかもしれません。"
+                "同じフォルダで後の試合を録画すると、dor.ggのJSONは"
+                "後の試合のものに上書きされます")
+        recording = existing[0]
+        duration = duration_probe(recording)
+        flow = self.load(
+            recording, total_path, clip_path, duration,
+            replay_offsets_path=folder / REPLAY_OFFSETS_NAME,
+            folder_path=str(folder),
+            clip_durations=clip_durations,
+            full_recording_path=None, clips_only=True)
+        # Identity sync over the match: kill range checks and the
+        # plan use match time directly in clip mode.
+        game_length = flow.game_length or duration
+        flow.offset = 0.0
+        flow.sync = Sync(match0=0.0, video0=0.0,
+                         match1=float(game_length),
+                         video1=float(game_length))
+        flow.anchors = {"match0": 0.0, "video0": 0.0,
+                        "match1": float(game_length),
+                        "video1": float(game_length)}
+        flow.filename_mismatch = None
+        flow.warnings = [w for w in flow.warnings
+                         if "全体録画" not in w or "補完" in w]
+        return flow
+
+    def clip_status(self, event_id):
+        """(state, Japanese label) for one kill in folder mode."""
+        row = self.clip_assignments.get(event_id)
+        if row is None:
+            return None, ""
+        return row["state"], clip_status_label(row["state"])
+
+    def clip_spec(self):
+        """project["dor_clips"] spec for prepare(), or None."""
+        if self.folder_path is None or not self.clips:
+            return None
+        full = None
+        if self.full_recording_path:
+            full = {
+                "path": self.full_recording_path,
+                "offset": float(self.offset or 0.0),
+                "match_lo": float(self.sync.match0) if self.sync else 0.0,
+                "match_hi": float(self.sync.match1) if self.sync
+                else float(self.game_length or 0.0),
+            }
+        return {
+            "folder": self.folder_path,
+            "game_length": float(self.game_length or 0.0),
+            "clips": [dict(c) for c in self.clips],
+            "full": full,
+            "assignments": {str(k): dict(v) for k, v
+                            in self.clip_assignments.items()},
+        }
 
     def load_from_recording(self, recording_path, recording_duration):
         """Load with TotalEvents/ClipEvents auto-detected beside it."""

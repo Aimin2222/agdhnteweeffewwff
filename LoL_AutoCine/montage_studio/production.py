@@ -194,6 +194,13 @@ def _fingerprints(project,require_events=None):
             require_events=True
         else:
             require_events=project.get("input_mode")!="recording_only"
+    spec=project.get("dor_clips")
+    if isinstance(spec,dict):
+        for clip in spec.get("clips") or []:
+            if clip.get("file_exists") and clip.get("path"):
+                path=media.local_file(clip["path"])
+                result[f"dor_clip:{clip.get('filename')}"]={
+                    "path":str(path),**_file_info(path)}
     if project.get("input_mode")=="replay_only":
         required={"music","replay"}|({"events_json"} if require_events else set())
     else:
@@ -358,7 +365,7 @@ def _snapshot(project):
     # affect the cache key.
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -380,6 +387,28 @@ def _plan_check(plan,source,music,start,ffprobe):
         anchors=plan.get("capture_handoff",{}).get("sync_anchors",{})
         sv=number(anchors.get("video1"),"replay length anchor")
         shots=media._validate_plan(plan,int(sv*FPS+1e-6),int((media.duration(music_info,"audio")-start)*FPS+1e-6))
+    elif any(s.get("source_file") for s in plan.get("shots",[])):
+        # Multi-source (dor clips): validate each shot against its
+        # own file.  A clip without audio renders silent game audio
+        # (music only); a present audio track must cover the shot.
+        media.stream(music_info,"audio")
+        shots=media._validate_plan(
+            plan,0,int((media.duration(music_info,"audio")-start)*FPS+1e-6),
+            multi_source=True)
+        probed={}
+        for shot in shots:
+            path=shot.get("source_file") or source
+            if path not in probed:
+                probed[path]=media.probe(media.local_file(path),ffprobe)
+            info=probed[path]
+            if shot["source_end"]/FPS>media.duration(info,"video")+.05:
+                raise PlanError("クリップの映像範囲が不足しています。フォルダを読み込み直してください")
+            try:
+                sa=media.duration(info,"audio")
+            except Exception:
+                sa=None
+            if sa is not None and shot["source_end"]/FPS>sa+.05:
+                raise PlanError("クリップの音声範囲が不足しています")
     else:
         source_info=media.probe(source,ffprobe);music_info=media.probe(music,ffprobe)
         media.stream(source_info,"audio");media.stream(music_info,"audio")
@@ -469,6 +498,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         raise PlanError("縦横の指定が不正です（16:9 / 9:16）")
     tag="縦版 " if aspect==ASPECT_VERTICAL else ""
     encode_progress=EncodeProgress(progress,shots,tag)
+    audio_probe={}
     rows=[]
     for i,shot in enumerate(shots):
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
@@ -521,13 +551,30 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         else:
             encode_progress.segment_start(i,len(shots))
-            row=render_checked(project["recording"],shot,root,name,ffmpeg,ffprobe,style,
+            shot_source=shot.get("source_file") or project["recording"]
+            has_audio=True
+            if shot.get("source_file"):
+                if shot_source not in audio_probe:
+                    try:
+                        media.stream(media.probe(
+                            media.local_file(shot_source),ffprobe),"audio")
+                        audio_probe[shot_source]=True
+                    except Exception:
+                        audio_probe[shot_source]=False
+                has_audio=audio_probe[shot_source]
+            row=render_checked(shot_source,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"] if capture else None,
                                capture_offset=_capture_head_offset(capture) if capture else 0.,
                                encoder_policy=encoder_policy,aspect=aspect,
+                               source_has_audio=has_audio,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
             encode_progress.segment_done(i,len(shots),n)
-            row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
+            row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False,
+                        "source_file":shot.get("source_file"),
+                        "source_kind":shot.get("source_kind"),
+                        "source_clip":shot.get("source_clip"),
+                        "sync_basis":shot.get("sync_basis"),
+                        "source_has_audio":has_audio})
         row["aspect"]=aspect
         row["cutaway_ranges"]=cutaway_ranges(shot) if capture else []
         rows.append(row)

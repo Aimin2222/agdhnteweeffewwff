@@ -504,6 +504,7 @@ class StudioToggleTests(unittest.TestCase):
             pass
         self._tmp.cleanup()
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_default_is_simple(self):
         self.assertEqual(self.studio.edit_mode.get(), "simple")
         self.assertEqual(self.studio.mode.get(), "auto")
@@ -511,6 +512,7 @@ class StudioToggleTests(unittest.TestCase):
         self.assertEqual(self.studio._files_frame.winfo_manager(), "")
         self.assertEqual(self.studio._preview_frame.winfo_manager(), "pack")
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_toggle_to_detailed_and_back(self):
         # One-screen spec: the main screen stays visible and the
         # detailed sections open below it as advanced settings.

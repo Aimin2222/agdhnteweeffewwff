@@ -287,9 +287,18 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
             label = f"下書き描画中 {i + 1}/{len(shots)}ショット"
             emit(85 * done_frames / total_frames, label)
             name = f"segment-{i:04d}.mov"
+            shot_source = shot.get("source_file") or recording
+            has_audio = True
+            if shot.get("source_file"):
+                try:
+                    media.stream(media.probe(
+                        media.local_file(shot_source), ffprobe), "audio")
+                except Exception:
+                    has_audio = False
             render_checked(
-                recording, shot, root, name, ffmpeg, ffprobe,
+                shot_source, shot, root, name, ffmpeg, ffprobe,
                 validated[shot["shot_id"]], draft=True, aspect=aspect,
+                source_has_audio=has_audio,
                 progress_fraction=lambda f, base=done_frames, n=frames,
                     label=label: emit(
                         85 * (base + n * 0.8 * f) / total_frames, label))

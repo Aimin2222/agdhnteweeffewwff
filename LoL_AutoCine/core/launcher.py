@@ -139,3 +139,32 @@ def watch_replay(lol_dir: Optional[Path], rofl: Path) -> str:
         "リプレイを起動できませんでした：" + "／".join(failures)
         + "。LoLクライアントを起動してログインしてから、"
           "もう一度お試しください。")
+
+
+def current_game_id(lol_dir: Optional[Path]):
+    """Game id of the session the client is in, via LCU gameflow.
+
+    Returns int or None.  When a replay is playing, the gameflow
+    session carries gameData.gameId, which matches the numeric tail
+    of the ROFL filename (JP1-<gameId>.rofl).  Any failure (client
+    not running, no session, unexpected shape) returns None -- the
+    caller falls back to the newest ROFL candidate and lets the
+    same-match verification decide.
+    """
+    if lol_dir is None:
+        return None
+    try:
+        session = _lcu(Path(lol_dir), "GET", "/lol-gameflow/v1/session")
+    except Exception:
+        return None
+    if not isinstance(session, dict):
+        return None
+    game_data = session.get("gameData")
+    if not isinstance(game_data, dict):
+        return None
+    game_id = game_data.get("gameId")
+    if type(game_id) is int and game_id > 0:
+        return game_id
+    if isinstance(game_id, str) and game_id.isdigit():
+        return int(game_id)
+    return None

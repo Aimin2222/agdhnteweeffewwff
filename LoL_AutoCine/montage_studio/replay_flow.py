@@ -487,3 +487,58 @@ class ReplayFlow:
         if self.rofl_path is None:
             return None
         return scan_events_path(self.rofl_path, output_path)
+
+
+def detect_current_replay(api=None, game_id=None, recent=None):
+    """Detect a replay already playing in the LoL client.
+
+    The Replay API (127.0.0.1:2999) answers /replay/playback only
+    while a replay is loaded; it does not name the ROFL file.  The
+    file is identified by the LCU gameflow gameId matching the
+    numeric tail of a recent ROFL filename.  When the id is
+    unavailable, the newest ROFL is the candidate and the
+    same-match verification (combined flow) is the proof -- never
+    a silent guess presented as certain.
+
+    Returns {running, rofl_path, basis, length} where basis is
+    "lcu_game_id" / "latest_rofl" / None.  Injectable for tests.
+    """
+    own_api = api is None
+    if own_api:
+        api = ReplayAPI(timeout=2.0)
+    try:
+        try:
+            playback = api.playback()
+        except Exception:
+            playback = None
+    finally:
+        if own_api:
+            api.close()
+    running = isinstance(playback, dict) and bool(playback.get("length"))
+    if recent is None:
+        try:
+            recent = list_recent_replays()
+        except Exception:
+            recent = []
+    recent = [Path(p) for p in recent]
+    if game_id is None and running:
+        try:
+            from core.launcher import current_game_id
+            from core.paths import find_lol_dir
+            game_id = current_game_id(find_lol_dir())
+        except Exception:
+            game_id = None
+    if running and game_id:
+        for path in recent:
+            if path.stem.endswith(str(game_id)):
+                return {"running": True, "rofl_path": str(path),
+                        "basis": "lcu_game_id",
+                        "length": float(playback.get("length") or 0)}
+    if recent:
+        return {"running": running, "rofl_path": str(recent[0]),
+                "basis": "latest_rofl",
+                "length": float(playback.get("length") or 0)
+                if running else None}
+    return {"running": running, "rofl_path": None, "basis": None,
+            "length": float(playback.get("length") or 0)
+            if running else None}

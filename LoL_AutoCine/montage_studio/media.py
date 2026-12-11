@@ -365,7 +365,7 @@ def decode_music(path,ffmpeg,seconds,start=0.):
 def _sec(n):return f"{n/FPS:.9f}"
 
 
-def _validate_plan(plan,source_frames,music_frames):
+def _validate_plan(plan,source_frames,music_frames,multi_source=False):
     if plan.get("schema")!="AC_MONTAGE_PLAN_V1" or plan.get("fps")!=FPS:
         raise MediaError("unsupported plan")
     shots=plan.get("shots")
@@ -374,7 +374,11 @@ def _validate_plan(plan,source_frames,music_frames):
     cursor=0; src_end=0; beats=set(plan["beat_frames"])
     for shot in shots:
         a,b,c,d,impact=[shot[k] for k in ("source_start","source_end","output_start","output_end","anchor_output")]
-        if any(type(x) is not int for x in (a,b,c,d,impact)) or not (0<=src_end<=a<b<=source_frames and c==cursor and d>c and b-a==d-c and c<=impact<d and impact in beats):
+        # Multi-source (dor clips): source ranges are file-local, so
+        # monotonicity across shots does not apply; each shot's range
+        # is checked against its own file by the caller.
+        src_ok=(0<=a<b) if multi_source else (0<=src_end<=a<b<=source_frames)
+        if any(type(x) is not int for x in (a,b,c,d,impact)) or not (src_ok and c==cursor and d>c and b-a==d-c and c<=impact<d and impact in beats):
             raise MediaError("plan interval/beat invariant failed")
         evs=shot["events"]
         if not evs or not any(e["id"]==shot["anchor_event"] and e["output_frame"]==impact for e in evs):

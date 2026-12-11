@@ -15,6 +15,7 @@ from .manual_events import ManualEventError, merge_events
 from .auto_judgment import build_auto_judgment
 from .reference import analyze_reference
 from .music import energy_curve, supplied_beats
+from .dor_clips import apply_clip_sources
 from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, PlanError
 
 VIDEO={".mp4",".mov",".mkv",".avi",".webm"}
@@ -445,6 +446,29 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         events=scan_rows(events_data)
         vf=int(length*FPS+1e-6)
         video=None
+    elif project.get("dor_clips"):
+        # Clip-folder mode (dor-clip-folder-design.md): plan on the
+        # virtual match-time timeline; apply_clip_sources() below
+        # rewrites each shot to its clip / full-recording footage.
+        spec=project["dor_clips"]
+        if not isinstance(spec,dict) or not spec.get("clips"):
+            raise PlanError("dor.ggクリップ情報が不正です。フォルダを読み込み直してください")
+        game_length=float(spec.get("game_length") or 0)
+        if game_length<5:
+            raise PlanError("試合長が分かりません。dor.ggフォルダを読み込み直してください")
+        video=media.local_file(project["recording"],VIDEO)
+        sync=Sync(match0=0.0,video0=0.0,match1=game_length,video1=game_length)
+        combined=project.get("sync_method")=="COMBINED_DOR_JSON"
+        sync_report={"method":"COMBINED_DOR_CLIPS" if combined else "DOR_CLIPS",
+                     "status":"CLIP_OFFSET_SEC" if any(
+                         c.get("sync_basis")=="offsetSec"
+                         for c in spec["clips"]) else "CLIP_REC_OFFSET_SEC",
+                     "match_identity":(
+                         "SAME_MATCH_VERIFIED_BEFORE_PRODUCTION"
+                         if combined else
+                         "OWNER_CONFIRMED_NOT_INDEPENDENTLY_VERIFIED")}
+        events=scan_rows(load_json(project["events_json"]))
+        vf=int(game_length*FPS+1e-6)
     else:
         video=media.local_file(project["recording"],VIDEO)
         source_info=media.probe(video,ffprobe)
@@ -578,6 +602,8 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     climax_frame = _climax_frame(climax_result, finale_project, sec)
     plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at,
                    climax_frame=climax_frame)
+    if project.get("dor_clips"):
+        apply_clip_sources(plan,project["dor_clips"])
     # Beat-alignment fallback warnings (extended pre-roll / plain
     # timing) go to the production log; the plan keeps them too.
     for warning in plan.get("warnings",[]):

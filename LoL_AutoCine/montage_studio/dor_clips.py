@@ -1,0 +1,288 @@
+"""dor.gg highlight-clip material: assignment, sync and shot sources.
+
+Design: dor-clip-folder-design.md.  The kill list stays TotalEvents;
+each DOR clip is footage for the kill(s) it covers.  A clip's start
+in match time comes from ReplayOffsets.json ``offsetSec`` when
+present (precise), otherwise ``recOffsetSec`` (integer seconds,
+about 1.06s later in measured samples) with a warning -- no guessed
+constant correction is applied.
+
+Production plans on a virtual match-time timeline (sync identity),
+then apply_clip_sources() rewrites each shot to a concrete source
+file with file-local source frames: clip footage preferred, the full
+recording fills scenes without a clip, scenes with no material are
+dropped with a warning (never silently).  Shot ranges are clamped
+to the material range protecting the kill moment (1.2s before /
+1.4s after); a clip that cannot protect the kill is not used for
+that scene (full-recording fallback, else the scene is dropped).
+"""
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+from .planner import FPS, PlanError
+
+REPLAY_OFFSETS_NAME = "ReplayOffsets.json"
+PROTECT_BEFORE = 1.2
+PROTECT_AFTER = 1.4
+
+STATE_MAIN = "clip_main"
+STATE_INTERVAL = "clip_interval"
+STATE_FULL = "full_recording"
+STATE_NONE = "no_material"
+
+_LABELS = {
+    STATE_MAIN: "クリップあり",
+    STATE_INTERVAL: "クリップあり（同区間）",
+    STATE_FULL: "クリップなし（全体録画で補完）",
+    STATE_NONE: "クリップなし（この場面は入りません）",
+}
+
+
+def clip_status_label(state):
+    return _LABELS.get(state, "")
+
+
+def _is_number(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def parse_replay_offsets(data):
+    """ReplayOffsets.json -> {clip filename: offsetSec}.  Tolerant:
+    a malformed file yields {} (caller warns), never a guess."""
+    out = {}
+    if not isinstance(data, dict):
+        return out
+    for name, entry in data.items():
+        if isinstance(name, str) and isinstance(entry, dict) \
+                and _is_number(entry.get("offsetSec")) \
+                and float(entry["offsetSec"]) >= 0:
+            out[name] = float(entry["offsetSec"])
+    return out
+
+
+def build_clips(highlights, offsets, folder, durations=None):
+    """Highlight entries -> clip dicts with resolved start/basis.
+
+    highlights: (filename, event_type, rec_offset, clip_end,
+    event_ids) from dor_flow._parse_clip_events.  durations maps
+    filename -> probed seconds (optional; used only to flag a clip
+    whose real length disagrees with its declared interval).
+    """
+    durations = durations or {}
+    clips = []
+    for filename, event_type, rec_offset, clip_end, event_ids in highlights:
+        offset = offsets.get(filename)
+        if offset is not None and offset <= clip_end:
+            start, basis = offset, "offsetSec"
+        else:
+            start, basis = float(rec_offset), "recOffsetSec"
+        path = Path(folder) / filename if folder else Path(filename)
+        duration = durations.get(filename)
+        clips.append({
+            "filename": filename,
+            "path": str(path),
+            "event_type": event_type,
+            "rec_offset": float(rec_offset),
+            "clip_end": float(clip_end),
+            "start_match": float(start),
+            "sync_basis": basis,
+            "event_ids": [int(i) for i in event_ids],
+            "file_exists": path.is_file(),
+            "duration": float(duration) if _is_number(duration) else None,
+        })
+    return clips
+
+
+def _clip_covers(clip, kill_time):
+    return clip["start_match"] - 0.01 <= kill_time <= clip["clip_end"] + 0.01
+
+
+def assign_clips(kill_rows, clips, full_available):
+    """event_id -> {state, clip(filename|None), reason}.
+
+    EventID match is primary; interval coverage is the fallback
+    (main-event clip preferred, then the clip whose centre is
+    closest to the kill).  Object clips only count via interval.
+    Missing clip files never count as material.
+    """
+    usable = [c for c in clips if c.get("file_exists")]
+    by_event = {}
+    for clip in usable:
+        for event_id in clip["event_ids"]:
+            by_event.setdefault(event_id, []).append(clip)
+    result = {}
+    for row in kill_rows:
+        event_id, t = row["event_id"], float(row["time"])
+        main = [c for c in by_event.get(event_id, [])
+                if c["event_type"] != "Object"]
+        if main:
+            clip = main[0]
+            result[event_id] = {"state": STATE_MAIN,
+                                "clip": clip["filename"],
+                                "reason": "クリップの主イベント"}
+            continue
+        covering = [c for c in usable if _clip_covers(c, t)]
+        if covering:
+            clip = min(covering, key=lambda c: abs(
+                (c["start_match"] + c["clip_end"]) / 2 - t))
+            result[event_id] = {"state": STATE_INTERVAL,
+                                "clip": clip["filename"],
+                                "reason": "別クリップの区間内に写っています"}
+            continue
+        if full_available:
+            result[event_id] = {"state": STATE_FULL, "clip": None,
+                                "reason": "全体録画から切り出します"}
+        else:
+            result[event_id] = {"state": STATE_NONE, "clip": None,
+                                "reason": "クリップも全体録画もありません"}
+    return result
+
+
+def _material_for_shot(shot, clips_by_name, assignments, full):
+    """Pick (kind, clip_or_None, match_lo, match_hi, basis) or None.
+
+    The material must cover every event in the shot.  Clip first
+    (the anchor event's assigned clip, then any clip covering all
+    events), full recording second.
+    """
+    times = [e["match_time"] for e in shot["events"]]
+    anchor_id = int(shot["anchor_event"])
+    assigned = assignments.get(anchor_id, {})
+    candidates = []
+    if assigned.get("clip") in clips_by_name:
+        candidates.append(clips_by_name[assigned["clip"]])
+    for clip in clips_by_name.values():
+        if clip not in candidates and clip.get("file_exists"):
+            candidates.append(clip)
+    for clip in candidates:
+        if clip.get("file_exists") and all(_clip_covers(clip, t)
+                                           for t in times):
+            return ("clip", clip, clip["start_match"], clip["clip_end"],
+                    clip["sync_basis"])
+    if full:
+        return ("full", None, full["match_lo"], full["match_hi"],
+                "full_recording")
+    return None
+
+
+def apply_clip_sources(plan, spec):
+    """Rewrite plan shots to concrete multi-source footage in place.
+
+    spec: {"clips": [...build_clips dicts...],
+           "full": {"path","offset","match_lo","match_hi"} | None,
+           "assignments": {event_id: {...}} (str keys ok)}
+    Shots are planned on the virtual match-time timeline
+    (source frames == match frames).  Returns dropped shot ids.
+    Output timeline is rebuilt gapless; beat_frames become the
+    surviving anchor beats (clamping/dropping can shift anchors off
+    the original beats -- recorded as a warning, never hidden).
+    """
+    clips = spec.get("clips") or []
+    clips_by_name = {c["filename"]: c for c in clips}
+    assignments = {}
+    for key, value in (spec.get("assignments") or {}).items():
+        try:
+            assignments[int(key)] = value
+        except (TypeError, ValueError):
+            continue
+    full = spec.get("full")
+    warnings = plan.setdefault("warnings", [])
+    kept, dropped = [], []
+    cursor = 0
+    for shot in plan["shots"]:
+        material = _material_for_shot(shot, clips_by_name, assignments,
+                                      full)
+        if material is None:
+            dropped.append(shot["shot_id"])
+            warnings.append(
+                f"{shot['shot_id']} はクリップも全体録画もないため"
+                "入りません")
+            continue
+        kind, clip, match_lo, match_hi, basis = material
+        # Virtual source range in match seconds.
+        start_m = shot["source_start"] / FPS
+        end_m = shot["source_end"] / FPS
+        first_t = min(e["match_time"] for e in shot["events"])
+        last_t = max(e["match_time"] for e in shot["events"])
+        # Clamp to the material, protecting the kill moment last.
+        lo = max(start_m, match_lo)
+        hi = min(end_m, match_hi)
+        if lo > first_t - PROTECT_BEFORE or hi < last_t + PROTECT_AFTER:
+            # Material cannot protect the kill: full fallback or drop.
+            if kind == "clip" and full:
+                kind, clip = "full", None
+                match_lo, match_hi, basis = (full["match_lo"],
+                                             full["match_hi"],
+                                             "full_recording")
+                lo = max(start_m, match_lo)
+                hi = min(end_m, match_hi)
+            if lo > first_t - PROTECT_BEFORE \
+                    or hi < last_t + PROTECT_AFTER:
+                dropped.append(shot["shot_id"])
+                warnings.append(
+                    f"{shot['shot_id']} は素材が短くキル場面を守れない"
+                    "ため入りません")
+                continue
+        if lo > start_m or hi < end_m:
+            warnings.append(
+                f"{shot['shot_id']} はクリップの範囲に合わせて"
+                f"{end_m - start_m:.1f}秒から{hi - lo:.1f}秒に"
+                "切り詰めました")
+        # File-local frames: clip files start at start_match; the
+        # full recording starts at match time -offset.
+        origin = clip["start_match"] if kind == "clip" else -full["offset"]
+        local_start = int(round((lo - origin) * FPS))
+        local_end = int(round((hi - origin) * FPS))
+        if local_start < 0:
+            local_end -= local_start
+            local_start = 0
+        length = local_end - local_start
+        if length < 1:
+            dropped.append(shot["shot_id"])
+            continue
+        shot = dict(shot)
+        shot["source_start"] = local_start
+        shot["source_end"] = local_end
+        shot["output_start"] = cursor
+        shot["output_end"] = cursor + length
+        events = []
+        for e in shot["events"]:
+            e = dict(e)
+            e["source_frame"] = int(round((e["match_time"] - origin) * FPS))
+            e["output_frame"] = cursor + e["source_frame"] - local_start
+            events.append(e)
+        shot["events"] = events
+        anchor = next(e for e in events
+                      if e["id"] == shot["anchor_event"])
+        shot["anchor_output"] = anchor["output_frame"]
+        shot["source_file"] = clip["path"] if kind == "clip" \
+            else full["path"]
+        shot["source_kind"] = kind
+        shot["source_clip"] = clip["filename"] if kind == "clip" else None
+        shot["sync_basis"] = basis
+        cursor += length
+        kept.append(shot)
+    if not kept:
+        raise PlanError(
+            "クリップのある場面が残りませんでした。"
+            "全体録画のあるフォルダか、別の対象を選んでください")
+    for i, shot in enumerate(kept):
+        shot["shot_id"] = f"shot-{i + 1:03d}"
+    plan["shots"] = kept
+    plan["duration_frames"] = cursor
+    plan["beat_frames"] = sorted({s["anchor_output"] for s in kept})
+    if dropped:
+        plan.setdefault("omitted_event_ids", [])
+        warnings.append(
+            f"素材のない場面{len(dropped)}件は入りませんでした")
+    plan["dor_clips"] = {
+        "schema": "AC_MONTAGE_DOR_CLIPS_V1",
+        "clip_shots": sum(1 for s in kept if s["source_kind"] == "clip"),
+        "full_shots": sum(1 for s in kept if s["source_kind"] == "full"),
+        "dropped_shots": dropped,
+        "sync_bases": sorted({s["sync_basis"] for s in kept}),
+    }
+    return dropped

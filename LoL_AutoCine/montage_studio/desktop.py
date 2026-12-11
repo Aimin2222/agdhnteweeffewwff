@@ -63,6 +63,7 @@ from .combined_flow import (CombinedState, build_combined_export,
 from .dor_flow import write_export as dor_write_export
 from .replay_flow import (
     ReplayFlow,
+    detect_current_replay,
     check_replay_prerequisites,
     fetch_players,
     launch_replay,
@@ -1026,6 +1027,8 @@ class Studio:
         self._simple_replay_group=group
         ttk.Label(group,text="① リプレイを読み込む").pack(anchor="w")
         row=ttk.Frame(group);row.pack(fill="x")
+        ttk.Button(row,text="起動中を自動で読み取る",
+                   command=self._auto_load_replay).pack(side="left",padx=(0,6))
         ttk.Button(row,text="選択",command=self._load_rofl_dialog).pack(side="left",padx=(0,6))
         self._simple_recent=ttk.Combobox(row,state="readonly",width=40)
         self._simple_recent.pack(side="left",fill="x",expand=True)
@@ -1055,13 +1058,16 @@ class Studio:
         dor_group=ttk.Frame(frame)
         dor_group.grid(row=2,column=0,sticky="ew",pady=(8,0))
         self._simple_dor_group=dor_group
-        ttk.Label(dor_group,text="① dor.gg録画とJSONを選ぶ").pack(anchor="w")
+        ttk.Label(dor_group,text="① dor.ggフォルダを選ぶ").pack(anchor="w")
         row=ttk.Frame(dor_group);row.pack(fill="x")
+        self._dor_folder_btn=ttk.Button(row,text="dor.ggフォルダを選択",
+                                        command=self._load_dor_folder_dialog)
+        self._dor_folder_btn.pack(side="left",padx=(0,6))
         self._dor_pick_btn=ttk.Button(row,text="録画を選択",
                                       command=self._load_dor_dialog)
         self._dor_pick_btn.pack(side="left",padx=(0,6))
-        ttk.Label(row,text="録画と同じフォルダの TotalEvents.json / "
-                  "ClipEvents.json を自動で読みます（見つからなければ個別に選べます）",
+        ttk.Label(row,text="フォルダ内のJSON・クリップ・全体録画を自動で読みます。"
+                  "録画だけの場合は「録画を選択」も使えます",
                   wraplength=560).pack(side="left")
         ttk.Label(dor_group,textvariable=self.dor_status,
                   wraplength=740).pack(anchor="w")
@@ -1274,6 +1280,43 @@ class Studio:
             recent=[]
         self._simple_recent_paths={p.name:p for p in recent}
         self._simple_recent["values"]=[p.name for p in recent]
+
+    def _auto_load_replay(self):
+        """Read the replay already playing in the client, if any.
+
+        Replay API playback proves a replay is loaded; the LCU
+        gameflow gameId identifies the ROFL file.  Without an id,
+        the newest ROFL is loaded as the candidate and the
+        same-match verification decides.  No manual pick needed.
+        """
+        if self.running or self._replay_loading or self._scanning:
+            return
+        self._replay_loading=True
+        self.simple_status.set("起動中のリプレイを確認中…")
+        def worker():
+            try:
+                found=detect_current_replay()
+                if found["running"] and found["rofl_path"]:
+                    rofl=Path(found["rofl_path"])
+                    basis=("試合IDで特定" if found["basis"]=="lcu_game_id"
+                           else "最新のリプレイ候補（同じ試合確認で裏付けます）")
+                    from core.replay_api import ReplayAPI
+                    api=ReplayAPI()
+                    try:
+                        players,warning=fetch_players(
+                            api,stop=self._scan_stop)
+                    finally:
+                        api.close()
+                    self.messages.put(("replay_auto_loaded",
+                                       (players,warning,basis,str(rofl))))
+                elif found["rofl_path"]:
+                    self.messages.put(("replay_auto_candidate",
+                                       found["rofl_path"]))
+                else:
+                    self.messages.put(("replay_auto_none",None))
+            except Exception as e:
+                self.messages.put(("replay_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
 
     def _load_rofl_dialog(self):
         if self.running or self._replay_loading or self._scanning:
@@ -1707,6 +1750,36 @@ class Studio:
     # dor.gg recording + JSON loading (dor-json-design.md 4.2 / 4.3).
     # ------------------------------------------------------------------
 
+    def _load_dor_folder_dialog(self):
+        """Pick the dor.gg match folder (clip mode entry point)."""
+        if self.running or self._dor_loading or self._scanning \
+                or self._replay_loading:
+            return
+        path=filedialog.askdirectory(title="dor.ggの試合フォルダを選択")
+        if not path:
+            return
+        self._start_dor_folder_load(Path(path))
+
+    def _start_dor_folder_load(self, folder):
+        if self.running or self._dor_loading:
+            return
+        self._dor_loading=True
+        self.dor_status.set(f"dor.ggフォルダを読み込み中…：{folder.name}")
+        include_assists=self.simple_include_assists.get()
+        def worker():
+            try:
+                flow=DorFlow()
+                flow.set_include_assists(include_assists)
+                flow.load_folder(
+                    folder,
+                    lambda p: self._probe_recording_duration(p))
+                written=dor_write_export(
+                    flow.export, dor_export_path(flow.recording_path))
+                self.messages.put(("dor_loaded",(flow,str(written))))
+            except Exception as e:
+                self.messages.put(("dor_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
+
     def _load_dor_dialog(self):
         """Pick the full recording; JSONs auto-detect beside it.
 
@@ -1856,6 +1929,12 @@ class Studio:
         self._refresh_dor_kill_list()
         if self.material_source.get()=="combined":
             self._after_replay_players()
+            # Folder-first flow: do not make the user pick the
+            # replay by hand -- read the one already playing, or
+            # fall back to the newest ROFL candidate.
+            if flow.folder_path and not self.replay_flow.players \
+                    and not self._replay_loading:
+                self._auto_load_replay()
         self._mark_preview_stale()
         if self._ensure_manual_loaded():
             self.refresh_manual_list()
@@ -1913,7 +1992,13 @@ class Studio:
                        k.multikill," ペンタキル" if k.multikill>=5 else "")
             role="⚔ キル" if k.role=="kill" else "＋ アシスト"
             suffix=""
-            if not flow.is_in_recording_range(k):
+            _state,label=(flow.clip_status(k.event_id)
+                          if flow.folder_path else (None,""))
+            if label:
+                suffix=f"（{label}）"
+                if _state=="no_material":
+                    outside+=1
+            elif not flow.is_in_recording_range(k):
                 suffix="（録画範囲外）"
                 outside+=1
             self._dor_kill_list.insert(
@@ -1922,7 +2007,7 @@ class Studio:
                 f"[{role}] {k.killer} → {k.victim}{multi}{suffix}")
         status=f"キル {len(kills)}件（対象：{flow.selected.name}）"
         if outside:
-            status+=f"／録画範囲外 {outside}件は入りません"
+            status+=f"／素材なし・録画範囲外 {outside}件は入りません"
         self.dor_scan_status.set(status)
 
     def _on_auto_clock(self):
@@ -2919,6 +3004,8 @@ class Studio:
                 return
         try:
             project=project_from_fields(values)
+            if dor_state and self.dor_flow.clip_spec() is not None:
+                project["dor_clips"]=self.dor_flow.clip_spec()
             if project.get("input_mode")=="recording_only":
                 # Manual kills are the only event source: refuse to
                 # start with none (same fail-loud rule as a failed
@@ -3654,6 +3741,8 @@ class Studio:
                 return None
         try:
             project = project_from_fields(values)
+            if dor_state and self.dor_flow.clip_spec() is not None:
+                project["dor_clips"] = self.dor_flow.clip_spec()
             if (project.get("input_mode") == "recording_only"
                     and not self.manual_events):
                 raise ValueError("録画のみモードでは手動キルが少なくとも1件必要です。先にキル時刻を追加してください")
@@ -4142,6 +4231,38 @@ class Studio:
                     if warning:
                         self.append(warning)
                     self._after_replay_players()
+                elif tag=="replay_auto_loaded":
+                    players,warning,basis,rofl=data
+                    self._replay_loading=False
+                    self._invalidate_combined(
+                        "リプレイが変わったため、確認し直してください")
+                    self.replay_flow.load_rofl(Path(rofl))
+                    self.fields["replay"].set(rofl)
+                    self.replay_flow.set_players(players,warning)
+                    self._simple_player_list.delete(0,"end")
+                    for player in players:
+                        self._simple_player_list.insert(
+                            "end",player.label())
+                    msg=(f"起動中のリプレイを自動で読み取りました"
+                         f"（{basis}）：{Path(rofl).name}／{len(players)}人")
+                    self.simple_status.set(msg)
+                    self.append(msg)
+                    self._after_replay_players()
+                elif tag=="replay_auto_candidate":
+                    self._replay_loading=False
+                    msg=("起動中のリプレイが見つからなかったため、"
+                         f"最新のリプレイを読み込みます：{Path(data).name}")
+                    self.simple_status.set(msg)
+                    self.append(msg)
+                    self._start_rofl_load(Path(data))
+                elif tag=="replay_auto_none":
+                    self._replay_loading=False
+                    msg=("起動中のリプレイも、リプレイフォルダの"
+                         ".roflも見つかりませんでした。"
+                         "LoLクライアントでリプレイを再生するか、"
+                         "「選択」で.roflを選んでください")
+                    self.simple_status.set(msg)
+                    self.append(msg)
                 elif tag=="replay_failed":
                     self._replay_loading=False
                     self.simple_status.set(f"リプレイを読み込めませんでした：{data}")

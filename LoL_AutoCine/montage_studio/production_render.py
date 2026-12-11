@@ -479,7 +479,7 @@ def _capture_offset(value):
     return offset
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -591,8 +591,14 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         start="[v]"
     else:start="[game]"
     graph+=start+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
-    graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
-            f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
+    if source_has_audio:
+        graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
+                f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
+    else:
+        # Clip without game audio (design 4.1): silence for this
+        # shot, music only -- never substitute another file's audio.
+        graph+=(f"anullsrc=channel_layout=stereo:sample_rate=48000,"
+                f"atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
     args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
            "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
     media.call(args,timeout=1200,progress_fraction=progress_fraction,
@@ -655,7 +661,7 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -706,6 +712,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                                         capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
                                         capture_offset=capture_offset,
                                         draft=draft,encoder=enc,aspect=aspect,
+                                        source_has_audio=source_has_audio,
                                         **segment_kwargs)
                 break
             except media.MediaError as exc:
