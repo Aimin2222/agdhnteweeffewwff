@@ -9,9 +9,67 @@ from dataclasses import dataclass
 
 from .planner import FPS, PlanError, Sync, number, norm
 
-# The existing third_cinema style changes playback speed. Use the existing
-# third + fixed_auto path: dynamic relative keyframes, engine TargetLock, 1x.
-STYLE = "third"
+# Filming camera is chosen per kill scene (Aimin 2026-12-11: not a
+# fixed camera; lolnam cinema moved beautifully in the Trial).
+# third_cinema is avoided because it changes playback speed; every
+# scene style here films at 1x with engine TargetLock.
+STYLE = "lolnam_cinema"
+SCENE_STYLES = ("lolnam_cinema", "third", "cinema_top")
+
+# Trial Lolnam presets (core/effects.py): the smooth preset's gentle
+# arc/dolly with the smooth motion profile is the base; the finale
+# uses the standard preset's stronger move.  The previous capture
+# template used style=third with motion_arc=0/motion_dolly=0, which
+# left only the planner keyframe yaw to move the camera in a short
+# clip -- a jerky combination.
+_SCENE_PARAMS = {
+    "lolnam_cinema": {"motion_arc": 8.0, "motion_dolly": 2.0,
+                      "motion_profile": "smooth", "intensity": "natural"},
+    "third": {"motion_arc": 6.0, "motion_dolly": 2.0,
+              "motion_profile": "smooth", "intensity": "natural"},
+    "cinema_top": {"motion_arc": 0.0, "motion_dolly": 0.0,
+                   "motion_profile": "smooth", "intensity": "natural"},
+}
+_FINALE_PARAMS = {"motion_arc": 14.0, "motion_dolly": 5.0,
+                  "motion_profile": "auto", "intensity": "standard"}
+
+
+def choose_scene_camera(roles, span_seconds, is_finale, approved_styles):
+    """Pick the filming camera for one kill scene.
+
+    Returns (style, template_params, reason).  Preference by scene:
+    finale and single kills use lolnam cinema (smooth orbit),
+    multi-kills use the closer third-person follow so successive
+    kills stay framed, assist/death scenes use third, and very long
+    scenes use the wide manual top view.  Only approved styles are
+    chosen; with the legacy approval of ["third"] alone the result
+    is third, exactly the previous behaviour.
+    """
+    roles = list(roles or ())
+    kills = roles.count("kill")
+    if is_finale:
+        preference = ("lolnam_cinema", "third", "cinema_top")
+        reason = "フィナーレのためlolnamシネマ（回り込み）"
+    elif kills >= 2:
+        preference = ("third", "lolnam_cinema", "cinema_top")
+        reason = f"マルチキル（{kills}キル）のため寄りの三人称追従"
+    elif span_seconds is not None and span_seconds > 5.0:
+        preference = ("cinema_top", "lolnam_cinema", "third")
+        reason = "長い場面のため広い手動カメラ（上からの視点）"
+    elif kills == 1:
+        preference = ("lolnam_cinema", "third", "cinema_top")
+        reason = "単独キルのためlolnamシネマ（滑らかな回り込み）"
+    else:
+        preference = ("third", "lolnam_cinema", "cinema_top")
+        reason = "アシスト／デス場面のため三人称追従"
+    approved = [s for s in (approved_styles or ()) if s in SCENE_STYLES]
+    style = next((s for s in preference if s in approved), None)
+    _need(style is not None, "side-specific 1x camera approval required")
+    params = dict(_FINALE_PARAMS if (is_finale and style == "lolnam_cinema")
+                  else _SCENE_PARAMS[style])
+    if style != preference[0]:
+        reason += f"（{preference[0]}未承認のため{style}）"
+    return style, params, reason
 TIME_EPS = 0.00002
 # Same tolerance as the combined same-match verification and
 # live_capture.match_scan: two separate scans of the same replay can
@@ -98,7 +156,7 @@ def _shot_request(shot, sync):
     return {"shot_id": shot_id, "start": start, "end": end,
             "expected_frames": d-c, "event_ids": event_ids,
             "event_times": event_times, "event_roles": roles,
-            "scene_keyframes": keys, "style": STYLE,
+            "scene_keyframes": keys, "style": None,
             "camera_control_mode": "fixed_auto", "playback_speed": 1.0,
             "capture_fps": FPS, "target_lock_required": True}
 
@@ -133,10 +191,12 @@ class CaptureArguments:
     expected_frames: int
     template: object
     kills: tuple
+    style: str = STYLE
+    camera_reason: str = ""
 
 
 def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, approved, excluded=(), *,
-                           same_replay_confirmed=False):
+                           same_replay_confirmed=False, is_finale=False):
     """Translate into the actual legacy Template / Kill types, after caller evidence.
 
     same_replay_confirmed is explicit caller evidence, not an identity check.
@@ -160,9 +220,17 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
           "target aliases do not match selected player")
     side = "RED" if player.team in ("CHAOS", "RED") else "BLUE"
     allowed = approved.get(side, ()) if isinstance(approved, dict) else ()
-    _need(isinstance(allowed, (list, tuple)) and STYLE in allowed, "side-specific 1x camera approval required")
-    _need(isinstance(excluded, (list, tuple, set)) and all(isinstance(x, str) for x in excluded) and
-          STYLE not in excluded and side+":"+STYLE not in excluded, "camera excluded or invalid exclusion ledger")
+    _need(isinstance(allowed, (list, tuple)) and
+          any(s in SCENE_STYLES for s in allowed),
+          "side-specific 1x camera approval required")
+    excluded_set = {x for x in excluded if isinstance(x, str)} \
+        if isinstance(excluded, (list, tuple, set)) else set()
+    _need(isinstance(excluded, (list, tuple, set)),
+          "camera excluded or invalid exclusion ledger")
+    approved_styles = [s for s in allowed
+                       if s in SCENE_STYLES and s not in excluded_set
+                       and side+":"+s not in excluded_set]
+    _need(bool(approved_styles), "camera excluded or invalid exclusion ledger")
     # Validate the real live event contents. Do not pass guessed kills or
     # silently substitute the target. Scanner uses normalized ChampionKill rows.
     def event_index(rows):
@@ -251,13 +319,23 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
               "対象の選択が合っているか確認してください")
         kills.append(Kill(int(row["event_id"]), t, killer, victim,
                           list(assisters), role=role))
-    decision = decide_camera("fixed_auto", player.team, STYLE, (k.time for k in kills),
+    span = (max(k.time for k in kills) - min(k.time for k in kills)) if kills else 0.0
+    style, params, reason = choose_scene_camera(
+        req["event_roles"], span, is_finale, approved_styles)
+    decision = decide_camera("fixed_auto", player.team, style, (k.time for k in kills),
                              approved=approved, excluded=excluded)
-    _need(decision.style == STYLE and decision.mode == "fixed_auto" and not decision.fallback,
+    _need(decision.style == style and decision.mode == "fixed_auto" and not decision.fallback,
           "legacy camera selection differs")
-    tpl = Template(name="Montage capture proposal", style=STYLE, intensity="natural",
+    tpl = Template(name="Montage capture proposal", style=style,
+                   intensity=params["intensity"],
                    camera_control_mode="fixed_auto", camera_side="auto", smart_composition=True,
                    scene_keyframes=req["scene_keyframes"], fps=FPS, capture_fps=FPS,
-                   game_audio=True, motion_arc=0., motion_dolly=0., smart_highlight_enabled=False,
-                   highlight_pulse=0., encoder_policy="auto")
-    return CaptureArguments(req["shot_id"], req["start"], req["end"], req["expected_frames"], tpl, tuple(kills))
+                   game_audio=True, motion_arc=params["motion_arc"],
+                   motion_dolly=params["motion_dolly"],
+                   motion_profile=params["motion_profile"],
+                   smart_highlight_enabled=False,
+                   highlight_pulse=0., encoder_policy="auto",
+                   hide_hud=True, keep_champion_bars=True)
+    return CaptureArguments(req["shot_id"], req["start"], req["end"],
+                            req["expected_frames"], tpl, tuple(kills),
+                            style=style, camera_reason=reason)

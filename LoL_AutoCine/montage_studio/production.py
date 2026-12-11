@@ -19,7 +19,7 @@ from . import media
 from .auto_judgment import auto_judgment_summary, styles_for_plan
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import capture_shots, collect_event_export, validate_capture_options
-from .planner import FPS, PlanError, Sync, number
+from .planner import FPS, PlanError, Sync, number, truncate_plan
 from .project import output_mode_of, prepare, revise_plan
 from .capture_bridge import draft_handoff
 from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
@@ -499,6 +499,11 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     qa["repaired_segments"]=sum(bool(r["automatic_repair"]) and not r["reused"] for r in rows)
     qa["freeze_candidate_shots"]=[r["shot_id"] for r in rows if r["qa"]["freeze_candidate"]]
     qa["captured_shots"]=len(captures)
+    if plan.get("truncation"):
+        # The montage ended early (filming material ran out/failed,
+        # or the music ended): the manifest plan carries the full
+        # record; qa mirrors it for a quick look.
+        qa["truncation"]=plan["truncation"]
     qa["music_used_seconds"]=plan["duration_frames"]/FPS
     qa["music_scope"]="SELECTED_SHOTS_CONTINUOUS_SECTION_NOT_FULL_TRACK_GUARANTEE"
     qa["capture_visual_review"]="NOT_RUN"
@@ -633,6 +638,39 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 assets=_fingerprints(project)
             source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress,
                                                       exclude_event_ids=exclude_event_ids)
+            # Music scope (Aimin): the whole track never has to be
+            # used -- assemble() trims the music to the video length.
+            # When the music ends first, the video ends there too:
+            # shots that would run past the music end are dropped
+            # (recorded in plan["truncation"]) instead of stopping.
+            music_available=media.duration(media.probe(music,ffprobe),"audio")-start
+            section=(plan.get("music_section") or {}).get("duration")
+            if isinstance(section,(int,float)) and section>0:
+                # The selected section is the music budget: when it
+                # ends, the video ends (the rest of the track is
+                # never used just to fill the plan).
+                music_available=min(music_available,float(section))
+            music_frames=int(music_available*FPS+1e-6)
+            if plan["duration_frames"]>music_frames:
+                keep=sum(1 for s in plan["shots"]
+                         if s["output_end"]<=music_frames)
+                if keep==0:
+                    raise PlanError(
+                        "楽曲が短すぎて、最初のショットまで届きません"
+                        f"（使える楽曲{music_available:.1f}秒／"
+                        f"最初のショット{plan['shots'][0]['output_end']/FPS:.1f}秒）。"
+                        "楽曲区間を長くするか、別の楽曲を選んでください")
+                dropped=truncate_plan(plan,keep,{
+                    "kind":"music_end",
+                    "failed_shot_id":plan["shots"][keep]["shot_id"]
+                        if keep<len(plan["shots"]) else None,
+                    "failed_shot_number":keep+1,
+                    "reason":f"楽曲が{keep}ショット目の終わりで"
+                             "終わるため、そこで動画も終わりにします"})
+                progress(
+                    f"楽曲が終わるため、{keep}ショット目までで"
+                    "終わりにして書き出します"
+                    f"（残り{len(dropped)}ショットは切り捨てました）")
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
             # explicit "nvenc" policy raises PlanError here when NVENC
@@ -674,6 +712,14 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             _stop(stop)
             raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
             captures=_capture_record(root,raw)
+            # Filming truncation (clip ran out / shot failed): the
+            # plan tail was dropped inside capture_shots, so the
+            # per-shot styles computed before filming are trimmed to
+            # the surviving shots.  The music is trimmed to the new
+            # video length by assemble() (atrim), never stretched.
+            if set(styles)!={s["shot_id"] for s in plan["shots"]}:
+                styles={s["shot_id"]:styles[s["shot_id"]]
+                        for s in plan["shots"]}
             # "both": the filmed takes live in the horizontal root;
             # copy them into the vertical root so the vertical bundle
             # renders from its own root (each bundle is self-contained,

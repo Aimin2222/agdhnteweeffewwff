@@ -26,8 +26,9 @@ from core.replay_api import (
     is_connection_error,
 )
 from . import media
-from .capture_bridge import bind_capture_arguments, draft_handoff
-from .planner import FPS, PlanError, Sync, norm, number
+from .capture_bridge import SCENE_STYLES, bind_capture_arguments, draft_handoff
+from .hud import hide_hud, restore_hud
+from .planner import FPS, PlanError, Sync, norm, number, truncate_plan
 from .production_render import cutaway_ranges
 
 CAMERA_KEYS=("selectionName","cameraMode","cameraAttached","selectionOffset","cameraRotation","fieldOfView")
@@ -42,8 +43,11 @@ def validate_capture_options(options):
     if options["confirmed_same_replay"] is not True or options["confirmed_exclusive"] is not True:
         raise PlanError("同一ROFLの再生・他のカメラアプリ停止を本人確認してください")
     ledger=options["approved"]
-    if not isinstance(ledger,dict) or (options["scope"]!="scan" and not ledger) or any(k not in ("BLUE","RED") or v!=["third"] for k,v in ledger.items()):
-        raise PlanError("実機で承認したサイド別の自動カメラ・三人称設定が必要です")
+    if not isinstance(ledger,dict) or (options["scope"]!="scan" and not ledger) or any(
+            k not in ("BLUE","RED") or not isinstance(v,(list,tuple)) or not v
+            or any(style not in SCENE_STYLES for style in v)
+            for k,v in ledger.items()):
+        raise PlanError("実機で承認したサイド別の撮影カメラ設定が必要です")
     return options
 
 
@@ -256,30 +260,61 @@ def _leave_paused(api):
 
 
 def validate_take(take,raw,request,ffmpeg,ffprobe):
-    """Measured capture timing and isolated native WAV; visual QA remains separate."""
+    """Measured capture timing and isolated native WAV; visual QA remains separate.
+
+    The event-sync delta is the primary timing evidence: it proves
+    the take starts at the planned replay time.  The recorded
+    wall-clock duration only has to cover the shot -- recorder
+    start/stop overhead makes real takes longer than the shot
+    (2026-12-11 PC measurement: event sync within 0.023s while the
+    duration overshot the old symmetric 0.10s bound), and the
+    renderer trims the filmed MP4 to the shot frame count
+    (trim=end_frame), so overshoot is dropped in editing.  A take
+    that is too SHORT is missing footage and still stops; a take
+    far too long is not the planned shot and also stops.
+    """
     rig=take.rig
     if (rig is None or rig.mode!="fps" or rig.fell_back or not rig.third or
             take.cam_errors!=0):
         raise PlanError("撮影カメラ（自動カメラ・三人称）が成立しなかったため停止しました")
     n=request.expected_frames
     d=n/FPS
-    if abs(number(take.duration,"take duration")-d)>.10:
-        raise PlanError("撮影実時間差HOLD")
+    measured=number(take.duration,"take duration")
+    if measured<d-.10:
+        raise PlanError(
+            f"撮影実時間不足HOLD：実測{measured:.3f}秒／期待{d:.3f}秒"
+            f"（{measured-d:+.3f}秒）で、ショットの素材が足りません")
+    if measured>d+.60:
+        raise PlanError(
+            f"撮影実時間超過HOLD：実測{measured:.3f}秒／期待{d:.3f}秒"
+            f"（{measured-d:+.3f}秒）で、録画オーバーヘッドの許容"
+            f"（+0.60秒）を超えています")
     events=take.qa_event_times
     if not isinstance(events,list) or len(events)!=len(request.kills):
         raise PlanError("撮影イベント時刻の証拠不足")
     deltas=[]
-    for ev,kill in zip(events,request.kills):
+    for index,(ev,kill) in enumerate(zip(events,request.kills),1):
         if not isinstance(ev,(list,tuple)) or not ev:raise PlanError("撮影イベント時刻不正")
-        delta=number(ev[0],"event observation")-(kill.time-request.start)
-        if abs(delta)>.10:raise PlanError("撮影イベント同期差HOLD")
+        expected=kill.time-request.start
+        delta=number(ev[0],"event observation")-expected
+        if abs(delta)>.10:
+            raise PlanError(
+                f"撮影イベント同期差HOLD：{index}件目のキルが"
+                f"実測{number(ev[0],'event observation'):.3f}秒／"
+                f"期待{expected:.3f}秒（差{delta:+.3f}秒、許容±0.10秒）")
         deltas.append(round(delta,6))
     prob=media.probe(raw,ffprobe,count=True);v=media.stream(prob,"video")
     try:frames=int(v["nb_read_frames"]);fps=float(Fraction(v["avg_frame_rate"]))
     except (KeyError,ValueError,ZeroDivisionError) as exc:raise PlanError("撮影フレーム計測なし") from exc
-    if not (n<=frames<=n+6 and abs(fps-60)<.03 and v.get("codec_name")=="h264" and
+    # Frame overshoot matches the duration allowance above
+    # (+0.60s = 36 frames); the renderer trims to n frames.
+    if not (n<=frames<=n+36 and abs(fps-60)<.03 and v.get("codec_name")=="h264" and
             abs(media.duration(prob,"video")-frames/FPS)<=.05):
-        raise PlanError("撮影フレーム数/速度HOLD")
+        raise PlanError(
+            f"撮影フレーム数/速度HOLD：実測{frames}フレーム／"
+            f"期待{n}〜{n+36}フレーム、{fps:.3f}fps（期待60fps）、"
+            f"コーデック{v.get('codec_name')}（期待h264）、"
+            f"映像長{media.duration(prob,'video'):.3f}秒")
     wav=raw.with_suffix(".wav")
     if take.audio_path is None or Path(take.audio_path).resolve()!=wav.resolve() or not wav.is_file():
         raise PlanError("LoL専用WAV未取得")
@@ -293,7 +328,11 @@ def validate_take(take,raw,request,ffmpeg,ffprobe):
     media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin","-protocol_whitelist","file,pipe",
                 "-i",raw,"-map","0:v:0","-an","-f","null","-"],timeout=1200)
     return {"status":"PASS_CAPTURE_MEASUREMENT_ONLY","frames":frames,"fps":fps,
-            "expected_frames":n,"event_offset_seconds":deltas,"native_audio_seconds":audio_seconds,
+            "expected_frames":n,"event_offset_seconds":deltas,
+            "take_duration_seconds":round(measured,6),
+            "expected_duration_seconds":round(d,6),
+            "duration_overhead_seconds":round(measured-d,6),
+            "native_audio_seconds":audio_seconds,
             "native_audio_rate":rate,"native_audio_offset":off,
             "native_audio":"REQUIRED_AND_PRESENT_NOT_VISUALLY_VERIFIED",
             "visual_subject_qa":"NOT_RUN"}
@@ -506,7 +545,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     _event_map(events)
     _cancel(stop)
     backend=backend or windows_backend();api=backend.api
-    state=None;source=None;changed=False; results={}
+    state=None;source=None;changed=False; results={}; saved_hud=None
     try:
         aliases=project["player_aliases"]
         def target_player(roster):
@@ -521,7 +560,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         state=_prepare_capture_state(api,player,progress,
                                      expected_length=float(export["length"]))
         side="RED" if player.team in ("CHAOS","RED") else "BLUE"
-        if opts["approved"].get(side)!=["third"]:raise PlanError("対象サイドの自動カメラ・三人称の事前目視承認がありません")
+        if not opts["approved"].get(side):raise PlanError("対象サイドの撮影カメラの事前目視承認がありません")
         # No live scan before identity/side/preconditions.
         progress("LoLリプレイの全イベントを再照合中")
         changed=True
@@ -531,10 +570,23 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                  f"（キル{summary['events']}件／時刻差 最大{summary['max_time_diff']:.3f}秒"
                  f"／アシスト差{summary['assist_diffs']}件）")
         if target_player(api.playerlist())!=player:raise PlanError("スキャン後の対象変更")
-        requests=[bind_capture_arguments(s,sync,events,scan,player,aliases,opts["approved"],
-                    same_replay_confirmed=True) for s in select]
-        progress(f"撮影カメラ：{FILMING_CAMERA_LABEL}で撮影します"
+        last_shot_id=shots[-1]["shot_id"] if shots else None
+        requests=[bind_capture_arguments(
+                    s,sync,events,scan,player,aliases,opts["approved"],
+                    same_replay_confirmed=True,
+                    is_finale=(s["shot_id"]==last_shot_id)) for s in select]
+        progress(f"撮影カメラ：キルシーンごとに選びます"
                  f"（対象：{_target_label(player)}）")
+        for req in requests:
+            progress(f"{req.shot_id}のカメラ：{req.style}"
+                     f"（{req.camera_reason}）")
+        # HUD: hide the interface, keep champion HP bars (Trial
+        # core/hud.py 方式).  Saved values are restored in finally;
+        # a HUD failure never stops filming.
+        saved_hud=hide_hud(api,keep_champion_bars=True)
+        progress("HUD：体力バーだけ残して他は隠します"
+                 if saved_hud else
+                 "HUD：非表示にできませんでした。そのまま撮影します")
         source=backend.source_factory()
         source.start()
         for i,req in enumerate(requests):
@@ -545,21 +597,59 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             if raw.exists() or raw.with_suffix(".wav").exists():raise PlanError("撮影出力上書き拒否")
             tpl=req.template
             tpl.name="CameraQA Montage "+req.shot_id  # existing measured observer
-            # Preserve current HUD; no extra environment mutation.
-            tpl.hide_hud=False
+            tpl.hide_hud=True; tpl.keep_champion_bars=True
             progress(f"3D撮影中 {i+1}/{len(requests)}")
-            take=backend.record(api,source,player,tpl,req.start,req.end,list(req.kills),raw,
-                                stop,progress,backend.audio_factory)
-            _cancel(stop)
-            info=validate_take(take,raw,req,ffmpeg,ffprobe)
+            try:
+                take=backend.record(api,source,player,tpl,req.start,req.end,list(req.kills),raw,
+                                    stop,progress,backend.audio_factory)
+                _cancel(stop)
+                info=validate_take(take,raw,req,ffmpeg,ffprobe)
+            except Exception as exc:
+                # Aimin's rule: a clip that runs out or a shot that
+                # cannot be filmed ends the montage there and the
+                # completed shots are exported, instead of stopping
+                # the whole production.  Truncation is limited to
+                # filming material shortage/failure: the user stop,
+                # identity changes (checked above, outside this try)
+                # and partial-recapture revisions (scope=changed,
+                # whose plan must stay aligned with the parent)
+                # still stop loudly, as does a failure on the very
+                # first plan shot (nothing to export).
+                if str(exc)=="CANCELLED_NO_RETRY" or (
+                        stop is not None and stop.is_set()):
+                    raise
+                plan_index=next(
+                    (j for j,s in enumerate(shots)
+                     if s["shot_id"]==req.shot_id),0)
+                if opts["scope"]=="changed" or plan_index==0:
+                    raise
+                if isinstance(exc,ReplayApiError) and is_connection_error(exc):
+                    reason=connection_lost_message(exc)
+                else:
+                    reason=str(exc) or exc.__class__.__name__
+                dropped=truncate_plan(plan,plan_index,{
+                    "kind":"capture_failure",
+                    "failed_shot_id":req.shot_id,
+                    "failed_shot_number":plan_index+1,
+                    "reason":reason})
+                progress(
+                    f"{plan_index+1}ショット目（{req.shot_id}）の撮影が"
+                    f"使えなかったため、{plan_index}ショット目までで"
+                    "終わりにして書き出します"
+                    f"（理由：{reason}）。"
+                    f"残り{len(dropped)}ショットは切り捨てました")
+                break
             results[req.shot_id]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
     finally:
         try:
             if source is not None:source.stop()
         finally:
             try:
-                if changed:_leave_paused(api)
-            finally:api.close()
+                if saved_hud:restore_hud(api,saved_hud)
+            finally:
+                try:
+                    if changed:_leave_paused(api)
+                finally:api.close()
     return results
 
 

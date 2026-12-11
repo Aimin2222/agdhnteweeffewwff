@@ -148,8 +148,12 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
 
 @dataclass(frozen=True)
 class Preferences:
-    pre: float = 1.2
-    post: float = .9
+    # Longer kill scenes (Aimin 2026-12-11: camera cutaway was too
+    # short).  Shot = pre+post = 3.6s; the protected kill moment
+    # keeps recording footage, so the filmed camera parts grow to
+    # roughly 1.7s before and 1.3s after the kill.
+    pre: float = 2.0
+    post: float = 1.6
     group_gap: float = 2.2
     camera_intensity: float = .7
     grade: float = .28
@@ -395,3 +399,67 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             "climax_frame": climax_frame if use_climax else None,
             "climax_finale": {"used": bool(finale.climax_aligned),
                               "finale_beat": finale.anchor_output if finale.climax_aligned else None}}
+
+
+def truncate_plan(plan, keep_count, event):
+    """End the montage after ``keep_count`` shots and record why.
+
+    Aimin's rule (2026-12-11): when a filmed clip runs out or a shot
+    cannot be filmed, finish and export up to the completed shots
+    instead of stopping the whole production; the music likewise
+    only has to cover the video, and when the music ends first the
+    video ends there.  This helper is the single place that cuts
+    the plan tail: shots, duration, and every per-shot record that
+    must stay in step with the shot list (capture handoff/selection,
+    auto judgment) are trimmed together, and the dropped shots with
+    their reason are recorded in ``plan["truncation"]`` so the
+    manifest explains the shorter video.  Identity/approval checks
+    are NOT truncation reasons and never reach this helper.
+    Returns the dropped shot ids ([] when nothing was dropped).
+    """
+    shots = plan.get("shots") if isinstance(plan, dict) else None
+    if not isinstance(shots, list) or not shots:
+        raise PlanError("切り捨てる計画にショットがありません")
+    if type(keep_count) is not int or not 1 <= keep_count <= len(shots):
+        raise PlanError("切り捨て後に残るショット数が不正です")
+    if keep_count == len(shots):
+        return []
+    kept, dropped = shots[:keep_count], shots[keep_count:]
+    kept_ids = [s["shot_id"] for s in kept]
+    record = dict(event)
+    record.update({
+        "kept_shots": keep_count,
+        "original_shots": len(shots),
+        "dropped_shot_ids": [s["shot_id"] for s in dropped],
+        "original_duration_frames": plan.get("duration_frames"),
+        "new_duration_frames": kept[-1]["output_end"],
+    })
+    plan["shots"] = kept
+    plan["duration_frames"] = kept[-1]["output_end"]
+    if isinstance(plan.get("beat_frames"), list):
+        plan["beat_frames"] = [b for b in plan["beat_frames"]
+                               if isinstance(b, int)
+                               and b < plan["duration_frames"]]
+    for key in ("capture_handoff", "capture_selection", "auto_judgment"):
+        section = plan.get(key)
+        if isinstance(section, dict) and isinstance(section.get("shots"), list):
+            section["shots"] = [row for row in section["shots"]
+                                if not isinstance(row, dict)
+                                or row.get("shot_id") in kept_ids]
+    if isinstance(plan.get("climax_frame"), int) \
+            and plan["climax_frame"] >= plan["duration_frames"]:
+        plan["climax_frame"] = None
+        plan["climax_finale"] = {"used": False, "finale_beat": None}
+    truncation = plan.get("truncation")
+    if not isinstance(truncation, dict) \
+            or truncation.get("schema") != "AC_MONTAGE_TRUNCATION_V1" \
+            or not isinstance(truncation.get("events"), list):
+        truncation = {"schema": "AC_MONTAGE_TRUNCATION_V1", "events": []}
+        plan["truncation"] = truncation
+    truncation["events"].append(record)
+    warnings = plan.get("warnings")
+    if isinstance(warnings, list) and record.get("reason"):
+        warnings.append(
+            f"{keep_count}ショット目までで終わりにして書き出します"
+            f"（{record['reason']}）")
+    return record["dropped_shot_ids"]

@@ -355,9 +355,9 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     so the WAV input is seeked by it to align audio with video.
 
     The filmed MP4 starts at the shot start (validate_take checks its
-    duration against the shot length, allowing up to 6 extra frames);
-    the shared trim=end_frame={n} drops any overshoot, so no -ss seek
-    is applied to the video input.
+    duration against the shot length, allowing recorder overhead
+    overshoot); the shared trim=end_frame={n} drops any overshoot,
+    so no -ss seek is applied to the video input.
 
     Draft preview (draft=True): same shots, same effects, same audio
     mix as the full render, but at 960x540 with ultrafast/CRF 28

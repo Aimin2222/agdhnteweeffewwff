@@ -48,6 +48,7 @@ from .oneclick import (LAST_PRESET_NAME, MODE_AUTO, MODE_INSTRUCTED,
                        mode_allows_production, one_click_output_path,
                        preset_path, resolve_one_click_source, restore_values,
                        save_preset)
+from .capture_bridge import SCENE_STYLES
 from .planner import PlanError
 from .dor_flow import (
     CLIP_EVENTS_NAME as DOR_CLIP_EVENTS_NAME,
@@ -3102,9 +3103,9 @@ class Studio:
         ttk.Combobox(panel,textvariable=self.model,state="readonly",values=("","qwen3:1.7b","qwen3:4b")).grid(row=3,column=1,sticky="ew")
         ttk.Label(panel,text="3D撮影（実機候補）").grid(row=4,column=0,sticky="w")
         ttk.Combobox(panel,textvariable=self.capture_scope,state="readonly",values=("off","scan","first","all","auto")).grid(row=4,column=1,sticky="ew")
-        ttk.Checkbutton(panel,text="BLUE側の自動カメラ・三人称（対象を追従）を実機目視で承認済み",variable=self.approved_blue).grid(row=5,column=0,columnspan=2,sticky="w")
-        ttk.Checkbutton(panel,text="RED側の自動カメラ・三人称（対象を追従）を実機目視で承認済み",variable=self.approved_red).grid(row=6,column=0,columnspan=2,sticky="w")
-        ttk.Label(panel,text="off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補、auto=おまかせ（撮影できるショットだけ3D撮影し、できないショットは録画映像のまま）。事前に対応リプレイを開いておいてください。一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）は撮影前にアプリが自動で設定し、撮影は自動カメラ・三人称（対象を追従）で行います。他のカメラアプリは閉じてください。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
+        ttk.Checkbutton(panel,text="BLUE側の撮影カメラ（キルシーンごとに選択）を実機目視で承認済み",variable=self.approved_blue).grid(row=5,column=0,columnspan=2,sticky="w")
+        ttk.Checkbutton(panel,text="RED側の撮影カメラ（キルシーンごとに選択）を実機目視で承認済み",variable=self.approved_red).grid(row=6,column=0,columnspan=2,sticky="w")
+        ttk.Label(panel,text="off=録画のみ、scan=イベント取得のみ（JSON欄を空に）、first=1カット、all=全撮影候補、auto=おまかせ（撮影できるショットだけ3D撮影し、できないショットは録画映像のまま）。事前に対応リプレイを開いておいてください。一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）は撮影前にアプリが自動で設定し、撮影カメラはキルシーンごとに選びます（lolnamシネマ／三人称追従／手動カメラ上からの視点）。HUDは体力バーだけ残します。他のカメラアプリは閉じてください。LoL撮影とOllamaの併用はこの版では停止します。モデル導入・起動は自動では行いません。",
                   wraplength=530).grid(row=7,column=0,columnspan=2,sticky="w",pady=8)
         # Partial-mode guidance: shown only when 部分修正 is selected.
         self._mode_note=ttk.Label(panel,text="",wraplength=530)
@@ -3185,17 +3186,17 @@ class Studio:
                 # when no player is selected (e.g. a hand-typed target
                 # from the detailed screen). Never skipped in simple mode.
                 if not messagebox.askyesno("実機撮影の個別確認",
-                    "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いていますか？ 一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）はアプリが自動で設定し、撮影は自動カメラ・三人称（対象を追従）で行います。他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"+combined_note):
+                    "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いていますか？ 一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）はアプリが自動で設定し、撮影カメラはキルシーンごとに選びます（lolnamシネマ／三人称追従／手動カメラ上からの視点）。HUDは体力バーだけ残します。他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"+combined_note):
                     return None
                 side=self.replay_flow.target_side()
-                ledger={side:["third"]} if side else {"BLUE":["third"],"RED":["third"]}
+                ledger={side:list(SCENE_STYLES)} if side else {"BLUE":list(SCENE_STYLES),"RED":list(SCENE_STYLES)}
             else:
-                if self.approved_blue.get():ledger["BLUE"]=["third"]
-                if self.approved_red.get():ledger["RED"]=["third"]
+                if self.approved_blue.get():ledger["BLUE"]=list(SCENE_STYLES)
+                if self.approved_red.get():ledger["RED"]=list(SCENE_STYLES)
                 if revision and scope=="scan":raise ValueError("部分修正で新規イベント取得はできません")
                 if scope!="scan" and not ledger:raise ValueError("実機目視で承認済みのサイドが必要です")
                 if not messagebox.askyesno("実機撮影の個別確認",
-                    "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いていますか？ 一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）はアプリが自動で設定し、撮影は自動カメラ・三人称（対象を追従）で行います。他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"+combined_note):
+                    "今回登録したROFLと録画・スキャンが同じ試合ですか？ 対応リプレイを開いていますか？ 一時停止・1倍速と、選択した対象を追従する手動カメラ（上からの視点）はアプリが自動で設定し、撮影カメラはキルシーンごとに選びます（lolnamシネマ／三人称追従／手動カメラ上からの視点）。HUDは体力バーだけ残します。他のカメラアプリを閉じましたか？ この1回の撮影を許可しますか？"+combined_note):
                     return None
             opts["capture"]={"scope":"changed" if revision else scope,
                              "confirmed_same_replay":True,"confirmed_exclusive":True,"approved":ledger}
