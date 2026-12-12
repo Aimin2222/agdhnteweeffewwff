@@ -325,6 +325,26 @@ def _leave_paused(api):
         pass
 
 
+def _take_camera_diagnostics(take):
+    """Director samples from the filming backend, or None.
+
+    The backend (core/jobs.py on the PC) may attach diagnostics()
+    output or the director itself to the take; accept either and
+    never fail filming over diagnostics."""
+    try:
+        raw=getattr(take,"camera_diagnostics",None)
+        if callable(raw):raw=raw()
+        if isinstance(raw,dict):return raw
+        director=getattr(take,"director",None)
+        diag=getattr(director,"diagnostics",None)
+        if callable(diag):
+            raw=diag()
+            if isinstance(raw,dict):return raw
+    except Exception:
+        pass
+    return None
+
+
 def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
     """Measured capture timing and isolated native WAV; visual QA remains separate.
 
@@ -470,7 +490,11 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
             "native_audio_seconds":audio_seconds,
             "native_audio_rate":rate,"native_audio_offset":off,
             "native_audio":"REQUIRED_AND_PRESENT_NOT_VISUALLY_VERIFIED",
-            "visual_subject_qa":"NOT_RUN"}
+            "visual_subject_qa":"NOT_RUN",
+            # Camera smoothness diagnostics (Aimin 2026-12-12):
+            # whatever the filming backend measured, carried into
+            # the manifest QA and the diagnostics JSON.
+            "camera_diagnostics":_take_camera_diagnostics(take)}
 
 
 @dataclass(frozen=True)

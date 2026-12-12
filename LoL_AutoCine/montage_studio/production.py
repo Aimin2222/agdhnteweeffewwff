@@ -847,6 +847,22 @@ def _finish(root,out,candidate,manifest,assets,stop):
     media.verify_candidate(candidate)
     if not _same(_fingerprints(manifest["project"]),assets):raise PlanError("素材の原本変更を検出")
     manifest["output"]={"path":str(out),**_file_info(candidate)}
+    # Camera smoothness diagnostics (Aimin 2026-12-12): written in
+    # the bundle root and beside the MP4 so the jerk cause can be
+    # read without opening the manifest.  Best-effort: diagnostics
+    # must never block publishing a finished montage.
+    try:
+        from .camera_diagnostics import write_report
+        write_report(root/"camera-diagnostics.json",
+                     manifest.get("plan"),manifest.get("captures"))
+        beside=Path(out).with_name(
+            Path(out).stem+".camera-diagnostics.json")
+        if not beside.exists():
+            write_report(beside,manifest.get("plan"),
+                         manifest.get("captures"))
+        manifest["camera_diagnostics"]=str(beside)
+    except Exception:
+        manifest["camera_diagnostics"]=None
     # Write bundle first, publish the validated MP4 last, create-only.
     _json_write(root/"manifest.json",manifest)
     # This binds the approved candidate. Revision additionally requires the
@@ -859,6 +875,7 @@ def _finish(root,out,candidate,manifest,assets,stop):
     return {"status":manifest["status"],"plan":manifest["plan"],"qa":manifest["qa"],
             "manifest":str(root/"manifest.json"),"output":str(out),
             "direction":manifest["direction"],"windows_replay_capture":manifest["windows_replay_capture"],
+            "camera_diagnostics":manifest.get("camera_diagnostics"),
             "formal_montage_acceptance":False}
 
 

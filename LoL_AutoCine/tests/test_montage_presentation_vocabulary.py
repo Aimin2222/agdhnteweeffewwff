@@ -98,11 +98,11 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertLess(quiet["factor"], hot["factor"])
         self.assertLess(abs(quiet["grade"]["hue"]),
                         abs(hot["grade"]["hue"]) + 12)
-        # Finale multi-kill: music stop + stronger SFX.
+        # Finale multi-kill: music stop, no kill SFX (removed).
         finale_event = hot["audio_events"][0]
         self.assertTrue(finale_event["stop"])
         self.assertGreater(finale_event["depth"], 0.5)
-        self.assertGreater(finale_event["sfx_volume"], 0.1)
+        self.assertEqual(finale_event["sfx_volume"], 0.0)
         # Beat motion on medium/hot, not on quiet.
         self.assertNotIn("beat_motion", quiet)
         self.assertIn("beat_motion", hot)
@@ -143,7 +143,7 @@ class PresentationBuildTests(unittest.TestCase):
 
     def test_intensity_single_tuning_point(self):
         self.assertEqual(set(PRESENTATION_INTENSITY),
-                         {"speed", "music_duck", "sfx", "grade",
+                         {"speed", "music_duck", "grade",
                           "callout", "beat_motion", "structure"})
 
     def test_music_presentation_expression_and_sfx(self):
@@ -153,7 +153,7 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIsNotNone(expr)
         self.assertIn("exp(-pow", expr)          # duck/stop dips
         self.assertIn("if(lt(t,", expr)          # energy envelope
-        self.assertEqual(len(sfx), 4)            # 1+1+2 kills
+        self.assertEqual(len(sfx), 0)            # kill SFX removed
         manual = _plan()
         self.assertEqual(_music_presentation(manual), (None, []))
 

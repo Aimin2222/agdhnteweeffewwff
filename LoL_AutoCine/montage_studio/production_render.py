@@ -1077,8 +1077,8 @@ def _music_presentation(plan):
                 duck_factors.append(
                     f"(1-{depth:.3f}*exp(-pow((t-{t - 0.03:.4f})"
                     f"/{width:.3f},2)))")
-            if event["sfx_volume"] > 0.01:
-                sfx.append(event)
+            # Kill SFX removed (Aimin 2026-12-12): ducking stays,
+            # synthesized impact sounds are never mixed.
     if not envelope:
         return None, []
     expr = f"{envelope[-1][1]:.4f}"
@@ -1089,20 +1089,6 @@ def _music_presentation(plan):
     return expr, sfx[:24]
 
 
-def _sfx_source(event, index):
-    """Synthesized impact sound (no external material): a pitch-
-    dropping thump plus a short noise burst, delayed to the kill.
-    Returns (filter_fragment, label)."""
-    t = event["time"]
-    vol = event["sfx_volume"]
-    base = 150 if event["stop"] else 190
-    expr = (f"{vol:.3f}*(0.85*sin(2*PI*({base}*t-{base * 0.38:.0f}*t*t))"
-            f"*exp(-13*t)+0.35*(random(0)*2-1)*exp(-34*t))")
-    label = f"sfx{index}"
-    frag = (f"aevalsrc='{expr}':s=48000:d=0.6,"
-            f"aformat=channel_layouts=stereo,"
-            f"adelay={int(t * 1000)}|{int(t * 1000)}[{label}]")
-    return frag, label
 
 
 def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
@@ -1144,7 +1130,7 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
         for name,shot in zip(segments,plan["shots"]):
             f.write(f"file '{name}'\nduration {sec(shot['output_end']-shot['output_start'])}\n")
     candidate=media.prepare_candidate(root/"candidate.mp4")
-    music_expr,sfx_events=_music_presentation(plan)
+    music_expr,_=_music_presentation(plan)
     if music_expr is None:
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
@@ -1155,9 +1141,6 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
                f"asetpts=PTS-STARTPTS,volume='{music_expr}':eval=frame[m]"]
         labels=["[g]","[m]"]
-        for i,event in enumerate(sfx_events):
-            frag,label=_sfx_source(event,i)
-            parts.append(frag); labels.append(f"[{label}]")
         parts.append("".join(labels)
                      +f"amix=inputs={len(labels)}:duration=first"
                      ":dropout_transition=0:normalize=0,"
@@ -1266,7 +1249,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                          f":c1=tri:c2=tri[xa{i}]")
         current_v, current_a = f"xv{i}", f"xa{i}"
         cumulative += durations[i]
-    music_expr,sfx_events=_music_presentation(plan)
+    music_expr,_=_music_presentation(plan)
     music_index=len(segments)
     parts.append(f"[{current_a}]volume=0.64[g]")
     if music_expr is None:
@@ -1280,9 +1263,6 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                      f"atrim=duration={d},asetpts=PTS-STARTPTS,"
                      f"volume='{music_expr}':eval=frame[m]")
     labels=["[g]","[m]"]
-    for i,event in enumerate(sfx_events):
-        frag,label=_sfx_source(event,i)
-        parts.append(frag); labels.append(f"[{label}]")
     parts.append("".join(labels)
                  +f"amix=inputs={len(labels)}:duration=first"
                  ":dropout_transition=0:normalize=0,"

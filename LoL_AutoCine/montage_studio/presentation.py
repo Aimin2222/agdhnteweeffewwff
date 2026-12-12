@@ -11,7 +11,7 @@ BPM, events) into a bounded ``presentation`` dict that travels in
 the style, so preview and production render identically and the
 segment cache key separates different presentations.  Rendering
 lives in production_render (per-shot video/audio) and assemble
-(music ducking + SFX mix).
+(music ducking only; no synthesized kill SFX).
 
 All strengths are scaled from PRESENTATION_INTENSITY below -- the
 single place to turn the whole vocabulary down if it ever feels
@@ -29,7 +29,8 @@ from .planner import FPS, PlanError, number
 PRESENTATION_INTENSITY = {
     "speed": 1.0,        # slow into kill / accelerate out
     "music_duck": 1.0,   # music stop/duck on kills
-    "sfx": 1.0,          # synthesized impact sound on kills
+    # No "sfx" intensity: Aimin 2026-12-12 rejected synthesized
+    # kill sounds ("pon" etc.) -- never add them back.
     "grade": 1.0,        # per-scene colour grade
     "callout": 1.0,      # big animated kill callout
     "beat_motion": 1.0,  # beat-synced zoom / shake
@@ -233,9 +234,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             "depth": round(_clamp(
                 (0.92 if stop else 0.55) * factor
                 * PRESENTATION_INTENSITY["music_duck"], 0.0, 0.97), 4),
-            "sfx_volume": round(_clamp(
-                (0.5 if stop else 0.32) * factor
-                * PRESENTATION_INTENSITY["sfx"], 0.0, 0.8), 4),
+            "sfx_volume": 0.0,  # kill SFX removed (Aimin 2026-12-12)
         })
     if audio_events:
         pres["audio_events"] = audio_events
@@ -351,7 +350,8 @@ def validate_presentation(value):
                 raise PlanError("音の演出の形式が不正です")
             t = number(event["time"], "音の演出 time")
             depth = number(event["depth"], "音の演出 depth")
-            vol = number(event["sfx_volume"], "音の演出 sfx_volume")
+            number(event["sfx_volume"], "音の演出 sfx_volume")
+            vol = 0.0  # old plans may carry a volume; never render SFX
             if t < 0 or not 0 <= depth <= 0.97 or not 0 <= vol <= 0.8 \
                     or not isinstance(event["stop"], bool):
                 raise PlanError("音の演出が範囲外です")

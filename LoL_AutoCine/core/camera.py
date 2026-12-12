@@ -993,6 +993,10 @@ class CameraDirector:
         self._last_render_body = None  # last actual API pose, not unsent 144Hz value
         self._last_render_at = 0.0
         self._recent_render_ms = 0.0
+        # Camera smoothness diagnostics (Aimin 2026-12-12): one
+        # bounded sample per successful API write, summarised by
+        # diagnostics() into the production diagnostics JSON.
+        self._diag_samples = []
 
     # Backoff between failed worker iterations: 50ms doubling to a
     # 1s cap, so a dead API / broken plan can never spin at 144Hz.
@@ -1043,6 +1047,7 @@ class CameraDirector:
         self._last_render_body = None
         self._last_render_at = 0.0
         self._recent_render_ms = 0.0
+        self._diag_samples = []
         self._adaptive_api_dt = self.api_dt
         self._smooth_fov = self._smooth_offset = self._smooth_rot = None
         self._last_speed = None
@@ -1053,6 +1058,56 @@ class CameraDirector:
         self._th = threading.Thread(
             target=self._run, args=(generation, stop_event), daemon=True)
         self._th.start()
+
+    def _record_diag(self, body, interval, api_ms, speed) -> None:
+        """One diagnostics sample per successful API write."""
+        try:
+            prev = self._last_render_body or {}
+            offset_delta = None
+            cur_off = body.get("selectionOffset") or {}
+            prev_off = prev.get("selectionOffset") or {}
+            if cur_off and prev_off:
+                offset_delta = math.sqrt(sum(
+                    (float(cur_off[k]) - float(prev_off[k])) ** 2
+                    for k in ("x", "y", "z")
+                    if k in cur_off and k in prev_off))
+            yaw_delta = None
+            cur_rot = body.get("cameraRotation") or {}
+            prev_rot = prev.get("cameraRotation") or {}
+            if "x" in cur_rot and "x" in prev_rot:
+                yaw_delta = (float(cur_rot["x"]) - float(prev_rot["x"])
+                             + 180.0) % 360.0 - 180.0
+            sample = {
+                "interval_ms": round(interval * 1000.0, 3)
+                if interval else None,
+                "latency_ms": round(api_ms, 3),
+                "offset_delta": round(offset_delta, 3)
+                if offset_delta is not None else None,
+                "yaw_delta_degrees": round(yaw_delta, 5)
+                if yaw_delta is not None else None,
+                "angular_speed_deg_per_sec": round(
+                    abs(yaw_delta) / interval, 4)
+                if yaw_delta is not None and interval > 0 else None,
+                "speed": round(float(speed), 4)
+                if isinstance(speed, (int, float))
+                and math.isfinite(speed) else None,
+            }
+            if len(self._diag_samples) < 20000:
+                self._diag_samples.append(sample)
+        except Exception:
+            pass  # diagnostics must never break filming
+
+    def diagnostics(self) -> dict:
+        """Raw samples + counters for the diagnostics JSON."""
+        return {
+            "samples": list(self._diag_samples),
+            "api_calls": self.api_calls,
+            "api_slow_calls": self.api_slow_calls,
+            "errors": self.errors,
+            "heartbeats": self.heartbeats,
+            "max_api_latency_ms": round(self.max_api_latency_ms, 3),
+            "max_clock_drift": round(self.max_clock_drift, 6),
+        }
 
     def stop(self) -> None:
         """Stop the worker and restore playback speed to 1x.
@@ -1199,6 +1254,8 @@ class CameraDirector:
                     if not self._is_current(generation, stop_event):
                         return
                     api_ms = (time.perf_counter() - api_t0) * 1000.0
+                    self._record_diag(body, interval, api_ms,
+                                      current_speed)
                     self._last_render_body = body
                     self._last_render_at = api_t0
                     self._recent_render_ms = (api_ms if self._recent_render_ms == 0.0

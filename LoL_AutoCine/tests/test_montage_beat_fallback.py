@@ -46,8 +46,9 @@ def assert_gapless(test, plan):
 
 class TestBeatFallback(unittest.TestCase):
     def test_pc_symptom_first_beat_at_3s_fast_song(self):
-        # Fast beat train, but detection only starts at 3.0s; 3 kills.
-        beats = [3.0 + 0.35 * k for k in range(80)]
+        # Fast beat train, but detection only starts at 5.0s (past
+        # the normal 4.0s pre-roll, inside the extended window).
+        beats = [5.0 + 0.35 * k for k in range(80)]
         plan = make_plan(impacts([250.0, 430.0, 700.0]), SYNC,
                          VIDEO_FRAMES, beats, 30 * FPS)
         self.assertEqual(len(plan["shots"]), 3)
@@ -55,12 +56,12 @@ class TestBeatFallback(unittest.TestCase):
         # Every kill still lands on a beat (tier B for the first).
         for shot in plan["shots"]:
             self.assertIn(shot["anchor_output"], plan["beat_frames"])
-        self.assertEqual(plan["shots"][0]["anchor_output"], 3 * FPS)
+        self.assertEqual(plan["shots"][0]["anchor_output"], 5 * FPS)
         align = plan["beat_alignment"]
         self.assertEqual(align["extended_pre_shots"], ["shot-001"])
         self.assertEqual(align["unaligned_shots"], [])
         self.assertEqual(align["kill_count"], 3)
-        self.assertEqual(align["first_beat_seconds"], 3.0)
+        self.assertEqual(align["first_beat_seconds"], 5.0)
         self.assertTrue(any("キル前の映像を長め" in w
                             for w in plan["warnings"]))
 
@@ -78,11 +79,11 @@ class TestBeatFallback(unittest.TestCase):
             self.assertIn(shot["anchor_output"], plan["beat_frames"])
             pre = (shot["events"][0]["source_frame"]
                    - shot["source_start"]) / FPS
-            self.assertLessEqual(pre, 2.0 + 1e-9)  # default pre-roll
+            self.assertLessEqual(pre, 4.0 + 1e-9)  # default pre-roll
 
     def test_unalignable_beats_fall_back_to_plain_timing(self):
         # Beats exist but far too late/sparse for any window.
-        beats = [12.5 + 4.0 * k for k in range(5)]
+        beats = [20.0 + 4.0 * k for k in range(5)]
         plan = make_plan(impacts([250.0, 430.0, 700.0]), SYNC,
                          VIDEO_FRAMES, beats, 30 * FPS)
         self.assertEqual(len(plan["shots"]), 3)
@@ -90,13 +91,13 @@ class TestBeatFallback(unittest.TestCase):
         align = plan["beat_alignment"]
         self.assertEqual(len(align["unaligned_shots"]), 3)
         self.assertEqual(align["unaligned_event_ids"], ["1", "2", "3"])
-        # Plain timing: normal 2.0s pre-roll for single kills.
+        # Plain timing: normal 4.0s pre-roll for single kills.
         for shot in plan["shots"]:
             self.assertAlmostEqual(
-                (shot["anchor_output"] - shot["output_start"]) / FPS, 2.0)
+                (shot["anchor_output"] - shot["output_start"]) / FPS, 4.0)
         warning = " ".join(plan["warnings"])
         self.assertIn("ビートに合わせられなかったキルが3件", warning)
-        self.assertIn("最初のビート12.5秒", warning)
+        self.assertIn("最初のビート20.0秒", warning)
         self.assertIn("楽曲区間30.0秒", warning)
 
     def test_too_few_beats_still_produces_with_warning(self):
@@ -108,10 +109,10 @@ class TestBeatFallback(unittest.TestCase):
                             for w in plan["warnings"]))
 
     def test_multi_kill_group_extended_pre(self):
-        # Two kills 1s apart form one group; first beat at 4.5s
-        # (past the multikill normal pre-roll of 2.5s, inside the
+        # Two kills 1s apart form one group; first beat at 6.5s
+        # (past the multikill normal window of 6.0s incl. group span,
         # extended pre-roll window).
-        beats = [4.5 + 0.4 * k for k in range(60)]
+        beats = [6.5 + 0.4 * k for k in range(60)]
         plan = make_plan(impacts([250.0, 251.0, 700.0]), SYNC,
                          VIDEO_FRAMES, beats, 30 * FPS)
         self.assertEqual(len(plan["shots"]), 2)

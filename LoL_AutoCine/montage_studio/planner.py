@@ -18,7 +18,7 @@ SCHEMA = "AC_MONTAGE_PLAN_V1"
 # seconds before the group's first event, heavily score-penalised so
 # a normal-window beat always wins.  Tier C builds a plain-timing
 # shot with a warning instead of omitting the kill.
-EXTENDED_PRE_SECONDS = 5.0
+EXTENDED_PRE_SECONDS = 6.0
 EXTENSION_PENALTY = 10000
 # Finale linger cap (janetto analysis 2026-12-11): the last shot may
 # run this long past its final kill for the slow ease-out tail.
@@ -205,11 +205,13 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
 
 @dataclass(frozen=True)
 class Preferences:
-    # Longer kill scenes (Aimin 2026-12-11: camera cutaway was too
-    # short).  Shot = pre+post = 3.6s; the protected kill moment
-    # keeps recording footage, so the filmed camera parts grow to
-    # roughly 1.7s before and 1.3s after the kill.
-    pre: float = 2.0
+    # Longer lead-in (Aimin 2026-12-12: 3-5s before the kill is
+    # fine).  Single kill pre=4.0s, multi-kill 5.0s (x1.25),
+    # assist/death-only 3.2s (x0.8) via importance_lengths.  The
+    # planner clamps to available source/music, and clip sources
+    # trim to the clip range, so a short material just shortens
+    # the lead-in instead of failing.
+    pre: float = 4.0
     post: float = 1.6
     group_gap: float = 2.2
     camera_intensity: float = .7
@@ -222,7 +224,7 @@ class Preferences:
     include_assists: bool = False
 
     def __post_init__(self):
-        for name,lo,hi in (("pre",.5,3),("post",.5,3),("group_gap",.5,5),
+        for name,lo,hi in (("pre",.5,5),("post",.5,3),("group_gap",.5,5),
                            ("camera_intensity",0,1),("grade",0,1)):
             if not lo <= number(getattr(self,name),name) <= hi:
                 raise PlanError(f"{name}: outside supported range")

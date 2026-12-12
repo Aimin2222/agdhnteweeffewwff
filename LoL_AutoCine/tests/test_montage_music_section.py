@@ -151,13 +151,13 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         # Kills 5.0-6.0s, one group (1.0s apart <= group_gap 2.2s).
         want = estimate_want_seconds(
             self._impacts([5.0, 6.0]), Preferences(), 120.0)
-        self.assertAlmostEqual(want, 1.0 + 1 * (2.0 + 1.6) + 2.0)
+        self.assertAlmostEqual(want, 1.0 + 1 * (4.0 + 1.6) + 2.0)
 
     def test_two_groups_formula(self):
         # Kills 5.0s and 8.0s: 3.0s apart > group_gap, so two groups.
         want = estimate_want_seconds(
             self._impacts([5.0, 8.0]), Preferences(), 120.0)
-        self.assertAlmostEqual(want, 3.0 + 2 * (2.0 + 1.6) + 2.0)
+        self.assertAlmostEqual(want, 3.0 + 2 * (4.0 + 1.6) + 2.0)
 
     def test_deaths_excluded(self):
         # Only a death with include_deaths=False: no candidates.
@@ -168,14 +168,14 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         want = estimate_want_seconds(
             self._impacts([5.0, 20.0], ["death", "kill"]),
             Preferences(), 120.0)
-        self.assertAlmostEqual(want, 0.0 + 1 * (2.0 + 1.6) + 2.0)
+        self.assertAlmostEqual(want, 0.0 + 1 * (4.0 + 1.6) + 2.0)
 
     def test_deaths_included(self):
         prefs = Preferences(include_deaths=True)
         want = estimate_want_seconds(
             self._impacts([5.0, 20.0], ["death", "kill"]),
             prefs, 120.0)
-        self.assertAlmostEqual(want, 15.0 + 2 * (2.0 + 1.6) + 2.0)
+        self.assertAlmostEqual(want, 15.0 + 2 * (4.0 + 1.6) + 2.0)
 
     def test_clamp_to_900(self):
         want = estimate_want_seconds(
@@ -305,7 +305,7 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
         self.assertEqual(section["mode"], "AUTO")
         self.assertFalse(section["fallback"])
         self.assertAlmostEqual(section["climax"]["drop_time"], 30.0, delta=2.0)
-        self.assertAlmostEqual(section["want_seconds"], 6.6)
+        self.assertAlmostEqual(section["want_seconds"], 8.6)
         # The drop sits inside the chosen section, at ~75% of it
         # (measured against the DETECTED drop: the section is built
         # around what the detector found).
@@ -397,13 +397,13 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
             _step_pcm(30.0, 120.0))
         section = plan["music_section"]
         self.assertEqual(section["climax"]["drop_time"], 50.0)
-        # Drop 50s at 75% of a 6.6s section: start = 50 - 4.95.
-        self.assertAlmostEqual(section["start"], 45.05, delta=1.0)
+        # Drop 50s at 75% of an 8.6s section: start = 50 - 6.45.
+        self.assertAlmostEqual(section["start"], 43.55, delta=1.0)
         self.assertIn("手動で指定したクライマックス時刻", section["reason"])
         # The override was consumed as a file-absolute drop for the
         # section choice, so prepare() must NOT re-apply it as a
         # section-relative time for the finale (50s is outside the
-        # 6.6s section): the plan is still made.
+        # 8.6s section): the plan is still made.
         self.assertTrue(plan["shots"])
         self.assertTrue(section["override_used"])
 
