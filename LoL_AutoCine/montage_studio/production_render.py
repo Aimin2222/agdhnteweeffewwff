@@ -14,10 +14,17 @@ from .direction import (ADOPTED_EFFECTS, EFFECT_ORDER, EFFECT_TAIL,
                         KILL_MOMENT_EFFECTS, validate_style)
 from .planner import FPS, PlanError
 
+# fix33 (PC 2026-12-12): pad rejects a frame whose size/format
+# changed without graph reinitialization on some FFmpeg builds.
+# Pin SAR and pixel format BEFORE every pad and let pad
+# re-evaluate its offsets per frame, so a source whose coded
+# size/SAR changes mid-stream cannot trip Parsed_pad.
 NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
-           "force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+           "force_divisible_by=2,setsar=1,format=yuv420p,"
+           "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,format=yuv420p")
 NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
-                 "force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p")
+                 "force_divisible_by=2,setsar=1,format=yuv420p,"
+                 "pad=960:540:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,format=yuv420p")
 # Vertical 9:16 (Shorts, design section 4.3): normalize to 1920x1080
 # first (same base as NORMALIZE, so the crop origin is identical for
 # any input resolution), centre-crop the middle 9:16 slice
@@ -25,11 +32,13 @@ NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
 # v1 is a FIXED centre crop: montage_studio does not know where the
 # kill is on screen, so a tracking crop is a v2 task.
 NORMALIZE_VERTICAL=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
-           "force_divisible_by=2,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-           "crop=ih*9/16:ih,scale=1080:1920:flags=lanczos,format=yuv420p")
+           "force_divisible_by=2,setsar=1,format=yuv420p,"
+           "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
+           "crop=ih*9/16:ih,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p")
 NORMALIZE_DRAFT_VERTICAL=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
-                 "force_divisible_by=2,pad=960:540:(ow-iw)/2:(oh-ih)/2,setsar=1,"
-                 "crop=ih*9/16:ih,scale=540:960:flags=lanczos,format=yuv420p")
+                 "force_divisible_by=2,setsar=1,format=yuv420p,"
+                 "pad=960:540:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
+                 "crop=ih*9/16:ih,scale=540:960:flags=lanczos,setsar=1,format=yuv420p")
 # Aspect of a rendered segment / output. "16:9" is the existing
 # horizontal output; "9:16" is the vertical Shorts output.
 ASPECT_HORIZONTAL="16:9"
@@ -342,7 +351,7 @@ def _effect_filters(effects, shot, size):
         # Gentle drift only; the old 94% crop + sine shake fought
         # the camera-smoothness work.
         amp = 1.5 + 4.0 * k
-        f.append(f"crop=w=iw*0.985:h=ih*0.985:x='(iw-ow)/2+sin(2*PI*t/4.5)*{amp:.2f}':y='(ih-oh)/2+cos(2*PI*t/5.2)*{amp * 0.55:.2f}',scale={w}:{h}:flags=lanczos")
+        f.append(f"crop=w=iw*0.985:h=ih*0.985:x='(iw-ow)/2+sin(2*PI*t/4.5)*{amp:.2f}':y='(ih-oh)/2+cos(2*PI*t/5.2)*{amp * 0.55:.2f}',scale={w}:{h}:flags=lanczos,setsar=1,format=yuv420p")
     k = e.get("zoom_blur")
     if k and gate:
         # Zoom punch 1.00 -> up to 1.04 -> 1.00 over 0.35s,
@@ -353,7 +362,7 @@ def _effect_filters(effects, shot, size):
                   for t in _event_times(shot)]
         pulse = pulses[0] if len(pulses) == 1 else \
             "max(" + ",".join(pulses) + ")"
-        f.append(f"scale=w='{w}*(1+{z:.4f}*{pulse})':h='{h}*(1+{z:.4f}*{pulse})':eval=frame,crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2'")
+        f.append(f"scale=w='{w}*(1+{z:.4f}*{pulse})':h='{h}*(1+{z:.4f}*{pulse})':eval=frame,setsar=1,format=yuv420p,crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2'")
     k = e.get("radial_blur")
     if k and gate:
         f.append(f"tmix=frames=2:weights='1 2':enable={gate}")
@@ -387,7 +396,7 @@ def _effect_filters(effects, shot, size):
         times = _event_times(shot)
         enable = (f":enable='gt(t,{max(times) + 1.0:.3f})'"
                   if times else "")
-        f.append(f"scale=iw/2:ih/2:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1{enable},scale={w}:{h}:flags=bilinear")
+        f.append(f"scale=iw/2:ih/2:flags=bilinear,gblur=sigma={sigma:.2f}:steps=1{enable},scale={w}:{h}:flags=bilinear,setsar=1,format=yuv420p")
     k = e.get("vignette_fx")
     if k:
         # Measured with FFmpeg: vignette angle is NOT a strength
@@ -554,7 +563,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
         pulse=(f"exp(-5*mod(t-{phase:.4f}+{period:.4f},{period:.4f}))")
         zoom=min(0.02,beat["zoom"])
         vf+=(f",scale=w='{size[0]}*(1+{zoom:.4f}*{pulse})'"
-             f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame"
+             f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame,setsar=1,format=yuv420p"
              f",crop={size[0]}:{size[1]}:x='(iw-ow)/2':y='(ih-oh)/2'")
     # Highlight glow + bright haze (2026-12-12 rebuild): blurred
     # highlights screen-blended at low opacity, a little stronger
@@ -602,9 +611,23 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
         dur = max(0.5, n_frames / FPS - t0)
         prog = f"clip((t-{t0:.4f})/{dur:.4f},0,1)"
         smooth = f"({prog}*{prog}*(3-2*{prog}))"
-        vf += (f",scale=w='trunc(iw*(1-0.14*{smooth})/2)*2'"
-               f":h='trunc(ih*(1-0.14*{smooth})/2)*2':eval=frame"
-               f",pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black")
+        # fix33: do NOT feed the per-frame shrinking scale into
+        # pad -- some FFmpeg builds abort with "Frame size or
+        # format changed without filter graph reinitialization"
+        # (Parsed_pad, PC 2026-12-12).  Overlay the shrinking
+        # foreground on a fixed-size black canvas instead; the
+        # only pad left sits behind an exact-size scale with
+        # SAR/format pinned, so its input never changes.
+        vf += (f",setsar=1,format=yuv420p,split[finbg][finfg];"
+               f"[finbg]scale={size[0]}:{size[1]},setsar=1,format=yuv420p,"
+               f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black:eval=frame,"
+               f"setsar=1,format=yuv420p,"
+               f"drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[finblack];"
+               f"[finfg]scale=w='trunc({size[0]}*(1-0.14*{smooth})/2)*2'"
+               f":h='trunc({size[1]}*(1-0.14*{smooth})/2)*2':eval=frame,"
+               f"setsar=1,format=yuv420p[finshrunk];"
+               f"[finblack][finshrunk]overlay=x='(W-w)/2':y='(H-h)/2'"
+               f":eval=frame,setsar=1,format=yuv420p")
     if extra or shot.get("finale_tail"):
         n_frames = shot["output_end"] - shot["output_start"]
         if shot.get("finale_tail") and n_frames > 60:
@@ -777,7 +800,7 @@ def _stabilized_capture(capture,ffmpeg,dst):
                         +f"':smoothing={STABILIZE_SMOOTHING}"
                         f":maxshift={STABILIZE_MAXSHIFT}"
                         ":crop=keep:optzoom=1:interpol=bicubic"
-                        ",format=yuv420p",
+                        ",setsar=1,format=yuv420p",
                         *encode],timeout=600)
             media.verify_candidate(out)
             return out,"vidstab"
@@ -786,7 +809,7 @@ def _stabilized_capture(capture,ffmpeg,dst):
             media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
                         "-protocol_whitelist","file,pipe","-i",str(capture),
                         "-vf","deshake=rx=16:ry=16:edge=mirror"
-                        ":blocksize=16,format=yuv420p",
+                        ":blocksize=16,setsar=1,format=yuv420p",
                         *encode],timeout=600)
             media.verify_candidate(out)
             return out,"deshake"

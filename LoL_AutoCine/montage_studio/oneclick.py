@@ -70,6 +70,9 @@ PRESET_DEFAULTS = {
     "include_deaths": False, "auto_clock": False, "auto_sync": False,
     "same_match": False, "climax_align": True,
     "music_section_auto": True, "callout": False,
+    # Multi-angle version (Aimin 2026-12-12): default ON, the
+    # checkbox on the main screen turns it off.
+    "multiangle": True,
     "effects": {},
     # Step 5 (combined preset consistency): material combination and
     # the dor/combined setup.  material_source "" marks a legacy

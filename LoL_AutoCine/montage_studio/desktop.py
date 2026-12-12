@@ -276,6 +276,13 @@ def project_from_fields(values):
     if mode not in ("horizontal","vertical","both"):
         raise ValueError("出力モードが不正です")
     project["output_mode"]=mode
+    # Multi-angle version (step 5 checkbox). Default ON: beside
+    # the normal montage, a _multiangle version is filmed from
+    # extra viewpoints and rendered; unchecking turns it off.
+    multiangle=values.get("multiangle",True)
+    if type(multiangle) is not bool:
+        raise ValueError("複数視点版の指定が不正です")
+    project["multiangle"]=multiangle
     # Project preset (one-click, design section 5.2): the name of the
     # preset the values came from, recorded in the manifest only.
     # produce() never uses it; it is not fingerprinted and does not
@@ -434,6 +441,7 @@ class Studio:
         self.encoder_policy=tk.StringVar(value="auto")
         self.encoder_status=tk.StringVar(value="")
         self.output_mode=tk.StringVar(value="horizontal")
+        self.multiangle=tk.BooleanVar(value=True)
         # Destination folder only; the production folder/file name
         # is decided by the app at start (Aimin 2026-12-11).
         self.output_dir=tk.StringVar(value="")
@@ -1199,6 +1207,8 @@ class Studio:
         for value,label in (("horizontal","横"),("vertical","縦"),("both","両方")):
             ttk.Radiobutton(ori,text=label,variable=self.output_mode,
                             value=value).pack(side="left",padx=(0,8))
+        ttk.Checkbutton(ori,text="複数視点版も作る（テスト）",
+                        variable=self.multiangle).pack(side="left",padx=(8,0))
         eff=ttk.Frame(step5);eff.pack(fill="x",pady=(2,0))
         ttk.Label(eff,text="エフェクト").pack(side="left")
         self._simple_effects_combo=ttk.Combobox(eff,textvariable=self.effects_preset,
@@ -3014,6 +3024,7 @@ class Studio:
         values["music_section_auto"]=self.music_section_auto.get()
         values["encoder_policy"]=self.encoder_policy.get()
         values["output_mode"]=self.output_mode.get()
+        values["multiangle"]=self.multiangle.get()
         values["project_preset"]=self.selected_preset.get()
         if not self._apply_simple_sync(values):return
         # dor.gg sync decision (design 3.2): when the dor material /
@@ -3247,6 +3258,7 @@ class Studio:
             "climax_align":self.climax_align.get(),"climax_override":self.climax_override.get(),
             "music_section_auto":self.music_section_auto.get(),
             "encoder_policy":self.encoder_policy.get(),"output_mode":self.output_mode.get(),
+            "multiangle":self.multiangle.get(),
             "preset":self.preset.get(),"instruction":self.instruction.get(),
             "model":self.model.get(),"capture_scope":capture_scope,
             "mode":self.mode.get(),"project_preset":self.selected_preset.get(),
@@ -3309,6 +3321,7 @@ class Studio:
         self.deaths.set(False);self.auto_clock.set(False)
         self.output_dir.set(values.get("output_dir","") or "")
         self.output_mode.set(values["output_mode"])
+        self.multiangle.set(values.get("multiangle",True))
         self.preset.set(values["preset"])
         self.instruction.set(values["instruction"])
         self.model.set(values["model"])
@@ -3762,6 +3775,7 @@ class Studio:
         values["music_section_auto"] = self.music_section_auto.get()
         values["encoder_policy"] = self.encoder_policy.get()
         values["output_mode"] = self.output_mode.get()
+        values["multiangle"] = self.multiangle.get()
         if not self._apply_simple_sync(values):
             return None
         # Same dor sync decision as production start (design 3.3):
@@ -4548,6 +4562,13 @@ class Studio:
                         self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
                 elif data["qa"].get("shorts_over_60s"):
                     self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
+                if data.get("multiangle_output"):
+                    self.append("複数視点版: "+data["multiangle_output"])
+                    self.append("複数視点版の制作履歴: "
+                                +data["multiangle_manifest"])
+                elif data.get("multiangle_error"):
+                    self.append("複数視点版は作れませんでした（通常版は完成）: "
+                                +str(data["multiangle_error"]))
                 if data["qa"].get("freeze_candidate_shots"):
                     self.append("停止画候補の目視確認が必要です。")
                 self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")

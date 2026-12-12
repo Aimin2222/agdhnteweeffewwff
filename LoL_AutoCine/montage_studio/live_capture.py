@@ -865,10 +865,36 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
     return selection
 
 
-def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None):
+def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None,
+                        angle_style=None,angle_params=None,output_suffix="",
+                        angle_entries=None,tolerant=False,failures=None):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
+
+    Multi-angle extra takes (Aimin 2026-12-12) reuse this host
+    with scope="changed": angle_entries is a list of per-take
+    dicts {shot_id, suffix, style, params, label, key} filmed in
+    ONE session (one same-match scan, one HUD hide/restore), or
+    angle_style/angle_params/output_suffix apply one viewpoint
+    to every selected shot.  With tolerant=True a failed extra
+    take is recorded into ``failures`` and skipped -- the other
+    angles and the normal montage are never stopped by it.  The
+    user stop still propagates.  Approval, same-match identity
+    and HUD restore stay on the existing path either way.
     """
+    if not isinstance(output_suffix,str) or (
+            output_suffix and not re.fullmatch(r"-[A-Za-z0-9_-]+",output_suffix)):
+        raise PlanError("撮影出力の接尾辞が不正です")
+    if failures is None:failures=[]
+    def record_failure(shot_id,entry,reason):
+        failures.append({"shot_id":shot_id,
+                         "key":(entry or {}).get("key"),
+                         "label":(entry or {}).get("label"),
+                         "style":(entry or {}).get("style") or angle_style,
+                         "suffix":(entry or {}).get("suffix",output_suffix),
+                         "reason":str(reason)})
+        progress(f"複数視点：{shot_id}の{(entry or {}).get('label') or '追加視点'}"
+                 f"撮影を飛ばします（理由：{reason}）")
     from .project import load_json,scan_rows
     opts=validate_capture_options(options)
     if opts is None or opts["scope"]=="scan":return {}
@@ -886,6 +912,17 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     select=[by_id[row["shot_id"]] for row in selection if row["selected"]]
     if opts["scope"]=="changed" and set(shot_ids)!={s["shot_id"] for s in select}:
         raise PlanError("不明な部分撮影範囲")
+    if angle_entries is not None:
+        jobs=[]
+        for entry in angle_entries:
+            if not isinstance(entry,dict) or entry.get("shot_id") not in {x["shot_id"] for x in select} \
+                    or not re.fullmatch(r"-[A-Za-z0-9_-]+",str(entry.get("suffix",""))):
+                raise PlanError("複数視点の撮影指定が不正です")
+            jobs.append((by_id[entry["shot_id"]],entry))
+    else:
+        jobs=[(shot,{"shot_id":shot["shot_id"],"suffix":output_suffix,
+                     "style":angle_style,"params":angle_params,
+                     "label":None,"key":None}) for shot in select]
     if opts["scope"]=="auto":
         # おまかせ (design step 2): film what can be filmed, keep the
         # rest as recording footage, and say why -- in the log here
@@ -947,14 +984,30 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                  f"／アシスト差{summary['assist_diffs']}件）")
         if target_player(api.playerlist())!=player:raise PlanError("スキャン後の対象変更")
         last_shot_id=shots[-1]["shot_id"] if shots else None
-        requests=[bind_capture_arguments(
-                    s,sync,events,scan,player,aliases,opts["approved"],
+        requests=[]
+        for shot,entry in jobs:
+            try:
+                req=bind_capture_arguments(
+                    shot,sync,events,scan,player,aliases,opts["approved"],
                     same_replay_confirmed=True,
-                    is_finale=(s["shot_id"]==last_shot_id)) for s in select]
+                    is_finale=(shot["shot_id"]==last_shot_id),
+                    angle_style=entry.get("style"),
+                    angle_params=entry.get("params"))
+            except Exception as exc:
+                if not tolerant or (stop is not None and stop.is_set()):
+                    raise
+                record_failure(shot["shot_id"],entry,exc)
+                continue
+            requests.append((req,entry))
+        if tolerant and not requests:
+            progress("複数視点：追加視点を撮影できませんでした。"
+                     "通常版だけで制作します")
+            return {}
         progress(f"撮影カメラ：キルシーンごとに選びます"
                  f"（対象：{_target_label(player)}）")
-        for req in requests:
-            progress(f"{req.shot_id}のカメラ：{req.style}"
+        for req,entry in requests:
+            label=f"（{entry['label']}）" if entry.get("label") else ""
+            progress(f"{req.shot_id}{label}のカメラ：{req.style}"
                      f"（{req.camera_reason}）")
         # HUD: hide the interface, keep champion HP bars (Trial
         # core/hud.py 方式).  Saved values are restored in finally;
@@ -965,16 +1018,21 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                  "HUD：非表示にできませんでした。そのまま撮影します")
         source=backend.source_factory()
         source.start()
-        for i,req in enumerate(requests):
+        for i,(req,entry) in enumerate(requests):
             _cancel(stop)
             if target_player(api.playerlist())!=player or abs(number(api.playback().get("length"),"length")-state[1])>.05:
                 raise PlanError("撮影途中のリプレイ/対象変更")
-            raw=root/(req.shot_id+"-capture.mp4")
-            if raw.exists() or raw.with_suffix(".wav").exists():raise PlanError("撮影出力上書き拒否")
+            suffix=entry.get("suffix","")
+            raw=root/(req.shot_id+suffix+"-capture.mp4")
+            if raw.exists() or raw.with_suffix(".wav").exists():
+                if not tolerant:raise PlanError("撮影出力上書き拒否")
+                record_failure(req.shot_id,entry,"撮影出力が既にあります（上書きしません）")
+                continue
             tpl=req.template
-            tpl.name="CameraQA Montage "+req.shot_id  # existing measured observer
+            tpl.name="CameraQA Montage "+req.shot_id+suffix  # existing measured observer
             tpl.hide_hud=True; tpl.keep_champion_bars=True
-            progress(f"3D撮影中 {i+1}/{len(requests)}")
+            angle_label=f"・{entry['label']}" if entry.get("label") else ""
+            progress(f"3D撮影中 {i+1}/{len(requests)}{angle_label}")
             try:
                 # One retake, only for an event-sync offset that
                 # head-seek correction cannot fix (validate_take
@@ -1054,6 +1112,15 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 if str(exc)=="CANCELLED_NO_RETRY" or (
                         stop is not None and stop.is_set()):
                     raise
+                if tolerant:
+                    # A failed extra angle is skipped; partial
+                    # files are removed so the composite step
+                    # can never pick up a broken take.
+                    for failed in (raw,raw.with_suffix(".wav")):
+                        try:failed.unlink()
+                        except OSError:pass
+                    record_failure(req.shot_id,entry,exc)
+                    continue
                 plan_index=next(
                     (j for j,s in enumerate(shots)
                      if s["shot_id"]==req.shot_id),0)
@@ -1078,7 +1145,13 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         "all_kill_scenes_dropped"):
                     progress(ALL_KILL_SCENES_DROPPED_WARNING)
                 break
-            results[req.shot_id]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
+            info["camera_style"]=req.style
+            info["camera_reason"]=req.camera_reason
+            if entry.get("label"):
+                info["angle_label"]=entry["label"]
+                info["angle_key"]=entry.get("key")
+                info["angle_params"]=dict(entry.get("params") or {})
+            results[req.shot_id+suffix]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
     finally:
         try:
             if source is not None:source.stop()
@@ -1151,6 +1224,86 @@ def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=
     return _convert_replay_error(lambda: _capture_shots_impl(
         project,plan,options,root,ffmpeg,ffprobe,shot_ids=shot_ids,
         stop=stop,progress=progress,backend=backend))
+
+
+def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
+                             normal_captures,stop=None,
+                             progress=lambda s:None,backend=None):
+    """Film the extra viewpoints of every normally-filmed shot.
+
+    One tolerant changed-scope session: the same approval,
+    same-match scan and HUD handling as the normal filming.
+    Returns {"takes": {shot_id: [take, ...]}, "failures": [...],
+    "shots": {shot_id: {"normal_style":..., "angles":[...]}}}
+    where each take carries angle_index (1-based, in filming
+    order), key/label/style/params and the capture record.
+    A session-level failure (no replay window, identity change)
+    is recorded and returned, never raised -- the normal
+    montage must succeed without the extra angles.  Only the
+    user stop propagates."""
+    from .multiangle import extra_angles
+    opts=validate_capture_options(options)
+    result={"takes":{},"failures":[],"shots":{}}
+    if opts is None or opts["scope"]=="scan" or not normal_captures:
+        return result
+    approved_union=[style for styles in opts["approved"].values()
+                    for style in styles]
+    entries=[];meta={}
+    for shot in plan.get("shots") or []:
+        sid=shot.get("shot_id")
+        record=(normal_captures or {}).get(sid)
+        if not record:
+            continue
+        normal_style=(record.get("qa") or {}).get("camera_style")
+        angles=extra_angles(normal_style,approved_union)
+        result["shots"][sid]={"normal_style":normal_style,
+                              "angles":angles}
+        for index,angle in enumerate(angles,1):
+            entry={"shot_id":sid,"suffix":f"-angle{index}",
+                   "angle_index":index,**angle}
+            entries.append(entry)
+            meta[sid+entry["suffix"]]=entry
+    if not entries:
+        progress("複数視点：追加できる視点がありません。"
+                 "通常版だけで制作します")
+        return result
+    progress(f"複数視点：追加視点を{len(entries)}テイク撮影します"
+             "（失敗した視点は飛ばして通常版を止めません）")
+    failures=[]
+    changed_opts=dict(opts,scope="changed")
+    try:
+        raw=_convert_replay_error(lambda: _capture_shots_impl(
+            project,plan,changed_opts,root,ffmpeg,ffprobe,
+            shot_ids=sorted({e["shot_id"] for e in entries}),
+            stop=stop,progress=progress,backend=backend,
+            angle_entries=entries,tolerant=True,failures=failures))
+    except Exception as exc:
+        if str(exc)=="CANCELLED_NO_RETRY" or (
+                stop is not None and stop.is_set()):
+            raise
+        result["failures"].append(
+            {"shot_id":None,"key":None,"label":None,"style":None,
+             "suffix":"","reason":str(exc) or exc.__class__.__name__})
+        progress(f"複数視点：追加視点の撮影ができませんでした（{exc}）。"
+                 "通常版だけで制作します")
+        result["failures"].extend(failures)
+        return result
+    result["failures"].extend(failures)
+    for key,record in raw.items():
+        entry=meta.get(key)
+        if entry is None:
+            continue
+        take={"angle_index":entry["angle_index"],
+              "key":entry["key"],"label":entry["label"],
+              "style":entry["style"],"params":dict(entry["params"]),
+              "video":record["video"],"audio":record["audio"],
+              "qa":record["qa"]}
+        result["takes"].setdefault(entry["shot_id"],[]).append(take)
+    for takes in result["takes"].values():
+        takes.sort(key=lambda t:t["angle_index"])
+    filmed=sum(len(v) for v in result["takes"].values())
+    progress(f"複数視点：追加視点{filmed}/{len(entries)}テイク撮影できました")
+    return result
 
 
 def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None,backend=None):

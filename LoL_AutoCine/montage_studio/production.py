@@ -19,7 +19,9 @@ import uuid
 from . import media
 from .auto_judgment import auto_judgment_summary, styles_for_plan
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
-from .live_capture import capture_shots, collect_event_export, validate_capture_options
+from .live_capture import (capture_multiangle_shots, capture_shots,
+                           collect_event_export, validate_capture_options)
+from .multiangle import composite_take, shot_kill_offsets, slice_windows
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
                       Sync, number, truncate_plan)
 from .dor_clips import safe_folder_path, validate_dor_filename
@@ -497,6 +499,128 @@ def _shorts_paths(out):
     return _output_paths(str(shorts))
 
 
+def _multiangle_paths(out):
+    """(output, root) for the multi-angle file: <stem>_multiangle.mp4
+    with its own <stem>_multiangle.autocine root, validated the
+    same create-only way as the primary/shorts outputs."""
+    multi=out.with_name(out.stem+"_multiangle.mp4")
+    return _output_paths(str(multi))
+
+
+def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
+    """Composite takes for the multi-angle bundle, or (None, diag).
+
+    For every normally-filmed shot with at least one extra angle,
+    the normal take + extra takes are spliced by slice_windows
+    (kill windows on the normal take) into multi_root as
+    <shot>-capture.mp4, reusing the normal take's WAV.  Shots
+    whose extra angles all failed (or whose composite failed)
+    fall back to a verified copy of the normal take, so the
+    multi-angle bundle always covers the same shots as the
+    normal one.  When no shot has a usable extra angle, no
+    multi-angle version is made at all and the root is removed.
+    The diagnostics dict is recorded in plan["multiangle"]."""
+    failures=list(extra.get("failures") or [])
+    diag={"enabled":True,"status":"pending","shots":{},"failures":failures}
+    planned={}
+    for shot in plan["shots"]:
+        sid=shot["shot_id"]
+        record=captures.get(sid)
+        if record is None:
+            diag["shots"][sid]={"filmed":False,
+                                "reason":"通常撮影していないショットです"}
+            continue
+        takes=sorted((extra.get("takes") or {}).get(sid) or [],
+                     key=lambda t:t.get("angle_index",0))
+        meta=(extra.get("shots") or {}).get(sid) or {}
+        duration=(shot["output_end"]-shot["output_start"])/FPS
+        windows=slice_windows(duration,shot_kill_offsets(shot),
+                              1+len(takes))
+        labels=[{"angle":0,"key":"normal","label":"通常",
+                 "style":(record.get("qa") or {}).get("camera_style")}]
+        labels+=[{"angle":i+1,"key":t.get("key"),"label":t.get("label"),
+                  "style":t.get("style")} for i,t in enumerate(takes)]
+        diag["shots"][sid]={
+            "filmed":True,
+            "normal_style":meta.get("normal_style")
+                or (record.get("qa") or {}).get("camera_style"),
+            "angles_planned":meta.get("angles") or [],
+            "angles_filmed":[{"key":t.get("key"),"label":t.get("label"),
+                              "style":t.get("style"),
+                              "params":t.get("params") or {},
+                              "video":t.get("video")} for t in takes],
+            "windows":[{**w,"label":labels[w["angle"]]["label"],
+                        "style":labels[w["angle"]]["style"]}
+                       for w in windows],
+            "failures":[f for f in failures if f.get("shot_id")==sid],
+        }
+        planned[sid]=(record,takes,windows,duration)
+    if not any(takes for _,takes,_,_ in planned.values()):
+        diag["status"]="no_extra_angles"
+        progress("複数視点：追加視点が撮影できなかったため、"
+                 "複数視点版は作らず通常版だけで制作します")
+        return None,diag
+    multi_root.mkdir()
+    raw={};composited=0
+    for sid,(record,takes,windows,duration) in planned.items():
+        _copy_verified(root/record["audio"],multi_root/record["audio"],
+                       record["audio_info"])
+        qa=copy.deepcopy(record["qa"])
+        done=False
+        if takes:
+            try:
+                result=composite_take(
+                    ffmpeg,
+                    [root/record["video"]]
+                    +[root/t["video"] for t in takes],
+                    windows,multi_root/record["video"],
+                    offsets=[_capture_head_offset(record)]
+                    +[_capture_head_offset(t) for t in takes])
+                qa.update({
+                    "frames":result["frames"],
+                    "event_offset_seconds":[0.0]*len(
+                        qa.get("event_offset_seconds") or []),
+                    "event_sync_correction_seconds":0.0,
+                    "event_sync_corrected":False,
+                    "take_duration_seconds":round(duration,6),
+                    "duration_overhead_seconds":0.0,
+                    "multiangle":{
+                        "status":"composited",
+                        "angles":[t.get("label") for t in takes],
+                        "windows":diag["shots"][sid]["windows"]},
+                })
+                done=True;composited+=1
+            except Exception as exc:
+                failures.append({"shot_id":sid,"key":None,
+                                 "label":"合成","style":None,
+                                 "suffix":"",
+                                 "reason":str(exc) or exc.__class__.__name__})
+                diag["shots"][sid]["failures"].append(failures[-1])
+                progress(f"複数視点：{sid}の合成に失敗したため通常テイク"
+                         f"のままにします（理由：{exc}）")
+        if not done:
+            _copy_verified(root/record["video"],
+                           multi_root/record["video"],
+                           record["video_info"])
+            qa["multiangle"]={"status":"normal_take_fallback",
+                              "angles":[],
+                              "windows":diag["shots"][sid]["windows"]}
+            diag["shots"][sid]["composite"]="normal_take_fallback"
+        else:
+            diag["shots"][sid]["composite"]="composited"
+        raw[sid]={"video":record["video"],"audio":record["audio"],
+                  "qa":qa}
+    if not composited:
+        diag["status"]="composite_failed"
+        shutil.rmtree(multi_root,ignore_errors=True)
+        progress("複数視点：合成できたショットがないため、"
+                 "複数視点版は作らず通常版だけで制作します")
+        return None,diag
+    diag["status"]="ready"
+    diag["composited_shots"]=composited
+    return _capture_record(multi_root,raw),diag
+
+
 def _parent_aspect(manifest):
     """Aspect a revision must render in: the parent manifest's first
     segment row ("aspect"), or "16:9" for old manifests (no aspect
@@ -569,6 +693,8 @@ def _snapshot(project):
     # _render_bundle needs it after the snapshot.
     # output_mode is kept too (Shorts feature): produce() needs it
     # after the snapshot to decide which orientations to render.
+    # multiangle is kept too (multi-angle feature): produce()
+    # needs it after the snapshot; absent means the default ON.
     # project_preset is kept too (one-click feature): the name of the
     # preset the values came from, recorded in the manifest only.
     # produce() never uses it; it is not fingerprinted and does not
@@ -577,7 +703,7 @@ def _snapshot(project):
         raise PlanError("制作情報が空です")
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools","multiangle")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -923,6 +1049,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     if exclude_event_ids is not None and isinstance(
             exclude_event_ids,(str,bytes,dict)):
         raise PlanError("除外イベントID一覧が不正です")
+    if "multiangle" in project and type(project["multiangle"]) is not bool:
+        raise PlanError("複数視点版の指定が不正です")
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
     replay_only=project.get("input_mode")=="replay_only"
@@ -957,6 +1085,20 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     shorts_out=shorts_root=None
     if mode=="both":
         shorts_out,shorts_root=_shorts_paths(out)
+    # Multi-angle (Aimin 2026-12-12): default ON whenever 3D
+    # filming happens; the checkbox turns it off.  A name clash
+    # on <stem>_multiangle.mp4 disables only the multi-angle
+    # version -- a failed extra viewpoint never stops the
+    # normal montage.
+    multi_enabled=project.get("multiangle",True)
+    multi_out=multi_root=None;multi_path_error=None
+    if multi_enabled and opts is not None and opts["scope"]!="scan":
+        try:
+            multi_out,multi_root=_multiangle_paths(out)
+        except PlanError as exc:
+            multi_path_error=str(exc)
+            progress("複数視点版の出力先が使えないため、通常版だけ"
+                     f"制作します（{exc}）")
     with production_lock():
         root.mkdir()
         if shorts_root is not None:
@@ -1024,7 +1166,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # the plan's real length and aspect count.
             ensure_disk_space(out.parent,estimate_production_bytes(
                 plan["duration_frames"],
-                aspects=len(_aspects_for_mode(mode)),
+                aspects=len(_aspects_for_mode(mode))
+                        +(1 if multi_root is not None else 0),
                 capture=opts is not None))
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
@@ -1079,6 +1222,63 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             if set(styles)!={s["shot_id"] for s in plan["shots"]}:
                 styles={s["shot_id"]:styles[s["shot_id"]]
                         for s in plan["shots"]}
+            # Multi-angle extra takes, filmed after the normal
+            # takes in one tolerant session and composited per
+            # shot.  Every failure here is recorded in
+            # plan["multiangle"] and logged; the normal version
+            # below renders regardless.
+            multi_captures=None;multi_diag=None
+            if not multi_enabled:
+                multi_diag={"enabled":False,"status":"disabled",
+                            "shots":{},"failures":[]}
+            elif not captures:
+                multi_diag={"enabled":True,
+                            "status":"skipped_no_capture",
+                            "reason":"3D撮影がないため複数視点版は作りません",
+                            "shots":{},"failures":[]}
+            elif multi_root is None:
+                multi_diag={"enabled":True,
+                            "status":"skipped_output_path",
+                            "reason":multi_path_error
+                                or "複数視点版の出力先が使えません",
+                            "shots":{},"failures":[]}
+            else:
+                try:
+                    extra=capture_multiangle_shots(
+                        project,plan,opts,root,ffmpeg,ffprobe,
+                        normal_captures=captures,stop=stop,
+                        progress=progress)
+                except Exception as exc:
+                    if str(exc)=="CANCELLED_NO_RETRY" or (
+                            stop is not None and stop.is_set()):
+                        raise
+                    extra={"takes":{},"shots":{},
+                           "failures":[{"shot_id":None,"key":None,
+                                        "label":None,"style":None,
+                                        "suffix":"",
+                                        "reason":str(exc)
+                                            or exc.__class__.__name__}]}
+                    progress("複数視点：追加視点の撮影ができませんでした"
+                             f"（{exc}）。通常版だけで制作します")
+                try:
+                    multi_captures,multi_diag=_multiangle_composites(
+                        root,multi_root,plan,captures,extra,ffmpeg,
+                        progress)
+                except Exception as exc:
+                    if str(exc)=="CANCELLED_NO_RETRY" or (
+                            stop is not None and stop.is_set()):
+                        raise
+                    multi_captures=None
+                    multi_diag={"enabled":True,
+                                "status":"composite_failed",
+                                "reason":str(exc)
+                                    or exc.__class__.__name__,
+                                "shots":{},
+                                "failures":list(extra.get("failures")
+                                                or [])}
+                    progress("複数視点：合成に失敗したため複数視点版は"
+                             f"作らず通常版だけで制作します（{exc}）")
+            plan["multiangle"]=multi_diag
             # "both": the filmed takes live in the horizontal root;
             # copy them into the vertical root so the vertical bundle
             # renders from its own root (each bundle is self-contained,
@@ -1127,17 +1327,77 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 # result is added under "shorts_*" keys.
                 primary=results[ASPECT_HORIZONTAL]
                 vertical=results[ASPECT_VERTICAL]
-                return {**primary,
-                        "shorts_output":vertical["output"],
-                        "shorts_manifest":vertical["manifest"],
-                        "shorts_qa":vertical["qa"]}
-            return results[aspects[0]]
+                base={**primary,
+                      "shorts_output":vertical["output"],
+                      "shorts_manifest":vertical["manifest"],
+                      "shorts_qa":vertical["qa"]}
+            else:
+                base=results[aspects[0]]
+            # Multi-angle version last, in its own root/output:
+            # its failure is logged and reported, never fatal to
+            # the finished normal version.
+            multi_result=None;multi_error=None
+            if multi_captures:
+                try:
+                    progress("複数視点版を制作中")
+                    maspect=(ASPECT_VERTICAL if mode=="vertical"
+                             else ASPECT_HORIZONTAL)
+                    vproject=dict(project)
+                    vproject["_render_aspect"]=maspect
+                    rows,candidate,qa=_render_bundle(
+                        multi_root,vproject,plan,styles,
+                        multi_captures,assets,engine,ffmpeg,ffprobe,
+                        start,stop,progress)
+                    qa=dict(qa);qa["multiangle"]={
+                        "status":multi_diag.get("status"),
+                        "composited_shots":multi_diag.get(
+                            "composited_shots")}
+                    manifest={"schema":SCHEMA,
+                              "status":"PASS_LOCAL_MEDIA_CANDIDATE",
+                              "project":project,"assets":assets,
+                              "engine":engine,"plan":plan,
+                              "styles":styles,"segments":rows,
+                              "captures":multi_captures,
+                              "music_start":start,
+                              "direction":{"requested":style,
+                                           "instruction":instruction,
+                                           "preset":preset,
+                                           "effects_mode":"auto"
+                                               if effects_auto
+                                               else "manual",
+                                           **direction},
+                              "qa":qa,"parent":None,
+                              "multiangle":multi_diag,
+                              "windows_replay_capture":
+                                  "MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN",
+                              "formal_montage_acceptance":False}
+                    multi_result=_finish(multi_root,multi_out,
+                                         candidate,manifest,assets,
+                                         stop,ffmpeg=ffmpeg)
+                    finished.add(multi_root)
+                    progress("複数視点版が完成しました: "
+                             +multi_result["output"])
+                except Exception as exc:
+                    multi_error=str(exc) or exc.__class__.__name__
+                    _hold(multi_root,exc)
+                    progress("複数視点版は作れませんでしたが、通常版は"
+                             f"完成しています（理由：{multi_error}）")
+            elif multi_enabled and multi_diag is not None and \
+                    multi_diag.get("status") not in (
+                        "skipped_no_capture",):
+                multi_error=(multi_diag.get("reason")
+                             or multi_diag.get("status"))
+            return {**base,
+                    "multiangle_output":(multi_result or {}).get("output"),
+                    "multiangle_manifest":(multi_result or {}).get("manifest"),
+                    "multiangle_qa":(multi_result or {}).get("qa"),
+                    "multiangle_error":multi_error}
         except Exception as exc:
             # A root that finished _finish() keeps its valid output:
             # only the unfinished roots are held (a shared-work
             # failure holds both roots; a vertical failure after a
             # finished horizontal holds only the vertical root).
-            for r in (root,shorts_root):
+            for r in (root,shorts_root,multi_root):
                 if r is not None and r not in finished:
                     _hold(r,exc)
             raise

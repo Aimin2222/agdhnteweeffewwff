@@ -277,14 +277,58 @@ class CaptureArguments:
     camera_reason: str = ""
 
 
+# Parameter overrides an extra multi-angle take may carry
+# (multiangle.ANGLE_DEFS).  Anything else is refused: an angle is
+# a viewpoint variant of an approved style, never a new camera
+# program smuggled through the params dict.
+_ANGLE_PARAM_RANGES = {
+    "motion_arc": (-30.0, 30.0), "motion_dolly": (-20.0, 20.0),
+    "third_dist": (300.0, 3000.0), "third_elev": (5.0, 80.0),
+    "dist_scale": (0.3, 2.0),
+}
+_ANGLE_PARAM_ENUMS = {
+    "motion_profile": ("smooth", "auto", "cinematic", "dynamic"),
+    "intensity": ("natural", "standard", "strong"),
+}
+
+
+def _validated_angle_params(angle_params):
+    if angle_params is None:
+        return {}
+    _need(isinstance(angle_params, dict), "複数視点のカメラ設定が不正です")
+    out = {}
+    for key, value in angle_params.items():
+        if key in _ANGLE_PARAM_RANGES:
+            lo, hi = _ANGLE_PARAM_RANGES[key]
+            value = number(value, key)
+            _need(lo <= value <= hi,
+                  f"複数視点のカメラ設定が範囲外です: {key}")
+            out[key] = value
+        elif key in _ANGLE_PARAM_ENUMS:
+            _need(value in _ANGLE_PARAM_ENUMS[key],
+                  f"複数視点のカメラ設定が不正です: {key}")
+            out[key] = value
+        else:
+            raise PlanError(f"複数視点では使えないカメラ設定です: {key}")
+    return out
+
+
 def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, approved, excluded=(), *,
-                           same_replay_confirmed=False, is_finale=False):
+                           same_replay_confirmed=False, is_finale=False,
+                           angle_style=None, angle_params=None):
     """Translate into the actual legacy Template / Kill types, after caller evidence.
 
     same_replay_confirmed is explicit caller evidence, not an identity check.
     Caller must recheck live replay, target uniqueness, side approval, audio
     factory, exclusive execution and user authorization at execution time.
     No direct route to record_one_clip exists here.
+
+    angle_style / angle_params (multi-angle extra takes): film
+    this same shot from the named viewpoint instead of the
+    scene-chosen camera.  The style must be one of the approved
+    scene styles for the player's side (the same ledger the
+    normal take uses) and still passes decide_camera; params are
+    validated overrides on that style's scene parameters.
     """
     from core.effects import Template
     from core.players import Player
@@ -410,6 +454,29 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
         req["event_roles"], span, is_finale, approved_styles,
         scene_index=scene_index,
         shot_seconds=req["expected_frames"] / FPS)
+    if angle_style is not None or angle_params is not None:
+        _need(angle_style in SCENE_STYLES
+              and angle_style in approved_styles,
+              "複数視点のカメラが承認済みスタイルにありません"
+              f"（{angle_style}）")
+        overrides = _validated_angle_params(angle_params)
+        style = angle_style
+        params = dict(_FINALE_PARAMS
+                      if (is_finale and style == "lolnam_cinema")
+                      else _SCENE_PARAMS[style])
+        if req["event_roles"].count("kill") == 0 and not is_finale \
+                and "third_dist" not in overrides:
+            # Same widened framing as the normal assist/death take.
+            params.update({"third_dist": 1600.0, "third_elev": 44.0,
+                           "dist_scale": 1.0})
+        params.update(overrides)
+        # Angular-speed cap, sign preserved (reverse orbit).
+        window = max(1.0, min(req["expected_frames"] / FPS, 8.0))
+        arc_cap = ANGULAR_SPEED_CAP * window / 2.0
+        if abs(params["motion_arc"]) > arc_cap:
+            params["motion_arc"] = round(
+                arc_cap if params["motion_arc"] >= 0 else -arc_cap, 2)
+        reason = f"複数視点カメラ（{style}）"
     decision = decide_camera("fixed_auto", player.team, style, (k.time for k in kills),
                              approved=approved, excluded=excluded)
     _need(decision.style == style and decision.mode == "fixed_auto" and not decision.fallback,

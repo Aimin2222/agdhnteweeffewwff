@@ -539,8 +539,10 @@ def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
     _finite_number(shot.get("grade"),"ショットの色調整")
     dst=prepare_candidate(dst)
     grade=shot["grade"]; contrast=1+grade*.12; sat=1+grade*.08
+    # fix33: pin SAR/format before pad (see production_render).
     vf=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
-        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+        "setsar=1,format=yuv420p,"
+        "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
         f"eq=contrast={contrast:.5f}:saturation={sat:.5f},format=yuv420p,"
         f"trim=end_frame={n},setpts=PTS-STARTPTS")
     af=f"aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad,atrim=duration={d},asetpts=PTS-STARTPTS"

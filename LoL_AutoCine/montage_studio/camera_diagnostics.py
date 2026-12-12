@@ -412,6 +412,19 @@ def build_report(plan, captures, motion=None):
             if filmed else ["3D撮影していないショットです（録画映像のまま）。"]
         shots.append(entry)
     filmed = [s for s in shots if s["filmed_3d"]]
+    # Multi-angle record (Aimin 2026-12-12): per shot, the angles
+    # filmed, the viewpoint windows and every failure reason, as
+    # recorded in plan["multiangle"] by production.  Absent on
+    # productions without the multi-angle pass.
+    multiangle = plan.get("multiangle") \
+        if isinstance(plan.get("multiangle"), dict) else None
+    if multiangle is not None:
+        by_shot = multiangle.get("shots") or {}
+        for entry in shots:
+            record = by_shot.get(entry["shot_id"]) \
+                if isinstance(by_shot, dict) else None
+            if isinstance(record, dict):
+                entry["multiangle"] = record
     return {
         "schema": SCHEMA,
         "説明": "3Dカメラのガクガク原因を特定するための測定値です。"
@@ -419,6 +432,7 @@ def build_report(plan, captures, motion=None):
         "filmed_shots": len(filmed),
         "total_shots": len(shots),
         "shots": shots,
+        "multiangle": multiangle,
     }
 
 
