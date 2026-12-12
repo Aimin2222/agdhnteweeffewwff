@@ -1,13 +1,17 @@
 """Multi-angle montage: extra camera takes of the same kill scene,
 sliced into one composite take per shot (Aimin 2026-12-12).
 
-The normal take is angle 0.  Up to three extra angles are filmed
-of the same shot (same match window, different camera), then the
-shot duration is divided into windows: the kill moment itself
-(+-0.6s) always shows the normal take, the other windows rotate
-through the extra angles.  Match time only moves forward -- the
-windows tile [0, duration] exactly once, so no instant is ever
-repeated and the composite take has the same length as the shot.
+The normal take is angle 0.  Extra angles are filmed of the same
+shot (same match window, clearly different camera direction --
+opposite side, side tracking, rising/falling, dolly in/out),
+then the shot duration is divided into windows: the kill moment
+itself (+-0.6s) always shows the normal take, the other windows
+rotate through the extra angles.  Match time only moves forward
+-- the windows tile [0, duration] exactly once, so no instant is
+ever repeated and the composite take has the same length as the
+shot.  Bold directions live only in this multi-angle version;
+the normal take keeps its consistent direction and low angular
+speed (camera-direction research, 2026-12-12).
 
 Pure planning (angle definitions, slice_windows) plus one FFmpeg
 composite step.  Filming lives in live_capture, production wiring
@@ -22,47 +26,128 @@ from pathlib import Path
 
 from .planner import FPS, PlanError
 
-# Extra camera angles, in filming order.  Every style is one of
-# the approved scene styles (capture_bridge.SCENE_STYLES); the
-# reverse orbit and the low close-up are parameter variants of an
-# approved style, so they stay distinct even when the normal take
-# already uses that style.  Plain top/third are dropped when the
+# Extra camera angles, in filming order (direction research
+# 2026-12-12: azimuth offset first -- the old "reverse orbit" only
+# flipped the orbit sign from the same side, so it looked like
+# the same shot).  Every style is one of the approved scene
+# styles (capture_bridge.SCENE_STYLES); direction is expressed
+# through validated angle params:
+#   third_yaw   azimuth offset in degrees (180 = opposite side,
+#               +-90 = side, +-135 = diagonal opposite)
+#   yaw_sweep   total azimuth travel over the shot, centred on
+#               third_yaw (left-to-right / right-to-left tracking)
+#   elev_start / elev_end  elevation at shot start/end
+#               (falling = high to low, rising = low to high)
+#   dist_start / dist_end  distance factors at shot start/end
+#               (dolly-in = far to near, dolly-out = near to far)
+# The time-varying params are realised by the sequence keyframe
+# plan (sequence_capture.DirectionalPlan); third_yaw also reaches
+# the conventional filming path through Template.third_yaw.
+# Parameter variants stay distinct even when the normal take
+# already uses that style; plain top/third are dropped when the
 # normal take already is that view (see extra_angles).
 ANGLE_DEFS = (
+    # 反対側: from the enemy side, gentle same-direction orbit.
+    {"key": "opposite", "label": "反対側", "style": "lolnam_cinema",
+     "params": {"third_yaw": 180.0, "motion_arc": 4.0}},
+    # 低角度寄り: raised in priority (biggest visual difference).
+    {"key": "low", "label": "低角度寄り", "style": "third",
+     "params": {"third_dist": 850.0, "third_elev": 18.0,
+                "elev_start": 20.0, "elev_end": 18.0,
+                "motion_arc": 4.0}},
+    # 俯瞰: manual top view.  third_dist/elev describe the
+    # measured top camera (~2260 units / 56deg) so the sequence
+    # keyframes approximate it too; conventional filming uses
+    # the real top mode and ignores them.
     {"key": "top", "label": "俯瞰", "style": "cinema_top",
-     "params": {}},
+     "params": {"third_dist": 2260.0, "third_elev": 56.0,
+                "elev_start": 56.0, "elev_end": 56.0,
+                # Cancel the built-in descent distance factor
+                # (1.5x -> 1.0x) so the top view stays put.
+                "dist_start": 0.67, "dist_end": 1.0,
+                "motion_arc": 0.0}},
+    # 左→右: side tracking, azimuth sweeps across the side view.
+    {"key": "side_lr", "label": "左から右へ", "style": "third",
+     "params": {"third_yaw": 90.0, "yaw_sweep": 40.0,
+                "third_dist": 1200.0, "third_elev": 30.0,
+                "elev_start": 30.0, "elev_end": 30.0,
+                "motion_arc": 0.0}},
+    # 下→上: rising from low angle to overhead while pulling out.
+    {"key": "rise", "label": "下から上へ", "style": "lolnam_cinema",
+     "params": {"elev_start": 15.0, "elev_end": 50.0,
+                "dist_start": 0.85, "dist_end": 1.35,
+                "motion_arc": 4.0}},
+    # 上→下: explicit falling shot, overhead down to low third
+    # person while dollying in (the normal take descends too,
+    # but shallower and from the normal side).
+    {"key": "fall", "label": "上から下へ", "style": "lolnam_cinema",
+     "params": {"elev_start": 54.0, "elev_end": 20.0,
+                "dist_start": 1.5, "dist_end": 0.9,
+                "motion_arc": 4.0}},
+    # 右→左: side tracking from the other side.
+    {"key": "side_rl", "label": "右から左へ", "style": "third",
+     "params": {"third_yaw": -90.0, "yaw_sweep": -40.0,
+                "third_dist": 1200.0, "third_elev": 30.0,
+                "elev_start": 30.0, "elev_end": 30.0,
+                "motion_arc": 0.0}},
+    # 斜め反対: diagonal opposite, less extreme than 180.
+    {"key": "diagonal", "label": "斜め反対側",
+     "style": "lolnam_cinema",
+     "params": {"third_yaw": 135.0, "motion_arc": 4.0}},
+    # 寄り: straight dolly-in from the normal side.
+    {"key": "dolly_in", "label": "寄り", "style": "third",
+     "params": {"dist_start": 1.6, "dist_end": 0.75,
+                "third_elev": 34.0, "elev_start": 34.0,
+                "elev_end": 34.0, "motion_arc": 0.0}},
+    # 引き: straight dolly-out.
+    {"key": "dolly_out", "label": "引き", "style": "third",
+     "params": {"dist_start": 0.8, "dist_end": 1.6,
+                "third_elev": 38.0, "elev_start": 38.0,
+                "elev_end": 38.0, "motion_arc": 0.0}},
     {"key": "third", "label": "三人称", "style": "third",
      "params": {}},
     {"key": "reverse", "label": "反対回り込み",
      "style": "lolnam_cinema", "params": {"motion_arc": -8.0}},
-    {"key": "low", "label": "低角度寄り", "style": "third",
-     "params": {"third_dist": 850.0, "third_elev": 18.0,
-                "motion_arc": 4.0}},
 )
 
-MAX_EXTRA_ANGLES = 3
+# Finale-only: spiral rise (rising + orbit + pull-out) as the
+# closing shot's first extra angle.
+FINALE_ANGLE_DEF = {
+    "key": "spiral", "label": "螺旋上昇", "style": "lolnam_cinema",
+    "params": {"elev_start": 18.0, "elev_end": 52.0,
+               "dist_start": 0.9, "dist_end": 1.5,
+               "yaw_sweep": 30.0, "motion_arc": 6.0}}
+
+# One scan films every camera (Aimin 2026-12-12), so the extra
+# count is what one session can show: five direction takes per
+# shot rotate through the non-kill windows.
+MAX_EXTRA_ANGLES = 5
 KILL_WINDOW_SECONDS = 0.6
 # Non-kill windows aim for about this length: long enough to read
-# the new viewpoint, short enough to switch a few times per shot.
-TARGET_WINDOW_SECONDS = 1.4
+# the new viewpoint, short enough to switch a few times per shot
+# (shorter than before so more of the filmed directions show).
+TARGET_WINDOW_SECONDS = 1.1
 MIN_WINDOW_SECONDS = 0.45
 
 
 def extra_angles(normal_style, approved_styles=None,
-                 limit=MAX_EXTRA_ANGLES):
+                 limit=MAX_EXTRA_ANGLES, is_finale=False):
     """Extra angles to film for one shot, at most ``limit``.
 
     An angle whose plain style equals the normal take's style is
     the same view again, so it is dropped; parameter variants
-    (reverse orbit, low close-up) are a different view and stay.
-    When ``approved_styles`` is given, angles outside it are
-    dropped too (bind_capture_arguments enforces the side ledger
-    again at filming time)."""
+    (opposite side, low close-up, ...) are a different view and
+    stay.  The finale leads with the spiral-rise angle.  When
+    ``approved_styles`` is given, angles outside it are dropped
+    too (bind_capture_arguments enforces the side ledger again
+    at filming time)."""
     approved = None
     if approved_styles is not None:
         approved = {s for s in approved_styles if isinstance(s, str)}
+    defs = ((FINALE_ANGLE_DEF,) + ANGLE_DEFS) if is_finale \
+        else ANGLE_DEFS
     out = []
-    for angle in ANGLE_DEFS:
+    for angle in defs:
         if approved is not None and angle["style"] not in approved:
             continue
         if angle["style"] == normal_style and not angle["params"]:

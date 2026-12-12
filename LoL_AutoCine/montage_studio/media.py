@@ -370,51 +370,175 @@ def call(args,timeout=900,stdout=subprocess.PIPE,progress_fraction=None,
 
 _NVENC_PROBE_CACHE={}
 
+# fix35-A: NVENC profile ladder.  On the user's GTX 1070 Ti
+# (Pascal) the single old probe profile (-preset p5 -tune hq
+# -rc vbr -cq 18 -b:v 0) fails with "Invalid argument", so the
+# whole production silently fell back to libx264 even though the
+# GPU can encode.  The ladder tries argument sets from the
+# modern/high-quality end down to a minimal one, actually
+# encoding with each, and adopts the first that succeeds:
+#   (a) the previous production profile (newer GPUs / drivers);
+#   (b) one preset step down, no -tune, B-frames off explicitly;
+#   (c) the pre-p1..p7 naming Pascal-era form (-preset medium
+#       with -rc vbr_hq), which old drivers/FFmpeg builds accept
+#       where p-presets / -tune are rejected;
+#   (d) constant-QP, the oldest rate-control mode;
+#   (e) minimal fixed bitrate -- almost any NVENC accepts this.
+# Order matters: quality first, compatibility last.  Each entry
+# is (profile name for QA/logs, codec-head args after -c:v).
+NVENC_PROFILES=(
+    ("p5_hq_vbr_cq18",
+     ("-preset","p5","-tune","hq","-rc","vbr","-cq","18","-b:v","0")),
+    ("p4_vbr_cq19_bf0",
+     ("-preset","p4","-rc","vbr","-cq","19","-b:v","0","-bf","0")),
+    ("medium_vbr_hq_cq19",
+     ("-preset","medium","-rc","vbr_hq","-cq","19","-b:v","0")),
+    ("medium_constqp_qp18",
+     ("-preset","medium","-rc","constqp","-qp","18")),
+    ("minimal_b12m",
+     ("-b:v","12M")),
+)
+
+# Video tail shared by every adopted profile in production (the
+# same tail ENCODE_NVENC always had, so segment GOP / timescale
+# stay identical whichever profile wins; callers append their own
+# audio args).  The probe encodes with this tail too, so a tail
+# option the GPU/driver rejects is caught by the ladder, not by
+# the first real segment.
+_NVENC_VIDEO_TAIL=("-threads","4","-pix_fmt","yuv420p","-g","60",
+                   "-keyint_min","60","-sc_threshold","0","-bf","0",
+                   "-video_track_timescale","60000")
+
+
+def _nvenc_args_for(profile):
+    """Full production video args for one NVENC_PROFILES entry."""
+    _name,head=profile
+    return ["-c:v","h264_nvenc",*head,*_NVENC_VIDEO_TAIL]
+
 
 def probe_nvenc(ffmpeg):
-    """Actually try a short NVENC encode with the real production args.
+    """Actually try short NVENC encodes down the profile ladder.
 
     An encoder list entry is NOT proof: this VM's FFmpeg lists
     h264_nvenc but has no NVIDIA GPU, so a list check alone (the
-    Trial app's gpu_encoder_available) would lie. Returns
-    (ok, reason): ok is True when a 30-frame testsrc2 encode with the
-    production NVENC args succeeds; reason is a short explanation
-    when it fails ("" when ok). The result is cached per ffmpeg path
+    Trial app's gpu_encoder_available) would lie.  Each candidate
+    in NVENC_PROFILES is really encoded (30 frames of testsrc2 at
+    the production size/rate, 1920x1080/60 -- the old 1280x720
+    probe could pass a profile the production size rejects) and
+    the first that succeeds is adopted and cached per ffmpeg path
     for the process lifetime, so a production probes at most once.
+
+    Returns (ok, reason): ok is True when some profile encoded;
+    reason is "" then, and on failure a Japanese summary carrying
+    how many candidates were tried and the last error, so the
+    libx264 fallback is explainable in QA/logs.  The adopted
+    profile is available via nvenc_encode_args() /
+    nvenc_profile_name().
     """
     path=str(ffmpeg)
     if path not in _NVENC_PROBE_CACHE:
         _NVENC_PROBE_CACHE[path]=_probe_nvenc_once(path)
-    return _NVENC_PROBE_CACHE[path]
+    result=_NVENC_PROBE_CACHE[path]
+    return result["ok"],result["reason"]
 
 
 def _probe_nvenc_once(ffmpeg):
+    """One ladder run; returns the cache dict (see probe_nvenc)."""
+    def fail(reason,tried=0):
+        return {"ok":False,"reason":reason,"profile":None,"tried":tried}
     try:
         p=subprocess.run([str(ffmpeg),"-hide_banner","-encoders"],
                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                          stdin=subprocess.DEVNULL,timeout=30,check=False)
     except (OSError,subprocess.TimeoutExpired):
-        return False,"NVENC のエンコーダ一覧を確認できませんでした"
-    if b"h264_nvenc" not in p.stdout:
-        return False,"h264_nvenc が FFmpeg のエンコーダ一覧にありません"
-    # Actually encode 30 frames with the production NVENC args. The
-    # null muxer discards the output; only the encoder accepting the
-    # render matters. A missing driver/GPU fails here even though the
-    # encoder is listed.
-    try:
-        p=subprocess.run([str(ffmpeg),"-hide_banner","-v","error","-nostdin",
-                          "-f","lavfi","-i","testsrc2=size=1280x720:rate=60:duration=0.5",
-                          "-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
-                          "-cq","18","-b:v","0","-pix_fmt","yuv420p","-f","null","-"],
-                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                         stdin=subprocess.DEVNULL,timeout=60,check=False)
-    except (OSError,subprocess.TimeoutExpired):
-        return False,"NVENC のテストエンコードを実行できませんでした"
-    if p.returncode:
-        detail=p.stderr.decode("utf-8","replace").strip().splitlines()
-        detail="; ".join(detail[-2:])[:300] if detail else ""
-        return False,"NVENC のテストエンコードに失敗しました"+(f": {detail}" if detail else "")
-    return True,""
+        return fail("NVENC のエンコーダ一覧を確認できませんでした"
+                    "（試した候補0件）")
+    if b"h264_nvenc" not in (p.stdout or b""):
+        return fail("h264_nvenc が FFmpeg のエンコーダ一覧にありません"
+                    "（試した候補0件）")
+    # Actually encode with each candidate in ladder order.  The
+    # null muxer discards the output; only the encoder accepting
+    # the render matters.  A missing driver/GPU, or a profile the
+    # GPU generation rejects (Pascal vs p5/-tune), fails here even
+    # though the encoder is listed -- then the next candidate is
+    # tried instead of giving up on NVENC entirely.
+    last_detail=""
+    for index,profile in enumerate(NVENC_PROFILES):
+        try:
+            p=subprocess.run(
+                [str(ffmpeg),"-hide_banner","-v","error","-nostdin",
+                 "-f","lavfi",
+                 "-i","testsrc2=size=1920x1080:rate=60:duration=0.5",
+                 *_nvenc_args_for(profile),"-f","null","-"],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,timeout=30,check=False)
+        except subprocess.TimeoutExpired:
+            last_detail="テストエンコードが時間上限に達しました"
+            continue
+        except OSError as exc:
+            last_detail=f"テストエンコードを実行できませんでした（{exc}）"
+            continue
+        if p.returncode==0:
+            return {"ok":True,"reason":"","profile":profile,
+                    "tried":index+1}
+        lines=(p.stderr or b"").decode("utf-8","replace").strip().splitlines()
+        last_detail="; ".join(lines[-2:])[:300] if lines else \
+            f"終了コード {p.returncode}"
+    return fail("NVENC のテストエンコードに全て失敗しました"
+                f"（試した候補{len(NVENC_PROFILES)}件、"
+                f"最後のエラー: {last_detail}）",
+                tried=len(NVENC_PROFILES))
+
+
+def _adopted_nvenc_profile(ffmpeg):
+    """Adopted (name, head) profile, probing first if needed.
+
+    None when no profile could be adopted.  When probe_nvenc
+    reports success but the cache holds no profile -- only
+    possible when probe_nvenc itself was replaced (tests mocking
+    a GPU) -- the first ladder profile is the adopted one, which
+    is exactly the old fixed ENCODE_NVENC head."""
+    path=str(ffmpeg)
+    ok,_reason=probe_nvenc(path)
+    if not ok:
+        return None
+    cached=_NVENC_PROBE_CACHE.get(path) or {}
+    return cached.get("profile") or NVENC_PROFILES[0]
+
+
+def nvenc_encode_args(ffmpeg):
+    """Production video encode args for the adopted NVENC profile.
+
+    Probes (the ladder) first when that has not happened yet.
+    Returns a fresh list ``["-c:v","h264_nvenc", *profile head,
+    *shared video tail]``; callers append their audio args.
+    Returns None when no profile could be adopted -- the caller
+    then falls back to libx264 and can quote probe_nvenc's reason.
+    """
+    profile=_adopted_nvenc_profile(ffmpeg)
+    if profile is None:
+        return None
+    return _nvenc_args_for(profile)
+
+
+def nvenc_profile_name(ffmpeg):
+    """Adopted NVENC profile name for QA/logs, or None.
+
+    Probes first when needed, like nvenc_encode_args."""
+    profile=_adopted_nvenc_profile(ffmpeg)
+    return profile[0] if profile else None
+
+
+def cached_nvenc_profile_name(ffmpeg):
+    """Adopted profile name WITHOUT probing, or None.
+
+    For callers that must follow an adoption decision made
+    upstream (assemble: the encoder policy lives in production,
+    and a "cpu" policy must not be overridden by a fresh probe
+    there).  None when nothing was probed/adopted yet."""
+    cached=_NVENC_PROBE_CACHE.get(str(ffmpeg)) or {}
+    profile=cached.get("profile")
+    return profile[0] if cached.get("ok") and profile else None
 
 
 def probe(path, ffprobe, count=False):

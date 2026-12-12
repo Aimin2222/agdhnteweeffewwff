@@ -122,12 +122,19 @@ def _phase_shift(prev, cur):
     return -(x + dx), -(y + dy)
 
 
-def measure_motion_frames(frames, source_width=1920):
+def measure_motion_frames(frames, source_width=1920, cut_frames=()):
     """Jerk metrics from a T x H x W uint8 grayscale stack.
 
     Pure function (synthetic-testable).  Translation is scaled to
     a 1920px-wide picture so thresholds are resolution-free.
-    Returns None for fewer than 3 frames."""
+    Returns None for fewer than 3 frames.
+
+    ``cut_frames`` are frame indices where a new viewpoint window
+    starts (multi-angle cuts): the shift crossing a cut, and any
+    acceleration / reversal pair touching it, are excluded --
+    a deliberate viewpoint switch is not camera jerk, and on the
+    PC it inflated acceleration/jump/reversal readings
+    (2026-12-12 diagnostics)."""
     import numpy as np
     arr = np.asarray(frames, dtype=np.float64)
     if arr.ndim != 3 or len(arr) < 3:
@@ -135,39 +142,57 @@ def measure_motion_frames(frames, source_width=1920):
     scale = source_width / arr.shape[2]
     diffs = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2))
     shifts = np.array([_phase_shift(arr[i], arr[i + 1])
-                      for i in range(len(arr) - 1)]) * scale
-    velocity = np.hypot(shifts[:, 0], shifts[:, 1])
-    accel = (np.hypot(*np.diff(shifts, axis=0).T)
-             if len(shifts) > 1 else np.zeros(0))
+                       for i in range(len(arr) - 1)]) * scale
+    # Shift i crosses frame i -> i+1; a cut starting at frame c
+    # contaminates shift c-1 only.
+    cut_shifts = {int(c) - 1 for c in (cut_frames or ())
+                  if isinstance(c, int) and 1 <= c < len(arr)}
+    keep = np.array([i not in cut_shifts
+                     for i in range(len(shifts))], dtype=bool)
+    velocity = np.hypot(shifts[:, 0], shifts[:, 1])[keep]
+    if len(shifts) > 1:
+        accel_all = np.hypot(*np.diff(shifts, axis=0).T)
+        # Accel i combines shifts i and i+1.
+        accel_keep = keep[:-1] & keep[1:]
+        accel = accel_all[accel_keep]
+    else:
+        accel = np.zeros(0)
     # Direction reversal: consecutive shifts pointing opposite
     # ways while both actually move (>1px at 1920 width).
     reversals = 0
     moving = 0
-    for a, b in zip(shifts, shifts[1:]):
+    for i, (a, b) in enumerate(zip(shifts, shifts[1:])):
+        if i in cut_shifts or i + 1 in cut_shifts:
+            continue
         if np.hypot(*a) > 1.0 and np.hypot(*b) > 1.0:
             moving += 1
             if float(np.dot(a, b)) < 0:
                 reversals += 1
-    duplicates = int((diffs < 0.5).sum())
+    kept_diffs = diffs[keep]
+    duplicates = int((kept_diffs < 0.5).sum())
     return {
         "frames_measured": int(len(arr)),
-        "frame_diff_mean": _stats(diffs.tolist()),
+        "cut_frames_excluded": len(cut_shifts),
+        "frame_diff_mean": _stats(kept_diffs.tolist()),
         "velocity_px_per_frame": _stats(velocity.tolist()),
         "acceleration_px_per_frame2": _stats(accel.tolist()),
         "direction_reversals": reversals,
         "reversal_ratio": round(reversals / moving, 4) if moving else 0.0,
         "duplicate_frames": duplicates,
-        "duplicate_ratio": round(duplicates / max(1, len(diffs)), 4),
+        "duplicate_ratio": round(
+            duplicates / max(1, len(kept_diffs)), 4),
         "jump_frames": int((accel > MOTION_ACCEL_MAX_WARN).sum()),
     }
 
 
-def measure_video_motion(path, ffmpeg, ranges=None):
+def measure_video_motion(path, ffmpeg, ranges=None, cut_frames=None):
     """Measure motion of a rendered segment over frame ranges.
 
     Extracts small grayscale frames once with FFmpeg and slices
     the requested ranges (the 3D cutaway ranges; whole file when
-    ranges is empty/None).  Returns None on any failure --
+    ranges is empty/None).  ``cut_frames`` (segment frame indices
+    where a multi-angle viewpoint window starts) are excluded
+    from the metrics.  Returns None on any failure --
     diagnostics must never stop a production."""
     import numpy as np
     try:
@@ -188,12 +213,16 @@ def measure_video_motion(path, ffmpeg, ranges=None):
         frames = np.frombuffer(
             proc.stdout[:count * frame_bytes], dtype=np.uint8
         ).reshape(count, height, width)
+        cuts = [c for c in (cut_frames or [])
+                if isinstance(c, int) and 0 < c < count]
         spans = [(a, b) for a, b in (ranges or [])
                  if isinstance(a, int) and isinstance(b, int)
                  and 0 <= a < b]
         if not spans:
-            return measure_motion_frames(frames)
-        parts = [measure_motion_frames(frames[a:min(b, count)])
+            return measure_motion_frames(frames, cut_frames=cuts)
+        parts = [measure_motion_frames(
+                     frames[a:min(b, count)],
+                     cut_frames=[c - a for c in cuts if a < c < b])
                  for a, b in spans]
         parts = [m for m in parts if m]
         if not parts:
@@ -206,6 +235,8 @@ def measure_video_motion(path, ffmpeg, ranges=None):
         merged = dict(parts[0])
         merged["frames_measured"] = sum(
             m["frames_measured"] for m in parts)
+        merged["cut_frames_excluded"] = sum(
+            m.get("cut_frames_excluded", 0) for m in parts)
         for key in ("direction_reversals", "duplicate_frames",
                     "jump_frames"):
             merged[key] = sum(m[key] for m in parts)
@@ -458,7 +489,22 @@ def write_report(path, plan, captures, ffmpeg=None, root=None,
             ranges = [(a, b) for a, b in
                       (row.get("cutaway_ranges") or [])
                       if isinstance(a, int) and isinstance(b, int)]
-            measured = measure_video_motion(seg, ffmpeg, ranges)
+            # Multi-angle viewpoint windows (shot seconds, which
+            # are segment seconds): their boundaries are cuts,
+            # not jerk, so exclude them from the measurement.
+            cut_frames = []
+            multi = (plan or {}).get("multiangle") \
+                if isinstance(plan, dict) else None
+            record = ((multi or {}).get("shots") or {}).get(sid) \
+                if isinstance(multi, dict) else None
+            if isinstance(record, dict):
+                for window in record.get("windows") or []:
+                    start = _num(window.get("start")) \
+                        if isinstance(window, dict) else None
+                    if start and start > 0:
+                        cut_frames.append(round(start * FPS))
+            measured = measure_video_motion(
+                seg, ffmpeg, ranges, cut_frames=cut_frames)
             if measured:
                 measured["stabilization"] = row.get("stabilization")
                 motion[sid] = measured

@@ -60,24 +60,27 @@ def _values(**over):
 
 class ExtraAnglesTests(unittest.TestCase):
     def test_duplicate_plain_style_dropped_variants_kept(self):
-        keys = [a["key"] for a in extra_angles("lolnam_cinema")]
-        self.assertEqual(keys, ["top", "third", "reverse"])
-        keys = [a["key"] for a in extra_angles("third")]
-        self.assertEqual(keys, ["top", "reverse", "low"])
-        keys = [a["key"] for a in extra_angles("cinema_top")]
-        self.assertEqual(keys, ["third", "reverse", "low"])
+        # Direction takes (2026-12-12): opposite side first, then
+        # low, top, side sweep, rise -- genuinely different
+        # directions, at most five.
+        expected = ["opposite", "low", "top", "side_lr", "rise"]
+        for style in ("lolnam_cinema", "third", "cinema_top"):
+            keys = [a["key"] for a in extra_angles(style)]
+            self.assertEqual(keys, expected)
 
     def test_approved_filter_and_limit(self):
         angles = extra_angles("lolnam_cinema", ["third"])
-        self.assertEqual([a["key"] for a in angles], ["third", "low"])
+        self.assertEqual([a["key"] for a in angles],
+                         ["low", "side_lr", "side_rl",
+                          "dolly_in", "dolly_out"])
         self.assertEqual(extra_angles("third", []), [])
-        self.assertLessEqual(len(extra_angles(None)), 3)
+        self.assertLessEqual(len(extra_angles(None)), 5)
 
     def test_params_are_copies(self):
         angles = extra_angles("third")
         angles[1]["params"]["motion_arc"] = 99
         self.assertEqual(extra_angles("third")[1]["params"]["motion_arc"],
-                         -8.0)
+                         4.0)
 
 
 class SliceWindowsTests(unittest.TestCase):
@@ -366,9 +369,10 @@ class CaptureMultiangleTests(unittest.TestCase):
             self.project, p, self.opts, out_root, self.ff, self.fp,
             normal_captures=self.normal, backend=backend)
         takes = result["takes"]["shot-001"]
-        # Normal lolnam -> top/third/reverse planned; top failed.
+        # Direction takes planned; the top (俯瞰) take failed.
         self.assertEqual([t["label"] for t in takes],
-                         ["三人称", "反対回り込み"])
+                         ["反対側", "低角度寄り", "左から右へ",
+                          "下から上へ"])
         self.assertEqual(len(result["failures"]), 1)
         self.assertEqual(result["failures"][0]["label"], "俯瞰")
         for take in takes:
@@ -481,6 +485,15 @@ class ProduceMultiangleTests(unittest.TestCase):
                              "audio": "shot-001-capture.wav",
                              "qa": self._qa("lolnam_cinema")}}
 
+    def _fake_unified(self, project, plan_, opts, root, ffmpeg, ffprobe,
+                      **kw):
+        normal = self._fake_normal(project, plan_, opts, root, ffmpeg,
+                                   ffprobe)
+        return {"normal": normal,
+                "multiangle": self._fake_extra(
+                    project, plan_, opts, root, ffmpeg, ffprobe,
+                    normal_captures=normal)}
+
     def _fake_extra(self, project, plan_, opts, root, ffmpeg, ffprobe,
                     *, normal_captures, **kw):
         takes = []
@@ -500,12 +513,11 @@ class ProduceMultiangleTests(unittest.TestCase):
 
     def test_produce_writes_both_versions(self):
         out = self.root / "both.mp4"
-        with patch.object(production, "capture_shots",
-                          side_effect=self._fake_normal), \
-                patch.object(production, "capture_multiangle_shots",
-                             side_effect=self._fake_extra):
+        with patch.object(production, "capture_shots_with_multiangle",
+                          side_effect=self._fake_unified) as unified:
             result = produce(dict(self.project), out, self.ff, self.fp,
                              capture=self.opts, preset="clean")
+        unified.assert_called_once()
         self.assertTrue(Path(result["output"]).is_file())
         self.assertTrue(Path(result["multiangle_output"]).is_file())
         self.assertTrue(result["multiangle_output"].endswith(
@@ -531,18 +543,21 @@ class ProduceMultiangleTests(unittest.TestCase):
     def test_all_angles_failed_normal_still_succeeds(self):
         out = self.root / "normal-only.mp4"
 
-        def extra_fail(*a, **kw):
-            return {"takes": {}, "shots": {},
-                    "failures": [{"shot_id": None, "key": None,
-                                  "label": None, "style": None,
-                                  "suffix": "",
-                                  "reason": "synthetic failure"}]}
+        def unified_fail(project, plan_, opts, root, ffmpeg, ffprobe,
+                         **kw):
+            normal = self._fake_normal(project, plan_, opts, root,
+                                       ffmpeg, ffprobe)
+            return {"normal": normal,
+                    "multiangle": {"takes": {}, "shots": {},
+                                   "failures": [{
+                                       "shot_id": None, "key": None,
+                                       "label": None, "style": None,
+                                       "suffix": "",
+                                       "reason": "synthetic failure"}]}}
 
         logs = []
-        with patch.object(production, "capture_shots",
-                          side_effect=self._fake_normal), \
-                patch.object(production, "capture_multiangle_shots",
-                             side_effect=extra_fail):
+        with patch.object(production, "capture_shots_with_multiangle",
+                          side_effect=unified_fail):
             result = produce(dict(self.project), out, self.ff, self.fp,
                              capture=self.opts, preset="clean",
                              progress=logs.append)
@@ -557,7 +572,8 @@ class ProduceMultiangleTests(unittest.TestCase):
         out = self.root / "off.mp4"
         with patch.object(production, "capture_shots",
                           side_effect=self._fake_normal), \
-                patch.object(production, "capture_multiangle_shots") as extra:
+                patch.object(production,
+                             "capture_shots_with_multiangle") as extra:
             result = produce(dict(self.project, multiangle=False), out,
                              self.ff, self.fp, capture=self.opts,
                              preset="clean")

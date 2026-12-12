@@ -51,10 +51,20 @@ ENCODE=["-c:v","libx264","-preset","fast","-crf","17","-threads","4",
 # codec head differs. CQ 18 is roughly comparable to CRF 17 for game
 # footage (Trial comment, effects.py:694-695). -r is not added: the
 # NORMALIZE fps=60 filter already fixes the frame rate, same as ENCODE.
+# fix35-A: this constant is now only the FIRST ladder profile
+# (media.NVENC_PROFILES[0]) kept for reference/compatibility --
+# production renders use whichever profile media's ladder actually
+# adopted on this GPU (the p5/-tune head is rejected by the user's
+# Pascal GTX 1070 Ti), via _nvenc_segment_encode() below.
 ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
               "-cq","18","-b:v","0","-threads","4",
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
+# Draft stays libx264 on purpose (fix35-A): a draft is a fast
+# timing/composition check at 960x540, where ultrafast CPU encode
+# is already quick, and it must never depend on a GPU, a driver, or
+# the NVENC probe -- preview has to work on any machine, including
+# while the GPU is busy filming the replay.
 ENCODE_DRAFT=["-c:v","libx264","-preset","ultrafast","-crf","28","-threads","4",
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
@@ -86,6 +96,86 @@ def resolve_encoder(policy, ffmpeg):
         raise PlanError("NVENC を指定しましたが、NVENC が使えません"
                         +(f"（{reason}）" if reason else "")+"。CPU（libx264）にするか、自動にしてください")
     return "libx264",reason
+
+
+# fix35-A GPU decode: when NVENC is adopted, video inputs are also
+# decoded on the GPU (NVDEC via -hwaccel cuda, frames downloaded to
+# system memory for the filter graph) and encoded with the adopted
+# NVENC profile.  GPU *filters* (scale_cuda etc.) are deliberately
+# NOT used: the segment graph is built from CPU-only filters (eq /
+# curves / overlay / drawtext / subtitles / vidstab ...), so a
+# scale_cuda would need hwupload/hwdownload around every CPU stage
+# and would risk breaking the whole graph's format negotiation for
+# one resize.  Decode + encode on the GPU is the safe win; the
+# filters stay CPU.  If GPU decode fails for any reason the same
+# render is retried once with CPU decode (same encoder) -- a
+# decode-path problem must never stop a production.
+GPU_DECODE_ARGS=["-hwaccel","cuda"]
+_SEGMENT_AUDIO_ARGS=["-c:a","pcm_s16le","-ar","48000","-ac","2"]
+
+
+def _gpu_decode_args(encoder,draft=False):
+    """Input args for GPU decode, or [] (CPU decode).
+
+    Only with an adopted NVENC encoder and never for drafts
+    (draft is libx264 by design, see ENCODE_DRAFT)."""
+    return list(GPU_DECODE_ARGS) if encoder=="h264_nvenc" and not draft else []
+
+
+def _nvenc_segment_encode(ffmpeg):
+    """Segment encode args from the adopted NVENC profile.
+
+    Raises MediaError (with the ladder's Japanese reason) when no
+    profile could be adopted, so render_checked's existing
+    NVENC -> libx264 retry handles it."""
+    args=media.nvenc_encode_args(ffmpeg)
+    if args is None:
+        _ok,reason=media.probe_nvenc(ffmpeg)
+        raise media.MediaError(
+            "NVENC の採用プロファイルがありません"
+            +(f"（{reason}）" if reason else ""))
+    return [*args,*_SEGMENT_AUDIO_ARGS]
+
+
+def _strip_gpu_decode(args):
+    """args with every `-hwaccel cuda` input pair removed."""
+    out=[];skip=False
+    for arg in args:
+        if skip:
+            skip=False
+            continue
+        if str(arg)=="-hwaccel":
+            skip=True
+            continue
+        out.append(arg)
+    return out
+
+
+def _call_with_gpu_decode(args,dst,*,gpu_decode,progress_fraction=None,
+                          total_seconds=None,timeout=1200):
+    """media.call, retrying once with CPU decode on failure.
+
+    `gpu_decode` says args carry -hwaccel cuda input pairs.  On a
+    MediaError the partial candidate at dst is deleted (the retry
+    is also -n, never overwrite) and the identical render runs
+    with CPU decode and the same encoder.  Returns True when the
+    GPU-decode attempt produced the output, False when the CPU
+    retry did (or when gpu_decode was off).  A second failure
+    propagates to the caller's encoder/style fallback."""
+    kwargs={}
+    if progress_fraction is not None:
+        kwargs={"progress_fraction":progress_fraction,
+                "total_seconds":total_seconds}
+    try:
+        media.call(args,timeout=timeout,**kwargs)
+        return bool(gpu_decode)
+    except media.MediaError:
+        if not gpu_decode:
+            raise
+        if dst is not None:
+            media.prepare_candidate(dst)
+        media.call(_strip_gpu_decode(args),timeout=timeout,**kwargs)
+        return False
 
 
 def sec(n): return f"{n/FPS:.9f}"
@@ -773,44 +863,76 @@ STABILIZE_SMOOTHING=20
 STABILIZE_MAXSHIFT=32
 
 
-def _stabilized_capture(capture,ffmpeg,dst):
+def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
     """(path, method) for a stabilized copy of the filmed take,
-    or (None, reason) to use the original.  Never raises."""
+    or (None, reason) to use the original.  Never raises.
+
+    fix35-A: with NVENC adopted the intermediate is GPU-decoded
+    and NVENC-encoded with the adopted profile exactly as probed
+    (no unprobed quality tweak); a GPU-decode failure retries
+    with CPU decode, and no adopted profile falls back to the
+    libx264 intermediate -- stabilization never stops a render.
+    `report`, when given, records encoder/profile/gpu_decode."""
     if os.environ.get("MONTAGE_STABILIZE")=="0":
         return None,"disabled"
     out=Path(str(dst)+".stab.mp4")
     trf=Path(str(dst)+".stab.trf")
-    encode=["-an","-c:v","libx264","-preset","veryfast","-crf","12",
-            "-pix_fmt","yuv420p",str(out)]
+    nvenc_args=(media.nvenc_encode_args(ffmpeg)
+                if encoder=="h264_nvenc" else None)
+    gpu_decode=_gpu_decode_args("h264_nvenc" if nvenc_args else "libx264")
+    if nvenc_args:
+        encode=["-an",*nvenc_args,str(out)]
+    else:
+        encode=["-an","-c:v","libx264","-preset","veryfast","-crf","12",
+                "-pix_fmt","yuv420p",str(out)]
+    if report is not None:
+        report.update({
+            "encoder":"h264_nvenc" if nvenc_args else "libx264",
+            "encoder_profile":(media.nvenc_profile_name(ffmpeg)
+                               if nvenc_args else None),
+            "gpu_decode":False})
     try:
         if _ffmpeg_has_filter(ffmpeg,"vidstabdetect") and \
                 _ffmpeg_has_filter(ffmpeg,"vidstabtransform"):
             media.prepare_candidate(trf)
             media.prepare_candidate(out)
-            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-                        "-protocol_whitelist","file,pipe","-i",str(capture),
-                        "-vf","vidstabdetect=result='"
-                        +media.escape_filter_path(trf)
-                        +"':shakiness=5:accuracy=8",
-                        "-f","null","-"],timeout=600)
-            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-                        "-protocol_whitelist","file,pipe","-i",str(capture),
-                        "-vf","vidstabtransform=input='"
-                        +media.escape_filter_path(trf)
-                        +f"':smoothing={STABILIZE_SMOOTHING}"
-                        f":maxshift={STABILIZE_MAXSHIFT}"
-                        ":crop=keep:optzoom=1:interpol=bicubic"
-                        ",setsar=1,format=yuv420p",
-                        *encode],timeout=600)
+            _call_with_gpu_decode(
+                [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                 *gpu_decode,
+                 "-protocol_whitelist","file,pipe","-i",str(capture),
+                 "-vf","vidstabdetect=result='"
+                 +media.escape_filter_path(trf)
+                 +"':shakiness=5:accuracy=8",
+                 "-f","null","-"],None,
+                gpu_decode=bool(gpu_decode),timeout=600)
+            used=_call_with_gpu_decode(
+                [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                 *gpu_decode,
+                 "-protocol_whitelist","file,pipe","-i",str(capture),
+                 "-vf","vidstabtransform=input='"
+                 +media.escape_filter_path(trf)
+                 +f"':smoothing={STABILIZE_SMOOTHING}"
+                 f":maxshift={STABILIZE_MAXSHIFT}"
+                 ":crop=keep:optzoom=1:interpol=bicubic"
+                 ",setsar=1,format=yuv420p",
+                 *encode],out,
+                gpu_decode=bool(gpu_decode),timeout=600)
+            if report is not None:
+                report["gpu_decode"]=used
             media.verify_candidate(out)
             return out,"vidstab"
         if _ffmpeg_has_filter(ffmpeg,"deshake"):
             media.prepare_candidate(out)
-            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-                        "-protocol_whitelist","file,pipe","-i",str(capture),
-                        "-vf","deshake=rx=16:ry=16:edge=mirror"
-                        ":blocksize=16,setsar=1,format=yuv420p",
-                        *encode],timeout=600)
+            used=_call_with_gpu_decode(
+                [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                 *gpu_decode,
+                 "-protocol_whitelist","file,pipe","-i",str(capture),
+                 "-vf","deshake=rx=16:ry=16:edge=mirror"
+                 ":blocksize=16,setsar=1,format=yuv420p",
+                 *encode],out,
+                gpu_decode=bool(gpu_decode),timeout=600)
+            if report is not None:
+                report["gpu_decode"]=used
             media.verify_candidate(out)
             return out,"deshake"
         return None,"no_stabilize_filter"
@@ -820,7 +942,7 @@ def _stabilized_capture(capture,ffmpeg,dst):
         trf.unlink(missing_ok=True)
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -859,7 +981,12 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
 
     Encoder: `encoder` is "libx264" (default) or "h264_nvenc".
     Draft is always libx264, whatever `encoder` says (preview must not
-    depend on a GPU). Returns the encoder actually used. The policy
+    depend on a GPU; see ENCODE_DRAFT).  NVENC renders use the
+    profile media's ladder adopted on this GPU plus GPU decode
+    (-hwaccel cuda on video inputs, CPU-decode retry on failure;
+    see GPU_DECODE_ARGS).  `decode_report`, when given, records
+    encoder / encoder_profile / gpu_decode actually used.
+    Returns the encoder actually used. The policy
     resolution (auto/nvenc/cpu) and the NVENC->libx264 retry live in
     render_checked, not here; this function renders with exactly the
     encoder it is given, and raises MediaError on an unknown one.
@@ -895,9 +1022,16 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     # the -n render below; delete it first, verify after.
     dst=media.prepare_candidate(dst)
     if draft:
+        # Draft: libx264 always (ENCODE_DRAFT comment) -- no probe,
+        # no GPU decode, whatever encoder was requested.
         encoder="libx264"
     normalize=_normalize_for(draft,aspect)
-    encode=ENCODE_DRAFT if draft else (ENCODE_NVENC if encoder=="h264_nvenc" else ENCODE)
+    # fix35-A: adopted ladder profile, not the fixed ENCODE_NVENC
+    # head (rejected on Pascal).  Raises MediaError when nothing
+    # was adopted; render_checked retries that with libx264.
+    encode=(ENCODE_DRAFT if draft else
+            _nvenc_segment_encode(ffmpeg) if encoder=="h264_nvenc"
+            else ENCODE)
     size=_size_for(draft,aspect)
     font=(fontfile if fontfile is not None
           else (find_jp_font() if validate_style(style).get("callout") else None))
@@ -925,7 +1059,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                     progress_fraction=progress_fraction,
                     source_has_audio=source_has_audio,
                     ass_path=str(ass_candidate),
-                    stabilize_report=stabilize_report)
+                    stabilize_report=stabilize_report,
+                decode_report=decode_report)
             finally:
                 ass_candidate.unlink(missing_ok=True)
         except media.MediaError:
@@ -940,21 +1075,25 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                 encoder=encoder,fontfile=font,aspect=aspect,
                 progress_fraction=progress_fraction,
                 source_has_audio=source_has_audio,ass_path="",
-                stabilize_report=stabilize_report)
+                stabilize_report=stabilize_report,
+                    decode_report=decode_report)
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     stabilized=None
     if capture is not None and not draft:
+        stab_detail={}
         stabilized,method=_stabilized_capture(
-            media.local_file(capture),ffmpeg,dst)
+            media.local_file(capture),ffmpeg,dst,encoder=encoder,
+            report=stab_detail)
         if stabilize_report is not None:
             stabilize_report.update(
                 {"method":method if stabilized else None,
-                 "fallback_reason":None if stabilized else method})
+                 "fallback_reason":None if stabilized else method,
+                 **stab_detail})
         if stabilized is not None:
             capture=stabilized
     try:
-        return _render_segment_paths(
+        rendered,gpu_used=_render_segment_paths(
             source,shot,dst,ffmpeg,style,capture=capture,
             capture_audio=capture_audio,
             capture_audio_offset=capture_audio_offset,
@@ -962,6 +1101,13 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
             font=font,normalize=normalize,encode=encode,size=size,
             aspect=aspect,progress_fraction=progress_fraction,
             source_has_audio=source_has_audio,ass_path=ass_path,n=n,d=d)
+        if decode_report is not None:
+            decode_report.update({
+                "encoder":rendered,
+                "encoder_profile":(media.nvenc_profile_name(ffmpeg)
+                                   if rendered=="h264_nvenc" else None),
+                "gpu_decode":gpu_used})
+        return rendered
     finally:
         if stabilized is not None:
             Path(stabilized).unlink(missing_ok=True)
@@ -972,6 +1118,9 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
                           capture_offset,draft,encoder,font,normalize,
                           encode,size,aspect,progress_fraction,
                           source_has_audio,ass_path,n,d):
+    # fix35-A: GPU decode on video inputs only (never the WAV);
+    # _call_with_gpu_decode retries CPU decode on failure.
+    gpu=_gpu_decode_args(encoder,draft)
     if source is None:
         # Filming-only: the filmed take is the video, the filmed WAV is
         # the game audio. Both are required.
@@ -987,7 +1136,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
             raise media.MediaError("撮影音声のオフセットが範囲外です（0〜3秒）")
         coff=_capture_offset(capture_offset)
         args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-              "-ss",f"{coff:.9f}","-protocol_whitelist","file,pipe","-i",capture,
+              "-ss",f"{coff:.9f}",*gpu,
+              "-protocol_whitelist","file,pipe","-i",capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
         points=_speed_points(style,n)
         graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawv];"
@@ -998,13 +1148,15 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         graph+=_warp_audio("rawa",points,"outa") if points else "[rawa]anull[outa]" 
         args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
                "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
-        media.call(args,timeout=1200,progress_fraction=progress_fraction,
-                   total_seconds=float(d) if progress_fraction is not None else None)
+        used=_call_with_gpu_decode(
+            args,dst,gpu_decode=bool(gpu),
+            progress_fraction=progress_fraction,
+            total_seconds=float(d) if progress_fraction is not None else None)
         media.verify_candidate(dst)
-        return encoder
+        return encoder,used
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
-          "-protocol_whitelist","file,pipe","-i",source]
+          *gpu,"-protocol_whitelist","file,pipe","-i",source]
     points=_speed_points(style,n)
     graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
     graph+=_warp_video("rawgame",points,"game") if points else "[rawgame]null[game];"
@@ -1013,7 +1165,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         capture=media.local_file(capture)
         ranges=cutaway_ranges(shot)
         if not ranges:raise media.MediaError("No safe camera cutaway interval")
-        args+=["-ss",f"{_capture_offset(capture_offset):.9f}",
+        args+=["-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
                "-protocol_whitelist","file,pipe","-i",capture]
         graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawcam];"
         graph+=_warp_video("rawcam",points,"cam") if points else "[rawcam]null[cam];"
@@ -1032,10 +1184,12 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
                 f"atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
     args+=["-filter_complex_threads","2","-filter_complex",graph,"-map","[outv]","-map","[outa]",
            "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
-    media.call(args,timeout=1200,progress_fraction=progress_fraction,
-               total_seconds=float(d) if progress_fraction is not None else None)
+    used=_call_with_gpu_decode(
+        args,dst,gpu_decode=bool(gpu),
+        progress_fraction=progress_fraction,
+        total_seconds=float(d) if progress_fraction is not None else None)
     media.verify_candidate(dst)
-    return encoder
+    return encoder,used
 
 
 def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
@@ -1118,7 +1272,13 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     "encoder" (the encoder actually used) and "encoder_fallback"
     (True only when the libx264 retry saved the segment). A second
     failure raises MediaError (no infinite retry). Draft is always
-    libx264: the policy is ignored and no probe runs.
+    libx264: the policy is ignored and no probe runs (a draft must
+    not depend on a GPU).  fix35-A: the result also records
+    "encoder_profile" (adopted NVENC ladder profile, else None)
+    and "gpu_decode" (True only when -hwaccel cuda actually
+    produced the segment; a CPU-decode retry records False), so
+    QA/logs show exactly how each segment was rendered.  The
+    existing "encoder"/"encoder_fallback" keys are unchanged.
 
     Aspect: "16:9" (default) or "9:16". The aspect is recorded in the
     result ("aspect") and the vertical size is checked by the verify
@@ -1161,8 +1321,10 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                 if progress_fraction is not None:
                     segment_kwargs["progress_fraction"]=progress_fraction
                 stabilize_report={}
+                decode_report={}
                 rendered=render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
                                         stabilize_report=stabilize_report,
+                                        decode_report=decode_report,
                                         capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
                                         capture_offset=capture_offset,
                                         draft=draft,encoder=enc,aspect=aspect,
@@ -1206,6 +1368,8 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
         # (design 4.5). Same threshold as _effect_filters (> 0.001).
         return {"style_requested":style,"style_rendered":actual,"automatic_repair":index==1,"qa":qa,
                 "encoder":rendered,"encoder_fallback":encoder=="h264_nvenc" and rendered=="libx264",
+                "encoder_profile":decode_report.get("encoder_profile"),
+                "gpu_decode":bool(decode_report.get("gpu_decode")),
                 "aspect":aspect,
                 "bars_disabled_vertical":aspect==ASPECT_VERTICAL and (actual.get("effects") or {}).get("bars",0)>0.001,
                 "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None,
@@ -1337,12 +1501,22 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
             "width":v.get("width"),"height":v.get("height"),
             "music_and_game_mix":"original_recording_audio_plus_continuous_music",
             "gpu_filter_execution":"NOT_USED",
-            "video_encoder":"libx264"}
+            "video_encoder":"libx264",
+            # fix35-A: concat joins with -c:v copy -- no video
+            # decode/encode happens here at all, so GPU decode /
+            # NVENC would only add a lossy re-encode.  The segment
+            # rows carry the encoder/profile actually used.
+            "assemble_encoder":"copy",
+            "assemble_encoder_profile":None,
+            "assemble_gpu_decode":False}
         return candidate,qa
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
     qa["gpu_filter_execution"]="NOT_USED"
     qa["video_encoder"]="libx264"
+    qa["assemble_encoder"]="copy"
+    qa["assemble_encoder_profile"]=None
+    qa["assemble_gpu_decode"]=False
     return candidate,qa
 
 def _plan_transitions(plan):
@@ -1436,24 +1610,44 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                  ":dropout_transition=0:normalize=0,"
                  "alimiter=limit=0.94:latency=1[a]")
     candidate=media.prepare_candidate(root/"candidate.mp4")
+    # fix35-A: xfade re-encodes, so it follows the NVENC profile
+    # already adopted upstream (segment rendering / policy
+    # resolution probed it) with GPU decode on the segment inputs
+    # and a CPU-decode retry.  Assemble never probes by itself:
+    # the encoder policy lives in production, and a "cpu" policy
+    # (which never probes) must not be overridden here.  Draft
+    # stays libx264 (ENCODE_DRAFT comment: preview must not
+    # depend on a GPU).
+    profile_name=(None if draft
+                  else media.cached_nvenc_profile_name(ffmpeg))
+    nvenc_args=media.nvenc_encode_args(ffmpeg) if profile_name else None
+    gpu=_gpu_decode_args("h264_nvenc" if nvenc_args else "libx264",
+                         draft=draft)
+    if nvenc_args:
+        encode=[*nvenc_args,"-r",str(FPS)]
+    else:
+        encode=["-c:v","libx264","-preset",
+                "ultrafast" if draft else "fast",
+                "-crf","28" if draft else "17",
+                "-pix_fmt","yuv420p","-r",str(FPS)]
     inputs=[]
     for name in segments:
-        inputs += ["-protocol_whitelist","file,pipe","-i",root/name]
+        inputs += [*gpu,"-protocol_whitelist","file,pipe","-i",root/name]
     inputs += ["-ss",f"{start:.9f}","-protocol_whitelist","file,pipe",
                "-i",music]
     progress("場面遷移（xfade）と連続BGMを合成中")
-    media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-                *inputs,"-filter_complex",";".join(parts),
-                "-map",f"[{current_v}]","-map","[a]","-t",d,
-                "-c:v","libx264","-preset",
-                "ultrafast" if draft else "fast",
-                "-crf","28" if draft else "17",
-                "-pix_fmt","yuv420p","-r",str(FPS),
-                "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
-                "-movflags","+faststart",candidate],timeout=1200,
-               progress_fraction=progress_fraction,
-               total_seconds=float(d) if progress_fraction is not None
-               else None)
+    gpu_used=_call_with_gpu_decode(
+        [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+         *inputs,"-filter_complex",";".join(parts),
+         "-map",f"[{current_v}]","-map","[a]","-t",d,
+         *encode,
+         "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
+         "-movflags","+faststart",candidate],candidate,
+        gpu_decode=bool(gpu),
+        progress_fraction=progress_fraction,
+        total_seconds=float(d) if progress_fraction is not None
+        else None)
+    assemble_encoder="h264_nvenc" if nvenc_args else "libx264"
     media.verify_candidate(candidate,expected_seconds=float(d),
                            ffprobe=ffprobe,tolerance=0.15)
     if draft:
@@ -1466,12 +1660,18 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             "music_and_game_mix":
                 "original_recording_audio_plus_continuous_music",
             "gpu_filter_execution":"NOT_USED",
-            "video_encoder":"libx264",
+            "video_encoder":assemble_encoder,
+            "assemble_encoder":assemble_encoder,
+            "assemble_encoder_profile":profile_name,
+            "assemble_gpu_decode":gpu_used,
             "transitions":[name for name,_ in transitions]}
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
     qa["gpu_filter_execution"]="NOT_USED"
-    qa["video_encoder"]="libx264"
+    qa["video_encoder"]=assemble_encoder
+    qa["assemble_encoder"]=assemble_encoder
+    qa["assemble_encoder_profile"]=profile_name
+    qa["assemble_gpu_decode"]=gpu_used
     qa["transitions"]=[name for name,_ in transitions]
     return candidate,qa
 
@@ -1481,7 +1681,11 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
 
     An xfade failure (old FFmpeg build, odd segment) falls back to
     the concat join and records it in QA instead of stopping the
-    production."""
+    production.  fix35-A: the xfade re-encode uses the NVENC
+    profile adopted upstream when there is one (GPU decode with
+    CPU-decode retry); the concat join copies video, so it needs
+    no GPU.  QA records assemble_encoder / assemble_encoder_
+    profile / assemble_gpu_decode either way."""
     transitions=_plan_transitions(plan) if isinstance(plan,dict) else None
     if transitions and _ffmpeg_has_filter(ffmpeg,"xfade"):
         try:

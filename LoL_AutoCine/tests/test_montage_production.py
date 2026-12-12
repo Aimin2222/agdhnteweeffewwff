@@ -14,7 +14,7 @@ import numpy as np
 
 from montage_studio import media
 from montage_studio.direction import choose_direction, rules, validate_style, revision_range
-from montage_studio.live_capture import match_scan, validate_take, validate_capture_options, capture_shots, collect_event_export, Backend
+from montage_studio.live_capture import match_scan, validate_take, validate_capture_options, capture_shots, capture_shots_with_multiangle, collect_event_export, Backend
 from montage_studio.planner import PlanError
 from montage_studio.production import produce, revise, _sha, _json_read, production_lock
 from montage_studio.production_render import cutaway_ranges, render_checked, verify_segment
@@ -281,9 +281,12 @@ class RealProductionTests(unittest.TestCase):
                 audio_path=wav,audio_offset=.04)
         backend=Backend(api,FakeSource,scan,lambda x:x,record,lambda p:None)
         from montage_studio import production
-        with patch.object(production,"capture_shots",side_effect=lambda *a,**k:capture_shots(*a,**k,backend=backend)):
+        with patch.object(production,"capture_shots_with_multiangle",side_effect=lambda *a,**k:capture_shots_with_multiangle(*a,**k,backend=backend)):
             out=produce(project,self.root/"hybrid.mp4",self.ff,self.fp,capture=opts,preset="clean")
-        self.assertEqual(log,["scan","source_start","record","source_stop"])
+        self.assertEqual(log.count("scan"),1);self.assertEqual(log[0],"scan")
+        self.assertEqual(log.count("source_start"),1);self.assertEqual(log.count("source_stop"),1)
+        self.assertGreaterEqual(log.count("record"),1)
+        log_snapshot=list(log)
         # No restore seek/camera write-back after capture either;
         # the replay is left paused at 1x (client crash fix).
         self.assertTrue(api.closed)
@@ -300,7 +303,7 @@ class RealProductionTests(unittest.TestCase):
         new=_json_read(newer["manifest"])
         self.assertEqual(new["captures"],m["captures"])
         self.assertEqual(newer["qa"]["reused_segments"],1)
-        self.assertEqual(log,["scan","source_start","record","source_stop"])
+        self.assertEqual(log,log_snapshot)
         # A mismatched fresh scan must stop before source startup/capture.
         api2=FakeAPI()
         bad=Backend(api2,FakeSource,lambda *a,**k:ScanResult(2,[],9.,True,EVENTS[:-1]),

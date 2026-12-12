@@ -35,6 +35,7 @@ from core.camera import INTENSITY, CameraPlan, RigInfo
 
 __all__ = [
     "SEQUENCE_UNVERIFIED_NOTE_JA",
+    "DirectionalPlan",
     "SequenceApiProxy",
     "build_sequence_keyframes",
     "clear_sequence",
@@ -42,6 +43,7 @@ __all__ = [
     "post_sequence",
     "sample_target_trajectory",
     "sequence_enabled",
+    "smooth_trajectory",
 ]
 
 #: 実機未検証である旨の注記。ログや診断表示にそのまま使える。
@@ -133,6 +135,45 @@ def _validate_samples(samples) -> list:
     return validated
 
 
+def smooth_trajectory(samples, radius=2) -> list:
+    """対象軌道の中心移動平均（ばらつき対策、2026-12-12）。
+
+    サンプリングはポーリング時刻のジッタと render 値の量子化を
+    そのまま含むため、生の軌道を絶対座標キーにするとカメラ位置
+    がサンプルごとに跳ねる。中心対称の三角重み [1,2,3,2,1] で
+    平滑化する（中心対称なので遅れは出ず、等速直線運動は不変。
+    端は反射で延長して端点も直線運動では不変）。急なダッシュは
+    数サンプル分だけ角が丸くなるが、カメラが対象から外れる量は
+    その丸みの範囲に収まる。"""
+    rows = _validate_samples(samples)
+    if radius < 1 or len(rows) < 3:
+        return rows
+    weights = [radius + 1 - abs(i) for i in range(-radius, radius + 1)]
+    total = float(sum(weights))
+    n = len(rows)
+
+    def reflected(index):
+        # Point-reflect through the end samples (not mirror the
+        # values) so linear motion stays exact at the ends too.
+        if index < 0:
+            end, inner = rows[0][1], reflected(-index)
+            return tuple(2.0 * a - b for a, b in zip(end, inner))
+        if index >= n:
+            end, inner = rows[-1][1], reflected(2 * (n - 1) - index)
+            return tuple(2.0 * a - b for a, b in zip(end, inner))
+        return rows[index][1]
+
+    out = []
+    for i, (t, _xyz) in enumerate(rows):
+        acc = [0.0, 0.0, 0.0]
+        for offset, weight in zip(range(-radius, radius + 1), weights):
+            xyz = reflected(i + offset)
+            for axis in range(3):
+                acc[axis] += weight * xyz[axis]
+        out.append((t, tuple(v / total for v in acc)))
+    return out
+
+
 def _target_at(samples: list, times: list, t: float) -> tuple:
     """サンプル間を線形補間した対象位置。範囲外は端でクランプ。"""
     if t <= times[0]:
@@ -155,8 +196,13 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
     ``start``..``end``（試合時刻・秒）を ``step`` 刻みで絶対座標化する。
     対象位置はサンプル間を線形補間し、範囲外は端でクランプする。
     ``rotation_at`` が None の時刻は回転キーフレームを省く（全時刻 None
-    なら cameraRotation は空リスト）。blend は全チャンネル "smoothStep"、
-    playbackSpeed は 1.0 固定（開始・終了の 2 点）。
+    なら cameraRotation は空リスト）。対象軌道は smooth_trajectory で
+    平滑化してから絶対座標化する。blend は両端キーだけ "smoothStep"
+    （ショット境界のイーズイン／アウト）、中間キーは "linear"。
+    全キー smoothStep だと 0.1 秒区間ごとに速度が 0→最大→0 と
+    脈打ち、それ自体がばらつきの原因になる（PC診断 2026-12-12:
+    加速度平均 3.0〜4.1、jump 6/34）。playbackSpeed は 1.0 固定
+    （開始・終了の 2 点、定数なので blend は無関係）。
 
     サンプル 2 点未満・時刻が単調増加でない・非有限値は ValueError。
     """
@@ -167,7 +213,7 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
         raise ValueError(f"end は start より後である必要があります: {start}..{end}")
     if step <= 0:
         raise ValueError(f"step は正の値である必要があります: {step}")
-    rows = _validate_samples(samples)
+    rows = smooth_trajectory(samples)
     times = [row[0] for row in rows]
 
     count = int(math.floor((end - start) / step + 1e-9))
@@ -177,10 +223,16 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
     else:
         key_times[-1] = end
 
+    def blend(index):
+        # Ease only at the shot boundaries; interior keys stay
+        # linear so velocity does not pulse every step interval.
+        return "smoothStep" if index in (0, len(key_times) - 1) \
+            else "linear"
+
     positions = []
     rotations = []
     fovs = []
-    for t in key_times:
+    for index, t in enumerate(key_times):
         target = _target_at(rows, times, t)
         offset = _finite_vec3(plan.offset_at(t), f"offset_at({t})")
         positions.append({
@@ -190,7 +242,7 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
                 "y": target[1] + offset[1],
                 "z": target[2] + offset[2],
             },
-            "blend": "smoothStep",
+            "blend": blend(index),
         })
         rotation = plan.rotation_at(t)
         if rotation is not None:
@@ -198,12 +250,12 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
             rotations.append({
                 "time": round(t, 6),
                 "value": {"x": rot[0], "y": rot[1], "z": rot[2]},
-                "blend": "smoothStep",
+                "blend": blend(index),
             })
         fovs.append({
             "time": round(t, 6),
             "value": _finite_float(plan.fov_at(t), f"fov_at({t})"),
-            "blend": "smoothStep",
+            "blend": blend(index),
         })
 
     return {
@@ -337,8 +389,128 @@ def _rig_horizontal(initial_offset) -> tuple:
     return (x / length, z / length)
 
 
+def _ease5(u: float) -> float:
+    u = max(0.0, min(1.0, u))
+    return u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+
+
+class DirectionalPlan:
+    """CameraPlan wrapper adding time-varying direction moves.
+
+    Multi-angle direction takes (rise/fall, dolly-in/out, side
+    tracking sweep) need elevation / distance / azimuth that
+    change over the shot, which core CameraPlan has no fields
+    for.  This wrapper transforms the base plan's target-relative
+    offset: distance factor and elevation interpolate start->end
+    with a quintic ease (zero end velocity), and the azimuth
+    sweeps yaw_sweep degrees centred on the base heading.  The
+    constant azimuth offset itself (opposite side / side view)
+    goes through CameraPlan.third_yaw, not here.  Rotation is
+    recomputed from the transformed offset (fixed_auto plans
+    aim at the target centre), so position and facing never
+    disagree.  Other attributes delegate to the base plan."""
+
+    _OWN_ATTRS = frozenset({
+        "_base", "_start", "_end", "_yaw_sweep",
+        "_elev_start", "_elev_end", "_dist_start", "_dist_end"})
+
+    def __init__(self, base, start, end, *, yaw_sweep=None,
+                 elev_start=None, elev_end=None,
+                 dist_start=None, dist_end=None):
+        object.__setattr__(self, "_base", base)
+        object.__setattr__(self, "_start", _finite_float(start, "start"))
+        object.__setattr__(self, "_end", _finite_float(end, "end"))
+        object.__setattr__(self, "_yaw_sweep",
+                           None if yaw_sweep is None else
+                           _finite_float(yaw_sweep, "yaw_sweep"))
+        # One-sided elevation/distance means "hold that value".
+        if elev_start is None:
+            elev_start = elev_end
+        if elev_end is None:
+            elev_end = elev_start
+        if dist_start is None:
+            dist_start = dist_end
+        if dist_end is None:
+            dist_end = dist_start
+        object.__setattr__(self, "_elev_start",
+                           None if elev_start is None else
+                           _finite_float(elev_start, "elev_start"))
+        object.__setattr__(self, "_elev_end",
+                           None if elev_end is None else
+                           _finite_float(elev_end, "elev_end"))
+        object.__setattr__(self, "_dist_start",
+                           None if dist_start is None else
+                           _finite_float(dist_start, "dist_start"))
+        object.__setattr__(self, "_dist_end",
+                           None if dist_end is None else
+                           _finite_float(dist_end, "dist_end"))
+
+    @property
+    def base_plan(self):
+        return object.__getattribute__(self, "_base")
+
+    def __getattr__(self, name):
+        try:
+            base = object.__getattribute__(self, "_base")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(base, name)
+
+    def __setattr__(self, name, value):
+        if name in DirectionalPlan._OWN_ATTRS:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_base"),
+                    name, value)
+
+    def _u(self, t) -> float:
+        start = object.__getattribute__(self, "_start")
+        end = object.__getattribute__(self, "_end")
+        if end <= start:
+            return 0.0
+        return _ease5((float(t) - start) / (end - start))
+
+    def offset_at(self, t) -> tuple:
+        x, y, z = _finite_vec3(self.base_plan.offset_at(t),
+                               f"offset_at({t})")
+        u = self._u(t)
+        dist_start = object.__getattribute__(self, "_dist_start")
+        if dist_start is not None:
+            factor = dist_start + (
+                object.__getattribute__(self, "_dist_end")
+                - dist_start) * u
+            x, y, z = x * factor, y * factor, z * factor
+        elev_start = object.__getattribute__(self, "_elev_start")
+        if elev_start is not None:
+            elev = math.radians(elev_start + (
+                object.__getattribute__(self, "_elev_end")
+                - elev_start) * u)
+            magnitude = math.sqrt(x * x + y * y + z * z)
+            horizontal = math.hypot(x, z)
+            if magnitude > 0 and horizontal > 1e-9:
+                new_horizontal = magnitude * math.cos(elev)
+                x *= new_horizontal / horizontal
+                z *= new_horizontal / horizontal
+                y = magnitude * math.sin(elev)
+        yaw_sweep = object.__getattribute__(self, "_yaw_sweep")
+        if yaw_sweep:
+            angle = math.radians((u - 0.5) * yaw_sweep)
+            c, s = math.cos(angle), math.sin(angle)
+            x, z = x * c - z * s, x * s + z * c
+        return (x, y, z)
+
+    def rotation_at(self, t):
+        if self.base_plan.rotation_at(t) is None:
+            return None
+        from core.camera_tuning import target_center_rotation
+        return target_center_rotation(self.offset_at(t))
+
+    def fov_at(self, t) -> float:
+        return self.base_plan.fov_at(t)
+
+
 def make_camera_plan(template, player, kills, start, end,
-                     initial_offset=None) -> CameraPlan:
+                     initial_offset=None):
     """Template 互換オブジェクトから sequence 用 CameraPlan を組み立てる。
 
     ``template`` は style / intensity（amp() があれば優先）/ motion_arc /
@@ -350,6 +522,9 @@ def make_camera_plan(template, player, kills, start, end,
     設定する（速度 1.0 固定・FOV 補正が効く）。kill_time は最初の
     キル時刻、kill_times は全キル時刻。キルが無ければ kill_time は
     区間中央、kill_times は空。scene_keyframes は tuple 化する。
+    third_yaw（方位オフセット。反対側 180／横 ±90）はそのまま渡し、
+    時間変化する方向指定（yaw_sweep / elev_start / elev_end /
+    dist_start / dist_end 属性）があれば DirectionalPlan で包む。
     """
     kill_times = tuple(
         _finite_float(kill.time, "kill.time") for kill in (kills or ()))
@@ -367,6 +542,7 @@ def make_camera_plan(template, player, kills, start, end,
         rig=RigInfo(mode="fps", third=True, h=_rig_horizontal(initial_offset)),
         third_elev=float(getattr(template, "third_elev", 28.0)),
         third_dist=float(getattr(template, "third_dist", 950.0)),
+        third_yaw=float(getattr(template, "third_yaw", 0.0) or 0.0),
         motion_arc=float(getattr(template, "motion_arc", 0.0)),
         motion_dolly=float(getattr(template, "motion_dolly", 0.0)),
         motion_profile=getattr(template, "motion_profile", "cinematic"),
@@ -375,6 +551,11 @@ def make_camera_plan(template, player, kills, start, end,
         team=getattr(player, "team", None) or "ORDER",
     )
     plan.camera_control_mode = "fixed_auto"
+    directional = {key: getattr(template, key, None) for key in
+                   ("yaw_sweep", "elev_start", "elev_end",
+                    "dist_start", "dist_end")}
+    if any(value is not None for value in directional.values()):
+        return DirectionalPlan(plan, start, end, **directional)
     return plan
 
 

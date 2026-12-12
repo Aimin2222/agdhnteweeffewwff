@@ -136,8 +136,9 @@ class SpeedHillTests(unittest.TestCase):
         self.assertIn([240, 240], points)
         slopes = [(b[1] - a[1]) / (b[0] - a[0])
                   for a, b in zip(points, points[1:])]
-        # No burst: slopes stay in a narrow band, dip near kill.
-        self.assertTrue(all(0.65 <= s <= 1.15 for s in slopes), slopes)
+        # Deep slow: minimum ~0.40x just after the kill.
+        self.assertTrue(all(0.35 <= s <= 1.6 for s in slopes), slopes)
+        self.assertAlmostEqual(min(slopes), 0.40, delta=0.05)
         kill_index = points.index([240, 240])
         self.assertLess(slopes[kill_index - 1], 0.9)
         self.assertLess(slopes[kill_index], 0.9)

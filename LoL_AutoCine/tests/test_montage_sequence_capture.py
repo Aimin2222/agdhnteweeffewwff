@@ -51,10 +51,14 @@ class BuildKeyframesTests(unittest.TestCase):
                          {"x": 10.0, "y": 20.0, "z": 30.0})
         self.assertEqual(positions[-1]["value"],
                          {"x": 210.0, "y": 20.0, "z": -70.0})
-        for channel in ("cameraPosition", "cameraRotation", "fieldOfView",
-                        "playbackSpeed"):
-            self.assertTrue(all(k["blend"] == "smoothStep"
-                                for k in seq[channel]), channel)
+        # Ends ease (smoothStep), interior keys are linear so the
+        # dense trajectory is followed without lag/overshoot.
+        for channel in ("cameraPosition", "cameraRotation", "fieldOfView"):
+            blends = [k["blend"] for k in seq[channel]]
+            self.assertEqual(blends[0], "smoothStep", channel)
+            self.assertEqual(blends[-1], "smoothStep", channel)
+            self.assertTrue(all(b == "linear" for b in blends[1:-1]),
+                            channel)
         self.assertEqual([k["value"] for k in seq["fieldOfView"]],
                          [55.0] * 5)
         self.assertEqual(seq["cameraRotation"][0]["value"],

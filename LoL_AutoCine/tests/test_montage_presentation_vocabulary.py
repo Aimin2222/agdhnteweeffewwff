@@ -74,16 +74,14 @@ class SpeedRampTests(unittest.TestCase):
         slopes = [(points[i + 1][1] - points[i][1])
                   / (points[i + 1][0] - points[i][0])
                   for i in range(len(points) - 1)]
-        # One smooth hill (2026-12-12): playback eases down to
-        # ~0.75-0.85 around the kill and returns to ~1.0; there is
-        # no fast burst out of the kill any more.  The small
-        # compensation is spread over the whole shot, so far
-        # slopes stay only a few percent above 1.0.
+        # Deep slow (2026-12-12): eases down before the kill,
+        # minimum ~0.40x just after it, then recovers.  The
+        # compensation is spread over the whole shot.
         kill_idx = points.index([120, 120])
-        self.assertLessEqual(slopes[kill_idx - 1], 0.85)
-        self.assertLess(slopes[kill_idx], 1.0)
-        self.assertGreater(slopes[kill_idx], slopes[kill_idx - 1])
-        self.assertTrue(all(0.7 <= s <= 1.1 for s in slopes), slopes)
+        self.assertLessEqual(slopes[kill_idx - 1], 0.7)
+        self.assertLess(slopes[kill_idx], 0.7)
+        self.assertLessEqual(min(slopes), 0.55)  # deep slow, shot-length dependent
+        self.assertTrue(all(0.35 <= s <= 1.6 for s in slopes), slopes)
         self.assertLess(min(slopes), slopes[0])
         self.assertLess(min(slopes), slopes[-1])
         # Source consumed equals output on each side (sync kept).
@@ -124,7 +122,7 @@ class PresentationBuildTests(unittest.TestCase):
         # Finale multi-kill: music stop, no kill SFX (removed).
         finale_event = hot["audio_events"][0]
         self.assertTrue(finale_event["stop"])
-        self.assertGreater(finale_event["depth"], 0.5)
+        self.assertLessEqual(finale_event["depth"], 0.35)
         self.assertEqual(finale_event["sfx_volume"], 0.0)
         # Beat motion only at the section boundary (finale/climax),
         # a small zoom punch with no shake at all.

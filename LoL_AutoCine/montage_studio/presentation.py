@@ -6,9 +6,12 @@ not stack effects on the kill.  One unified low-saturation warm
 grade for the whole montage, a bright haze instead of a dark
 vignette, highlight glow, exactly one small punctuation after
 the kill, a small name-plate callout, fade/dissolve/fog
-transitions only, no beat shake, and one smooth speed hill
-around the kill.  Scene variety comes from camera and speed,
-never from cycling hues.
+transitions only, no beat shake, and one deep selective
+slow-motion dip only where it fits the music and the scene
+(fix35-D: judged per shot, with the reason recorded in the
+plan; the dip minimum may sit before the kill, just after it,
+or in the post-kill linger).  Scene
+variety comes from camera and speed, never from cycling hues.
 
 This module is pure logic: it turns one judged shot (tier, energy,
 BPM, events) into a bounded ``presentation`` dict that travels in
@@ -43,6 +46,94 @@ PRESENTATION_INTENSITY = {
 
 TIER_FACTOR = {"quiet": 0.35, "medium": 0.7, "hot": 1.0}
 
+# Kill slow-motion (fix35, research/kill-presentation-patterns.md):
+# deep and selective, not shallow on every kill.  Quiet shots get
+# no slow at all; the finale / multi-kill final kill is deepest.
+# The dip starts 1.2s before the kill, is slowest 0.2s after it
+# (the kill instant itself stays at a readable 0.6-0.75x), and
+# the exit completes 1.5s after the kill.  Shot length, the kill
+# frame and both endpoints are fixed, so the source frames the
+# dip saves are repaid as a low compensation plateau spread over
+# the rest of each side of the shot, never as a burst.
+SLOW_MIN_SPEED = {"medium": 0.55, "hot": 0.40, "finale": 0.30}
+SLOW_ENTRY_SECONDS = 1.2
+SLOW_MIN_OFFSET_SECONDS = 0.2
+SLOW_EXIT_SECONDS = 1.5
+# Music ducking (fix35): the references never stop the music for
+# an ordinary kill.  Normal kills duck shallowly or not at all;
+# a stop is reserved for the finale / drop-aligned final kill,
+# and even that is capped well below the old 0.92 cut.
+MUSIC_DUCK_MAX_DEPTH = 0.35
+MUSIC_DUCK_DEPTH = {"quiet": 0.0, "medium": 0.12, "hot": 0.20}
+MUSIC_DUCK_HIGHLIGHT_DEPTH = 0.25  # multi-kill final, no stop
+
+# Slow-motion judgment (fix35-D, Aimin 2026-12-12 15:40/15:41):
+# slow is NOT put on every kill.  Per shot it is scored from BPM,
+# beat placement (kill on a beat / downbeat / drop or between
+# beats) and the scene (tier, multi-kill, finale, energy, motion,
+# margin around the kill); below SLOW_MIN_SCORE -- or on a veto
+# (quiet, no kill, no placement with enough margin) -- the shot
+# stays at normal speed and every other presentation family is
+# kept.  When slow fits, its minimum (anchor) is also placed by
+# judgment, not fixed at kill+0.2s: before the kill for a busy
+# approach / skill moment, just after it for the impact, or in
+# the post-kill linger.  The kill instant stays readable, and
+# shot length / endpoints / kill frame stay fixed either way.
+# The decision, placement and reason travel in the plan as
+# presentation["slow_judgment"] (Japanese reason + codes).
+SLOW_MIN_SCORE = 2
+SLOW_PLACEMENTS = {"pre_kill": -0.6, "kill": SLOW_MIN_OFFSET_SECONDS,
+                   "post_linger": 0.8}
+SLOW_PLACEMENT_LABELS = {
+    "pre_kill": "キル前（接近・スキル発動）",
+    "kill": "キル直後",
+    "post_linger": "キル後余韻",
+}
+# Margin (pre, post seconds around the kill) each placement
+# needs: its entry and exit must have room to develop without
+# a compensation burst (pre/linger dips are narrower and a
+# little shallower than the kill dip for exactly that reason:
+# the frames a dip saves are repaid on its own side of the
+# fixed kill frame).  The normal post-kill tail is ~1.0s, so
+# "kill" accepts that; "post_linger" needs a genuinely long
+# tail, "pre_kill" a long lead-in but then tolerates the
+# short tail.
+SLOW_PLACEMENT_MARGINS = {"pre_kill": (2.6, 0.8),
+                          "kill": (SLOW_ENTRY_SECONDS, 1.0),
+                          "post_linger": (0.8, 3.4)}
+SLOW_OFF_KILL_MIN_SPEED = 0.50  # pre/linger depth floor
+SLOW_REASON_LABELS = {
+    "quiet_tier": "静かな場面のためスローなし",
+    "no_kill": "キルがない場面のためスローなし",
+    "insufficient_margin": "キル前後の余白不足",
+    "profile_unavailable": "速度プロファイルを作れない短さ",
+    "intensity_off": "スロー演出が無効設定",
+    "tier_hot": "強い場面",
+    "tier_medium": "中程度の場面",
+    "finale": "フィナーレ",
+    "drop_aligned": "ドロップ一致",
+    "multi_kill": "マルチキル",
+    "energy_high": "音楽エネルギーが高い",
+    "energy_low": "音楽エネルギーが低い",
+    "bpm_fits_slow": "遅めのBPMでスローが合う",
+    "bpm_fast": "速いBPMで深いスローが音ハメを壊しやすい",
+    "bpm_very_fast": "非常に速いBPMで深いスローが音ハメを壊す",
+    "bpm_unknown": "BPM不明",
+    "beat_aligned": "キルがビートに一致",
+    "downbeat_aligned": "キルがダウンビートに一致",
+    "beat_misaligned": "キルがビートの間で音ハメ不一致",
+    "beat_offset_moderate": "キルとビートのずれが中程度",
+    "beat_unknown": "ビート配置不明",
+    "motion_rich": "映像の動きが多くスローを活かせる",
+    "motion_sparse": "映像の動きが少なくスローの効果が薄い",
+    "placement_kill_highlight": "見せ場のためキル直後に最低点",
+    "placement_pre_approach": "動きの多い接近・スキル発動をキル前で見せる",
+    "placement_post_linger": "長い余韻に最低点を置く",
+    "placement_anchor_on_beat": "最低点がビートに一致",
+    "placement_anchor_on_downbeat": "最低点がダウンビートに一致",
+    "score_below_threshold": "合う要素が足りない",
+}
+
 # Transitions: fade / dissolve / fog-fade only.  The geometric
 # xfade shapes (circleopen, radial, pixelize, zoomin, smooth*)
 # never appear in the references and read as broken video.
@@ -63,85 +154,449 @@ def _clamp(value, lo, hi):
     return max(lo, min(hi, float(value)))
 
 
-def speed_breakpoints(n_frames, kill_frame, factor):
+def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
+                      min_offset_seconds=SLOW_MIN_OFFSET_SECONDS):
     """Piecewise-linear time map for one shot, or None.
 
-    One smooth hill (2026-12-12 rebuild): playback eases down
-    from 1.0 starting 0.6s before the kill to about 0.85 at the
-    kill instant (dip centre 0.15s before it, depth 0.30 at full
-    factor), then returns to 1.0 over about 0.8s.  The old
-    fast-approach / slow-glide / burst / settle four-piece map
-    felt busy and direction-changing.
+    Deep selective slow (fix35): playback eases down from the
+    compensation plateau starting 1.4s before the dip minimum,
+    passes the kill instant at a readable speed, reaches
+    ``min_speed`` at ``min_offset_seconds`` relative to the kill
+    (default +0.2s; fix35-D may place it before the kill or in
+    the linger), and the exit completes 1.3s after the minimum
+    (default kill+1.5s).  With no explicit
+    ``min_speed`` the depth follows ``factor`` (1.0 -> 0.40x,
+    the hot value); with one, ``factor`` is only the intensity
+    scaling of that depth (the tier chooses the target, energy
+    no longer shallows it).  Shot edges dip briefly (start
+    ~0.75x, end ~0.65x, finale tail ~0.45x) so scene boundaries
+    get a short stillness instead of a hard speed step.
 
     Returns [[out_frame, src_frame], ...] covering [0, n_frames].
     The kill frame and both endpoints map to themselves, so the
     shot length, the kill position on the beat and A/V sync at
-    the kill are unchanged; the small compensation for the dip
-    is spread over the whole side of the shot (a few percent),
-    never as a visible burst.
+    the kill are unchanged.  Each side of the kill separately
+    consumes exactly its own source length: the frames the dip
+    saves are repaid by a compensation plateau (the lowest
+    constant speed that balances the side, solved by bisection)
+    spread over the whole side.  On a short post-kill tail that
+    plateau is necessarily higher and the exit rises earlier;
+    the depth and the landmark timings do not change.
     """
     if factor <= 0.01 or n_frames < 2 * FPS:
         return None
     k = int(kill_frame)
     if k < int(0.8 * FPS) or n_frames - k < int(0.8 * FPS):
         return None
-    import math
-
-    def speed(t):
-        # t: seconds relative to the kill frame.
-        dip = math.exp(-((t + 0.15) / 0.35) ** 2) if t < 0 else \
-            math.exp(-(t / 0.40) ** 2) * 0.85
-        return 1.0 - 0.30 * factor * dip
-
-    # Integrate each side separately and normalise so the source
-    # consumed on each side equals the output length exactly.
-    def side_points(out_lo, out_hi):
-        # Sample the speed profile, integrate, rescale to length.
-        steps = max(4, (out_hi - out_lo) // 12)
-        ts = [out_lo + (out_hi - out_lo) * i / steps
-              for i in range(steps + 1)]
-        src = [float(out_lo)]
-        for a, b in zip(ts, ts[1:]):
-            mid = (a + b) / 2.0
-            src.append(src[-1] + (b - a) * speed((mid - k) / FPS))
-        total = src[-1] - out_lo
-        length = out_hi - out_lo
-        if total <= 0:
-            return None
-        scale = length / total
-        return [(t, out_lo + (v - out_lo) * scale)
-                for t, v in zip(ts, src)]
-
-    pre = side_points(0, k)
-    post = side_points(k, n_frames)
-    if pre is None or post is None:
+    if min_speed is None:
+        target = _clamp(1.0 - 0.60 * factor, 0.30, 0.95)
+    else:
+        depth = (1.0 - _clamp(min_speed, 0.20, 0.95)) \
+            * _clamp(factor, 0.0, 1.0)
+        target = 1.0 - depth
+    if target >= 0.97:
         return None
-    # Keep breakpoints dense only near the kill (where the curve
-    # bends); far away the map is almost identity.
-    points = []
-    for out_f, src_f in pre + post[1:]:
-        if abs(out_f - k) <= int(1.4 * FPS) or \
-                out_f in (0, n_frames) or \
-                (points and out_f - points[-1][0] >= int(0.8 * FPS)):
-            points.append((out_f, src_f))
-    if points[-1][0] != n_frames:
-        points.append((float(n_frames), float(n_frames)))
+    pre_len = k / FPS
+    post_len = (n_frames - k) / FPS
+    try:
+        min_t = float(min_offset_seconds)
+    except (TypeError, ValueError):
+        return None
+    if not -1.0 <= min_t <= 1.2:
+        return None
+    if min_t < 0:
+        entry_span, exit_span = 1.0, 1.0
+    elif min_t > SLOW_MIN_OFFSET_SECONDS:
+        entry_span, exit_span = 1.2, 1.0
+    else:
+        entry_span = SLOW_MIN_OFFSET_SECONDS + SLOW_ENTRY_SECONDS
+        exit_span = SLOW_EXIT_SECONDS - SLOW_MIN_OFFSET_SECONDS
+    entry_t = min_t - entry_span
+    exit_t = min_t + exit_span
+    # Kill-instant speed: readable, above the minimum.  A linger
+    # minimum keeps the kill itself faster still; a pre-kill
+    # minimum has already recovered part-way by the kill.
+    kill_speed = target + (0.65 if min_t > SLOW_MIN_OFFSET_SECONDS
+                           else 0.45) * (1.0 - target)
+    start_speed = max(0.75, target + 0.20)
+    long_tail = post_len >= 3.0
+    # A short post-kill tail cannot afford a deep edge dip on
+    # top of the slow exit (the compensation plateau would
+    # burst); its unfinished exit already leaves the boundary
+    # slow, so the dip there is mild.
+    if long_tail:
+        end_speed, end_dip = target + 0.15, 0.50
+    elif post_len >= 1.4:
+        end_speed, end_dip = 0.65, 0.35
+    else:
+        end_speed, end_dip = 0.75, 0.30
+    bottom_hold = 0.15 if post_len - min_t >= 1.2 else 0.10
+    # Exit shape: a long tail can afford the full gentle rise;
+    # a short tail must recover earlier or the compensation
+    # plateau turns into a visible burst.  A pre-kill minimum
+    # exits across the kill, so it always rises gently (the
+    # kill instant must not snap back to full speed).
+    exit_power = 0.75 if min_t < 0 or long_tail else \
+        0.45 if post_len - min_t >= 1.2 else 0.30
+
+    def smooth(x):
+        x = _clamp(x, 0.0, 1.0)
+        return x * x * (3.0 - 2.0 * x)
+
+    def speed(t, plateau_pre, plateau_post):
+        # t: seconds relative to the kill frame.
+        plateau = plateau_pre if t < 0 else plateau_post
+        if t < entry_t:
+            value = plateau_pre
+        elif t < min_t:
+            if min_t <= 0:
+                # Minimum before the kill: ease straight to it.
+                u = (t - entry_t) / (min_t - entry_t)
+                value = plateau_pre - (plateau_pre - target) \
+                    * smooth(u ** 1.25)
+            elif t < 0:
+                u = (t - entry_t) / (0.0 - entry_t)
+                value = plateau_pre - (plateau_pre - kill_speed) \
+                    * smooth(u ** 1.25)
+            else:
+                value = kill_speed + (target - kill_speed) \
+                    * smooth(t / min_t)
+        elif t < min_t + bottom_hold:
+            # Hold the bottom briefly: the rendered piecewise
+            # map then actually reaches the target depth instead
+            # of only touching it at one instant.
+            value = target
+        elif t < exit_t:
+            u = (t - min_t - bottom_hold) \
+                / (exit_t - min_t - bottom_hold)
+            value = target + (plateau - target) \
+                * smooth(u ** exit_power)
+        else:
+            value = plateau
+        if t < 0:
+            since_start = t + pre_len
+            if since_start < 0.45:
+                edge = start_speed + (plateau_pre - start_speed) \
+                    * smooth(since_start / 0.45)
+                value = min(value, edge)
+        else:
+            to_end = post_len - t
+            if to_end < end_dip:
+                edge = end_speed + (plateau_post - end_speed) \
+                    * smooth(to_end / end_dip)
+                value = min(value, edge)
+        return value
+
+    def side_integral(plateau, first, last):
+        # Source seconds consumed by output frames [first, last).
+        total = 0.0
+        for frame in range(first, last):
+            t = (frame + 0.5 - k) / FPS
+            total += speed(t, plateau, plateau) / FPS
+        return total
+
+    def solve_plateau(first, last):
+        """Lowest plateau >= 1.0 balancing this side, or None."""
+        length = (last - first) / FPS
+        if side_integral(1.0, first, last) >= length:
+            return 1.0
+        if side_integral(2.5, first, last) < length:
+            return None  # would need an absurd burst; no ramp
+        lo, hi = 1.0, 2.5
+        for _ in range(28):
+            mid = (lo + hi) / 2.0
+            if side_integral(mid, first, last) < length:
+                lo = mid
+            else:
+                hi = mid
+        return (lo + hi) / 2.0
+
+    plateau_pre = solve_plateau(0, k)
+    plateau_post = solve_plateau(k, n_frames)
+    if plateau_pre is None or plateau_post is None:
+        return None
+
+    # Cumulative source frames; rescale each side so it consumes
+    # exactly its own length (kill/endpoints fixed by construction).
+    cumulative = [0.0] * (n_frames + 1)
+    for frame in range(n_frames):
+        t = (frame + 0.5 - k) / FPS
+        cumulative[frame + 1] = cumulative[frame] \
+            + speed(t, plateau_pre, plateau_post)
+    for first, last in ((0, k), (k, n_frames)):
+        consumed = cumulative[last] - cumulative[first]
+        if consumed <= 0:
+            return None
+        scale = (last - first) / consumed
+        base = cumulative[first]
+        for frame in range(first, last + 1):
+            cumulative[frame] = first + (cumulative[frame] - base) * scale
+
+    # Breakpoints: dense (0.2s) around the kill and the edges,
+    # sparse on the plateaus, landmarks always present.
+    landmarks = {0, k, n_frames}
+    entry = k + int(round(entry_t * FPS))
+    minimum = k + int(round(min_t * FPS))
+    exit_done = k + int(round(exit_t * FPS))
+    for point in (entry, minimum, exit_done):
+        if 6 <= point <= n_frames - 6:
+            landmarks.add(point)
+    wanted = set(landmarks)
+    wanted.update(range(0, n_frames + 1, 48))
+    wanted.update(k + offset for offset in range(-84, 102, 12))
+    wanted.update(minimum + offset for offset in range(-84, 102, 12))
+    wanted.update(range(0, 25, 12))
+    wanted.update(range(n_frames - 24, n_frames + 1, 12))
+    out_frames = []
+    for point in sorted(p for p in wanted if 0 <= p <= n_frames):
+        if out_frames and point - out_frames[-1] < 6 \
+                and point not in landmarks:
+            continue
+        out_frames.append(point)
+    if out_frames[-1] != n_frames:
+        out_frames.append(n_frames)
     rounded = []
-    for out_f, src_f in points:
-        item = [int(round(out_f)), int(round(src_f))]
-        if rounded and (item[0] <= rounded[-1][0]
-                        or item[1] <= rounded[-1][1]):
+    for out_f in out_frames:
+        item = [out_f, int(round(cumulative[out_f]))]
+        if rounded and item[1] <= rounded[-1][1]:
+            if out_f in landmarks:
+                return None
             continue
         rounded.append(item)
-    if rounded[0] != [0, 0] or rounded[-1] != [n_frames, n_frames]:
-        return None
-    if [k, k] not in rounded:
+    if rounded[0] != [0, 0] or rounded[-1] != [n_frames, n_frames] \
+            or [k, k] not in rounded or len(rounded) > 64:
         return None
     return rounded
 
 
+def _nearest_offset_seconds(frames, target_frame):
+    """Signed seconds from the nearest frame in ``frames``."""
+    cleaned = [int(f) for f in frames or ()
+               if isinstance(f, int) and not isinstance(f, bool)]
+    if not cleaned:
+        return None
+    nearest = min(cleaned, key=lambda f: abs(f - target_frame))
+    return (target_frame - nearest) / FPS
+
+
+def _beat_period_seconds(beat_frames, bpm):
+    frames = sorted(int(f) for f in beat_frames or ()
+                    if isinstance(f, int)
+                    and not isinstance(f, bool))
+    diffs = [b - a for a, b in zip(frames, frames[1:]) if b > a]
+    if diffs:
+        return sorted(diffs)[len(diffs) // 2] / FPS
+    if bpm:
+        return 60.0 / bpm
+    return None
+
+
+def judge_slow_motion(*, tier, energy, motion, bpm, beat_frames=(),
+                      downbeat_frames=(), kill_output_frame=None,
+                      kill_count=0, pre_seconds=0.0, post_seconds=0.0,
+                      is_final=False, climax_aligned=False,
+                      multi_kill=False, min_speed=None):
+    """Decide whether (and where) slow-motion fits one shot.
+
+    Returns the plan-recorded judgment dict.  ``applied`` is the
+    decision; ``placement`` / ``anchor_offset_seconds`` /
+    ``anchor_frame`` (shot-local frame of the dip minimum) say
+    where it goes when applied.  Scoring and vetoes are the
+    SLOW_* constants above; unknown BPM / beats / motion are
+    neutral, never guessed.
+    """
+    codes = []
+    score = 0
+    highlight = bool(is_final or climax_aligned or multi_kill)
+    try:
+        bpm_value = float(bpm) if bpm is not None else None
+    except (TypeError, ValueError):
+        bpm_value = None
+    if bpm_value is not None and not 30.0 <= bpm_value <= 300.0:
+        bpm_value = None
+    period = _beat_period_seconds(beat_frames, bpm_value)
+    if bpm_value is None and period:
+        bpm_value = 60.0 / period
+    beat_offset = (_nearest_offset_seconds(beat_frames,
+                                           kill_output_frame)
+                   if kill_output_frame is not None else None)
+    downbeat_offset = (_nearest_offset_seconds(downbeat_frames,
+                                               kill_output_frame)
+                       if kill_output_frame is not None else None)
+
+    def aligned(offset):
+        return offset is not None and (
+            abs(offset) <= 0.07
+            or (period and abs(offset) <= 0.15 * period))
+
+    feasible = [name for name, (pre_need, post_need)
+                in SLOW_PLACEMENT_MARGINS.items()
+                if pre_seconds >= pre_need
+                and post_seconds >= post_need]
+    veto = None
+    if kill_count < 1:
+        veto = "no_kill"
+    elif tier == "quiet" and not (is_final or multi_kill):
+        # Quiet stays slow-free (fix35-C); a quiet finale /
+        # multi-kill keeps the highlight dip it already had.
+        veto = "quiet_tier"
+    elif not feasible:
+        veto = "insufficient_margin"
+    if veto:
+        codes.append(veto)
+    else:
+        if tier == "hot":
+            score += 2
+            codes.append("tier_hot")
+        elif tier == "medium":
+            score += 1
+            codes.append("tier_medium")
+        if is_final:
+            score += 3
+            codes.append("finale")
+        if climax_aligned:
+            score += 3
+            codes.append("drop_aligned")
+        if multi_kill:
+            score += 2
+            codes.append("multi_kill")
+        if energy >= 0.75:
+            score += 1
+            codes.append("energy_high")
+        elif energy < 0.35:
+            score -= 1
+            codes.append("energy_low")
+        if bpm_value is None:
+            codes.append("bpm_unknown")
+        elif bpm_value <= 130.0:
+            score += 1
+            codes.append("bpm_fits_slow")
+        elif bpm_value > 180.0:
+            score -= 2
+            codes.append("bpm_very_fast")
+        elif bpm_value > 160.0:
+            score -= 1
+            codes.append("bpm_fast")
+        if beat_offset is None:
+            codes.append("beat_unknown")
+        elif aligned(beat_offset):
+            score += 2
+            codes.append("beat_aligned")
+        elif period and abs(beat_offset) >= 0.32 * period:
+            score -= 2
+            codes.append("beat_misaligned")
+        else:
+            codes.append("beat_offset_moderate")
+        if aligned(downbeat_offset):
+            score += 1
+            codes.append("downbeat_aligned")
+        if isinstance(motion, (int, float)) \
+                and not isinstance(motion, bool):
+            if motion >= 0.35:
+                score += 1
+                codes.append("motion_rich")
+            elif motion < 0.12:
+                score -= 1
+                codes.append("motion_sparse")
+    applied = veto is None and score >= SLOW_MIN_SCORE
+    if veto is None and not applied:
+        codes.append("score_below_threshold")
+
+    placement = None
+    if applied:
+        # Placement: "kill" is the default; a busy approach, a
+        # long linger tail, or the dip minimum landing on a
+        # beat / downbeat can move it.  Ties keep the earlier
+        # (more kill-centred) candidate.
+        placement_scores = {"kill": 2, "pre_kill": 0,
+                            "post_linger": 0}
+        placement_codes = {}
+        if highlight:
+            placement_scores["kill"] += 4
+            placement_codes["kill"] = "placement_kill_highlight"
+        if isinstance(motion, (int, float)) \
+                and not isinstance(motion, bool) and motion >= 0.55 \
+                and not highlight:
+            placement_scores["pre_kill"] += 3
+            placement_codes["pre_kill"] = "placement_pre_approach"
+        if post_seconds >= 3.4 and not highlight and (
+                tier == "medium"
+                or (isinstance(motion, (int, float))
+                    and not isinstance(motion, bool)
+                    and motion < 0.20)):
+            placement_scores["post_linger"] += 3
+            placement_codes["post_linger"] = "placement_post_linger"
+        for name, offset in SLOW_PLACEMENTS.items():
+            if kill_output_frame is None:
+                break
+            anchor = kill_output_frame + int(round(offset * FPS))
+            if aligned(_nearest_offset_seconds(downbeat_frames,
+                                               anchor)):
+                placement_scores[name] += 3
+                placement_codes[name] = \
+                    "placement_anchor_on_downbeat"
+            elif aligned(_nearest_offset_seconds(beat_frames,
+                                                 anchor)):
+                placement_scores[name] += 2
+                placement_codes[name] = "placement_anchor_on_beat"
+        placement = max(
+            (name for name in ("kill", "pre_kill", "post_linger")
+             if name in feasible),
+            key=lambda name: placement_scores[name])
+        if placement in placement_codes:
+            codes.append(placement_codes[placement])
+    offset = SLOW_PLACEMENTS[placement] if placement else None
+    effective_min_speed = min_speed
+    if applied and placement != "kill" and min_speed is not None:
+        effective_min_speed = max(min_speed, SLOW_OFF_KILL_MIN_SPEED)
+    labels = "／".join(SLOW_REASON_LABELS[code] for code in codes)
+    if applied:
+        reason = (f"スローあり（{SLOW_PLACEMENT_LABELS[placement]}"
+                  f"・最低{effective_min_speed:.2f}倍）：{labels}"
+                  f"／スコア{score}")
+    else:
+        reason = (f"スローなし（通常速度）：{labels}"
+                  f"／スコア{score}（必要{SLOW_MIN_SCORE}）")
+    return {
+        "applied": applied,
+        "placement": placement,
+        "anchor_offset_seconds": offset,
+        "anchor_frame": (int(round(pre_seconds * FPS
+                                   + offset * FPS))
+                         if placement else None),
+        "min_speed": (round(float(effective_min_speed), 4)
+                      if applied
+                      and effective_min_speed is not None else None),
+        "score": score,
+        "codes": codes,
+        "reason": reason[:240],
+        "bpm": round(bpm_value, 3) if bpm_value is not None else None,
+        "beat_offset_seconds": (round(beat_offset, 4)
+                                if beat_offset is not None else None),
+        "pre_seconds": round(float(pre_seconds), 4),
+        "post_seconds": round(float(post_seconds), 4),
+    }
+
+
+def _slow_not_applied(judgment, code):
+    """Downgrade an applied judgment to normal speed, with reason."""
+    out = dict(judgment)
+    out["applied"] = False
+    out["placement"] = None
+    out["anchor_offset_seconds"] = None
+    out["anchor_frame"] = None
+    out["min_speed"] = None
+    out["codes"] = list(judgment["codes"]) + [code]
+    labels = "／".join(SLOW_REASON_LABELS[c] for c in out["codes"])
+    out["reason"] = (f"スローなし（通常速度）：{labels}"
+                     f"／スコア{out['score']}"
+                     f"（必要{SLOW_MIN_SCORE}）")[:240]
+    return out
+
+
 def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
-                       transition=None, callout_scale=None):
+                       transition=None, callout_scale=None,
+                       downbeat_frames=()):
     """Presentation dict for one judged shot (auto mode only)."""
     tier = row.get("tier", "medium")
     energy = _clamp(row.get("energy", 0.5), 0.0, 1.0)
@@ -170,12 +625,64 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     pres = {"tier": tier, "energy": round(energy, 4),
             "factor": round(factor, 4)}
 
-    # 1. Speed ramp around the first kill (or the anchor).
-    ramp_at = kill_frames[0] if kill_frames else anchor_frame
-    points = speed_breakpoints(
-        n_frames, ramp_at, factor * PRESENTATION_INTENSITY["speed"])
-    if points:
-        pres["speed"] = {"breakpoints": points, "kill_frame": ramp_at}
+    # 1. Deep selective slow, judged per shot (fix35-D): only
+    # where BPM / beat placement / scene fit, at the placement
+    # (pre-kill / kill / linger) that fits; otherwise normal
+    # speed with every other family kept.  The finale /
+    # multi-kill final kill is the reference kill (earlier kills
+    # in the shot are not slowed) and gets the deepest dip.
+    highlight = bool(row.get("is_final") or row.get("multi_kill")
+                     or len(kill_frames) >= 2)
+    if highlight and kill_frames:
+        ramp_at = kill_frames[-1]
+    elif kill_frames:
+        ramp_at = kill_frames[0]
+    else:
+        ramp_at = anchor_frame
+    if highlight:
+        min_speed = SLOW_MIN_SPEED["finale"]
+    elif tier in SLOW_MIN_SPEED:
+        min_speed = SLOW_MIN_SPEED[tier]
+    else:  # quiet: no slow at all
+        min_speed = SLOW_MIN_SPEED["medium"]
+    judgment = judge_slow_motion(
+        tier=tier, energy=energy, motion=motion, bpm=row.get("bpm"),
+        beat_frames=beat_frames, downbeat_frames=downbeat_frames,
+        kill_output_frame=(int(shot["output_start"]) + ramp_at
+                           if kill_frames else None),
+        kill_count=len(kill_frames),
+        pre_seconds=ramp_at / FPS,
+        post_seconds=(n_frames - ramp_at) / FPS,
+        is_final=bool(row.get("is_final")),
+        climax_aligned=bool(row.get("climax_aligned")),
+        multi_kill=bool(row.get("multi_kill")
+                        or len(kill_frames) >= 2),
+        min_speed=min_speed)
+    if judgment["applied"] \
+            and PRESENTATION_INTENSITY["speed"] <= 0.01:
+        judgment = _slow_not_applied(judgment, "intensity_off")
+    if judgment["applied"]:
+        points = speed_breakpoints(
+            n_frames, ramp_at, PRESENTATION_INTENSITY["speed"],
+            min_speed=judgment["min_speed"],
+            min_offset_seconds=judgment["anchor_offset_seconds"])
+        if points:
+            pres["speed"] = {
+                "breakpoints": points,
+                "kill_frame": ramp_at,
+                "placement": judgment["placement"],
+                "anchor_frame": judgment["anchor_frame"],
+                "anchor_offset_seconds":
+                    judgment["anchor_offset_seconds"],
+            }
+        else:
+            judgment = _slow_not_applied(judgment,
+                                         "profile_unavailable")
+    pres["slow_judgment"] = judgment
+    slow_anchor_frame = (judgment["anchor_frame"]
+                         if judgment["applied"]
+                         else ramp_at
+                         + int(SLOW_MIN_OFFSET_SECONDS * FPS))
 
     # 3. Unified colour grade: identical on every scene, never
     # scaled by tier/energy (the references keep one grade for
@@ -197,11 +704,16 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # decaying over ~0.8s.  Haze brightens the frame edges.
     glow_factor = PRESENTATION_INTENSITY["glow"]
     if glow_factor > 0.01:
+        boost_factor = _clamp(factor, 0.0, 1.0)
+        if highlight:
+            boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
             "base": round(0.20 * glow_factor, 4),
-            "kill_boost": round(
-                0.10 * glow_factor * _clamp(factor, 0.0, 1.0), 4),
-            "decay_seconds": 0.8,
+            "kill_boost": round(0.10 * glow_factor * boost_factor, 4),
+            # Linger through the slow exit on highlighted shots
+            # instead of decaying before the dip bottoms out.
+            "decay_seconds": 1.5 if highlight else
+                             1.2 if tier == "hot" else 0.8,
             "haze": round(0.14 * glow_factor, 4),
         }
 
@@ -218,16 +730,22 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                  if b > a]
         if diffs:
             period = sorted(diffs)[len(diffs) // 2] / FPS
-    b = factor * PRESENTATION_INTENSITY["beat_motion"]
     # Section boundaries only (drop / finale): one small zoom
     # punch, never per-beat motion and never shake -- shake
-    # fights the camera-smoothness work directly.
-    if period and 0.25 <= period <= 2.0 and b > 0.01 \
+    # fights the camera-smoothness work directly.  The zoom peak
+    # is phased onto the judged slow-motion minimum (fix35-D
+    # placement; kill + 0.2s when slow does not apply), so the
+    # closest framing and the slowest playback coincide; the
+    # amount follows the slow depth, capped at 2%.
+    zoom = (0.02 if highlight else
+            0.015 if tier == "hot" else 0.01) \
+        * PRESENTATION_INTENSITY["beat_motion"]
+    if period and 0.25 <= period <= 2.0 and zoom > 0.001 \
             and (row.get("climax_aligned") or row.get("is_final")):
         pres["beat_motion"] = {
             "period": round(period, 4),
-            "phase": round((anchor_frame / FPS) % period, 4),
-            "zoom": round(min(0.02, 0.02 * b), 4),
+            "phase": round((slow_anchor_frame / FPS) % period, 4),
+            "zoom": round(min(0.02, zoom), 4),
             "shake_px": 0.0,
         }
 
@@ -255,18 +773,31 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                               0.24 if tier == "medium" else 0.18, 3),
         }
 
-    # 2. Music duck/stop + synthesized impact, per kill.  Times are
-    # output-timeline seconds; assemble() applies them to the music.
+    # 2. Music duck per kill (fix35: shallow; the references do
+    # not stop the music).  A stop is only the final kill of the
+    # finale or of a drop-aligned shot, capped at
+    # MUSIC_DUCK_MAX_DEPTH; ordinary kills duck shallowly
+    # (quiet: not at all).  Times are output-timeline seconds;
+    # assemble() applies them to the music.  No kill SFX, ever.
     audio_events = []
-    for frame in kill_frames:
-        stop = bool(row.get("climax_aligned") or row.get("is_final")
-                    or row.get("multi_kill") or tier == "hot")
+    # Two kills on the same frame are one musical moment.
+    unique_kills = list(dict.fromkeys(kill_frames))
+    for position, frame in enumerate(unique_kills):
+        last_kill = position == len(unique_kills) - 1
+        stop = bool(last_kill and (row.get("is_final")
+                                   or row.get("climax_aligned")))
+        if stop:
+            depth = MUSIC_DUCK_MAX_DEPTH
+        elif highlight and last_kill:
+            depth = MUSIC_DUCK_HIGHLIGHT_DEPTH
+        else:
+            depth = MUSIC_DUCK_DEPTH.get(tier, 0.12)
         audio_events.append({
             "time": round((int(shot["output_start"]) + frame) / FPS, 4),
             "stop": stop,
             "depth": round(_clamp(
-                (0.92 if stop else 0.55) * factor
-                * PRESENTATION_INTENSITY["music_duck"], 0.0, 0.97), 4),
+                depth * PRESENTATION_INTENSITY["music_duck"],
+                0.0, MUSIC_DUCK_MAX_DEPTH), 4),
             "sfx_volume": 0.0,  # kill SFX removed (Aimin 2026-12-12)
         })
     if audio_events:
@@ -276,8 +807,76 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
 
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
                       "glow", "beat_motion", "callout", "audio_events",
-                      "transition"}
+                      "transition", "slow_judgment"}
 _TRANSITION_NAMES = set(TRANSITION_CYCLE)
+
+
+_SLOW_JUDGMENT_KEYS = {"applied", "placement",
+                       "anchor_offset_seconds", "anchor_frame",
+                       "min_speed", "score", "codes", "reason",
+                       "bpm", "beat_offset_seconds",
+                       "pre_seconds", "post_seconds"}
+
+
+def _validate_slow_judgment(value):
+    """Bounded validation for the recorded slow judgment."""
+    if not isinstance(value, dict) \
+            or set(value) != _SLOW_JUDGMENT_KEYS \
+            or not isinstance(value["applied"], bool):
+        raise PlanError("スロー判断の形式が不正です")
+    applied = value["applied"]
+    placement = value["placement"]
+    if applied:
+        if placement not in SLOW_PLACEMENTS:
+            raise PlanError("スロー判断の配置が不正です")
+    elif placement is not None:
+        raise PlanError("スロー判断の配置が不正です")
+    out = {"applied": applied, "placement": placement}
+    for key, lo, hi in (("anchor_offset_seconds", -1.0, 1.2),
+                        ("min_speed", 0.2, 0.95),
+                        ("bpm", 30.0, 300.0),
+                        ("beat_offset_seconds", -2.0, 2.0),
+                        ("pre_seconds", 0.0, 30.0),
+                        ("post_seconds", 0.0, 30.0)):
+        item = value[key]
+        if item is None:
+            if applied and key in ("anchor_offset_seconds",
+                                   "min_speed"):
+                raise PlanError(f"スロー判断 {key} がありません")
+            out[key] = None
+            continue
+        checked = number(item, f"スロー判断 {key}")
+        if not lo <= checked <= hi:
+            raise PlanError(f"スロー判断 {key} が範囲外です")
+        out[key] = checked
+    anchor_frame = value["anchor_frame"]
+    if anchor_frame is None:
+        if applied:
+            raise PlanError("スロー判断 anchor_frame がありません")
+        out["anchor_frame"] = None
+    elif type(anchor_frame) is not int or anchor_frame < 0:
+        raise PlanError("スロー判断 anchor_frame が不正です")
+    else:
+        out["anchor_frame"] = anchor_frame
+    if type(value["score"]) is not int \
+            or not -10 <= value["score"] <= 20:
+        raise PlanError("スロー判断 score が不正です")
+    out["score"] = value["score"]
+    codes = value["codes"]
+    if not isinstance(codes, list) or not 1 <= len(codes) <= 16 \
+            or any(code not in SLOW_REASON_LABELS for code in codes):
+        raise PlanError("スロー判断 codes が不正です")
+    out["codes"] = list(codes)
+    reason = value["reason"]
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 240:
+        raise PlanError("スロー判断 reason が不正です")
+    out["reason"] = reason
+    # Keep the recorded key order stable for plan diffs.
+    return {key: out[key] for key in (
+        "applied", "placement", "anchor_offset_seconds",
+        "anchor_frame", "min_speed", "score", "codes", "reason",
+        "bpm", "beat_offset_seconds", "pre_seconds",
+        "post_seconds")}
 
 
 def validate_presentation(value):
@@ -300,8 +899,13 @@ def validate_presentation(value):
             out[key] = v
     if "speed" in value:
         speed = value["speed"]
+        # Placement keys are fix35-D; old plans carry only the
+        # breakpoints + kill frame and stay valid.
         if not isinstance(speed, dict) \
-                or set(speed) != {"breakpoints", "kill_frame"}:
+                or not {"breakpoints", "kill_frame"} <= set(speed) \
+                or not set(speed) <= {"breakpoints", "kill_frame",
+                                      "placement", "anchor_frame",
+                                      "anchor_offset_seconds"}:
             raise PlanError("速度緩急の形式が不正です")
         points = speed["breakpoints"]
         if not isinstance(points, list) or not 2 <= len(points) <= 64:
@@ -317,8 +921,27 @@ def validate_presentation(value):
             checked.append(list(point))
         if type(speed["kill_frame"]) is not int or speed["kill_frame"] < 0:
             raise PlanError("速度緩急のキル位置が不正です")
-        out["speed"] = {"breakpoints": checked,
-                        "kill_frame": speed["kill_frame"]}
+        checked_speed = {"breakpoints": checked,
+                         "kill_frame": speed["kill_frame"]}
+        if "placement" in speed:
+            if speed["placement"] not in SLOW_PLACEMENTS:
+                raise PlanError("速度緩急の配置が不正です")
+            checked_speed["placement"] = speed["placement"]
+        if "anchor_frame" in speed:
+            if type(speed["anchor_frame"]) is not int \
+                    or speed["anchor_frame"] < 0:
+                raise PlanError("速度緩急の最低点位置が不正です")
+            checked_speed["anchor_frame"] = speed["anchor_frame"]
+        if "anchor_offset_seconds" in speed:
+            offset = number(speed["anchor_offset_seconds"],
+                            "速度緩急 anchor_offset_seconds")
+            if not -1.0 <= offset <= 1.2:
+                raise PlanError("速度緩急の最低点が範囲外です")
+            checked_speed["anchor_offset_seconds"] = offset
+        out["speed"] = checked_speed
+    if "slow_judgment" in value:
+        out["slow_judgment"] = _validate_slow_judgment(
+            value["slow_judgment"])
     if "grade" in value:
         grade = value["grade"]
         if not isinstance(grade, dict) or set(grade) != {
@@ -406,6 +1029,9 @@ def validate_presentation(value):
             if t < 0 or not 0 <= depth <= 0.97 or not 0 <= vol <= 0.8 \
                     or not isinstance(event["stop"], bool):
                 raise PlanError("音の演出が範囲外です")
+            # Old plans may carry the deep pre-fix35 duck; it is
+            # clamped to the shallow cap, never rendered as-is.
+            depth = min(depth, MUSIC_DUCK_MAX_DEPTH)
             checked.append({"time": t, "stop": event["stop"],
                             "depth": depth, "sfx_volume": vol})
         out["audio_events"] = checked

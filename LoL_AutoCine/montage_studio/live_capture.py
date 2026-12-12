@@ -382,7 +382,17 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
     the planned shot and also stops.
     """
     rig=take.rig
-    if (rig is None or rig.mode!="fps" or rig.fell_back or not rig.third or
+    style=getattr(getattr(request,"template",None),"style",None)
+    if style=="cinema_top":
+        # 俯瞰 is the manual top camera: core attach returns
+        # RigInfo(mode="top", third=False) for it, so the
+        # third-person check below rejected every top take
+        # (PC 2026-12-12: both shots' 俯瞰 dropped).  A top take
+        # is valid when the top rig held without falling back.
+        if (rig is None or rig.mode!="top" or rig.fell_back or
+                take.cam_errors!=0):
+            raise PlanError("撮影カメラ（手動カメラ・上からの視点）が成立しなかったため停止しました")
+    elif (rig is None or rig.mode!="fps" or rig.fell_back or not rig.third or
             take.cam_errors!=0):
         raise PlanError("撮影カメラ（自動カメラ・三人称）が成立しなかったため停止しました")
     n=request.expected_frames
@@ -673,7 +683,7 @@ def _restore_manual_camera(api,player,progress=lambda s:None):
 
 
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
-                          progress):
+                          progress,trajectory_cache=None):
     """Film one shot, preferring keyframe (sequence) camera.
 
     Two passes: sample the target trajectory while fps-attached,
@@ -689,6 +699,13 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
     filming; production never stops for this.  The sequence path
     is not yet verified on the real machine, which the log and
     diagnostics say plainly.  Returns (take, sequence_info).
+
+    ``trajectory_cache`` (one dict per filming session) shares
+    the sampled trajectory between every take of the same shot
+    window -- normal take and all direction takes sample once
+    (Aimin 2026-12-12: one scan, every camera).  The cache key
+    is the shot window; the initial offset is shared too, since
+    it only fixes the plan's base heading for that window.
     """
     from .sequence_capture import (
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
@@ -701,18 +718,34 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         return take,{"mode":"conventional","reason":"disabled_by_env",
                      "unverified":False}
     try:
-        progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
-                 "事前に読み取ります（2パス撮影）")
-        try:
-            initial_offset=_attach_for_sampling(api,player)
+        cache_key=(req.shot_id,round(req.start,6),round(req.end,6))
+        cached=(trajectory_cache or {}).get(cache_key)
+        trajectory_shared=cached is not None
+        if cached is not None:
+            samples,initial_offset=cached
+            progress(f"{req.shot_id}：対象の軌道は撮影済みテイクと"
+                     "共有します（再サンプリングしません）")
+            # Hand the backend the manual top camera its
+            # baseline acquisition expects, as after sampling.
+            _restore_manual_camera(api,player,progress)
             plan=make_camera_plan(tpl,player,list(req.kills),req.start,
                                   req.end,initial_offset=initial_offset)
-            samples=sample_target_trajectory(
-                api,req.start,req.end,stop=stop,progress=progress)
-        finally:
-            # Whatever happened, hand the backend the manual top
-            # camera its baseline acquisition expects.
-            _restore_manual_camera(api,player,progress)
+        else:
+            progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
+                     "事前に読み取ります（2パス撮影）")
+            try:
+                initial_offset=_attach_for_sampling(api,player)
+                plan=make_camera_plan(tpl,player,list(req.kills),
+                                      req.start,req.end,
+                                      initial_offset=initial_offset)
+                samples=sample_target_trajectory(
+                    api,req.start,req.end,stop=stop,progress=progress)
+            finally:
+                # Whatever happened, hand the backend the manual top
+                # camera its baseline acquisition expects.
+                _restore_manual_camera(api,player,progress)
+            if trajectory_cache is not None:
+                trajectory_cache[cache_key]=(samples,initial_offset)
         sequence=build_sequence_keyframes(samples,plan,req.start,req.end)
         progress(f"{req.shot_id}：キーフレームを準備しました"
                  f"（位置{len(sequence.get('cameraPosition') or [])}点、"
@@ -736,7 +769,8 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                      "rotation_keyframes":
                          len(sequence.get("cameraRotation") or []),
                      "suppressed_pose_writes":proxy.suppressed_writes,
-                     "sequence_posts":proxy.sequence_posts}
+                     "sequence_posts":proxy.sequence_posts,
+                     "trajectory_shared":trajectory_shared}
     except Exception as exc:
         if str(exc)=="CANCELLED_NO_RETRY" or (
                 stop is not None and stop.is_set()):
@@ -867,7 +901,8 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
 
 def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None,
                         angle_style=None,angle_params=None,output_suffix="",
-                        angle_entries=None,tolerant=False,failures=None):
+                        angle_entries=None,tolerant=False,failures=None,
+                        unified_multiangle=False,session_info=None):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
 
@@ -881,7 +916,23 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     angles and the normal montage are never stopped by it.  The
     user stop still propagates.  Approval, same-match identity
     and HUD restore stay on the existing path either way.
+
+    unified_multiangle=True (Aimin 2026-12-12: one scan, every
+    camera, then make the video) films the normal takes AND
+    their direction takes in this same session: one same-match
+    scan, one HUD hide/restore, one trajectory sampling per
+    shot shared by all its takes.  Direction takes are bound
+    after the normal camera is chosen (their selection depends
+    on the normal style), interleaved right after their normal
+    take, and are individually tolerant -- a failed direction
+    is skipped and never stops the normal montage.  Results
+    keep the shot_id+suffix keys; ``session_info`` (when given)
+    receives {"shots": {shot_id: {"normal_style", "angles"}},
+    "angle_meta": {result_key: entry}} for the caller to split
+    normal and extra takes apart.
     """
+    if unified_multiangle and angle_entries is not None:
+        raise PlanError("複数視点の撮影指定が重複しています")
     if not isinstance(output_suffix,str) or (
             output_suffix and not re.fullmatch(r"-[A-Za-z0-9_-]+",output_suffix)):
         raise PlanError("撮影出力の接尾辞が不正です")
@@ -895,6 +946,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                          "reason":str(reason)})
         progress(f"複数視点：{shot_id}の{(entry or {}).get('label') or '追加視点'}"
                  f"撮影を飛ばします（理由：{reason}）")
+    def entry_tolerant(entry):
+        return tolerant or bool((entry or {}).get("tolerant"))
     from .project import load_json,scan_rows
     opts=validate_capture_options(options)
     if opts is None or opts["scope"]=="scan":return {}
@@ -1003,6 +1056,53 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             progress("複数視点：追加視点を撮影できませんでした。"
                      "通常版だけで制作します")
             return {}
+        if unified_multiangle:
+            from .multiangle import extra_angles
+            approved_union=[style for styles in
+                            opts["approved"].values()
+                            for style in styles]
+            if session_info is not None:
+                session_info.setdefault("shots",{})
+                session_info.setdefault("angle_meta",{})
+            interleaved=[]
+            angle_total=0
+            for req,entry in requests:
+                interleaved.append((req,entry))
+                shot=by_id[req.shot_id]
+                angles=extra_angles(
+                    req.style,approved_union,
+                    is_finale=(req.shot_id==last_shot_id))
+                if session_info is not None:
+                    session_info["shots"][req.shot_id]={
+                        "normal_style":req.style,"angles":angles}
+                for index,angle in enumerate(angles,1):
+                    angle_entry={"shot_id":req.shot_id,
+                                 "suffix":f"-angle{index}",
+                                 "angle_index":index,
+                                 "tolerant":True,**angle}
+                    angle_total+=1
+                    try:
+                        angle_req=bind_capture_arguments(
+                            shot,sync,events,scan,player,aliases,
+                            opts["approved"],
+                            same_replay_confirmed=True,
+                            is_finale=(req.shot_id==last_shot_id),
+                            angle_style=angle["style"],
+                            angle_params=angle["params"])
+                    except Exception as exc:
+                        if stop is not None and stop.is_set():
+                            raise
+                        record_failure(req.shot_id,angle_entry,exc)
+                        continue
+                    if session_info is not None:
+                        session_info["angle_meta"][
+                            req.shot_id+angle_entry["suffix"]]=angle_entry
+                    interleaved.append((angle_req,angle_entry))
+            requests=interleaved
+            progress(f"1回スキャンで全カメラ撮影：通常{len(select)}"
+                     f"テイク＋方向視点{angle_total}テイクを"
+                     "同じセッションで撮影します"
+                     "（失敗した視点は飛ばします）")
         progress(f"撮影カメラ：キルシーンごとに選びます"
                  f"（対象：{_target_label(player)}）")
         for req,entry in requests:
@@ -1018,6 +1118,9 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                  "HUD：非表示にできませんでした。そのまま撮影します")
         source=backend.source_factory()
         source.start()
+        # One trajectory sampling per shot window, shared by the
+        # normal take and every direction take of that shot.
+        trajectory_cache={}
         for i,(req,entry) in enumerate(requests):
             _cancel(stop)
             if target_player(api.playerlist())!=player or abs(number(api.playback().get("length"),"length")-state[1])>.05:
@@ -1025,7 +1128,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             suffix=entry.get("suffix","")
             raw=root/(req.shot_id+suffix+"-capture.mp4")
             if raw.exists() or raw.with_suffix(".wav").exists():
-                if not tolerant:raise PlanError("撮影出力上書き拒否")
+                if not entry_tolerant(entry):
+                    raise PlanError("撮影出力上書き拒否")
                 record_failure(req.shot_id,entry,"撮影出力が既にあります（上書きしません）")
                 continue
             tpl=req.template
@@ -1061,7 +1165,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         else:
                             take,sequence_info=_record_with_sequence(
                                 api,backend,source,player,tpl,req,raw,
-                                stop,progress)
+                                stop,progress,
+                                trajectory_cache=trajectory_cache)
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
                         info["sequence_camera"]=sequence_info
@@ -1112,7 +1217,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 if str(exc)=="CANCELLED_NO_RETRY" or (
                         stop is not None and stop.is_set()):
                     raise
-                if tolerant:
+                if entry_tolerant(entry):
                     # A failed extra angle is skipped; partial
                     # files are removed so the composite step
                     # can never pick up a broken take.
@@ -1249,13 +1354,16 @@ def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
     approved_union=[style for styles in opts["approved"].values()
                     for style in styles]
     entries=[];meta={}
-    for shot in plan.get("shots") or []:
+    plan_shots=plan.get("shots") or []
+    last_shot_id=plan_shots[-1].get("shot_id") if plan_shots else None
+    for shot in plan_shots:
         sid=shot.get("shot_id")
         record=(normal_captures or {}).get(sid)
         if not record:
             continue
         normal_style=(record.get("qa") or {}).get("camera_style")
-        angles=extra_angles(normal_style,approved_union)
+        angles=extra_angles(normal_style,approved_union,
+                            is_finale=(sid==last_shot_id))
         result["shots"][sid]={"normal_style":normal_style,
                               "angles":angles}
         for index,angle in enumerate(angles,1):
@@ -1304,6 +1412,55 @@ def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
     filmed=sum(len(v) for v in result["takes"].values())
     progress(f"複数視点：追加視点{filmed}/{len(entries)}テイク撮影できました")
     return result
+
+
+def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
+                                  stop=None,progress=lambda s:None,
+                                  backend=None):
+    """Normal + direction takes in ONE filming session.
+
+    Aimin 2026-12-12: do not scan twice -- one same-match scan,
+    film every camera (normal take plus its direction takes per
+    shot, trajectory sampled once per shot), then make the
+    video.  Returns {"normal": {shot_id: record},
+    "multiangle": {"takes": ..., "failures": ..., "shots": ...}}
+    where the multiangle part has exactly capture_multiangle_
+    shots' shape, so production compositing is unchanged.  A
+    failed direction take is recorded and skipped; normal-take
+    failures keep capture_shots' behaviour (truncate/stop).
+    capture_shots / capture_multiangle_shots remain available
+    for standalone use."""
+    opts=validate_capture_options(options)
+    empty={"takes":{},"failures":[],"shots":{}}
+    if opts is None or opts["scope"]=="scan":
+        return {"normal":{},"multiangle":empty}
+    failures=[];session_info={}
+    raw=_convert_replay_error(lambda: _capture_shots_impl(
+        project,plan,opts,root,ffmpeg,ffprobe,stop=stop,
+        progress=progress,backend=backend,tolerant=False,
+        failures=failures,unified_multiangle=True,
+        session_info=session_info))
+    normal={};takes={}
+    meta=session_info.get("angle_meta") or {}
+    for key,record in raw.items():
+        entry=meta.get(key)
+        if entry is None:
+            normal[key]=record
+            continue
+        take={"angle_index":entry["angle_index"],
+              "key":entry["key"],"label":entry["label"],
+              "style":entry["style"],"params":dict(entry["params"]),
+              "video":record["video"],"audio":record["audio"],
+              "qa":record["qa"]}
+        takes.setdefault(entry["shot_id"],[]).append(take)
+    for shot_takes in takes.values():
+        shot_takes.sort(key=lambda t:t["angle_index"])
+    filmed=sum(len(v) for v in takes.values())
+    progress(f"複数視点：方向視点{filmed}テイク撮影できました"
+             "（通常テイクと同じ1回のスキャンで撮影）")
+    return {"normal":normal,
+            "multiangle":{"takes":takes,"failures":failures,
+                          "shots":session_info.get("shots") or {}}}
 
 
 def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None,backend=None):

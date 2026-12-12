@@ -20,6 +20,7 @@ from . import media
 from .auto_judgment import auto_judgment_summary, styles_for_plan
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import (capture_multiangle_shots, capture_shots,
+                           capture_shots_with_multiangle,
                            collect_event_export, validate_capture_options)
 from .multiangle import composite_take, shot_kill_offsets, slice_windows
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
@@ -1212,7 +1213,24 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             if effects_auto:
                 progress(auto_judgment_summary(judgment))
             _stop(stop)
-            raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress) if opts else {}
+            # One scan, every camera (Aimin 2026-12-12): when the
+            # multi-angle version is wanted, normal and direction
+            # takes film in a single session (one same-match scan,
+            # one HUD hide/restore, trajectory sampled once per
+            # shot); the video is made after all takes.  Direction
+            # failures are tolerant inside the session, so an
+            # exception here is a normal-take/session failure and
+            # propagates exactly as capture_shots did.
+            extra=None
+            if opts and multi_enabled and multi_root is not None:
+                unified=capture_shots_with_multiangle(
+                    project,plan,opts,root,ffmpeg,ffprobe,
+                    stop=stop,progress=progress)
+                raw=unified["normal"];extra=unified["multiangle"]
+            elif opts:
+                raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress)
+            else:
+                raw={}
             captures=_capture_record(root,raw)
             # Filming truncation (clip ran out / shot failed): the
             # plan tail was dropped inside capture_shots, so the
@@ -1222,9 +1240,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             if set(styles)!={s["shot_id"] for s in plan["shots"]}:
                 styles={s["shot_id"]:styles[s["shot_id"]]
                         for s in plan["shots"]}
-            # Multi-angle extra takes, filmed after the normal
-            # takes in one tolerant session and composited per
-            # shot.  Every failure here is recorded in
+            # Multi-angle direction takes were filmed in the same
+            # session as the normal takes above; composite them
+            # per shot now.  Every failure here is recorded in
             # plan["multiangle"] and logged; the normal version
             # below renders regardless.
             multi_captures=None;multi_diag=None
@@ -1243,23 +1261,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                                 or "複数視点版の出力先が使えません",
                             "shots":{},"failures":[]}
             else:
-                try:
-                    extra=capture_multiangle_shots(
-                        project,plan,opts,root,ffmpeg,ffprobe,
-                        normal_captures=captures,stop=stop,
-                        progress=progress)
-                except Exception as exc:
-                    if str(exc)=="CANCELLED_NO_RETRY" or (
-                            stop is not None and stop.is_set()):
-                        raise
-                    extra={"takes":{},"shots":{},
-                           "failures":[{"shot_id":None,"key":None,
-                                        "label":None,"style":None,
-                                        "suffix":"",
-                                        "reason":str(exc)
-                                            or exc.__class__.__name__}]}
-                    progress("複数視点：追加視点の撮影ができませんでした"
-                             f"（{exc}）。通常版だけで制作します")
+                if extra is None:
+                    extra={"takes":{},"shots":{},"failures":[]}
                 try:
                     multi_captures,multi_diag=_multiangle_composites(
                         root,multi_root,plan,captures,extra,ffmpeg,

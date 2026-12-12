@@ -88,38 +88,60 @@ def _energy_at(climax_analysis, seconds):
 
 
 def _shot_effects(tier, energy, index, multi_kill, is_final):
-    """Tier recipe: exactly one punctuation after the kill.
+    """Tier recipe: at most one punctuation after the kill.
 
-    Rebuilt 2026-12-12 from the lolnam / janetto analysis: the
-    references emphasise with camera, speed and glow, not with
-    stacked flash + chroma + glitch + zoom-blur (that read as
-    broken video).  Auto mode therefore picks ONE of flash /
-    chroma / glint per shot, at reference-level strength
-    (render caps flash amplitude at 0.12 and chroma at 3px).
-    Glitch, noise, radial/zoom blur, motion-camera shake and
-    the dark vignette are out of the auto vocabulary; the glow
-    and haze live in presentation.  MAX_EFFECTS_PER_SHOT now
-    means the four slots colour / haze / glow / punctuation.
+    Rebuilt 2026-12-12 from the lolnam / janetto analysis and
+    tightened in fix35 (research/kill-presentation-patterns.md):
+    the references emphasise with camera, speed and glow; the
+    skill light itself is the flash, so an added flash on every
+    kill doubles it.  Flash therefore appears on at most one
+    shot in three (the finale excepted), chroma_leak is out of
+    the normal vocabulary, and the remaining shots carry glint
+    or nothing -- glow/haze in presentation does the rest.
+    Render still caps flash amplitude at 0.12.  Glitch, noise,
+    radial/zoom blur, motion-camera shake and the dark vignette
+    stay out; MAX_EFFECTS_PER_SHOT means the four slots colour /
+    haze / glow / punctuation.
     """
     cycle = index % 3
     if tier == "quiet":
         # Quiet shots: no punctuation at all, at most a faint
         # sharpening.  Colour/glow/haze carry the look.
         if cycle == 1:
-            return _round_effects({"glint": 0.12})
+            return _round_effects({"glint": 0.10})
         return {}
     if tier == "medium":
         if cycle == 0:
-            return _round_effects({"flash": 0.12 + 0.06 * energy})
+            return _round_effects({"flash": 0.16})
         if cycle == 1:
-            return _round_effects({"chroma_leak": 0.08})
+            return _round_effects({"glint": 0.15})
+        return {}
+    # Hot: flash on one shot in three, glint or nothing on the
+    # rest.  The finale keeps its single flash punctuation; its
+    # linger is camera pull-back + fade + glow, not extra effects.
+    if is_final or cycle == 0:
+        return _round_effects({"flash": 0.18})
+    if cycle == 1:
         return _round_effects({"glint": 0.18})
-    # Hot / finale / multi-kill: still one punctuation, slightly
-    # stronger flash.  The finale linger is camera pull-back +
-    # fade + glow, not extra effects.
-    if is_final or multi_kill or cycle != 1:
-        return _round_effects({"flash": 0.15 + 0.05 * energy})
-    return _round_effects({"chroma_leak": 0.08})
+    return {}
+
+
+def _attach_slow_judgment(row):
+    """Mirror the presentation's slow judgment onto the row.
+
+    The judgment (applied or not, placement, Japanese reason +
+    codes) is recorded in the plan both inside the presentation
+    (so it travels into the style) and on the judgment row /
+    reasons (so preview, log and manifest readers see it without
+    digging).  Re-attaching replaces the previous slow reason.
+    """
+    judgment = (row.get("presentation") or {}).get("slow_judgment")
+    row["slow_judgment"] = judgment
+    reasons = [r for r in row.get("reasons") or []
+               if not r.startswith(("スローあり", "スローなし"))]
+    if judgment:
+        reasons.append(judgment["reason"])
+    row["reasons"] = reasons
 
 
 def build_auto_judgment(plan):
@@ -219,6 +241,7 @@ def build_auto_judgment(plan):
             "effects": _shot_effects(tier, energy, index,
                                      multi_kill, is_final),
             "presentation": None,  # filled below (needs the row)
+            "slow_judgment": None,  # filled below (fix35-D)
             "reasons": reasons,
             "camera": {
                 "multi_kill": multi_kill,
@@ -235,12 +258,16 @@ def build_auto_judgment(plan):
             },
         })
         judged[-1]["presentation"] = build_presentation(
-            shot, judged[-1], plan.get("beat_frames") or ())
+            shot, judged[-1], plan.get("beat_frames") or (),
+            downbeat_frames=plan.get("downbeat_frames") or ())
+        _attach_slow_judgment(judged[-1])
+    slow_count = sum(1 for row in judged
+                     if (row.get("slow_judgment") or {}).get("applied"))
     summary_text = (
         f"エフェクトおまかせ：{len(judged)}ショット"
         f"（静か{tier_counts['quiet']}／中程度{tier_counts['medium']}／"
-        f"強い{tier_counts['hot']}、1ショット最大"
-        f"{MAX_EFFECTS_PER_SHOT}効果）")
+        f"強い{tier_counts['hot']}、スロー{slow_count}ショット、"
+        f"1ショット最大{MAX_EFFECTS_PER_SHOT}効果）")
     return {
         "schema": SCHEMA,
         "provider": "RULES",
@@ -265,6 +292,7 @@ def build_auto_judgment(plan):
         },
         "summary": {
             "shot_count": len(judged),
+            "slow_shot_count": slow_count,
             "tier_counts": tier_counts,
             "max_effects_per_shot": MAX_EFFECTS_PER_SHOT,
             "text": summary_text,
@@ -336,11 +364,17 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
                 shot, row, plan.get("beat_frames") or (),
                 grade_name=picked["grade"],
                 transition=picked["transition"],
-                callout_scale=picked["callout_scale"])
+                callout_scale=picked["callout_scale"],
+                downbeat_frames=plan.get("downbeat_frames") or ())
+            _attach_slow_judgment(row)
             row["reasons"] = list(row.get("reasons") or []) + [
                 "ローカルAIが演出を選択"]
             judged.append(row)
         judgment["shots"] = judged
+        if isinstance(judgment.get("summary"), dict):
+            judgment["summary"]["slow_shot_count"] = sum(
+                1 for row in judged
+                if (row.get("slow_judgment") or {}).get("applied"))
         judgment["provider"] = "OLLAMA_PRESENTATION_RULE_FALLBACK"
         plan["auto_judgment"] = judgment
     by_id = {row["shot_id"]: row for row in judgment["shots"]}

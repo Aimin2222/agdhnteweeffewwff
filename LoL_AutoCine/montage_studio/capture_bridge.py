@@ -285,7 +285,20 @@ _ANGLE_PARAM_RANGES = {
     "motion_arc": (-30.0, 30.0), "motion_dolly": (-20.0, 20.0),
     "third_dist": (300.0, 3000.0), "third_elev": (5.0, 80.0),
     "dist_scale": (0.3, 2.0),
+    # Direction variants (Aimin 2026-12-12, camera-direction
+    # research): azimuth offset / sweep and start->end elevation
+    # and distance factors.  third_yaw reaches both filming
+    # paths (Template.third_yaw); the time-varying four are
+    # realised by sequence_capture.DirectionalPlan.
+    "third_yaw": (-180.0, 180.0), "yaw_sweep": (-90.0, 90.0),
+    "elev_start": (5.0, 80.0), "elev_end": (5.0, 80.0),
+    "dist_start": (0.4, 2.5), "dist_end": (0.4, 2.5),
 }
+# Side-tracking sweep speed cap for extra angles.  The normal
+# take keeps the 2.5deg/s orbit cap; a left-to-right tracking
+# shot must actually travel, so its sweep may run faster, but
+# still bounded so it cannot whip.
+ANGLE_SWEEP_SPEED_CAP = 8.0  # deg/s
 _ANGLE_PARAM_ENUMS = {
     "motion_profile": ("smooth", "auto", "cinematic", "dynamic"),
     "intensity": ("natural", "standard", "strong"),
@@ -476,6 +489,14 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
         if abs(params["motion_arc"]) > arc_cap:
             params["motion_arc"] = round(
                 arc_cap if params["motion_arc"] >= 0 else -arc_cap, 2)
+        # Side-tracking sweep cap, sign preserved (left-to-right
+        # vs right-to-left); short shots sweep less, never whip.
+        if "yaw_sweep" in params:
+            sweep_cap = ANGLE_SWEEP_SPEED_CAP * window
+            if abs(params["yaw_sweep"]) > sweep_cap:
+                params["yaw_sweep"] = round(
+                    sweep_cap if params["yaw_sweep"] >= 0
+                    else -sweep_cap, 2)
         reason = f"複数視点カメラ（{style}）"
     decision = decide_camera("fixed_auto", player.team, style, (k.time for k in kills),
                              approved=approved, excluded=excluded)
@@ -498,10 +519,24 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    # near centre with the fight around it.
                    third_dist=params.get("third_dist", 1300.0),
                    third_elev=params.get("third_elev", 38.0),
+                   # Azimuth offset (opposite side / side view):
+                   # Template.third_yaw is honoured by the core
+                   # camera in fixed_auto, so the conventional
+                   # filming path gets the direction too.
+                   third_yaw=params.get("third_yaw", 0.0),
                    dist_scale=params.get("dist_scale", 1.0),
                    smart_highlight_enabled=False,
                    highlight_pulse=0., encoder_policy="auto",
                    hide_hud=True, keep_champion_bars=True)
+    # Time-varying direction (rise/fall, dolly, side sweep) has
+    # no Template field in core; carry the validated values on
+    # the template for sequence_capture.make_camera_plan, which
+    # wraps the plan in DirectionalPlan.  The conventional path
+    # ignores them (static third_yaw/elev/dist still apply).
+    for key in ("yaw_sweep", "elev_start", "elev_end",
+                "dist_start", "dist_end"):
+        if key in params:
+            setattr(tpl, key, params[key])
     return CaptureArguments(req["shot_id"], req["start"], req["end"],
                             req["expected_frames"], tpl, tuple(kills),
                             style=style, camera_reason=reason)
