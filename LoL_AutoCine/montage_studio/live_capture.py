@@ -1280,6 +1280,11 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             tpl.hide_hud=True; tpl.keep_champion_bars=True
             angle_label=f"・{entry['label']}" if entry.get("label") else ""
             progress(f"3D撮影中 {i+1}/{len(requests)}{angle_label}")
+            # fix40: per-take fog/DOF keyframe state; the finale
+            # take gets slightly denser fog.  Failure only
+            # disables FX updates, never filming.
+            fx_session.apply_take(
+                finale=(req.shot_id==last_shot_id))
             try:
                 # One retake, only for an event-sync offset that
                 # head-seek correction cannot fix (validate_take

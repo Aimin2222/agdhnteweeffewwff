@@ -731,21 +731,51 @@ def find_grade_lut(explicit=None):
     return None
 
 
-def write_grade_lut(path, size=17):
-    """Write a .cube approximating the unified grade (create-only).
+# fix40 LUT preset directions (lolnam warm/greencut/sun idea;
+# values are our own, no bundled LUT): warm = current unified
+# grade, greencut = tame the map's dominant green, sun =
+# brighter warm highlights like sunlight.
+GRADE_LUT_PRESETS=("warm","greencut","sun")
 
-    Warm balance, saturation 0.85, lifted blacks and rolled-off
-    highlights baked into a size^3 cube, for users who want to
-    start from the current look and edit it as a LUT (place the
-    result at grade.cube / lut/grade.cube, or point
-    MONTAGE_GRADE_LUT at it).  Not used automatically."""
+
+def _lut_preset_rgb(rgb, preset):
+    """One RGB triple through a preset direction (0..1 in/out)."""
+    # curves lift/roll-off shared by all presets
+    rgb=[0.03+0.94*(v**1.04) for v in rgb]
+    if preset=="greencut":
+        excess=max(0.0,rgb[1]-max(rgb[0],rgb[2]))
+        rgb=[rgb[0]*1.06+0.01,rgb[1]-0.22*excess,rgb[2]*0.92-0.005]
+        saturation=0.88
+    elif preset=="sun":
+        luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
+        glow=max(0.0,luma-0.45)
+        rgb=[rgb[0]*1.08+0.10*glow,rgb[1]*1.03+0.05*glow,
+             rgb[2]*0.86-0.08*glow]
+        saturation=0.90
+    else:  # warm: fix38 unified grade approximation
+        rgb=[rgb[0]*1.10+0.015,rgb[1]*1.01,rgb[2]*0.88-0.01]
+        saturation=0.85
+    luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
+    return [luma+(v-luma)*saturation for v in rgb]
+
+
+def write_grade_lut(path, size=17, preset="warm"):
+    """Write a .cube approximating a grade preset (create-only).
+
+    ``preset`` is one of GRADE_LUT_PRESETS (warm / greencut /
+    sun, our own values; nothing is bundled or used
+    automatically).  Place the result at grade.cube /
+    lut/grade.cube, or point MONTAGE_GRADE_LUT at it."""
+    if preset not in GRADE_LUT_PRESETS:
+        raise media.MediaError(
+            "LUTプリセットは warm / greencut / sun から選んでください")
     if type(size) is not int or not 2<=size<=64:
         raise media.MediaError("LUTサイズは2〜64の整数で指定してください")
     out=Path(path).expanduser()
     if out.suffix.lower()!=".cube" or out.exists() or out.is_symlink() \
             or not out.parent.is_dir():
         raise media.MediaError("新規 .cube 出力先を指定してください（上書き禁止）")
-    lines=[f'TITLE "montage unified grade (approx)"',
+    lines=[f'TITLE "montage {preset} grade (approx)"',
            f"LUT_3D_SIZE {size}",
            "DOMAIN_MIN 0.0 0.0 0.0",
            "DOMAIN_MAX 1.0 1.0 1.0"]
@@ -754,12 +784,7 @@ def write_grade_lut(path, size=17):
         for green_i in range(size):
             for red_i in range(size):
                 rgb=[red_i/(size-1),green_i/(size-1),blue_i/(size-1)]
-                # curves lift/roll-off, then warm balance, then
-                # saturation 0.85 around luma (approx. of eq).
-                rgb=[0.03+0.94*(v**1.04) for v in rgb]
-                rgb=[rgb[0]*1.10+0.015,rgb[1]*1.01,rgb[2]*0.88-0.01]  # fix38 warm
-                luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
-                rgb=[luma+(v-luma)*0.85 for v in rgb]
+                rgb=_lut_preset_rgb(rgb,preset)
                 lines.append(" ".join(
                     f"{min(1.0,max(0.0,v)):.6f}" for v in rgb))
     out.write_text("\n".join(lines)+"\n",encoding="ascii")

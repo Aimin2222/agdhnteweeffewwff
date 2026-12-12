@@ -46,6 +46,13 @@ EXACT_TIME_TOLERANCE = 0.00002
 # -0.016..+0.178s.  0.5s leaves headroom without accepting a
 # different match, whose kill times diverge by far more.
 SAME_MATCH_TIME_TOLERANCE = 0.5
+# fix39: shown before any scan/production when the roster already
+# proves the loaded replay is a different match from the dor.gg
+# folder, so the user is not left with a raw mismatch list after a
+# long scan (measured 2026-12-12: 70-event scan, then mismatch).
+DIFFERENT_MATCH_GUIDANCE = (
+    "起動中のリプレイは dor.ggフォルダと別の試合です。"
+    "正しいリプレイを開くか、リプレイファイルを選んでください")
 
 
 def _champion_keys(player):
@@ -79,6 +86,12 @@ class RosterReport:
         if self.ok:
             return "選手10人一致"
         return "選手照合不一致：" + "／".join(self.mismatches[:5])
+
+    def guidance(self):
+        """Plain guidance for a different-match replay (fix39)."""
+        if self.ok:
+            return ""
+        return DIFFERENT_MATCH_GUIDANCE + "（" + self.summary() + "）"
 
 
 @dataclass

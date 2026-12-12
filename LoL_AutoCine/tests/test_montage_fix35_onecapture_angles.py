@@ -214,13 +214,16 @@ class BlendAndSmoothingTests(unittest.TestCase):
                    (102.0, (200.0, 0.0, -100.0))]
         seq = build_sequence_keyframes(samples, self.FakePlan(),
                                        100.0, 102.0, step=0.5)
-        for channel in ("cameraPosition", "cameraRotation",
-                        "fieldOfView"):
+        # Position/rotation keep interior-linear (fix35); FOV eases on
+        # every key (fix40) for a smooth push-in.
+        for channel in ("cameraPosition", "cameraRotation"):
             blends = [k["blend"] for k in seq[channel]]
             self.assertEqual(blends[0], "smoothStep", channel)
             self.assertEqual(blends[-1], "smoothStep", channel)
             self.assertTrue(all(b == "linear" for b in blends[1:-1]),
                             channel)
+        self.assertTrue(all(k["blend"] == "smoothStep"
+                            for k in seq["fieldOfView"]))
 
     def test_smoothing_keeps_linear_motion_exact(self):
         samples = [(float(i), (i * 100.0, 0.0, -i * 50.0))

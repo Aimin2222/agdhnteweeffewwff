@@ -386,10 +386,18 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
         self.assertAlmostEqual(section["duration"], 20.0)
 
     def test_music_limit_under_4s_rejected(self):
-        with self.assertRaises(PlanError):
-            self._run(
-                self._project(music_section_auto=True, music_duration=3),
-                _step_pcm(30.0, 120.0))
+        # fix39 spec: a section under 4s is clamped into range
+        # (rounded up to the 4s floor) and production continues
+        # instead of stopping.
+        _v, _m, plan, _ff, _fp, _s = self._run(
+            self._project(music_section_auto=True, music_duration=3),
+            _step_pcm(30.0, 120.0))
+        self.assertTrue(plan["shots"])
+        section = plan["music_section"]
+        self.assertGreaterEqual(section["duration"], 4.0)
+        self.assertGreaterEqual(section["start"], 0.0)
+        self.assertLessEqual(
+            section["start"] + section["duration"], 120.0)
 
     def test_override_drop_used_for_section(self):
         _v, _m, plan, _ff, _fp, _s = self._run(

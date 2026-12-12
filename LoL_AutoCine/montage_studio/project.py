@@ -290,6 +290,23 @@ def _mmss(t):
     return f"{int(t // 60)}:{int(t % 60):02d}"
 
 
+def _clamp_music_section(start, sec, file_seconds):
+    """Clamp a music section into the file (fix39).
+
+    Returns (start, sec, clamped). A stale preset section outside
+    a shorter song is pulled back into range instead of stopping
+    production; a song under 4s is used whole.
+    """
+    file_seconds=max(0.0,float(file_seconds))
+    floor=min(4.0,file_seconds)
+    clamped_start=min(max(float(start),0.0),
+                      max(0.0,file_seconds-floor))
+    clamped_sec=min(max(float(sec),floor),
+                    min(900.0,file_seconds-clamped_start))
+    return clamped_start, clamped_sec, (
+        clamped_start!=float(start) or clamped_sec!=float(sec))
+
+
 def _select_music_section(project, selected, prefs, music, music_info, ffmpeg, progress):
     """Choose the music section: auto (from the whole-file climax) or manual.
 
@@ -611,8 +628,23 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                 reference_report["pace_scale"]=round(pace,3)
     start, sec, section_result=_select_music_section(
         project,selected,prefs,music,music_info,ffmpeg,progress)
-    available=media.duration(music_info,"audio")-start
-    if start<0 or sec<4 or sec>min(available,900)+1e-6:raise PlanError("music section outside file / 4–900s")
+    # fix39: a section outside the file (stale preset values, a
+    # shorter song than last time) is clamped into range instead
+    # of stopping production with an English error. The clamp is
+    # logged in Japanese and recorded in the plan.
+    file_seconds=media.duration(music_info,"audio")
+    clamped_start,clamped_sec,was_clamped=_clamp_music_section(
+        start,sec,file_seconds)
+    if was_clamped:
+        progress(
+            "注意：楽曲の区間がファイルの範囲外だったため、"
+            f"開始{clamped_start:.1f}秒・長さ{clamped_sec:.1f}秒に"
+            "自動で直しました")
+        section_result=dict(section_result)
+        section_result["start"]=clamped_start
+        section_result["duration"]=clamped_sec
+        section_result["clamped"]=True
+        start,sec=clamped_start,clamped_sec
     progress("楽曲のビート・音量変化を分析中")
     tool_config=optional_config(project)
     tool_reports=[]

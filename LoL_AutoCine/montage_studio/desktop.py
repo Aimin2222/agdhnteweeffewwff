@@ -1220,6 +1220,11 @@ class Studio:
                         variable=self.multiangle).pack(side="left",padx=(8,0))
         ttk.Checkbutton(ori,text="リプレイのみ版も作る",
                         variable=self.replayonly).pack(side="left",padx=(8,0))
+        ttk.Label(step5,
+            text="「リプレイのみ版も作る」は、通常版に加えて録画映像を使わず"
+            "3Dカメラ撮影だけで作った版も一緒に出力します"
+            "（dor.ggフォルダと同じ試合のリプレイが必要です）。",
+            wraplength=740).pack(anchor="w",pady=(2,0))
         eff=ttk.Frame(step5);eff.pack(fill="x",pady=(2,0))
         ttk.Label(eff,text="エフェクト").pack(side="left")
         self._simple_effects_combo=ttk.Combobox(eff,textvariable=self.effects_preset,
@@ -1405,6 +1410,21 @@ class Studio:
                 self.messages.put(("replay_failed",str(e)))
         threading.Thread(target=worker,daemon=True).start()
 
+    def _different_match_roster(self):
+        """Roster report when dor + replay are provably different.
+
+        fix39: only the combined path compares the two; a replay
+        loaded on its own (replay material / replay_only) is never
+        blocked by a stale dor folder.
+        """
+        if self.material_source.get()!="combined":
+            return None
+        if self.dor_flow.export is None or not self.replay_flow.players:
+            return None
+        roster=compare_rosters(self.dor_flow.players,
+                               self.replay_flow.players)
+        return None if roster.ok else roster
+
     def _on_simple_player_selected(self, _event=None):
         """A roster row was clicked: fix the target, auto-fill aliases (design 7.6)."""
         selection=self._simple_player_list.curselection()
@@ -1412,6 +1432,21 @@ class Studio:
             return
         idx=selection[0]
         if not 0<=idx<len(self.replay_flow.players):
+            return
+        roster=self._different_match_roster()
+        if roster is not None:
+            # fix39: never overwrite the dor.gg target with a
+            # player from a different match. Keep the dor target
+            # (and its aliases / output name) and guide instead.
+            self._simple_player_list.selection_clear(0,"end")
+            if self.dor_flow.selected is not None:
+                self._simple_player_note.configure(
+                    text=f"対象：{self.dor_flow.selected.label()}"
+                         "（dor.ggフォルダの対象を維持）")
+                self.fields["aliases"].set(self.dor_flow.aliases_text())
+            self.combined_status.set("同じ試合の確認："+roster.guidance())
+            self.append(roster.guidance())
+            messagebox.showwarning("同じ試合の確認",roster.guidance())
             return
         player=self.replay_flow.players[idx]
         aliases=self.replay_flow.select_player(player)
@@ -1433,6 +1468,14 @@ class Studio:
             return
         if self.replay_flow.rofl_path is None:
             messagebox.showwarning("スキャン","先にリプレイを読み込んでください")
+            return
+        roster=self._different_match_roster()
+        if roster is not None:
+            # fix39: judge from the roster before scanning, not
+            # after a full 8x scan of the wrong match.
+            self.combined_status.set("同じ試合の確認："+roster.guidance())
+            self.append(roster.guidance())
+            messagebox.showwarning("同じ試合の確認",roster.guidance())
             return
         if self.replay_flow.selected is None:
             messagebox.showwarning("スキャン","先に対象を1人選んでください")
@@ -1573,8 +1616,17 @@ class Studio:
         roster=compare_rosters(self.dor_flow.players,
                                self.replay_flow.players)
         if not roster.ok:
-            self.combined_status.set("同じ試合の確認："+roster.summary())
-            self.append("同じ試合の確認："+roster.summary())
+            # fix39: plain guidance up front; the dor.gg target
+            # stays selected and is never replaced by a player
+            # from this different-match replay.
+            self.replay_flow.selected=None
+            self._simple_player_list.selection_clear(0,"end")
+            if self.dor_flow.selected is not None:
+                self._simple_player_note.configure(
+                    text=f"対象：{self.dor_flow.selected.label()}"
+                         "（dor.ggフォルダの対象を維持）")
+            self.combined_status.set("同じ試合の確認："+roster.guidance())
+            self.append(roster.guidance())
             return
         self._sync_combined_target("dor")
         self.combined_status.set(
@@ -1604,8 +1656,7 @@ class Studio:
             self.append("同じ試合の確認："+roster.summary())
             messagebox.showwarning(
                 "同じ試合の確認",
-                "同じ試合ではない可能性があります。\n"
-                +roster.summary()
+                roster.guidance()
                 +"\n両方使う制作は開始しません。"
                 "録画だけ／リプレイだけへは自動で切り替えません")
             return
@@ -3022,6 +3073,14 @@ class Studio:
         # aborts here (fail loudly) instead of producing a plan without
         # the user's manual kills.
         if not self._ensure_manual_loaded():return
+        roster=self._different_match_roster()
+        if roster is not None:
+            # fix39: stop before production (and before any scan
+            # it would trigger) with plain guidance.
+            self.combined_status.set("同じ試合の確認："+roster.guidance())
+            self.append(roster.guidance())
+            messagebox.showwarning("同じ試合の確認",roster.guidance())
+            return
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
         values["include_assists"]=self.simple_include_assists.get()

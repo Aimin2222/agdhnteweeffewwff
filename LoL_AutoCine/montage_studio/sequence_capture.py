@@ -468,8 +468,14 @@ def build_sequence_keyframes(samples, plan, start, end,
     # under the target smoothing, so kill framing/timing is
     # unchanged; it only rounds plan-side velocity kinks).
     positions_xyz = _smooth_key_channel(raw_positions, key_times, 0.04)
+    # fix40 (lolnam lolnamFov idea): FOV gets its own, gentler
+    # interpolation than position/rotation -- stronger zero-phase
+    # smoothing plus smoothStep on every key, so a push-in eases
+    # continuously instead of following the dense linear keys.
+    # FOV range is small, so the per-interval easing that would
+    # pulse camera velocity only softens the zoom.
     fov_rows = _smooth_key_channel(
-        [(v, 0.0, 0.0) for v in raw_fovs], key_times, 0.05)
+        [(v, 0.0, 0.0) for v in raw_fovs], key_times, 0.10)
     rotation_xyz = {}
     if raw_rotations:
         rot_times = [key_times[i] for i, _v in raw_rotations]
@@ -494,8 +500,8 @@ def build_sequence_keyframes(samples, plan, start, end,
     fovs = [{
         "time": round(t, 6),
         "value": row[0],
-        "blend": blend(index, len(key_times)),
-    } for index, (t, row) in enumerate(zip(key_times, fov_rows))]
+        "blend": "smoothStep",
+    } for t, row in zip(key_times, fov_rows)]
 
     return {
         "cameraPosition": positions,
