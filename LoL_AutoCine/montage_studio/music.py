@@ -19,6 +19,10 @@ class MusicAnalysis:
     # Tempo map for songs whose tempo changes: ((start_seconds, bpm), ...).
     # Empty for a steady-tempo song (and for user-supplied beat maps).
     tempo_map: tuple = ()
+    # Downbeats (bar heads) when Beat This! supplied them.  Empty for
+    # the heuristic analysis and for user-supplied beat maps, which
+    # keeps every existing caller byte-compatible in behaviour.
+    downbeats: tuple[float, ...] = ()
 
     def energy_at(self, time: float) -> float:
         return self.energy[min(len(self.energy)-1,max(0,int(time/self.energy_step)))]

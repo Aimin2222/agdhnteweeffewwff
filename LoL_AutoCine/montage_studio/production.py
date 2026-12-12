@@ -577,7 +577,7 @@ def _snapshot(project):
         raise PlanError("制作情報が空です")
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -1041,7 +1041,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # structured auto_judgment (same calculation as preview).
             styles,judgment=styles_for_plan(
                 plan,style,effects=effects,callout=callout,
-                effects_auto=effects_auto)
+                effects_auto=effects_auto,
+                presentation_model=model if effects_auto else None)
             style=with_effects(style,None if effects_auto else effects,
                                callout)
             if effects_auto:

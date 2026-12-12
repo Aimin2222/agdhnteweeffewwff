@@ -41,6 +41,11 @@ TIER_FACTOR = {"quiet": 0.35, "medium": 0.7, "hot": 1.0}
 # Per-scene colour palettes, cycled by scene index so consecutive
 # shots differ.  Values are deliberately mild (hue degrees,
 # saturation/contrast multipliers, colorbalance midtone shifts).
+TRANSITION_CYCLE = (
+    "fade", "smoothleft", "zoomin", "smoothright", "circleopen",
+    "dissolve", "radial", "pixelize",
+)
+
 GRADE_PALETTES = (
     {"name": "warm", "hue": 6.0, "saturation": 1.10, "contrast": 1.04,
      "balance": (0.05, 0.01, -0.05)},
@@ -120,7 +125,8 @@ def speed_breakpoints(n_frames, kill_frame, factor):
     return rounded
 
 
-def build_presentation(shot, row, beat_frames=()):
+def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
+                       transition=None, callout_scale=None):
     """Presentation dict for one judged shot (auto mode only)."""
     tier = row.get("tier", "medium")
     energy = _clamp(row.get("energy", 0.5), 0.0, 1.0)
@@ -129,6 +135,12 @@ def build_presentation(shot, row, beat_frames=()):
     # quiet sections stay quiet and the climax hits at full power.
     structure = (0.55 + 0.65 * energy) * PRESENTATION_INTENSITY["structure"]
     factor = _clamp(TIER_FACTOR.get(tier, 0.7) * structure, 0.0, 1.25)
+    motion = row.get("motion")
+    if isinstance(motion, (int, float)) and not isinstance(motion, bool):
+        # PySceneDetect activity: busy footage needs less added
+        # motion, calm footage can take a little more presentation.
+        factor = _clamp(factor * (1.08 - 0.28 * _clamp(motion, 0, 1)),
+                        0.0, 1.25)
     n_frames = int(shot["output_end"]) - int(shot["output_start"])
     events = [e for e in shot.get("events") or [] if isinstance(e, dict)]
     kill_frames = [int(e["output_frame"]) - int(shot["output_start"])
@@ -151,7 +163,9 @@ def build_presentation(shot, row, beat_frames=()):
         pres["speed"] = {"breakpoints": points, "kill_frame": ramp_at}
 
     # 3. Per-scene colour grade.
-    palette = GRADE_PALETTES[index % len(GRADE_PALETTES)]
+    palette = next((g for g in GRADE_PALETTES
+                    if g["name"] == grade_name),
+                   GRADE_PALETTES[index % len(GRADE_PALETTES)])
     g = factor * PRESENTATION_INTENSITY["grade"]
     if g > 0.01:
         pres["grade"] = {
@@ -188,9 +202,23 @@ def build_presentation(shot, row, beat_frames=()):
 
     # 4. Big animated kill callout (auto mode turns it on).
     if PRESENTATION_INTENSITY["callout"] > 0.01 and kill_frames:
-        pres["callout"] = {
-            "scale": round((0.9 + 0.5 * factor)
-                           * PRESENTATION_INTENSITY["callout"], 3),
+        scale = (0.9 + 0.5 * factor) * PRESENTATION_INTENSITY["callout"]
+        if callout_scale is not None:
+            scale *= _clamp(callout_scale, 0.7, 1.4)
+        pres["callout"] = {"scale": round(_clamp(scale, 0.1, 2.0), 3)}
+
+    # 6. xfade transition into the NEXT shot.  It is rendered in
+    # assemble() over the next shot's pre-roll (never over a kill,
+    # which sits >=~1s into its shot) while preserving total
+    # duration, so beat/kill timing does not move.
+    chosen_transition = transition or (
+        "fadeblack" if row.get("is_final") else
+        TRANSITION_CYCLE[index % len(TRANSITION_CYCLE)])
+    if chosen_transition in TRANSITION_CYCLE + ("fadeblack", "fadewhite"):
+        pres["transition"] = {
+            "name": chosen_transition,
+            "duration": round(0.30 if tier == "hot" else
+                              0.24 if tier == "medium" else 0.18, 3),
         }
 
     # 2. Music duck/stop + synthesized impact, per kill.  Times are
@@ -215,7 +243,9 @@ def build_presentation(shot, row, beat_frames=()):
 
 
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
-                      "beat_motion", "callout", "audio_events"}
+                      "beat_motion", "callout", "audio_events",
+                      "transition"}
+_TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"fadeblack", "fadewhite"}
 
 
 def validate_presentation(value):
@@ -299,6 +329,17 @@ def validate_presentation(value):
         if not 0 < scale <= 2.0:
             raise PlanError("キル表示 scale が範囲外です")
         out["callout"] = {"scale": scale}
+    if "transition" in value:
+        transition = value["transition"]
+        if not isinstance(transition, dict) or set(transition) != {
+                "name", "duration"}:
+            raise PlanError("遷移の形式が不正です")
+        duration = number(transition["duration"], "遷移 duration")
+        if transition["name"] not in _TRANSITION_NAMES \
+                or not 0.05 <= duration <= 0.45:
+            raise PlanError("遷移が範囲外です")
+        out["transition"] = {"name": transition["name"],
+                             "duration": duration}
     if "audio_events" in value:
         events = value["audio_events"]
         if not isinstance(events, list) or len(events) > 64:

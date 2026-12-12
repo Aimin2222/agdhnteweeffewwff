@@ -14,7 +14,9 @@ from .manual_edit import load_manual_file
 from .manual_events import ManualEventError, merge_events
 from .auto_judgment import build_auto_judgment
 from .reference import analyze_reference
-from .music import energy_curve, supplied_beats
+from .music import MusicAnalysis, energy_curve, supplied_beats
+from .optional_tools import (analyze_beat_this, measure_scene_motion,
+                             optional_config, optional_report)
 from .dor_clips import apply_clip_sources
 from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, PlanError
 
@@ -608,10 +610,33 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     available=media.duration(music_info,"audio")-start
     if start<0 or sec<4 or sec>min(available,900)+1e-6:raise PlanError("music section outside file / 4–900s")
     progress("楽曲のビート・音量変化を分析中")
+    tool_config=optional_config(project)
+    tool_reports=[]
     if "beats" in project:
         analysis=supplied_beats(project["beats"],sec);method="SUPPLIED"
+        tool_reports.append({"tool":"beat_this","status":"SKIPPED_SUPPLIED_BEATS","reason":""})
     else:
-        analysis=media.decode_music(music,ffmpeg,sec,start);method="HEURISTIC_SPECTRAL_FLUX"
+        # Optional Beat This! first (beats + downbeats); any missing
+        # package/model/invalid output falls back to the existing
+        # heuristic analysis and never stops production.
+        beat_result, beat_report = analyze_beat_this(
+            music, ffmpeg, sec, start, tool_config)
+        tool_reports.append(beat_report)
+        if beat_result is not None:
+            try:
+                energy=energy_curve(media.decode_pcm(music,ffmpeg,sec,start))
+                analysis=MusicAnalysis(
+                    tuple(beat_result["beats"]), beat_result["bpm"],
+                    beat_result["confidence"], energy,
+                    downbeats=tuple(beat_result["downbeats"]))
+                method="BEAT_THIS"
+            except Exception:
+                analysis=media.decode_music(music,ffmpeg,sec,start)
+                method="HEURISTIC_SPECTRAL_FLUX"
+                tool_reports[-1]={"tool":"beat_this","status":"FAILED",
+                                  "reason":"energy decode failed"}
+        else:
+            analysis=media.decode_music(music,ffmpeg,sec,start);method="HEURISTIC_SPECTRAL_FLUX"
     climax_result, climax_energy = _detect_climax(music, ffmpeg, sec, start, analysis, method)
     finale_project = project
     if section_result.get("mode") == "AUTO" and section_result.get("override_used"):
@@ -624,7 +649,8 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                           if k != "climax_override"}
     climax_frame = _climax_frame(climax_result, finale_project, sec)
     plan=make_plan(selected,sync,vf,analysis.beats,int(sec*FPS+1e-6),prefs,analysis.energy_at,
-                   climax_frame=climax_frame)
+                   climax_frame=climax_frame,
+                   downbeat_times=getattr(analysis,"downbeats",()) or None)
     if project.get("dor_clips"):
         apply_clip_sources(plan,project["dor_clips"])
     # Beat-alignment fallback warnings (extended pre-roll / plain
@@ -645,7 +671,9 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     plan["music_analysis"]={"method":method,"bpm":analysis.bpm,"periodicity":analysis.confidence,
                              "instrument_separation":"NOT_RUN","start_seconds":start,
                              "tempo_map":[[round(float(s),3),round(float(b),3)]
-                                         for s,b in analysis.tempo_map]}
+                                         for s,b in analysis.tempo_map],
+                             "downbeats":[round(float(b),3) for b in
+                                          getattr(analysis,"downbeats",())]}
     plan["sync_analysis"]=sync_report
     plan["input_mode"]=input_mode
     plan["output_mode"]=output_mode_of(project)
@@ -661,6 +689,14 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     # so preview, production and the manifest share one calculation;
     # it is applied only when effects おまかせ is selected, and a
     # later AI layer can edit this structure (fallback stays RULES).
+    # Optional PySceneDetect motion input.  Missing package or a
+    # failed measurement leaves judgment exactly as before.
+    motion, motion_report = measure_scene_motion(
+        plan, video, tool_config)
+    tool_reports.append(motion_report)
+    if motion:
+        plan["scene_motion"]=motion
+    plan["optional_tools"]=optional_report(tool_config, tool_reports)
     plan["auto_judgment"]=build_auto_judgment(plan)
     return video,music,plan,ffmpeg,ffprobe,start
 

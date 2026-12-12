@@ -399,7 +399,81 @@ def _effect_filters(effects, shot, size):
     return f
 
 
-def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
+
+def _ass_time(seconds):
+    seconds=max(0.0,float(seconds))
+    hours=int(seconds//3600); minutes=int(seconds%3600//60)
+    sec_value=seconds%60
+    return f"{hours}:{minutes:02d}:{sec_value:05.2f}"
+
+
+def _ass_font_family(fontfile):
+    name=Path(str(fontfile)).name.casefold()
+    if "meiryo" in name:
+        return "Meiryo"
+    if "yugoth" in name:
+        return "Yu Gothic"
+    if "msgothic" in name:
+        return "MS Gothic"
+    if "dejavu" in name:
+        return "DejaVu Sans"
+    return "sans-serif"
+
+
+def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
+    """ASS document for one big animated kill callout.
+
+    ASS tags give pop-in scaling, slide-in movement and fade in one
+    libass render, replacing the drawtext expression chain.  The
+    callout sits in the top-right (or the vertical safe zone), starts
+    at the kill anchor and is gone after 1.55s, so it never covers
+    the kill scene itself.
+    """
+    anchor=shot.get("anchor_output")
+    start=(anchor-shot["output_start"])/FPS if anchor is not None else 0.0
+    width,height=size
+    fontsize=max(28,int(height//9*max(0.5,min(2.0,float(scale)))))
+    if width<height:
+        x=int(width*0.83); y=int(height*0.60)
+    else:
+        x=width-40; y=48
+    safe=(str(text).replace("\\","").replace("{","")
+          .replace("}","").replace("\n"," ")[:40])
+    family=_ass_font_family(fontfile) if fontfile else "sans-serif"
+    return (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        f"PlayResX: {width}\nPlayResY: {height}\n"
+        "WrapStyle: 2\nScaledBorderAndShadow: yes\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, "
+        "SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
+        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
+        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
+        "MarginV, Encoding\n"
+        f"Style: Callout,{family},{fontsize},&H00FFFFFF,&H000000FF,"
+        "&H00000000,&H73000000,-1,0,0,0,100,100,0,0,1,4,2,9,10,10,10,1\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
+        "MarginV, Effect, Text\n"
+        f"Dialogue: 0,{_ass_time(start)},{_ass_time(start+1.55)},"
+        f"Callout,,0,0,0,,{{\\an9\\move({x+140},{y},{x},{y},0,260)"
+        f"\\fscx175\\fscy175\\t(0,260,\\fscx100\\fscy100)"
+        f"\\fad(60,450)}}{safe}\n")
+
+
+@lru_cache(maxsize=8)
+def _ffmpeg_has_filter(ffmpeg, name):
+    try:
+        result=media.call([ffmpeg,"-hide_banner","-filters"],timeout=30)
+        text=result.stdout.decode("utf-8","replace")
+        return any(line.split()[1:2]==[name]
+                   for line in text.splitlines() if line.split())
+    except Exception:
+        return False
+
+
+def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
     if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
             or type(shot.get("output_end")) is not int \
             or shot["output_end"]<=shot["output_start"]:
@@ -484,7 +558,15 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
     # kill_icons.normalize_options), right-top (Trial position).
     # fontfile=None means no font was found: the callout is skipped
     # (render_checked records it), never a production stop.
-    if settings.get("callout") and fontfile:
+    if settings.get("callout") and ass_path:
+        # ASS/libass animated callout (preferred).  render_segment
+        # only supplies ass_path when a font and the subtitles
+        # filter exist; otherwise the drawtext path below is the
+        # fallback, and with no font at all the callout is skipped.
+        fontsdir=str(Path(str(fontfile)).parent) if fontfile else "."
+        vf+=(f",subtitles=filename='{_esc_font(ass_path)}'"
+             f":fontsdir='{_esc_font(fontsdir)}'")
+    elif settings.get("callout") and fontfile:
         text=callout_text(shot)
         anchor=shot.get("anchor_output")
         if text and anchor is not None:
@@ -604,7 +686,7 @@ def _warp_audio(label, points, tag):
     return ";".join(parts) + ";"
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -685,6 +767,44 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     size=_size_for(draft,aspect)
     font=(fontfile if fontfile is not None
           else (find_jp_font() if validate_style(style).get("callout") else None))
+    if ass_path is None and validate_style(style).get("callout") and font \
+            and callout_text(shot) and _ffmpeg_has_filter(ffmpeg,"subtitles"):
+        # Build the ASS callout beside the segment candidate and
+        # recurse once with it; the file is removed afterwards.
+        # Any failure here falls through to drawtext below.
+        try:
+            ass_candidate=Path(str(dst)+".callout.ass")
+            media.prepare_candidate(ass_candidate)
+            anim=(validate_style(style).get("presentation") or {}).get("callout") or {}
+            ass_candidate.write_text(
+                ass_callout_document(callout_text(shot),shot,
+                                     _size_for(draft,aspect),
+                                     anim.get("scale",1.0),font),
+                encoding="utf-8")
+            try:
+                return render_segment(
+                    source,shot,dst,ffmpeg,style,capture=capture,
+                    capture_audio=capture_audio,
+                    capture_audio_offset=capture_audio_offset,
+                    capture_offset=capture_offset,draft=draft,
+                    encoder=encoder,fontfile=font,aspect=aspect,
+                    progress_fraction=progress_fraction,
+                    source_has_audio=source_has_audio,
+                    ass_path=str(ass_candidate))
+            finally:
+                ass_candidate.unlink(missing_ok=True)
+        except media.MediaError:
+            # ASS render failed: retry once through drawtext rather
+            # than losing the whole styled segment to the clean
+            # fallback in render_checked.
+            return render_segment(
+                source,shot,dst,ffmpeg,style,capture=capture,
+                capture_audio=capture_audio,
+                capture_audio_offset=capture_audio_offset,
+                capture_offset=capture_offset,draft=draft,
+                encoder=encoder,fontfile=font,aspect=aspect,
+                progress_fraction=progress_fraction,
+                source_has_audio=source_has_audio,ass_path="")
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     if source is None:
@@ -707,7 +827,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         points=_speed_points(style,n)
         graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawv];"
         graph+=_warp_video("rawv",points,"v") if points else "[rawv]null[v];"
-        graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
+        graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
         graph+=(f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                 f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
         graph+=_warp_audio("rawa",points,"outa") if points else "[rawa]anull[outa]" 
@@ -735,7 +855,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
         graph+=_cutaway_graph(ranges,n)
         start="[v]"
     else:start="[game]"
-    graph+=start+effect_filter(style,shot,fontfile=font,size=size)+"[outv];"
+    graph+=start+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
     if source_has_audio:
         graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                 f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
@@ -985,7 +1105,7 @@ def _sfx_source(event, index):
     return frag, label
 
 
-def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """Join rendered segments and mix the continuous music track.
 
     Draft preview (draft=True): identical join and mix, but the final
@@ -1073,3 +1193,162 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
     qa["gpu_filter_execution"]="NOT_USED"
     qa["video_encoder"]="libx264"
     return candidate,qa
+
+def _plan_transitions(plan):
+    """Per-boundary xfade choices from auto presentation, or None.
+
+    Returns a list aligned with shots[:-1] of (name, duration).
+    Duration is capped so the blend ends at least 0.1s before the
+    next shot's kill anchor: the transition lives in pre-roll and
+    never covers the kill moment.  Manual plans return None and
+    keep the concat-copy join."""
+    judgment = plan.get("auto_judgment") or {}
+    rows = judgment.get("shots") or []
+    shots = plan.get("shots") or []
+    if len(rows) != len(shots) or len(shots) < 2:
+        return None
+    transitions = []
+    for row, next_shot in zip(rows, shots[1:]):
+        pres = row.get("presentation") or {}
+        transition = pres.get("transition") or {}
+        name = transition.get("name")
+        duration = transition.get("duration")
+        if not name or not isinstance(duration, (int, float)):
+            return None
+        anchor = next_shot.get("anchor_output")
+        if isinstance(anchor, int):
+            pre_roll = (anchor - next_shot["output_start"]) / FPS
+            duration = min(float(duration), pre_roll - 0.10)
+        if duration < 0.05:
+            transitions.append((None, 0.0))
+        else:
+            transitions.append((name, round(duration, 3)))
+    return transitions
+
+
+def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
+                    transitions,draft=False,aspect=ASPECT_HORIZONTAL,
+                    progress_fraction=None):
+    """Join segments with per-scene xfade transitions.
+
+    Total duration and every kill/beat position are preserved: the
+    outgoing segment's tail is freeze-padded by the transition
+    duration and xfade starts exactly at the original boundary, so
+    the blend covers only the incoming shot's pre-roll.  Game audio
+    is padded and acrossfaded the same way; music stays continuous.
+    """
+    root=Path(root)
+    n=plan["duration_frames"]; d=sec(n)
+    shots=plan["shots"]
+    durations=[(shot["output_end"]-shot["output_start"])/FPS
+               for shot in shots]
+    parts=[]
+    for i in range(len(segments)):
+        parts.append(f"[{i}:v]setpts=PTS-STARTPTS,fps={FPS},"
+                     f"format=yuv420p[v{i}]")
+        parts.append(f"[{i}:a]aresample=48000,"
+                     f"aformat=channel_layouts=stereo[a{i}]")
+    current_v, current_a = "v0", "a0"
+    cumulative = durations[0]
+    for i,(name,duration) in enumerate(transitions, start=1):
+        if name is None:
+            parts.append(f"[{current_v}][v{i}]concat=n=2:v=1:a=0[xv{i}]")
+            parts.append(f"[{current_a}][a{i}]concat=n=2:v=0:a=1[xa{i}]")
+        else:
+            parts.append(f"[{current_v}]tpad=stop_mode=clone:"
+                         f"stop_duration={duration:.3f}[pv{i}]")
+            parts.append(f"[pv{i}][v{i}]xfade=transition={name}:"
+                         f"duration={duration:.3f}:"
+                         f"offset={cumulative:.3f}[xv{i}]")
+            parts.append(f"[{current_a}]apad=whole_dur="
+                         f"{cumulative+duration:.3f}[pa{i}]")
+            parts.append(f"[pa{i}][a{i}]acrossfade=d={duration:.3f}"
+                         f":c1=tri:c2=tri[xa{i}]")
+        current_v, current_a = f"xv{i}", f"xa{i}"
+        cumulative += durations[i]
+    music_expr,sfx_events=_music_presentation(plan)
+    music_index=len(segments)
+    parts.append(f"[{current_a}]volume=0.64[g]")
+    if music_expr is None:
+        parts.append(f"[{music_index}:a]aresample=48000,"
+                     f"aformat=channel_layouts=stereo,"
+                     f"atrim=duration={d},asetpts=PTS-STARTPTS,"
+                     f"volume=0.32[m]")
+    else:
+        parts.append(f"[{music_index}:a]aresample=48000,"
+                     f"aformat=channel_layouts=stereo,"
+                     f"atrim=duration={d},asetpts=PTS-STARTPTS,"
+                     f"volume='{music_expr}':eval=frame[m]")
+    labels=["[g]","[m]"]
+    for i,event in enumerate(sfx_events):
+        frag,label=_sfx_source(event,i)
+        parts.append(frag); labels.append(f"[{label}]")
+    parts.append("".join(labels)
+                 +f"amix=inputs={len(labels)}:duration=first"
+                 ":dropout_transition=0:normalize=0,"
+                 "alimiter=limit=0.94:latency=1[a]")
+    candidate=media.prepare_candidate(root/"candidate.mp4")
+    inputs=[]
+    for name in segments:
+        inputs += ["-protocol_whitelist","file,pipe","-i",root/name]
+    inputs += ["-ss",f"{start:.9f}","-protocol_whitelist","file,pipe",
+               "-i",music]
+    progress("場面遷移（xfade）と連続BGMを合成中")
+    media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                *inputs,"-filter_complex",";".join(parts),
+                "-map",f"[{current_v}]","-map","[a]","-t",d,
+                "-c:v","libx264","-preset",
+                "ultrafast" if draft else "fast",
+                "-crf","28" if draft else "17",
+                "-pix_fmt","yuv420p","-r",str(FPS),
+                "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
+                "-movflags","+faststart",candidate],timeout=1200,
+               progress_fraction=progress_fraction,
+               total_seconds=float(d) if progress_fraction is not None
+               else None)
+    media.verify_candidate(candidate,expected_seconds=float(d),
+                           ffprobe=ffprobe,tolerance=0.15)
+    if draft:
+        info=media.probe(candidate,ffprobe)
+        v=media.stream(info,"video"); vd=media.duration(info,"video")
+        return candidate,{"status":"DRAFT","frames":round(vd*FPS),
+            "fps":60.0,"video_seconds":vd,
+            "audio_seconds":media.duration(info,"audio"),
+            "width":v.get("width"),"height":v.get("height"),
+            "music_and_game_mix":
+                "original_recording_audio_plus_continuous_music",
+            "gpu_filter_execution":"NOT_USED",
+            "video_encoder":"libx264",
+            "transitions":[name for name,_ in transitions]}
+    qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
+    qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
+    qa["gpu_filter_execution"]="NOT_USED"
+    qa["video_encoder"]="libx264"
+    qa["transitions"]=[name for name,_ in transitions]
+    return candidate,qa
+
+
+def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+    """Join segments; xfade variety in auto mode, concat otherwise.
+
+    An xfade failure (old FFmpeg build, odd segment) falls back to
+    the concat join and records it in QA instead of stopping the
+    production."""
+    transitions=_plan_transitions(plan) if isinstance(plan,dict) else None
+    if transitions and _ffmpeg_has_filter(ffmpeg,"xfade"):
+        try:
+            return _assemble_xfade(
+                root,segments,music,plan,start,ffmpeg,ffprobe,progress,
+                transitions,draft=draft,aspect=aspect,
+                progress_fraction=progress_fraction)
+        except media.MediaError:
+            candidate,qa=_assemble_concat(
+                root,segments,music,plan,start,ffmpeg,ffprobe,progress,
+                draft=draft,aspect=aspect,
+                progress_fraction=progress_fraction)
+            qa["transition_fallback"]="concat"
+            return candidate,qa
+    return _assemble_concat(
+        root,segments,music,plan,start,ffmpeg,ffprobe,progress,
+        draft=draft,aspect=aspect,progress_fraction=progress_fraction)
+

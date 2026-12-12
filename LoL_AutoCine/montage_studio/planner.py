@@ -291,7 +291,8 @@ def _camera(group, sync, start, end, intensity, energy, index):
 
 
 def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: int,
-              preferences=Preferences(), energy_at=None, climax_frame=None):
+              preferences=Preferences(), energy_at=None, climax_frame=None,
+              downbeat_times=None):
     """Chronological non-overlapping source groups; align peak impact to actual beat.
     Each shot is a continuous 1x stretch, no warping or synthetic frames.
 
@@ -346,6 +347,21 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         number(e.match_time, "event time")
     beats = sorted(set(frame(x) for x in beat_times))
     beats = [b for b in beats if 0 <= b < music_frames]
+    # Optional Beat This! downbeats (bar heads).  Absent/invalid input
+    # is exactly the old behaviour; valid downbeats only bias the
+    # existing beat-choice score, never move a kill off a beat.
+    downbeats = []
+    if downbeat_times is not None:
+        if isinstance(downbeat_times, (str, bytes, dict)):
+            raise PlanError("ダウンビート一覧が不正です")
+        for downbeat in downbeat_times:
+            number(downbeat, "downbeat time")
+            if downbeat < 0:
+                raise PlanError("ダウンビート時刻が負です")
+        downbeats = sorted({frame(x) for x in downbeat_times})
+        downbeats = [b for b in downbeats if 0 <= b < music_frames]
+    downbeat_set = set(downbeats)
+    beat_period = _beat_period(beats)
     selected = sorted((e for e in events
                        if (preferences.include_deaths or e.role!="death")
                        and (preferences.include_assists or e.role!="assist")),
@@ -456,6 +472,21 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                     if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
                     if end-cursor>MAX_SHOT_FRAMES:continue
                     score=abs(before-max_before)+abs((end-b)-max_after)
+                    if downbeat_set:
+                        # Bar-head anchors read as musical phrases.
+                        # The finale gets the strongest pull (drop on
+                        # a downbeat); ordinary shots a smaller one.
+                        if b in downbeat_set:
+                            score -= 90 if i == len(groups) - 1 else 30
+                        # Prefer shot lengths spanning whole bars:
+                        # ending on a downbeat, or a duration close
+                        # to a multiple of four beats.
+                        if end in downbeat_set:
+                            score -= 24
+                        if beat_period:
+                            bar = 4 * beat_period
+                            remainder = (end - cursor) % bar
+                            score += min(remainder, bar - remainder) * 0.08
                     if before>max_before:
                         # Tier B: only when no normal-window beat fits.
                         score+=EXTENSION_PENALTY+4*(before-max_before)
@@ -564,12 +595,14 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             "楽曲区間を長くすると改善します")
     finale = shots[-1]
     return {"schema":SCHEMA,"fps":FPS,"status":"PLAN_ONLY", "duration_frames":cursor,
-            "beat_frames":beats,"shots":[asdict(s) for s in shots],
+            "beat_frames":beats,"downbeat_frames":downbeats,
+            "shots":[asdict(s) for s in shots],
             "omitted_event_ids":omitted,"mode":"recording_preview",
             "capture_qa":"NOT_RUN","reference_analysis":"NOT_RUN",
             "warnings":warnings,
             "beat_alignment":{
                 "beat_count":len(beats),
+                "downbeat_count":len(downbeats),
                 "first_beat_seconds":(round(first_beat_seconds,3)
                                       if first_beat_seconds is not None else None),
                 "music_seconds":round(music_seconds,3),
@@ -655,6 +688,10 @@ def truncate_plan(plan, keep_count, event):
     })
     plan["shots"] = kept
     plan["duration_frames"] = kept[-1]["output_end"]
+    if isinstance(plan.get("downbeat_frames"), list):
+        plan["downbeat_frames"] = [
+            b for b in plan["downbeat_frames"]
+            if isinstance(b, int) and b < plan["duration_frames"]]
     if isinstance(plan.get("beat_frames"), list):
         plan["beat_frames"] = [b for b in plan["beat_frames"]
                                if isinstance(b, int)

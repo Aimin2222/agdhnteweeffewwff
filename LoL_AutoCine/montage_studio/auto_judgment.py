@@ -207,6 +207,16 @@ def build_auto_judgment(plan):
         if is_final:
             score += 0.08
             reasons.append("最終ショット")
+        motion = (plan.get("scene_motion") or {}).get(shot.get("shot_id"))
+        if isinstance(motion, (int, float)) \
+                and not isinstance(motion, bool):
+            motion = _clamp01(motion)
+            # Busy footage already carries energy; calm footage
+            # gets a little more presentation help.
+            score += (0.5 - motion) * 0.08
+            reasons.append(f"映像の動き {motion:.2f}")
+        else:
+            motion = None
         if anchor_role == "kill":
             score += 0.03
         elif anchor_role == "assist":
@@ -235,6 +245,7 @@ def build_auto_judgment(plan):
             "multi_kill": multi_kill,
             "energy": round(energy, 4),
             "energy_source": energy_source,
+            "motion": round(motion, 4) if motion is not None else None,
             "bpm": round(bpm, 3) if bpm is not None else None,
             "score": score,
             "tier": tier,
@@ -306,7 +317,8 @@ def auto_judgment_summary(judgment):
 
 
 def styles_for_plan(plan, base_style, *, effects=None, callout=False,
-                    effects_auto=False):
+                    effects_auto=False, presentation_model=None,
+                    ollama_request=None):
     """Per-shot styles for preview and production (shared calculation).
 
     Manual mode is exactly the old behaviour: one user-selected
@@ -327,6 +339,43 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
             or judgment.get("schema") != SCHEMA \
             or len(judgment.get("shots") or []) != len(plan["shots"]):
         judgment = build_auto_judgment(plan)
+        plan["auto_judgment"] = judgment
+    # Optional local-AI presentation choice.  Enabled only by an
+    # explicit model argument or optional_tools config/env; any
+    # failure keeps the rule judgment above unchanged.
+    from .optional_tools import (choose_presentation_ollama,
+                                 optional_config)
+    tool_config = optional_config(
+        {"optional_tools": (plan.get("optional_tools") or {}).get(
+            "config") or {}})
+    if presentation_model:
+        tool_config["ollama_presentation"] = True
+        tool_config["ollama_model"] = presentation_model
+    choice, ai_report = choose_presentation_ollama(
+        plan, judgment, tool_config, request=ollama_request)
+    judgment["ollama_presentation"] = ai_report
+    if choice:
+        choice_by_id = {row["shot_id"]: row for row in choice}
+        judged = []
+        for shot, row in zip(plan["shots"], judgment["shots"]):
+            picked = choice_by_id[row["shot_id"]]
+            row = dict(row)
+            row["tier"] = picked["tier"]
+            row["tier_label"] = TIER_LABELS[picked["tier"]]
+            row["effects"] = _shot_effects(
+                picked["tier"], row.get("energy", 0.5),
+                row.get("index", 0), bool(row.get("multi_kill")),
+                bool(row.get("is_final")))
+            row["presentation"] = build_presentation(
+                shot, row, plan.get("beat_frames") or (),
+                grade_name=picked["grade"],
+                transition=picked["transition"],
+                callout_scale=picked["callout_scale"])
+            row["reasons"] = list(row.get("reasons") or []) + [
+                "ローカルAIが演出を選択"]
+            judged.append(row)
+        judgment["shots"] = judged
+        judgment["provider"] = "OLLAMA_PRESENTATION_RULE_FALLBACK"
         plan["auto_judgment"] = judgment
     by_id = {row["shot_id"]: row for row in judgment["shots"]}
     styles = {}
