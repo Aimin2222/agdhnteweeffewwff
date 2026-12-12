@@ -1849,7 +1849,7 @@ class Studio:
         from . import media
         from .project import VIDEO
         try:
-            _ffmpeg,ffprobe=media.tools()
+            _ffmpeg,ffprobe=media.tools(prefer_nvenc=False)
             video=media.local_file(str(recording),VIDEO)
             info=media.probe(video,ffprobe)
             return media.duration(info,"video")
@@ -2102,7 +2102,7 @@ class Studio:
         if not same_match:
             return None, "同じ試合の連続録画であることを確認してください"
         try:
-            ffmpeg, _ffprobe = media.tools()
+            ffmpeg, _ffprobe = media.tools(prefer_nvenc=False)
             video = media.local_file(recording, VIDEO)
             source_info = media.probe(video, _ffprobe)
             sync, _report = read_clock_sync_auto(
@@ -2216,7 +2216,7 @@ class Studio:
     def _detect_climax_sync(self, music):
         """Decode the whole music file; climax + BPM/beat analysis."""
         from . import media
-        ffmpeg, ffprobe = media.tools()
+        ffmpeg, ffprobe = media.tools(prefer_nvenc=False)
         result, energy, _seconds, total, analysis = detect_file(
             music, ffmpeg, ffprobe, return_analysis=True)
         return result, energy, analysis, total
@@ -2495,7 +2495,7 @@ class Studio:
         if not recording:
             return None, "録画を登録してください"
         try:
-            ffmpeg, ffprobe = media.tools()
+            ffmpeg, ffprobe = media.tools(prefer_nvenc=False)
             video = media.local_file(recording, VIDEO)
             source_info = media.probe(video, ffprobe)
             sync = recording_only_sync(media.duration(source_info, "video"))
@@ -3991,7 +3991,7 @@ class Studio:
                     "先に撮影するか、タイムラインで確認してください"))
                 return
             root = Path(tempfile.mkdtemp(prefix=DRAFT_PREFIX))
-            ffmpeg, _ffprobe = media.tools()
+            ffmpeg, _ffprobe = media.tools(prefer_nvenc=False)
             thumbs = {}
             for shot in plan["shots"]:
                 dst = root / f"thumb-{shot['shot_id']}.png"

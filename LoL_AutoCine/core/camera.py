@@ -140,6 +140,40 @@ def ema_step(previous: float, target: float, dt: float, tau: float) -> float:
     return previous + (target - previous) * ema_alpha(dt, tau)
 
 
+# --- Critically damped pose filter (fix36) ---
+# An EMA's velocity jumps the moment the target velocity changes
+# (cue window edges, scene-key joins), and that jump is exactly
+# the remaining "gaku" in conventional filming.  A critically
+# damped second-order filter has continuous velocity and no
+# overshoot.  smooth_time is its low-frequency group delay, so
+# the director evaluates the plan FILTER_LEAD_SECONDS ahead to
+# cancel most of that delay: stronger smoothing without the
+# kill-moment dolly/orbit arriving late.
+OFFSET_SMOOTH_TIME = 0.24
+ROTATION_SMOOTH_TIME = 0.20
+FOV_SMOOTH_TIME = 0.18
+FILTER_LEAD_SECONDS = 0.12
+
+
+def critically_damped_step(value: float, velocity: float,
+                           target: float, dt: float,
+                           smooth_time: float) -> tuple:
+    """Exact critically-damped step toward a held target.
+
+    Returns (new_value, new_velocity).  Frame-rate independent
+    (analytic solution), velocity-continuous, never overshoots
+    a step input."""
+    if dt <= 0.0 or smooth_time <= 0.0:
+        return float(target), 0.0
+    omega = 2.0 / smooth_time
+    decay = math.exp(-omega * dt)
+    offset = value - target
+    slope = velocity + omega * offset
+    new_value = target + (offset + slope * dt) * decay
+    new_velocity = (velocity - omega * slope * dt) * decay
+    return new_value, new_velocity
+
+
 def _hermite(a: float, b: float, ta: float, tb: float, u: float) -> float:
     """2点間を滑らかにつなぐHermite補間。"""
     u = max(0.0, min(1.0, u))
@@ -906,32 +940,54 @@ class CameraPlan:
         return rot
 
 
+def _soft_cap(delta: float, cap: float) -> float:
+    """tanh soft cap: identity for small deltas, asymptote cap.
+
+    A hard clamp makes velocity drop discontinuously to the cap
+    speed; the soft cap bends into it, so the guard itself does
+    not become a jerk source."""
+    if cap <= 0:
+        return 0.0
+    ratio = delta / cap
+    return cap * math.tanh(ratio)
+
+
 def limit_camera_post(target: dict, previous: dict | None, elapsed: float,
                       *, slow_api: bool) -> dict:
-    """Bound per-request camera jumps when Riot's Replay API is sluggish.
+    """Bound per-request camera jumps (screen-motion safety guard).
 
-    This is a *screen motion* safety guard, not a new camera coordinate system.
-    TargetLock / calibrated offsets / player attachment remain unchanged.
-    We only constrain FOV, offset and Euler angles after a measured slow POST;
-    first frame, heartbeat, and normal-latency POSTs remain unmodified.
-    """
-    if not slow_api or not previous:
+    This is not a new camera coordinate system.  TargetLock /
+    calibrated offsets / player attachment remain unchanged; we
+    only constrain FOV, offset and Euler angles relative to the
+    last sent pose.  First frame / heartbeat (no previous pose)
+    pass through unmodified.
+
+    fix36: the guard now also runs on fast APIs with generous
+    caps, so a single teleporting pose (plan kink, clock resync)
+    is bent into a fast-but-continuous move instead of a jump
+    frame; on a slow API the caps tighten to the previous
+    values.  Caps are soft (tanh) so hitting them does not
+    itself step the velocity."""
+    if not previous:
         return target
     dt = max(0.016, min(0.35, float(elapsed)))
+    fov_rate, offset_rate, rot_rate = (
+        (22.0, 420.0, 42.0) if slow_api else (45.0, 900.0, 90.0))
     result = dict(target)
     if 'fieldOfView' in target and 'fieldOfView' in previous:
         before = float(previous['fieldOfView'])
-        result['fieldOfView'] = before + max(-22.0 * dt,
-                                          min(22.0 * dt, float(target['fieldOfView']) - before))
+        result['fieldOfView'] = before + _soft_cap(
+            float(target['fieldOfView']) - before, fov_rate * dt)
     if 'selectionOffset' in target and 'selectionOffset' in previous:
         new, old = target['selectionOffset'], previous['selectionOffset']
         delta = {key: float(new[key]) - float(old[key]) for key in ('x', 'y', 'z')}
         distance = math.sqrt(sum(value * value for value in delta.values()))
-        # A short bounded movement rather than teleporting toward the next
-        # evaluated Orbit pose after a 100-240ms blocking HTTPS request.
-        fraction = min(1.0, (420.0 * dt) / distance) if distance > 0 else 1.0
-        result['selectionOffset'] = {key: float(old[key]) + delta[key] * fraction
-                                     for key in ('x', 'y', 'z')}
+        if distance > 0:
+            capped = _soft_cap(distance, offset_rate * dt)
+            fraction = capped / distance
+            result['selectionOffset'] = {
+                key: float(old[key]) + delta[key] * fraction
+                for key in ('x', 'y', 'z')}
     if 'cameraRotation' in target and 'cameraRotation' in previous:
         old, new = previous['cameraRotation'], target['cameraRotation']
         values = {}
@@ -941,7 +997,7 @@ def limit_camera_post(target: dict, previous: dict | None, elapsed: float,
             else:
                 prior = float(old[key])
                 angle_delta = (float(angle) - prior + 180.0) % 360.0 - 180.0
-                values[key] = prior + max(-42.0 * dt, min(42.0 * dt, angle_delta))
+                values[key] = prior + _soft_cap(angle_delta, rot_rate * dt)
         result['cameraRotation'] = values
     return result
 
@@ -965,6 +1021,10 @@ class CameraDirector:
         self._smooth_fov = None
         self._smooth_offset = None
         self._smooth_rot = None
+        # Critically-damped filter velocities (fix36).
+        self._smooth_fov_vel = 0.0
+        self._smooth_offset_vel = (0.0, 0.0, 0.0)
+        self._smooth_rot_vel = {}
         self._stop = threading.Event()
         self._th: Optional[threading.Thread] = None
         # fix26: every start/stop bumps the generation.  A worker from
@@ -1002,6 +1062,12 @@ class CameraDirector:
     # 1s cap, so a dead API / broken plan can never spin at 144Hz.
     _BACKOFF_BASE = 0.05
     _BACKOFF_CAP = 1.0
+
+    def _reset_smoothing(self) -> None:
+        self._smooth_fov = self._smooth_offset = self._smooth_rot = None
+        self._smooth_fov_vel = 0.0
+        self._smooth_offset_vel = (0.0, 0.0, 0.0)
+        self._smooth_rot_vel = {}
 
     def _is_current(self, generation: int, stop_event) -> bool:
         return not stop_event.is_set() \
@@ -1049,7 +1115,7 @@ class CameraDirector:
         self._recent_render_ms = 0.0
         self._diag_samples = []
         self._adaptive_api_dt = self.api_dt
-        self._smooth_fov = self._smooth_offset = self._smooth_rot = None
+        self._reset_smoothing()
         self._last_speed = None
         self._sent_speed = None
         self.consecutive_errors = 0
@@ -1162,7 +1228,7 @@ class CameraDirector:
                             "playback time is not a finite number")
                     if clock.observe(observed):
                         # A seek is exceptional: avoid interpolating across a cut.
-                        self._smooth_fov = self._smooth_offset = self._smooth_rot = None
+                        self._reset_smoothing()
                         self._last_render_body = None
                     self.max_clock_drift = max(self.max_clock_drift, abs(clock.drift))
                     self._last_sync = time.perf_counter()
@@ -1183,24 +1249,46 @@ class CameraDirector:
 
                 body = {}
                 # Prediction: pose for when this write will land,
-                # not for now (see predict_lead_seconds).  Playback
-                # speed stays on the real clock above.
-                t_pose = t + predict_lead_seconds(self._recent_render_ms)
+                # not for now (see predict_lead_seconds), plus
+                # FILTER_LEAD_SECONDS cancelling most of the
+                # critically-damped filter's group delay so the
+                # stronger smoothing does not make the kill-moment
+                # move arrive late.  Playback speed stays on the
+                # real clock above.
+                t_pose = (t + predict_lead_seconds(self._recent_render_ms)
+                          + FILTER_LEAD_SECONDS)
                 if plan.style in CINEMA_STYLES or plan.camera_control_mode in ("fixed_auto", "full_auto"):
                     target_fov = float(plan.fov_at(t_pose))
                     if not math.isfinite(target_fov):
                         raise ValueError(f"plan fov is not finite: {target_fov!r}")
-                    alpha = ema_alpha(real_dt, FOV_FILTER_TAU) if self._smooth_fov is not None else 1.0
-                    self._smooth_fov = target_fov if self._smooth_fov is None else self._smooth_fov + (target_fov - self._smooth_fov) * alpha
+                    if self._smooth_fov is None:
+                        self._smooth_fov = target_fov
+                        self._smooth_fov_vel = 0.0
+                    else:
+                        (self._smooth_fov,
+                         self._smooth_fov_vel) = critically_damped_step(
+                            self._smooth_fov, self._smooth_fov_vel,
+                            target_fov, real_dt, FOV_SMOOTH_TIME)
                     body["fieldOfView"] = round(self._smooth_fov, 3)
                 if rig is not None and rig.mode == "fps":
                     target_offset = tuple(float(v) for v in plan.offset_at(t_pose))
                     if len(target_offset) != 3 or not all(
                             math.isfinite(v) for v in target_offset):
                         raise ValueError(f"plan offset is not finite xyz: {target_offset!r}")
-                    smoothing = 0.16 if plan.smart_composition else OFFSET_FILTER_TAU
-                    alpha = ema_alpha(real_dt, smoothing) if self._smooth_offset is not None else 1.0
-                    self._smooth_offset = target_offset if self._smooth_offset is None else tuple(a + (b - a) * alpha for a, b in zip(self._smooth_offset, target_offset))
+                    smooth_time = (0.30 if plan.smart_composition
+                                   else OFFSET_SMOOTH_TIME)
+                    if self._smooth_offset is None:
+                        self._smooth_offset = target_offset
+                        self._smooth_offset_vel = (0.0, 0.0, 0.0)
+                    else:
+                        stepped = [critically_damped_step(
+                            a, v, b, real_dt, smooth_time)
+                            for a, v, b in zip(self._smooth_offset,
+                                               self._smooth_offset_vel,
+                                               target_offset)]
+                        self._smooth_offset = tuple(v for v, _ in stepped)
+                        self._smooth_offset_vel = tuple(
+                            v for _, v in stepped)
                     x, y, z = self._smooth_offset
                     body["selectionOffset"] = {"x": x, "y": y, "z": z}
                     self.min_cam_height = y if self.min_cam_height is None else min(self.min_cam_height, y)
@@ -1211,14 +1299,21 @@ class CameraDirector:
                                 and not isinstance(v, bool)
                                 and math.isfinite(v) for v in rot.values()):
                             raise ValueError(f"plan rotation is not finite: {rot!r}")
-                        alpha_r = ema_alpha(real_dt, ROTATION_FILTER_TAU) if self._smooth_rot is not None else 1.0
                         if self._smooth_rot is None:
                             self._smooth_rot = {k: float(v) for k, v in rot.items()}
+                            self._smooth_rot_vel = {
+                                k: 0.0 for k in rot}
                         else:
                             for k, target in rot.items():
                                 prev = self._smooth_rot.get(k, float(target))
                                 delta = (float(target) - prev + 180.0) % 360.0 - 180.0
-                                self._smooth_rot[k] = prev + delta * alpha_r
+                                value, vel = critically_damped_step(
+                                    prev,
+                                    self._smooth_rot_vel.get(k, 0.0),
+                                    prev + delta, real_dt,
+                                    ROTATION_SMOOTH_TIME)
+                                self._smooth_rot[k] = value
+                                self._smooth_rot_vel[k] = vel
                         body["cameraRotation"] = dict(self._smooth_rot)
 
                 # 60Hz API write cadence. This avoids saturating the local HTTPS Replay API.
@@ -1247,6 +1342,7 @@ class CameraDirector:
                             aimed["x"] = previous_yaw + (aimed["x"] - previous_yaw + 180.0) % 360.0 - 180.0
                         body["cameraRotation"] = aimed
                         self._smooth_rot = dict(aimed)
+                        self._smooth_rot_vel = {k: 0.0 for k in aimed}
                     if not self._is_current(generation, stop_event):
                         return
                     api_t0 = time.perf_counter()
@@ -1262,13 +1358,18 @@ class CameraDirector:
                                               else 0.35 * api_ms + 0.65 * self._recent_render_ms)
                     self.api_calls += 1
                     self.max_api_latency_ms = max(self.max_api_latency_ms, api_ms)
-                    # Keep slow HTTP calls from monopolizing the animation loop.
-                    # Recover gradually if the Replay API becomes responsive.
-                    desired = max(self.api_dt, min(0.140, api_ms * 0.00130))
-                    self._adaptive_api_dt += (desired - self._adaptive_api_dt) * 0.22
+                    # Keep slow HTTP calls from monopolizing the
+                    # animation loop, but measure the cadence from
+                    # the send START: stamping completion made the
+                    # real period latency + adaptive_dt (a 45ms API
+                    # at a 58ms cadence sent only ~10 poses/s, and
+                    # the held pose jumped at every write -- fix36).
+                    desired = max(self.api_dt,
+                                  min(0.120, api_ms * 0.00105))
+                    self._adaptive_api_dt += (desired - self._adaptive_api_dt) * 0.35
                     if api_ms >= 25.0:
                         self.api_slow_calls += 1
-                    self._last_api_send = time.perf_counter()
+                    self._last_api_send = api_t0
 
                 # Protect Replay API from two alternating high-frequency
                 # write streams (render + playback). Sudden speed changes

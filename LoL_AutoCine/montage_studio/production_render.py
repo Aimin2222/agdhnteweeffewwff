@@ -230,22 +230,58 @@ def protected_ranges(shot):
     return ranges
 
 
-# A cutaway shorter than the crossfade never reaches full 3D and
+# A cutaway shorter than its crossfade never reaches full 3D and
 # reads as a blink/jump, not a camera move (Aimin 2026-12-11:
 # short 3D inserts at both shot ends made the montage jerk).
-# 18 frames = the 0.30s crossfade at 60fps; the old 12-frame
-# (0.2s) tail insert is dropped and that stretch stays recording.
+# 18 frames (0.30s) is the shortest range that can still host a
+# real dissolve plus a >=0.1s full-3D plateau once the fade is
+# shortened to fit the range (_cutaway_fade_seconds); the old
+# 12-frame (0.2s) tail insert is dropped and that stretch stays
+# recording.
 MIN_CUTAWAY_FRAMES=18
-# Crossfade half-width at each cutaway boundary (seconds).  The
-# fade is centred on the boundary: half before it the 3D camera
-# starts mixing in, half after it is fully 3D (and vice versa
-# on the way back).  The kill is >=1.2s from any boundary, so a
-# crossfade never touches the kill moment.  Lengthened
-# 0.30 -> 0.40s (Aimin 2026-12-12: still a slight jump at the
-# recording <-> 3D switch); the descent start already matches
-# the recording angle, so a longer dissolve reads as a camera
-# move instead of a cut.
-CUTAWAY_CROSSFADE_SECONDS=0.40
+# Crossfade width at each cutaway boundary (seconds, fix36-B).
+# The fade is centred on the boundary: half before it the 3D
+# camera starts mixing in, half after it is fully 3D (and vice
+# versa on the way back).  The kill is >=1.2s from any boundary,
+# so even the 0.35s half-width ends >=0.85s before the kill and
+# a crossfade never touches the kill moment.  Lengthened
+# 0.30 -> 0.40 -> 0.70s (Aimin 2026-12-12: make the camera and
+# the recording <-> 3D switch smoother, scenes connected); the
+# descent start already matches the recording angle, so a
+# longer dissolve reads as one continuous camera move instead
+# of a cut.  Short ranges get a proportionally shorter fade
+# (see _cutaway_fade_seconds) so they still reach full 3D.
+CUTAWAY_CROSSFADE_SECONDS=0.70
+# Weak temporal blend applied ONLY inside a transition window
+# (cutaway crossfade / scene xfade), fix36-B: 1/8 of the
+# previous frame softens the velocity discontinuity at the
+# switch (the perceived "jump") without ghosting the rest of
+# the shot -- outside the window the filter is bypassed and
+# the picture is bit-identical to no tmix at all.
+TRANSITION_TMIX_WEIGHTS="1 7"
+
+
+def _cutaway_fade_seconds(a,b,n):
+    """Crossfade width for one cutaway range (a, b) of n frames.
+
+    The full CUTAWAY_CROSSFADE_SECONDS wherever the range can
+    host it; shortened for short ranges so the 3D picture still
+    reaches full opacity for a >=0.1s plateau instead of
+    swelling and retreating without ever arriving (the blink
+    MIN_CUTAWAY_FRAMES guards against).  An edge range (touching
+    the shot start/end) fades at one boundary only, so half the
+    fade sits inside it; an interior range fades at both ends.
+    Never below 0.20s: a kept range always dissolves, never cuts.
+    """
+    length=(b-a)/FPS
+    if a==0 or b==n:
+        cap=2*max(0.0,length-0.10)
+    else:
+        cap=max(0.0,length-0.10)
+    # Floor to whole milliseconds so rounding never eats the
+    # guaranteed 0.1s full-3D plateau.
+    return math.floor(min(CUTAWAY_CROSSFADE_SECONDS,
+                          max(0.20,cap))*1000+1e-6)/1000
 
 
 def cutaway_ranges(shot):
@@ -293,13 +329,16 @@ def _cutaway_graph(ranges,n):
     already normalized/trimmed to n frames.  Output label [v].
     Each range gets its own alpha-faded branch of [cam] and an
     overlay whose enable window is widened by the crossfade
-    half-width, so the switch is a 0.30s crossfade centred on
-    the boundary instead of a hard cut between two very
-    different angles (the jerk Aimin reported).  A range touching
-    the shot start/end does not fade at that edge: the descent
+    half-width, so the switch is a long crossfade (0.70s where
+    the range allows, _cutaway_fade_seconds) centred on the
+    boundary instead of a hard cut between two very different
+    angles (the jerk Aimin reported).  A range touching the
+    shot start/end does not fade at that edge: the descent
     start already matches the recording angle, and the finale
-    tail should linger, not dissolve away."""
-    half=CUTAWAY_CROSSFADE_SECONDS/2
+    tail should linger, not dissolve away.  fix36-B: a weak
+    tmix (TRANSITION_TMIX_WEIGHTS) runs only inside the fade
+    windows, softening the remaining velocity jump at the
+    switch; the kill sits >=0.85s outside every window."""
     parts=[]
     if len(ranges)==1:
         parts.append("[cam]split=1[cam0]")
@@ -307,19 +346,32 @@ def _cutaway_graph(ranges,n):
         labels="".join(f"[cam{i}]" for i in range(len(ranges)))
         parts.append(f"[cam]split={len(ranges)}{labels}")
     current="game"
+    windows=[]
     for i,(a,b) in enumerate(ranges):
+        fade=_cutaway_fade_seconds(a,b,n)
+        half=fade/2
         fades="format=yuva420p"
         if a>0:
-            fades+=f",fade=t=in:st={max(0.,a/FPS-half):.6f}:d={CUTAWAY_CROSSFADE_SECONDS:.3f}:alpha=1"
+            fades+=f",fade=t=in:st={max(0.,a/FPS-half):.6f}:d={fade:.3f}:alpha=1"
+            windows.append((max(0.,a/FPS-half),a/FPS+half))
         if b<n:
-            fades+=f",fade=t=out:st={max(0.,b/FPS-half):.6f}:d={CUTAWAY_CROSSFADE_SECONDS:.3f}:alpha=1"
+            fades+=f",fade=t=out:st={max(0.,b/FPS-half):.6f}:d={fade:.3f}:alpha=1"
+            windows.append((max(0.,b/FPS-half),min(n/FPS,b/FPS+half)))
         parts.append(f"[cam{i}]{fades}[camf{i}]")
         lo=max(0.,a/FPS-half) if a>0 else 0.
         hi=min(n/FPS,b/FPS+half) if b<n else n/FPS
-        out_label="v" if i==len(ranges)-1 else f"mix{i}"
+        out_label="vmix" if i==len(ranges)-1 else f"mix{i}"
         parts.append(f"[{current}][camf{i}]overlay=shortest=1:eof_action=endall:"
                      f"enable='gte(t,{lo:.6f})*lt(t,{hi:.6f})'[{out_label}]")
         current=out_label
+    if windows:
+        gate="+".join(f"between(t,{lo:.6f},{hi:.6f})"
+                      for lo,hi in windows)
+        parts.append(f"[vmix]tmix=frames=2:"
+                     f"weights='{TRANSITION_TMIX_WEIGHTS}':"
+                     f"enable='{gate}'[v]")
+    else:
+        parts.append("[vmix]null[v]")
     return ";".join(parts)+";"
 
 
@@ -590,6 +642,133 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
         f"\\fad(250,300)}}{safe}\n")
 
 
+# fix36-E LUT grading (research/gpu-effects-apps.md 4.6): when a
+# .cube LUT is present it replaces the eq/curves/colorbalance
+# unified grade below (lolnam-style LUT grading); when none is
+# present -- the default, nothing is bundled -- the filter string
+# is byte-identical to before.  Discovery, in order: the
+# MONTAGE_GRADE_LUT environment variable, grade.cube beside the
+# app root, lut/grade.cube under it.  A missing/invalid LUT never
+# stops production: it falls back to the unified grade.
+_GRADE_LUT_ENV="MONTAGE_GRADE_LUT"
+_GRADE_LUT_MAX_BYTES=16*1024*1024
+
+
+def _grade_lut_candidates():
+    candidates=[]
+    env=os.environ.get(_GRADE_LUT_ENV,"").strip()
+    if env:
+        candidates.append(Path(env).expanduser())
+    root=Path(__file__).resolve().parent.parent
+    candidates += [root/"grade.cube", root/"lut"/"grade.cube"]
+    return candidates
+
+
+@lru_cache(maxsize=8)
+def _valid_cube_lut(path, mtime_ns, size_bytes):
+    """True for a plausible .cube 3D LUT (bounded, right shape)."""
+    try:
+        if size_bytes<=0 or size_bytes>_GRADE_LUT_MAX_BYTES:
+            return False
+        if any(ch in path for ch in ",;[]\n\r"):
+            return False
+        lut_size=None
+        data_lines=0
+        with open(path,encoding="utf-8",errors="strict") as handle:
+            for line in handle:
+                stripped=line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith("LUT_3D_SIZE"):
+                    parts=stripped.split()
+                    if len(parts)!=2:
+                        return False
+                    lut_size=int(parts[1])
+                    if not 2<=lut_size<=64:
+                        return False
+                    continue
+                if stripped[0].isalpha() or stripped[0]=="_":
+                    continue  # TITLE / DOMAIN_* / LUT_1D_SIZE etc.
+                parts=stripped.split()
+                if len(parts)!=3:
+                    return False
+                values=[float(part) for part in parts]
+                if not all(math.isfinite(v) and -0.5<=v<=1.5
+                           for v in values):
+                    return False
+                data_lines+=1
+                if lut_size is not None and data_lines>lut_size**3:
+                    return False
+        return lut_size is not None and data_lines==lut_size**3
+    except (OSError,ValueError,UnicodeDecodeError):
+        return False
+
+
+def find_grade_lut(explicit=None):
+    """Path of the LUT to use, or None for the unified grade.
+
+    ``explicit``: a path to use if valid, "" to force the unified
+    grade, None to discover (env / grade.cube / lut/grade.cube).
+    Never raises."""
+    if explicit is not None:
+        candidates=[Path(explicit).expanduser()] if str(explicit).strip() else []
+    else:
+        candidates=_grade_lut_candidates()
+    for candidate in candidates:
+        try:
+            if candidate.suffix.lower()!=".cube" \
+                    or not candidate.is_file() or candidate.is_symlink():
+                continue
+            resolved=candidate.resolve(strict=True)
+            stat=resolved.stat()
+        except OSError:
+            continue
+        if _valid_cube_lut(str(resolved),stat.st_mtime_ns,stat.st_size):
+            return str(resolved)
+    return None
+
+
+def write_grade_lut(path, size=17):
+    """Write a .cube approximating the unified grade (create-only).
+
+    Warm balance, saturation 0.85, lifted blacks and rolled-off
+    highlights baked into a size^3 cube, for users who want to
+    start from the current look and edit it as a LUT (place the
+    result at grade.cube / lut/grade.cube, or point
+    MONTAGE_GRADE_LUT at it).  Not used automatically."""
+    if type(size) is not int or not 2<=size<=64:
+        raise media.MediaError("LUTサイズは2〜64の整数で指定してください")
+    out=Path(path).expanduser()
+    if out.suffix.lower()!=".cube" or out.exists() or out.is_symlink() \
+            or not out.parent.is_dir():
+        raise media.MediaError("新規 .cube 出力先を指定してください（上書き禁止）")
+    lines=[f'TITLE "montage unified grade (approx)"',
+           f"LUT_3D_SIZE {size}",
+           "DOMAIN_MIN 0.0 0.0 0.0",
+           "DOMAIN_MAX 1.0 1.0 1.0"]
+    # .cube order: red varies fastest, then green, then blue.
+    for blue_i in range(size):
+        for green_i in range(size):
+            for red_i in range(size):
+                rgb=[red_i/(size-1),green_i/(size-1),blue_i/(size-1)]
+                # curves lift/roll-off, then warm balance, then
+                # saturation 0.85 around luma (approx. of eq).
+                rgb=[0.03+0.94*(v**1.04) for v in rgb]
+                rgb=[rgb[0]*1.03,rgb[1]*1.005,rgb[2]*0.955]
+                luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
+                rgb=[luma+(v-luma)*0.85 for v in rgb]
+                lines.append(" ".join(
+                    f"{min(1.0,max(0.0,v)):.6f}" for v in rgb))
+    out.write_text("\n".join(lines)+"\n",encoding="ascii")
+    return str(out)
+
+
+def _lut3d_filter(lut_path):
+    escaped=(lut_path.replace("\\","/").replace(":","\\:")
+             .replace("'","\\'"))
+    return f"lut3d=file='{escaped}':interp=tetrahedral"
+
+
 @lru_cache(maxsize=8)
 def _ffmpeg_has_filter(ffmpeg, name):
     try:
@@ -601,7 +780,8 @@ def _ffmpeg_has_filter(ffmpeg, name):
         return False
 
 
-def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
+def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
+                  lut_path=None):
     if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
             or type(shot.get("output_end")) is not int \
             or shot["output_end"]<=shot["output_start"]:
@@ -624,10 +804,18 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
     # rotation.  Same chain on every scene and mode so recording
     # and 3D footage match; the direction "grade" only nudges
     # contrast a little.
-    vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.85"
-        ":brightness=-0.01"
-        ",curves=all='0/0.03 0.25/0.27 0.75/0.74 1/0.97'"
-        ",colorbalance=rm=0.04:gm=0.01:bm=-0.05:rh=0.02:bh=-0.03")
+    # fix36-E: a present .cube LUT replaces this unified grade
+    # (only the direction contrast nudge stays); no LUT, or an
+    # invalid one, keeps the exact chain below.
+    lut=find_grade_lut(lut_path)
+    if lut:
+        vf=(f"eq=contrast={1.0+.04*grade:.6f},"
+            +_lut3d_filter(lut))
+    else:
+        vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.85"
+            ":brightness=-0.01"
+            ",curves=all='0/0.03 0.25/0.27 0.75/0.74 1/0.97'"
+            ",colorbalance=rm=0.04:gm=0.01:bm=-0.05:rh=0.02:bh=-0.03")
     if name!="clean" and accent>0:
         t=(shot["anchor_output"]-shot["output_start"])/FPS
         vf+=f",eq=brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
@@ -721,19 +909,24 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
     if extra or shot.get("finale_tail"):
         n_frames = shot["output_end"] - shot["output_start"]
         if shot.get("finale_tail") and n_frames > 60:
-            fade_frames = min(72, n_frames // 2)
+            # FINALE_FADE_FRAMES is defined with the audio fade
+            # below; picture and sound share the one length.
+            fade_frames = min(FINALE_FADE_FRAMES, n_frames // 2)
             vf += f",fade=t=out:s={n_frames - fade_frames}:n={fade_frames}"
         else:
             try:
                 scene_index = int(str(shot.get("shot_id", "")).split("-")[-1]) - 1
             except ValueError:
                 scene_index = 0
+            # fix36-B: edge dips lengthened 9/12 -> 18 frames
+            # (0.30s) so a scene eases into the next instead of
+            # blinking through black under the xfade dissolve.
             cycle = scene_index % 3
             if cycle == 1 and n_frames > 36:
-                vf += ",fade=t=in:s=0:n=9"
-                vf += f",fade=t=out:s={n_frames - 9}:n=9"
+                vf += ",fade=t=in:s=0:n=18"
+                vf += f",fade=t=out:s={n_frames - 18}:n=18"
             elif cycle == 2 and n_frames > 36:
-                vf += f",fade=t=out:s={n_frames - 12}:n=12"
+                vf += f",fade=t=out:s={n_frames - 18}:n=18"
     # Kill callout: small name-plate, bottom-left, fade only
     # (2026-12-12 rebuild).  fontfile=None means no font was
     # found: the callout is skipped, never a production stop.
@@ -789,15 +982,34 @@ def _speed_points(style, n):
     return points
 
 
-def _warp_video(label, points, tag):
+def _warp_video(label, points, tag, interpolate=True):
     """Filter fragment time-warping [label] (n frames) per points.
 
     Each piece is trimmed by SOURCE frames, retimed to its output
     length and resampled to 60fps; pieces concat to exactly n
-    frames.  Output label [tag]."""
+    frames.  Output label [tag].
+
+    fix36-B: resampling is blend interpolation, not fps=60
+    nearest-frame duplication.  A 0.4x slow piece under fps=60
+    repeats frames 2-3x unevenly (measured duplicate_ratio
+    0.70, acceleration median 3.37 on a synthetic pan) and reads
+    as judder -- the camera "がくがく" Aimin reported in slow
+    sections.  minterpolate mi_mode=blend crossfades between
+    source frames at the retimed positions (duplicate_ratio
+    0.23, acceleration median 0.10 measured), so slow motion
+    glides; sped-up pieces blend instead of dropping hard.
+    mci (motion-compensated) was measured far slower for no
+    gain here.  interpolate=False (no minterpolate filter in
+    the FFmpeg build) keeps the old fps=60 resample."""
     pieces = len(points) - 1
     if pieces == 1:
         return f"[{label}]null[{tag}];"
+    # setpts renumbers by frame count: minterpolate's output
+    # timestamps otherwise let trim=end_frame pass extra frames
+    # (measured 124 instead of 120 on a synthetic warp).
+    resample = ("minterpolate=fps=60:mi_mode=blend,"
+                "setpts=N/(60*TB)"
+                if interpolate else "fps=60")
     labels = "".join(f"[{tag}s{i}]" for i in range(pieces))
     parts = [f"[{label}]split={pieces}{labels}"]
     for i in range(pieces):
@@ -806,7 +1018,7 @@ def _warp_video(label, points, tag):
         parts.append(
             f"[{tag}s{i}]trim=start_frame={points[i][1]}"
             f":end_frame={points[i + 1][1]},setpts=PTS-STARTPTS,"
-            f"setpts=PTS*{out_len / src_len:.6f},fps=60,"
+            f"setpts=PTS*{out_len / src_len:.6f},{resample},"
             f"tpad=stop_mode=clone:stop_duration=1,"
             f"trim=end_frame={out_len},setpts=PTS-STARTPTS[{tag}p{i}]")
     concat_in = "".join(f"[{tag}p{i}]" for i in range(pieces))
@@ -847,20 +1059,37 @@ def _warp_audio(label, points, tag):
 
 
 # Post-capture stabilization (Aimin 2026-12-12: the 3D camera
-# still jerks a little).  The filmed take is stabilized before it
-# enters the segment graph: vidstab two-pass when the FFmpeg
-# build has it, single-pass deshake otherwise, and the original
-# take when neither is available or stabilization fails -- it
-# must never stop a production.  Smoothing 20 (41-frame window)
-# damps the API-cadence jitter without flattening the slow
-# janetto orbit; maxshift caps the correction so a genuine fast
-# move is not fought; optzoom=1 applies one small static zoom
-# so no black borders appear (crop stays minimal).  The
-# intermediate is CRF 12 so the extra encode does not visibly
-# soften the take.  Draft previews skip it (timing check only).
+# still jerks a little; fix36-B same day: still a bit jerky,
+# make it as smooth as the replay itself, no discomfort,
+# transitions included).  The filmed take is stabilized before
+# it enters the segment graph: vidstab two-pass when the
+# FFmpeg build has it, single-pass deshake otherwise, and the
+# original take when neither is available or stabilization
+# fails -- it must never stop a production.
+#
+# fix36-B strengthening, measured on a synthetic stepped take
+# (camera position updated every 3 frames = API cadence, plus
+# +-3px jitter; camera_diagnostics acceleration): smoothing
+# 20 -> 40 (81-frame / 1.35s lowpass window; the janetto orbit
+# is ~2.5deg/s, far slower than the window, so the intended
+# move survives while the cadence steps are absorbed),
+# detect accuracy 8 -> 15 (the filter default; 8 was needlessly
+# coarse) with shakiness 6, and a 3-frame triangular tmix on
+# the stabilized take only -- a standard motion-blur shutter
+# that turns any residual step into a glide (measured
+# acceleration p95 6.95 -> 0.90 at smoothing 30).  The
+# recording footage is never tmixed, so gameplay stays as
+# sharp as the replay; only the filmed 3D camera, whose
+# cadence is the jerk source, gets the shutter.  maxshift caps
+# the correction so a genuine fast move is not fought;
+# optzoom=1 applies one small static zoom so no black borders
+# appear (crop stays minimal).  The intermediate is CRF 12 so
+# the extra encode does not visibly soften the take.  Draft
+# previews skip it (timing check only).
 # MONTAGE_STABILIZE=0 disables it.
-STABILIZE_SMOOTHING=20
+STABILIZE_SMOOTHING=40
 STABILIZE_MAXSHIFT=32
+STABILIZE_TMIX_WEIGHTS="1 2 1"
 
 
 def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
@@ -902,7 +1131,7 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
                  "-protocol_whitelist","file,pipe","-i",str(capture),
                  "-vf","vidstabdetect=result='"
                  +media.escape_filter_path(trf)
-                 +"':shakiness=5:accuracy=8",
+                 +"':shakiness=6:accuracy=15",
                  "-f","null","-"],None,
                 gpu_decode=bool(gpu_decode),timeout=600)
             used=_call_with_gpu_decode(
@@ -914,6 +1143,7 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
                  +f"':smoothing={STABILIZE_SMOOTHING}"
                  f":maxshift={STABILIZE_MAXSHIFT}"
                  ":crop=keep:optzoom=1:interpol=bicubic"
+                 f",tmix=frames=3:weights='{STABILIZE_TMIX_WEIGHTS}'"
                  ",setsar=1,format=yuv420p",
                  *encode],out,
                 gpu_decode=bool(gpu_decode),timeout=600)
@@ -927,8 +1157,10 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
                 [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
                  *gpu_decode,
                  "-protocol_whitelist","file,pipe","-i",str(capture),
-                 "-vf","deshake=rx=16:ry=16:edge=mirror"
-                 ":blocksize=16,setsar=1,format=yuv420p",
+                 "-vf","deshake=rx=24:ry=24:edge=mirror"
+                 ":blocksize=16"
+                 f",tmix=frames=3:weights='{STABILIZE_TMIX_WEIGHTS}'"
+                 ",setsar=1,format=yuv420p",
                  *encode],out,
                 gpu_decode=bool(gpu_decode),timeout=600)
             if report is not None:
@@ -1141,7 +1373,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
         points=_speed_points(style,n)
         graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawv];"
-        graph+=_warp_video("rawv",points,"v") if points else "[rawv]null[v];"
+        graph+=_warp_video("rawv",points,"v",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawv]null[v];"
         graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
         graph+=(f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                 f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
@@ -1159,7 +1391,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
           *gpu,"-protocol_whitelist","file,pipe","-i",source]
     points=_speed_points(style,n)
     graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
-    graph+=_warp_video("rawgame",points,"game") if points else "[rawgame]null[game];"
+    graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
     use_camera=bool(capture is not None)
     if use_camera:
         capture=media.local_file(capture)
@@ -1168,7 +1400,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
                "-protocol_whitelist","file,pipe","-i",capture]
         graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawcam];"
-        graph+=_warp_video("rawcam",points,"cam") if points else "[rawcam]null[cam];"
+        graph+=_warp_video("rawcam",points,"cam",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawcam]null[cam];"
         graph+=_cutaway_graph(ranges,n)
         start="[v]"
     else:start="[game]"
@@ -1421,6 +1653,51 @@ def _music_presentation(plan):
     return expr, sfx[:24]
 
 
+# Finale fade-out length shared by picture and sound (fix36-B,
+# Aimin: "最後フェードアウトするなら音楽も合わせて").  The
+# picture side is effect_filter's finale fade: min(72, n//2)
+# frames on a finale_tail shot.  The audio side mirrors it
+# exactly so music and game audio reach silence on the same
+# frame the picture reaches black; a plan without a finale
+# tail (manual / truncated) still ends on the same 1.2s ease
+# instead of cutting the music mid-phrase.
+FINALE_FADE_FRAMES=72
+
+
+def _finale_audio_fade_seconds(plan):
+    """Audio fade-out seconds for assemble(), matched to the
+    finale picture fade.  0.0 only for a degenerate plan too
+    short to fade (the mix then stays as it was)."""
+    try:
+        total=plan["duration_frames"]/FPS
+        last=plan["shots"][-1]
+        n=last["output_end"]-last["output_start"]
+    except (KeyError,IndexError,TypeError):
+        return 0.0
+    if last.get("finale_tail") and n>60:
+        fade=min(FINALE_FADE_FRAMES,n//2)/FPS
+    else:
+        fade=FINALE_FADE_FRAMES/FPS
+    fade=min(fade,total/2)
+    return round(fade,3) if fade>=0.05 else 0.0
+
+
+def _audio_fade_filter(plan):
+    """Filter fragment (leading comma) fading the final mix --
+    music AND game audio together, after the limiter so the
+    fade truly reaches silence -- out over the finale picture
+    fade.  curve=hsin (half sine) eases both ends, matching
+    the smoothstep finale pull-back; "" when no fade applies.
+    Total duration and every kill/beat position are unchanged:
+    afade only scales samples inside the last seconds."""
+    fade=_finale_audio_fade_seconds(plan)
+    if not fade:
+        return ""
+    total=plan["duration_frames"]/FPS
+    return (f",afade=t=out:st={total-fade:.3f}:d={fade:.3f}"
+            f":curve=hsin")
+
+
 
 
 def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
@@ -1463,11 +1740,14 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
             f.write(f"file '{name}'\nduration {sec(shot['output_end']-shot['output_start'])}\n")
     candidate=media.prepare_candidate(root/"candidate.mp4")
     music_expr,_=_music_presentation(plan)
+    # fix36-B: music + game audio fade out with the finale
+    # picture fade (both mix branches, concat path).
+    audio_fade=_audio_fade_filter(plan)
     if music_expr is None:
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            "alimiter=limit=0.94:latency=1[a]")
+            f"alimiter=limit=0.94:latency=1{audio_fade}[a]")
     else:
         parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g]",
                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
@@ -1476,7 +1756,7 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
         parts.append("".join(labels)
                      +f"amix=inputs={len(labels)}:duration=first"
                      ":dropout_transition=0:normalize=0,"
-                     "alimiter=limit=0.94:latency=1[a]")
+                     f"alimiter=limit=0.94:latency=1{audio_fade}[a]")
         ag=";".join(parts)
     progress("連続BGMと実プレイ音を合成中")
     media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1",
@@ -1508,7 +1788,8 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
             # rows carry the encoder/profile actually used.
             "assemble_encoder":"copy",
             "assemble_encoder_profile":None,
-            "assemble_gpu_decode":False}
+            "assemble_gpu_decode":False,
+            "audio_fade_out_seconds":_finale_audio_fade_seconds(plan)}
         return candidate,qa
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
@@ -1517,16 +1798,37 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
     qa["assemble_encoder"]="copy"
     qa["assemble_encoder_profile"]=None
     qa["assemble_gpu_decode"]=False
+    qa["audio_fade_out_seconds"]=_finale_audio_fade_seconds(plan)
     return candidate,qa
+
+# Scene-transition width bounds (fix36-B, Aimin: scenes should
+# connect smoothly).  The floor lifts even an old plan's short
+# 0.18-0.30s dissolve to a connected 0.40s; the cap keeps the
+# blend inside the incoming pre-roll approach.  The per-plan
+# defaults live in presentation.build_presentation.
+TRANSITION_MIN_SECONDS=0.40
+TRANSITION_MAX_SECONDS=0.65
+# Slow drift zoom applied to the freeze-padded outgoing tail
+# during a scene xfade (fix36-B): the cloned last frame keeps
+# easing in by this fraction (smoothstep) instead of sitting
+# frozen under the dissolve, so the outgoing scene feels like
+# the camera is still moving as it hands over.  Only the padded
+# tail frames are resampled; the real footage is untouched.
+TRANSITION_TAIL_DRIFT=0.025
+
 
 def _plan_transitions(plan):
     """Per-boundary xfade choices from auto presentation, or None.
 
     Returns a list aligned with shots[:-1] of (name, duration).
-    Duration is capped so the blend ends at least 0.1s before the
-    next shot's kill anchor: the transition lives in pre-roll and
-    never covers the kill moment.  Manual plans return None and
-    keep the concat-copy join."""
+    Duration is floored/capped to
+    [TRANSITION_MIN_SECONDS, TRANSITION_MAX_SECONDS] (fix36-B)
+    and capped so the blend ends at least 0.1s before the next
+    shot's kill anchor: the transition lives in pre-roll and
+    never covers the kill moment.  Total duration and kill/beat
+    positions do not move (the outgoing tail is padded by
+    exactly the transition width).  Manual plans return None
+    and keep the concat-copy join."""
     judgment = plan.get("auto_judgment") or {}
     rows = judgment.get("shots") or []
     shots = plan.get("shots") or []
@@ -1538,12 +1840,15 @@ def _plan_transitions(plan):
         transition = pres.get("transition") or {}
         name = transition.get("name")
         duration = transition.get("duration")
-        if not name or not isinstance(duration, (int, float)):
+        if not name or not isinstance(duration, (int, float)) \
+                or isinstance(duration, bool):
             return None
+        duration = min(max(float(duration), TRANSITION_MIN_SECONDS),
+                       TRANSITION_MAX_SECONDS)
         anchor = next_shot.get("anchor_output")
         if isinstance(anchor, int):
             pre_roll = (anchor - next_shot["output_start"]) / FPS
-            duration = min(float(duration), pre_roll - 0.10)
+            duration = min(duration, pre_roll - 0.10)
         if duration < 0.05:
             transitions.append((None, 0.0))
         else:
@@ -1561,6 +1866,11 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     duration and xfade starts exactly at the original boundary, so
     the blend covers only the incoming shot's pre-roll.  Game audio
     is padded and acrossfaded the same way; music stays continuous.
+    fix36-B: the freeze-padded tail drifts in slowly
+    (TRANSITION_TAIL_DRIFT, smoothstep, tail frames only) instead
+    of sitting frozen under the longer dissolve, a weak tmix runs
+    only inside each blend window, and the final mix fades out
+    with the finale picture fade (_audio_fade_filter).
     """
     root=Path(root)
     n=plan["duration_frames"]; d=sec(n)
@@ -1575,13 +1885,49 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                      f"aformat=channel_layouts=stereo[a{i}]")
     current_v, current_a = "v0", "a0"
     cumulative = durations[0]
+    blend_windows=[]
     for i,(name,duration) in enumerate(transitions, start=1):
         if name is None:
             parts.append(f"[{current_v}][v{i}]concat=n=2:v=1:a=0[xv{i}]")
             parts.append(f"[{current_a}][a{i}]concat=n=2:v=0:a=1[xa{i}]")
         else:
+            # Freeze-pad, then split so ONLY the padded tail is
+            # resampled by the drift zoom; the real footage
+            # (trim=end) passes through untouched.  fps=60 after
+            # the concat restores the 1/60 timebase xfade needs
+            # (concat emits 1/1000000; measured on synthetic
+            # data, frame count stays exact).
+            prog=f"clip(t/{duration:.3f},0,1)"
+            smooth=f"({prog}*{prog}*(3-2*{prog}))"
             parts.append(f"[{current_v}]tpad=stop_mode=clone:"
-                         f"stop_duration={duration:.3f}[pv{i}]")
+                         f"stop_duration={duration:.3f}[pad{i}]")
+            parts.append(f"[pad{i}]split[pm{i}][pt{i}]")
+            parts.append(f"[pm{i}]trim=end={cumulative:.3f},"
+                         f"setpts=PTS-STARTPTS[pmain{i}]")
+            # Size-agnostic drift (finale pull-back pattern):
+            # scale the tail up relative to iw/ih and overlay
+            # it centred on a same-size black canvas, so the
+            # output size never changes whatever the segment
+            # size is (1080p / draft / vertical) and no probe
+            # of the segment is needed here.
+            parts.append(
+                f"[pt{i}]trim=start={cumulative:.3f},"
+                f"setpts=PTS-STARTPTS,split[ptbg{i}][ptfg{i}]")
+            parts.append(
+                f"[ptbg{i}]drawbox=x=0:y=0:w=iw:h=ih:"
+                f"color=black:t=fill[ptblack{i}]")
+            parts.append(
+                f"[ptfg{i}]scale=w='trunc(iw*(1+"
+                f"{TRANSITION_TAIL_DRIFT}*{smooth})/2)*2'"
+                f":h='trunc(ih*(1+{TRANSITION_TAIL_DRIFT}"
+                f"*{smooth})/2)*2':eval=frame,setsar=1,"
+                f"format=yuv420p[ptbig{i}]")
+            parts.append(
+                f"[ptblack{i}][ptbig{i}]overlay=x='(W-w)/2'"
+                f":y='(H-h)/2':eval=frame,setsar=1,"
+                f"format=yuv420p[ptail{i}]")
+            parts.append(f"[pmain{i}][ptail{i}]concat=n=2:v=1:a=0,"
+                         f"fps={FPS}[pv{i}]")
             parts.append(f"[pv{i}][v{i}]xfade=transition={name}:"
                          f"duration={duration:.3f}:"
                          f"offset={cumulative:.3f}[xv{i}]")
@@ -1589,8 +1935,16 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                          f"{cumulative+duration:.3f}[pa{i}]")
             parts.append(f"[pa{i}][a{i}]acrossfade=d={duration:.3f}"
                          f":c1=tri:c2=tri[xa{i}]")
+            blend_windows.append((cumulative,cumulative+duration))
         current_v, current_a = f"xv{i}", f"xa{i}"
         cumulative += durations[i]
+    if blend_windows:
+        gate="+".join(f"between(t,{lo:.3f},{hi:.3f})"
+                      for lo,hi in blend_windows)
+        parts.append(f"[{current_v}]tmix=frames=2:"
+                     f"weights='{TRANSITION_TMIX_WEIGHTS}':"
+                     f"enable='{gate}'[vfinal]")
+        current_v="vfinal"
     music_expr,_=_music_presentation(plan)
     music_index=len(segments)
     parts.append(f"[{current_a}]volume=0.64[g]")
@@ -1605,10 +1959,13 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                      f"atrim=duration={d},asetpts=PTS-STARTPTS,"
                      f"volume='{music_expr}':eval=frame[m]")
     labels=["[g]","[m]"]
+    # fix36-B: music + game audio fade out with the finale
+    # picture fade (xfade path, same as concat).
     parts.append("".join(labels)
                  +f"amix=inputs={len(labels)}:duration=first"
                  ":dropout_transition=0:normalize=0,"
-                 "alimiter=limit=0.94:latency=1[a]")
+                 f"alimiter=limit=0.94:latency=1"
+                 f"{_audio_fade_filter(plan)}[a]")
     candidate=media.prepare_candidate(root/"candidate.mp4")
     # fix35-A: xfade re-encodes, so it follows the NVENC profile
     # already adopted upstream (segment rendering / policy
@@ -1664,6 +2021,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             "assemble_encoder":assemble_encoder,
             "assemble_encoder_profile":profile_name,
             "assemble_gpu_decode":gpu_used,
+            "audio_fade_out_seconds":_finale_audio_fade_seconds(plan),
             "transitions":[name for name,_ in transitions]}
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
@@ -1672,6 +2030,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     qa["assemble_encoder"]=assemble_encoder
     qa["assemble_encoder_profile"]=profile_name
     qa["assemble_gpu_decode"]=gpu_used
+    qa["audio_fade_out_seconds"]=_finale_audio_fade_seconds(plan)
     qa["transitions"]=[name for name,_ in transitions]
     return candidate,qa
 
@@ -1689,7 +2048,7 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
     transitions=_plan_transitions(plan) if isinstance(plan,dict) else None
     if transitions and _ffmpeg_has_filter(ffmpeg,"xfade"):
         try:
-            return _assemble_xfade(
+            candidate,qa=_assemble_xfade(
                 root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                 transitions,draft=draft,aspect=aspect,
                 progress_fraction=progress_fraction)
@@ -1699,8 +2058,16 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
                 draft=draft,aspect=aspect,
                 progress_fraction=progress_fraction)
             qa["transition_fallback"]="concat"
-            return candidate,qa
-    return _assemble_concat(
-        root,segments,music,plan,start,ffmpeg,ffprobe,progress,
-        draft=draft,aspect=aspect,progress_fraction=progress_fraction)
+    else:
+        candidate,qa=_assemble_concat(
+            root,segments,music,plan,start,ffmpeg,ffprobe,progress,
+            draft=draft,aspect=aspect,progress_fraction=progress_fraction)
+    # fix36-E QA: which FFmpeg pair tools() chose (candidates,
+    # NVENC probe outcomes, generation mismatch) and whether a
+    # LUT graded the segments.  Reading the selection never probes.
+    selection=media.tool_selection_detail()
+    if selection:
+        qa["ffmpeg_selection"]=selection
+    qa["grade_lut"]=find_grade_lut()
+    return candidate,qa
 

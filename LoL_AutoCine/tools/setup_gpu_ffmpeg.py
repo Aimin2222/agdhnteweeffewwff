@@ -71,11 +71,24 @@ def install_archive(archive, cache=GPU_CACHE):
     return target/'ffmpeg.exe'
 
 
+def needs_gpu_install(system_ready, gpu_ready):
+    """fix36-E: install the pinned GPU build unless it is present.
+
+    A system FFmpeg on PATH no longer skips the install: PATH may
+    point at a new build whose nv-codec-headers demand driver 610,
+    which Pascal GPUs (GTX 1070 Ti, 580-series ceiling) can never
+    install, so NVENC silently dies while the pinned BtbN 8.1.4
+    cache (driver floor 570) would have worked.  ``system_ready``
+    only decides whether a failed install may fall back to the
+    system FFmpeg instead of stopping the app.
+    """
+    return not gpu_ready
+
+
 def _system_ffmpeg_ready():
     """True when ffmpeg.exe and ffprobe.exe are both usable already.
 
     Checks the system PATH first, then C:\\ffmpeg\\bin on Windows.
-    Used to skip the GPU download when the user already has FFmpeg.
     """
     if shutil.which("ffmpeg") and shutil.which("ffprobe"):
         return True
@@ -89,27 +102,41 @@ def _system_ffmpeg_ready():
 def setup():
     if sys.platform != 'win32':
         raise RuntimeError('GPU FFmpeg setup is for Windows; the current bundled FFmpeg is unchanged')
-    if _system_ffmpeg_ready():
-        print('[FFmpeg] ffmpeg/ffprobe are already available; skipping download.')
-        return
     existing = verified_gpu_binary()
-    if existing:
+    system_ready = _system_ffmpeg_ready()
+    if not needs_gpu_install(system_ready, bool(existing)):
         print('[GPU] Verified OpenCL FFmpeg ready:', existing)
         return
+    if system_ready:
+        print('[GPU] ffmpeg/ffprobe exist on PATH, but the pinned GPU '
+              'build is missing; installing it so NVENC keeps working '
+              'on older GPUs (a new PATH build can demand a driver '
+              'they cannot install).')
     print('[GPU] Downloading a checksum-pinned BtbN FFmpeg build (~190 MB).',flush=True)
-    with tempfile.TemporaryDirectory(prefix='autocine-ffmpeg-download-') as folder:
-        archive = Path(folder)/'ffmpeg.zip'
-        request = urllib.request.Request(GPU_BUILD_URL,headers={'User-Agent':'LoL-AutoCine-GPU-Setup'})
-        total = 0
-        with urllib.request.urlopen(request,timeout=60) as response, archive.open('wb') as out:
-            for chunk in iter(lambda: response.read(1024*1024), b''):
-                total += len(chunk)
-                if total > 350*1024*1024:
-                    raise RuntimeError('Unexpectedly large GPU FFmpeg download')
-                out.write(chunk)
-                if total % (10*1024*1024) < len(chunk):
-                    print(f'[GPU] {total//1048576} MB downloaded',flush=True)
-        binary = install_archive(archive)
+    try:
+        with tempfile.TemporaryDirectory(prefix='autocine-ffmpeg-download-') as folder:
+            archive = Path(folder)/'ffmpeg.zip'
+            request = urllib.request.Request(GPU_BUILD_URL,headers={'User-Agent':'LoL-AutoCine-GPU-Setup'})
+            total = 0
+            with urllib.request.urlopen(request,timeout=60) as response, archive.open('wb') as out:
+                for chunk in iter(lambda: response.read(1024*1024), b''):
+                    total += len(chunk)
+                    if total > 350*1024*1024:
+                        raise RuntimeError('Unexpectedly large GPU FFmpeg download')
+                    out.write(chunk)
+                    if total % (10*1024*1024) < len(chunk):
+                        print(f'[GPU] {total//1048576} MB downloaded',flush=True)
+            binary = install_archive(archive)
+    except Exception as e:
+        if not system_ready:
+            raise
+        # Never stop the app over the optional GPU build when a
+        # system FFmpeg exists: production falls back to CPU
+        # encoding, and the next launch retries the install.
+        print('[GPU] GPU FFmpeg install failed:', e)
+        print('[GPU] Continuing with the system ffmpeg/ffprobe; '
+              'NVENC may be unavailable and CPU encoding will be used.')
+        return
     print('[GPU] Installed verified FFmpeg:',binary)
     print('[GPU] Hardware execution is checked by the app. CPU fallback remains available.')
 

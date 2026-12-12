@@ -432,6 +432,7 @@ class LaunchSnapshotTests(unittest.TestCase):
         studio.music_section_auto = FakeVar(True)
         studio.encoder_policy = FakeVar("auto")
         studio.output_mode = FakeVar("horizontal")
+        studio.multiangle = FakeVar(True)
         studio.selected_preset = FakeVar("")
         studio.output_dir = FakeVar("")
         studio.manual_events = []

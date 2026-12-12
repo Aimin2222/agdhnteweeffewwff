@@ -260,7 +260,8 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
     music = project.get("music")
     if not music:
         raise PlanError("下書きプレビューには楽曲が必要です")
-    ffmpeg, ffprobe = media.tools(ffmpeg, ffprobe)
+    # Draft preview is libx264 by design: never NVENC-probe.
+    ffmpeg, ffprobe = media.tools(ffmpeg, ffprobe, prefer_nvenc=False)
     start = 0.
     analysis = plan.get("music_analysis") or {}
     if isinstance(analysis, dict) and analysis.get("start_seconds") is not None:

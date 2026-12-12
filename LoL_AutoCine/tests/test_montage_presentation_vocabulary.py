@@ -136,8 +136,8 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("speed", hot)
         self.assertIn("callout", hot)
         self.assertLessEqual(hot["callout"]["scale"], 1.4)
-        # Recording <-> 3D cutaway crossfade is 0.40s.
-        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.40)
+        # Recording <-> 3D cutaway crossfade is 0.70s.
+        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.70)
 
     def test_grade_is_unified_not_cycled_per_scene(self):
         judgment = build_auto_judgment(_plan())

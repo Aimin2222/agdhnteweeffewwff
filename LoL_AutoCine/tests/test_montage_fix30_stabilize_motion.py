@@ -185,10 +185,10 @@ class MotionMeasureTests(unittest.TestCase):
 
 class TransitionAndTailTests(unittest.TestCase):
     def test_crossfade_lengthened(self):
-        self.assertEqual(CUTAWAY_CROSSFADE_SECONDS, 0.40)
+        self.assertEqual(CUTAWAY_CROSSFADE_SECONDS, 0.70)
         graph = _cutaway_graph([(0, 48), (300, 600)], 600)
-        # Boundary-centred: fade-in starts 0.20s before frame 300.
-        self.assertIn("st=4.800000", graph)
+        # Boundary-centred: fade-in starts 0.35s before frame 300.
+        self.assertIn("st=4.650000", graph)
 
     def test_post_kill_tail_about_one_second(self):
         prefs = Preferences()

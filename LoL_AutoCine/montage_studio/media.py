@@ -185,18 +185,264 @@ def _c_ffmpeg_tools():
     return None
 
 
-def tools(ffmpeg=None,ffprobe=None):
-    paths=[ffmpeg or shutil.which("ffmpeg"),ffprobe or shutil.which("ffprobe")]
-    if not all(paths):
-        # A half pair is unusable: fall back to a complete verified pair.
-        # Order: explicit args / PATH first, then the GPU cache, then
-        # C:\ffmpeg\bin on Windows. Never auto-downloads.
-        pair = _gpu_cache_tools() or _c_ffmpeg_tools()
-        if pair:
-            paths = list(pair)
-    if not all(paths):
+# fix36-D: FFmpeg candidate selection.  The research
+# (research/gpu-effects-apps.md) found the likely cause of NVENC
+# failing on the PC: PATH points at a new FFmpeg 9.1 build whose
+# nv-codec-headers demand driver 610, which Pascal (GTX 1070 Ti,
+# 580-series ceiling) can never install, while the bundled GPU
+# cache holds BtbN 8.1.4 (driver floor 570) that would work.
+# PATH-first lookup therefore picked the one build that cannot
+# encode.  tools() now enumerates every candidate pair -- GPU
+# cache first, then PATH, then C:\ffmpeg\bin -- and, when there
+# is an actual choice to make, NVENC-probes them in that order
+# and adopts the first pair that really encodes.  Probing stops
+# at the first success and every probe is cached per ffmpeg path
+# (probe_nvenc), so production pays for it at most once per
+# candidate per process.  With a single candidate there is no
+# choice, so tools() does not probe at all: the encoder policy
+# resolution downstream probes exactly when NVENC is wanted,
+# which keeps CPU-policy / preview / ffprobe-only callers from
+# paying for a probe they do not need.  Callers that know NVENC
+# is unwanted can also pass prefer_nvenc=False.  When every
+# candidate fails NVENC the first candidate (GPU cache) is still
+# returned -- never an error -- so libx264 production proceeds
+# exactly as before, with the combined failure reason recorded
+# on that candidate's probe result for QA.  Never auto-downloads.
+_LAST_TOOL_SELECTION={}
+
+
+def _validated_pair(pair):
+    """(ffmpeg, ffprobe) resolved + local-file checked, or raise."""
+    return tuple(str(local_file(Path(p).resolve(strict=True)))
+                 for p in pair)
+
+
+def _tool_candidates():
+    """Candidate (source, ffmpeg, ffprobe) pairs in priority order.
+
+    GPU cache (BtbN 8.1.4, driver floor 570) first, then PATH,
+    then C:\\ffmpeg\\bin.  Only complete, valid pairs are listed
+    (a half pair is unusable and never mixed with another
+    build's half), and pairs whose ffmpeg resolves to an already
+    listed file are dropped -- on the PC PATH and C:\\ffmpeg\\bin
+    are usually the same binary, and probing it twice would only
+    slow production down."""
+    raw=[("GPUキャッシュ（BtbN 8.1.4）",_gpu_cache_tools())]
+    path_ffmpeg=shutil.which("ffmpeg")
+    path_ffprobe=shutil.which("ffprobe")
+    raw.append(("PATH",(path_ffmpeg,path_ffprobe)
+                if path_ffmpeg and path_ffprobe else None))
+    raw.append((r"C:\ffmpeg\bin",_c_ffmpeg_tools()))
+    candidates=[]
+    seen=set()
+    for source,pair in raw:
+        if not pair:
+            continue
+        try:
+            ffmpeg,ffprobe=_validated_pair(pair)
+        except (MediaError,OSError):
+            continue
+        key=ffmpeg.casefold() if os.name=="nt" else ffmpeg
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append((source,ffmpeg,ffprobe))
+    return candidates
+
+
+def _candidate_info(source,ffmpeg,ffprobe,probed):
+    """Selection-detail row for one candidate pair."""
+    info={"source":source,"ffmpeg":ffmpeg,"ffprobe":ffprobe,
+          "probed":bool(probed),"ok":None,"reason":"",
+          "profile_name":None,"ffmpeg_version":"",
+          "driver_version":None,"generation_mismatch":None}
+    if probed:
+        detail=nvenc_probe_detail(ffmpeg) or {}
+        info.update(ok=detail.get("ok"),reason=detail.get("reason",""),
+                    profile_name=detail.get("profile_name"),
+                    ffmpeg_version=detail.get("ffmpeg_version",""),
+                    driver_version=detail.get("driver_version"),
+                    generation_mismatch=detail.get("generation_mismatch"))
+    return info
+
+
+def _record_tool_selection(infos,chosen_source,note=""):
+    _LAST_TOOL_SELECTION.clear()
+    _LAST_TOOL_SELECTION.update(
+        candidates=[dict(info) for info in infos],
+        chosen_source=chosen_source,note=note)
+
+
+def tool_selection_detail():
+    """How the last tools() call chose its pair ({} if none yet).
+
+    Per-candidate source/paths, whether it was NVENC-probed, the
+    probe outcome/reason, ffmpeg version, NVIDIA driver version
+    and any generation mismatch, plus the chosen source.  For
+    QA/logs; reading it never probes."""
+    detail=dict(_LAST_TOOL_SELECTION)
+    if "candidates" in detail:
+        detail["candidates"]=[dict(info)
+                              for info in detail["candidates"]]
+    return detail
+
+
+def _note_other_candidate_failures(chosen_ffmpeg,infos):
+    """Fold the other candidates' NVENC failures into the chosen
+    candidate's cached probe reason, once.
+
+    QA records only the chosen ffmpeg's probe reason
+    (encoder_probe_reason), so without this the decisive line --
+    e.g. the PATH build demanding driver 610 -- would be lost
+    when the GPU-cache pair is the one returned for libx264."""
+    others=[info for info in infos
+            if info["ffmpeg"]!=chosen_ffmpeg and info["probed"]
+            and info["ok"] is False]
+    cached=_NVENC_PROBE_CACHE.get(str(chosen_ffmpeg))
+    if not others or not cached or cached.get("ok"):
+        return
+    marker="他のFFmpeg候補もNVENC不可:"
+    if marker in cached.get("reason",""):
+        return
+    notes=[]
+    for info in others:
+        mismatch=info.get("generation_mismatch") or {}
+        if mismatch:
+            need=[]
+            if mismatch.get("required_api"):
+                need.append(f"NVENC API {mismatch['required_api']}")
+            if mismatch.get("minimum_driver"):
+                need.append(f"ドライバ{mismatch['minimum_driver']}以上")
+            notes.append(f"{info['source']}のffmpeg（{info['ffmpeg']}）は"
+                         "世代不一致（"+"／".join(need)+"要求）")
+        else:
+            notes.append(f"{info['source']}のffmpeg（{info['ffmpeg']}）も"
+                         "テストエンコード失敗")
+    cached["reason"]=(cached.get("reason","")+" "+marker+" "
+                      +"、".join(notes)
+                      +"。GPU用ffmpegビルド（BtbN 8.1.4等、ドライバ下限"
+                      "570以下）を使うか、NVIDIAドライバを570以上"
+                      "（Pascalは580系が上限）にしてください。")
+
+
+def _select_nvenc_pair(candidates):
+    """Probe candidates in order; return (chosen, infos).
+
+    First pair whose ffmpeg really NVENC-encodes wins and later
+    candidates are not probed.  If none encodes, the first
+    candidate is chosen anyway (libx264 fallback upstream) and
+    the combined reason is recorded on it.  Probe results are
+    cached per ffmpeg path, so repeat tools() calls re-probe
+    nothing."""
+    infos=[]
+    chosen=None
+    for source,ffmpeg,ffprobe in candidates:
+        if chosen is not None:
+            infos.append(_candidate_info(source,ffmpeg,ffprobe,False))
+            continue
+        ok,_reason=probe_nvenc(ffmpeg)
+        infos.append(_candidate_info(source,ffmpeg,ffprobe,True))
+        if ok:
+            chosen=(source,ffmpeg,ffprobe)
+    if chosen is None:
+        chosen=candidates[0]
+        _note_other_candidate_failures(chosen[1],infos)
+        # Refresh the chosen row so its reason carries the note.
+        infos[0]=_candidate_info(chosen[0],chosen[1],chosen[2],True)
+    return chosen,infos
+
+
+def _fill_binary(kind,candidates):
+    """Fill a missing ffmpeg/ffprobe beside an explicit partner.
+
+    PATH first (the historical fill), then the candidate pairs
+    in priority order.  Returns a validated path or None."""
+    index=1 if kind=="ffmpeg" else 2
+    found=shutil.which(kind)
+    if found:
+        try:
+            return str(local_file(Path(found).resolve(strict=True)))
+        except (MediaError,OSError):
+            pass
+    for candidate in candidates:
+        return candidate[index]
+    return None
+
+
+def tools(ffmpeg=None,ffprobe=None,*,prefer_nvenc=True):
+    """Resolve the (ffmpeg, ffprobe) pair to use.
+
+    Explicit arguments are always respected and never probed
+    away: both given -> used as-is; one given -> kept, and only
+    the missing partner is filled (sibling binary first, then
+    PATH / candidates; with an explicit ffprobe the ffmpeg side
+    is still NVENC-selected among candidates).  With no explicit
+    arguments the candidate pairs (GPU cache BtbN 8.1.4 first,
+    then PATH, then C:\\ffmpeg\\bin) are NVENC-probed in order
+    and the first pair that encodes is adopted; if none does,
+    the first candidate is returned for the libx264 fallback
+    instead of raising.  A single candidate, or
+    prefer_nvenc=False (CPU policy / preview / ffprobe-only
+    callers), skips probing entirely -- downstream encoder
+    resolution probes when NVENC is actually wanted, and probe
+    results are cached per ffmpeg path either way.  Raises the
+    historical MediaError only when no complete pair exists."""
+    if ffmpeg and ffprobe:
+        pair=_validated_pair((ffmpeg,ffprobe))
+        _record_tool_selection(
+            [_candidate_info("明示指定",pair[0],pair[1],False)],
+            "明示指定","明示指定のためプローブなし")
+        return pair
+    candidates=_tool_candidates()
+    if ffmpeg:
+        chosen_ffmpeg=str(local_file(Path(ffmpeg).resolve(strict=True)))
+        sibling=None
+        ffmpeg_p=Path(chosen_ffmpeg)
+        for name in ("ffprobe.exe","ffprobe"):
+            probe_p=ffmpeg_p.with_name(name)
+            if probe_p.is_file():
+                try:
+                    sibling=str(local_file(probe_p.resolve(strict=True)))
+                    break
+                except (MediaError,OSError):
+                    sibling=None
+        chosen_ffprobe=sibling or _fill_binary("ffprobe",candidates)
+        if not chosen_ffprobe:
+            raise MediaError("既存のFFmpegとffprobeをPATHに用意してください（自動DLなし）")
+        _record_tool_selection(
+            [_candidate_info("明示指定",chosen_ffmpeg,chosen_ffprobe,
+                             False)],
+            "明示指定","ffmpeg明示指定のためプローブなし")
+        return chosen_ffmpeg,chosen_ffprobe
+    if ffprobe:
+        chosen_ffprobe=str(local_file(Path(ffprobe).resolve(strict=True)))
+        if prefer_nvenc and len(candidates)>1:
+            chosen,infos=_select_nvenc_pair(candidates)
+            _record_tool_selection(infos,chosen[0],
+                                   "ffprobe明示指定、ffmpegはNVENC選択")
+            return chosen[1],chosen_ffprobe
+        chosen_ffmpeg=(candidates[0][1] if candidates
+                       else _fill_binary("ffmpeg",candidates))
+        if not chosen_ffmpeg:
+            raise MediaError("既存のFFmpegとffprobeをPATHに用意してください（自動DLなし）")
+        source=candidates[0][0] if candidates else "PATH"
+        _record_tool_selection(
+            [_candidate_info(source,chosen_ffmpeg,chosen_ffprobe,False)],
+            source,"ffprobe明示指定")
+        return chosen_ffmpeg,chosen_ffprobe
+    if not candidates:
         raise MediaError("既存のFFmpegとffprobeをPATHに用意してください（自動DLなし）")
-    return tuple(str(local_file(Path(p).resolve(strict=True))) for p in paths)
+    if prefer_nvenc and len(candidates)>1:
+        chosen,infos=_select_nvenc_pair(candidates)
+        _record_tool_selection(infos,chosen[0])
+        return chosen[1],chosen[2]
+    chosen=candidates[0]
+    note=("候補が1件のためプローブなし（NVENC要否は下流で判定）"
+          if len(candidates)==1 else "prefer_nvenc=Falseのためプローブなし")
+    _record_tool_selection(
+        [_candidate_info(source,ff,fp,False)
+         for source,ff,fp in candidates],chosen[0],note)
+    return chosen[1],chosen[2]
 
 
 def ffmpeg_progress_fraction(values,total_seconds):
@@ -369,6 +615,14 @@ def call(args,timeout=900,stdout=subprocess.PIPE,progress_fraction=None,
 
 
 _NVENC_PROBE_CACHE={}
+# Serializes ladder runs so parallel callers (GUI + production,
+# segment renders) never probe the same ffmpeg twice.
+_NVENC_PROBE_LOCK=threading.Lock()
+# fix36-D: NVIDIA driver version from nvidia-smi, queried at
+# most once per process and only on probe failure (success
+# reasons stay "").  {"known": False} = not queried yet; a
+# queried-but-unavailable driver caches value None.
+_DRIVER_VERSION_CACHE={"known":False,"value":None}
 
 # fix35-A: NVENC profile ladder.  On the user's GTX 1070 Ti
 # (Pascal) the single old probe profile (-preset p5 -tune hq
@@ -409,85 +663,573 @@ _NVENC_VIDEO_TAIL=("-threads","4","-pix_fmt","yuv420p","-g","60",
                    "-keyint_min","60","-sc_threshold","0","-bf","0",
                    "-video_track_timescale","60000")
 
+# fix36-A: on the PC all five fix35 candidates failed with
+# "Invalid argument" and no packets, so the ladder now goes much
+# wider before giving up.  Suspects beyond the codec head: the
+# yuv420p pixel format (NVENC's native input is nv12), the null
+# muxer combined with -video_track_timescale, individual tail
+# options (-threads / -sc_threshold / -keyint_min), the GPU
+# selection, profile/level negotiation, the rate-control mode,
+# and the probe input itself (testsrc2 / size / frame count --
+# the Trial recorder's probe is a 1-frame color source).
+#
+# Every candidate carries the EXACT production encode args it
+# would be adopted with (head + tail); nvenc_encode_args()
+# returns those and nothing probe-only.  In particular -vf
+# format=nv12 can never be adopted as-is: production renders run
+# a -filter_complex graph (and the stabilizer its own -vf), so a
+# stray -vf in the encode args would break or replace them.  The
+# production equivalent of format=nv12 is -pix_fmt nv12 in the
+# tail, which makes FFmpeg insert the same conversion after the
+# filter graph.  Candidates whose probe differs from production
+# form (color / 1 frame / 720p / -vf / null output in the
+# diagnostic group) are therefore only adopted after a
+# confirmation encode: 1920x1080/60, the exact production args,
+# written to a real .mp4 temp file (the production muxer family,
+# so -video_track_timescale is exercised too) with a non-empty
+# result.  A diagnostic pass whose confirmation fails is NOT
+# adopted -- the ladder keeps going, so "probe passed, production
+# dies" cannot happen through this path.
+_NVENC_TAIL_NV12=("-threads","4","-pix_fmt","nv12","-g","60",
+                  "-keyint_min","60","-sc_threshold","0","-bf","0",
+                  "-video_track_timescale","60000")
+# Tail-isolation variants: drop one suspect element at a time.
+_NVENC_TAIL_NV12_NO_TIMESCALE=("-threads","4","-pix_fmt","nv12",
+                               "-g","60","-keyint_min","60",
+                               "-sc_threshold","0","-bf","0")
+_NVENC_TAIL_NV12_NO_SCENECUT=("-threads","4","-pix_fmt","nv12",
+                              "-g","60","-bf","0",
+                              "-video_track_timescale","60000")
+_NVENC_TAIL_NV12_NO_THREADS=("-pix_fmt","nv12","-g","60",
+                             "-keyint_min","60","-sc_threshold","0",
+                             "-bf","0",
+                             "-video_track_timescale","60000")
+# Minimal tails (no GOP/timescale/threads at all): still valid
+# production args -- segments stay self-contained files and the
+# concat/xfade assembly does not depend on the GOP length.
+_NVENC_TAIL_MINIMAL_NV12=("-pix_fmt","nv12","-bf","0")
+_NVENC_TAIL_MINIMAL_YUV420P=("-pix_fmt","yuv420p","-bf","0")
+
+_NVENC_PROBE_INPUT="testsrc2=size=1920x1080:rate=60:duration=0.5"
+# Confirmation input: 30 frames at the production size/rate from
+# a color source (yuv420p, like the production filter graph's
+# output), so a testsrc2-specific failure cannot veto a profile
+# production could actually use.
+_NVENC_CONFIRM_INPUT="color=s=1920x1080:r=60:d=0.5"
+_GPU0=("-gpu","0")
+_P5_HEAD,_P4_HEAD,_MEDIUM_VBR_HQ_HEAD,_MEDIUM_CONSTQP_HEAD,\
+    _MINIMAL_HEAD=(head for _name,head in NVENC_PROFILES)
+
+# Probe candidates in ladder order.  Each entry is
+# (name, head, tail, lavfi input, probe-only extra args,
+#  output "null"/"mp4", needs_confirmation).
+# The first five are the fix35 ladder unchanged (production args
+# at production size/rate, null muxer).  Then production-form
+# variants (mp4 temp file) widening format/GPU/preset/rc/
+# profile-level/tail, then diagnostic inputs that must pass the
+# confirmation encode before adoption.
+NVENC_PROBE_CANDIDATES=(
+    # fix35 ladder (unchanged).
+    *((name,head,_NVENC_VIDEO_TAIL,_NVENC_PROBE_INPUT,(),"null",False)
+      for name,head in NVENC_PROFILES),
+    # Production-form variants: nv12 / explicit GPU / old and new
+    # presets / constqp, vbr and cbr / explicit profile+level.
+    ("p5_hq_vbr_cq18_nv12_mp4",
+     _P5_HEAD,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
+    ("medium_vbr_hq_cq19_nv12_gpu0_mp4",
+     _MEDIUM_VBR_HQ_HEAD+_GPU0,_NVENC_TAIL_NV12,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    ("medium_constqp_qp18_nv12_gpu0_high42_mp4",
+     _MEDIUM_CONSTQP_HEAD+_GPU0+("-profile:v","high",
+                                 "-level:v","4.2"),
+     _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
+    ("fast_vbr_cq19_nv12_gpu0_mp4",
+     ("-preset","fast","-rc","vbr","-cq","19","-b:v","0","-bf","0")
+     +_GPU0,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
+    ("slow_constqp_qp18_nv12_gpu0_mp4",
+     ("-preset","slow","-rc","constqp","-qp","18")+_GPU0,
+     _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
+    ("medium_cbr_b12m_nv12_gpu0_mp4",
+     ("-preset","medium","-rc","cbr","-b:v","12M",
+      "-maxrate","12M","-bufsize","24M")+_GPU0,
+     _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
+    ("medium_constqp_qp18_delay0_nv12_gpu0_mp4",
+     _MEDIUM_CONSTQP_HEAD+_GPU0+("-delay","0"),
+     _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
+    ("minimal_b12m_nv12_gpu0_mp4",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    # Tail isolation with the minimal head: if one tail option is
+    # what the driver/build rejects, exactly one of these passes
+    # and production simply omits that option.
+    ("minimal_b12m_nv12_gpu0_no_timescale_mp4",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12_NO_TIMESCALE,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    ("minimal_b12m_nv12_gpu0_no_scenecut_mp4",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12_NO_SCENECUT,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    ("minimal_b12m_nv12_gpu0_no_threads_mp4",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12_NO_THREADS,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    ("minimal_b12m_gpu0_notail_nv12_mp4",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_MINIMAL_NV12,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    ("minimal_b12m_notail_yuv420p_mp4",
+     _MINIMAL_HEAD,_NVENC_TAIL_MINIMAL_YUV420P,
+     _NVENC_PROBE_INPUT,(),"mp4",False),
+    # Diagnostic inputs (Trial-style color/1-frame, -vf nv12,
+    # smaller size/rate).  Adoption requires the confirmation
+    # encode with the exact production args; the probe-only
+    # extras (-vf, -frames:v, small input) never reach production.
+    ("trial_color_p5_1frame",
+     _P5_HEAD,_NVENC_VIDEO_TAIL,"color=s=1920x1080:r=60:d=0.1",
+     ("-frames:v","1","-an"),"null",True),
+    ("vf_nv12_medium_constqp_qp18_gpu0",
+     _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
+     _NVENC_PROBE_INPUT,("-vf","format=nv12","-an"),"mp4",True),
+    ("color720p30_medium_constqp_qp18_nv12_gpu0",
+     _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
+     "color=s=1280x720:r=30:d=0.5",("-an",),"mp4",True),
+    ("testsrc720p30_minimal_b12m_nv12_gpu0",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12,
+     "testsrc2=size=1280x720:rate=30:duration=0.5",
+     ("-an",),"mp4",True),
+    ("color360p30_1frame_minimal_b12m_gpu0_notail_nv12",
+     _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_MINIMAL_NV12,
+     "color=s=640x360:r=30:d=0.1",
+     ("-frames:v","1","-an"),"null",True),
+)
+
 
 def _nvenc_args_for(profile):
-    """Full production video args for one NVENC_PROFILES entry."""
-    _name,head=profile
-    return ["-c:v","h264_nvenc",*head,*_NVENC_VIDEO_TAIL]
+    """Full production video args for one NVENC profile entry.
+
+    Accepts the fix35 (name, head) shape (shared tail appended)
+    and the fix36 candidate (name, head, tail) shape, so profiles
+    seeded or adopted either way produce the exact args that were
+    probed."""
+    _name,head=profile[0],profile[1]
+    tail=profile[2] if len(profile)>2 else _NVENC_VIDEO_TAIL
+    return ["-c:v","h264_nvenc",*head,*tail]
+
+
+# Lines worth quoting from a failed probe encode: the root cause
+# (driver / API version / CUDA load / device) usually sits near
+# the top, while the last lines are generic ("Invalid argument",
+# "no packets").  Quoting only the tail -- the fix35 behaviour --
+# hid exactly the line that tells the user what to fix.
+_NVENC_CAUSE_RE=re.compile(
+    r"nvenc|cuda|driver|api version|minimum required|cannot load|"
+    r"no capable|no device|invalid argument|error while opening|"
+    r"unsupported|not supported|incompatible|initiali[sz]|failed|"
+    r"out of memory|operation not permitted|not implemented|"
+    r"no packets|nothing was written|session",
+    re.IGNORECASE)
+_NVENC_LOG_PREFIX_RE=re.compile(r"^\[[^\]]*@\s*0x[0-9a-fA-F]+\]\s*")
+
+
+def _nvenc_error_summary(stderr,returncode=None):
+    """Cause-focused summary of one failed probe encode.
+
+    Picks the driver/API/CUDA/NVENC lines from the whole stderr
+    (first two + last two when there are many, so both the root
+    cause and the final error survive), strips "[h264_nvenc @
+    0x...]" prefixes, and de-duplicates.  Falls back to the last
+    two lines, then to the exit code."""
+    if isinstance(stderr,(bytes,bytearray)):
+        text=bytes(stderr).decode("utf-8","replace")
+    else:
+        text=str(stderr or "")
+    lines=[]
+    for raw in text.splitlines():
+        line=raw.strip()
+        while True:
+            stripped=_NVENC_LOG_PREFIX_RE.sub("",line).strip()
+            if stripped==line:
+                break
+            line=stripped
+        if line and line not in lines:
+            lines.append(line)
+    cause=[line for line in lines if _NVENC_CAUSE_RE.search(line)]
+    if len(cause)>4:
+        chosen=list(dict.fromkeys(cause[:2]+cause[-2:]))
+    elif cause:
+        chosen=cause
+    else:
+        chosen=lines[-2:]
+    if not chosen:
+        return f"終了コード {returncode}（エラー出力なし）"
+    return "; ".join(chosen)[:700]
+
+
+def _ffmpeg_version_line(stdout,stderr):
+    """First banner line ("ffmpeg version ...") from a run.
+
+    The -encoders call is made without -hide_banner precisely so
+    its stderr banner carries the same first line `ffmpeg
+    -version` prints, without a second process just to quote it
+    in the failure reason."""
+    for blob in (stderr,stdout):
+        if isinstance(blob,(bytes,bytearray)):
+            text=bytes(blob).decode("utf-8","replace")
+        else:
+            text=str(blob or "")
+        for line in text.splitlines():
+            line=line.strip()
+            if line.startswith("ffmpeg version"):
+                return line[:200]
+    return ""
+
+
+_NVENC_API_MISMATCH_RE=re.compile(
+    r"required nvenc API version\.?\s*Required:\s*"
+    r"([0-9]+(?:\.[0-9]+)?)\s*Found:\s*([0-9]+(?:\.[0-9]+)?)",
+    re.IGNORECASE)
+_NVENC_MIN_DRIVER_RE=re.compile(
+    r"minimum required (?:Nvidia )?driver(?: for nvenc)?"
+    r"(?: is)?\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)",re.IGNORECASE)
+
+
+def _nvenc_generation_mismatch(text):
+    """Generation mismatch parsed from FULL probe stderr, or None.
+
+    fix36-D: an FFmpeg built against newer nv-codec-headers
+    refuses NVENC on an older driver with lines like "Driver
+    does not support the required nvenc API version. Required:
+    13.1 Found: 13.0" / "The minimum required Nvidia driver for
+    nvenc is 610.00 or newer".  That is not a settings problem
+    and no profile ladder can fix it, so it is detected from the
+    retained full error text (never from a truncated summary)
+    and reported as {"required_api", "found_api",
+    "minimum_driver"} with missing parts as None."""
+    if isinstance(text,(bytes,bytearray)):
+        text=bytes(text).decode("utf-8","replace")
+    text=str(text or "")
+    api=_NVENC_API_MISMATCH_RE.search(text)
+    driver=_NVENC_MIN_DRIVER_RE.search(text)
+    if not api and not driver:
+        return None
+    minimum=None
+    if driver:
+        value=float(driver.group(1))
+        minimum=str(int(value)) if value==int(value) else str(value)
+    return {"required_api":api.group(1) if api else None,
+            "found_api":api.group(2) if api else None,
+            "minimum_driver":minimum}
+
+
+def _nvidia_driver_version():
+    """NVIDIA driver version via nvidia-smi, or None.
+
+    Cached per process (including "unavailable"), queried only
+    when nvidia-smi is on PATH, and never raises: a missing
+    tool, timeout or unparsable output is simply None and the
+    caller records nothing.  fix36-D: knowing the installed
+    driver (e.g. 582.xx) next to a build demanding 610 is what
+    proves a generation mismatch in QA instead of guessing."""
+    if _DRIVER_VERSION_CACHE["known"]:
+        return _DRIVER_VERSION_CACHE["value"]
+    value=None
+    exe=shutil.which("nvidia-smi")
+    if exe:
+        try:
+            p=subprocess.run(
+                [exe,"--query-gpu=driver_version",
+                 "--format=csv,noheader"],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,timeout=10,check=False,
+                creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            out=p.stdout
+            if isinstance(out,(bytes,bytearray)):
+                out=bytes(out).decode("utf-8","replace")
+            match=re.search(r"\d+\.\d+(?:\.\d+)?",str(out or ""))
+            if p.returncode==0 and match:
+                value=match.group(0)
+        except (OSError,subprocess.TimeoutExpired):
+            value=None
+    _DRIVER_VERSION_CACHE.update(known=True,value=value)
+    return value
+
+
+def _nvenc_failure_guidance(version_line,detail="",mismatch=None,
+                            driver_version=None):
+    """Japanese next steps appended to every probe failure.
+
+    Names the two things that actually fix an all-candidates
+    failure -- the NVIDIA driver and the FFmpeg build -- since a
+    newer FFmpeg (built against newer nv-codec-headers) refuses
+    to open NVENC on an older driver with only "Invalid
+    argument" to show for it.  fix36-D: a detected generation
+    mismatch gets specific guidance instead of a generic
+    "update the driver", which for Pascal (580-series ceiling)
+    can never reach a 610 floor: use the GPU ffmpeg build
+    (BtbN 8.1.4, floor 570) and keep the driver at 570+."""
+    text=f"ffmpeg: {version_line or '不明（取得できませんでした）'}。"
+    if driver_version:
+        text+=f"NVIDIAドライバ版: {driver_version}。"
+    if mismatch:
+        need=[]
+        if mismatch.get("required_api"):
+            need.append(f"NVENC API {mismatch['required_api']}"
+                        +(f"（現在のドライバは{mismatch['found_api']}）"
+                          if mismatch.get("found_api") else ""))
+        if mismatch.get("minimum_driver"):
+            need.append(f"ドライバ{mismatch['minimum_driver']}以上")
+        text+=("世代不一致です: このffmpegビルドは"
+               +"／".join(need or ["新しいドライバ"])
+               +"を要求しています。対処: GPU用ffmpegビルド"
+               "（BtbN 8.1.4等、ドライバ下限570以下）を使って"
+               "ください。NVIDIAドライバは570以上にしてください"
+               "（GTX 10シリーズ等のPascalは580系が上限で、"
+               "610系には上げられません）。")
+        minimum=mismatch.get("minimum_driver")
+        if minimum and float(minimum)>580:
+            text+=("このビルドの下限はPascalの上限を超えるため、"
+                   "ドライバ更新だけではNVENCは使えません。")
+        elif minimum:
+            text+=("この下限ならドライバ更新でも届く可能性があります。")
+        return text
+    text+=("対処: (1) NVIDIAドライバをお使いのGPU用の最新版に"
+           "更新してください（570以上。新しいffmpegは新しい"
+           "ドライバを要求し、古いドライバではNVENCが開けません）。"
+           "(2) ffmpegビルドを確認してください"
+           "（GPU用ffmpegビルド＝BtbN 8.1.4等か、h264_nvenc対応"
+           "ビルドか）。")
+    if re.search(r"api version|minimum required|driver",
+                 detail or "",re.IGNORECASE):
+        text+=("エラーにドライバ/APIバージョンの記載があるため、"
+               "まず(1)のドライバ更新が最有力です。")
+    return text
 
 
 def probe_nvenc(ffmpeg):
-    """Actually try short NVENC encodes down the profile ladder.
+    """Actually try short NVENC encodes down the candidate ladder.
 
     An encoder list entry is NOT proof: this VM's FFmpeg lists
     h264_nvenc but has no NVIDIA GPU, so a list check alone (the
     Trial app's gpu_encoder_available) would lie.  Each candidate
-    in NVENC_PROFILES is really encoded (30 frames of testsrc2 at
-    the production size/rate, 1920x1080/60 -- the old 1280x720
-    probe could pass a profile the production size rejects) and
-    the first that succeeds is adopted and cached per ffmpeg path
-    for the process lifetime, so a production probes at most once.
+    in NVENC_PROBE_CANDIDATES is really encoded -- the fix35 five
+    at the production size/rate first, then nv12/-gpu 0/preset/
+    rate-control/profile-level/tail variants to a real .mp4, then
+    diagnostic inputs (color, 1 frame, 720p, -vf format=nv12)
+    that must additionally pass a confirmation encode with the
+    exact production args before adoption -- and the first that
+    succeeds is adopted and cached per ffmpeg path for the
+    process lifetime, so a production probes at most once.
 
-    Returns (ok, reason): ok is True when some profile encoded;
+    Returns (ok, reason): ok is True when some candidate encoded;
     reason is "" then, and on failure a Japanese summary carrying
-    how many candidates were tried and the last error, so the
-    libx264 fallback is explainable in QA/logs.  The adopted
+    how many candidates were tried, the cause lines from the
+    FFmpeg errors (driver/API version/CUDA, not just the generic
+    tail), the ffmpeg version line, and driver/build guidance, so
+    the libx264 fallback is explainable in QA/logs.  The adopted
     profile is available via nvenc_encode_args() /
     nvenc_profile_name().
     """
     path=str(ffmpeg)
-    if path not in _NVENC_PROBE_CACHE:
-        _NVENC_PROBE_CACHE[path]=_probe_nvenc_once(path)
-    result=_NVENC_PROBE_CACHE[path]
+    with _NVENC_PROBE_LOCK:
+        if path not in _NVENC_PROBE_CACHE:
+            _NVENC_PROBE_CACHE[path]=_probe_nvenc_once(path)
+        result=_NVENC_PROBE_CACHE[path]
     return result["ok"],result["reason"]
 
 
+def nvenc_probe_detail(ffmpeg):
+    """Full cached probe record for QA/logs, or None if unprobed.
+
+    Never probes.  Carries ok/reason/tried, the adopted profile
+    name, the ffmpeg version line, the NVIDIA driver version
+    (when nvidia-smi provided one), any detected generation
+    mismatch, and ``errors``: the FULL stderr text of every
+    failed candidate encode (fix36-D -- the decisive driver/API
+    line must survive, not just a tail summary)."""
+    cached=_NVENC_PROBE_CACHE.get(str(ffmpeg))
+    if not cached:
+        return None
+    profile=cached.get("profile")
+    mismatch=cached.get("generation_mismatch")
+    return {"ok":cached.get("ok"),"reason":cached.get("reason",""),
+            "tried":cached.get("tried",0),
+            "profile_name":profile[0] if profile else None,
+            "ffmpeg_version":cached.get("ffmpeg_version",""),
+            "driver_version":cached.get("driver_version"),
+            "generation_mismatch":dict(mismatch) if mismatch else None,
+            "errors":[dict(error)
+                      for error in cached.get("errors") or []]}
+
+
 def _probe_nvenc_once(ffmpeg):
-    """One ladder run; returns the cache dict (see probe_nvenc)."""
-    def fail(reason,tried=0):
-        return {"ok":False,"reason":reason,"profile":None,"tried":tried}
+    """One ladder run; returns the cache dict (see probe_nvenc).
+
+    fix36-D: every failed encode's FULL stderr is retained in
+    the cache dict's ``errors`` (candidate name, returncode,
+    full text) and scanned for a driver/API generation
+    mismatch; the reason carries the mismatch guidance and the
+    nvidia-smi driver version when available, so QA records
+    proof instead of a truncated tail."""
+    def fail(reason,tried=0,errors=None,version_line="",
+             mismatch=None,driver_version=None):
+        return {"ok":False,"reason":reason,"profile":None,
+                "tried":tried,"errors":errors or [],
+                "ffmpeg_version":version_line,
+                "driver_version":driver_version,
+                "generation_mismatch":mismatch}
+    def full_text(blob):
+        if isinstance(blob,(bytes,bytearray)):
+            return bytes(blob).decode("utf-8","replace")
+        return str(blob or "")
     try:
-        p=subprocess.run([str(ffmpeg),"-hide_banner","-encoders"],
+        # No -hide_banner: the banner's first line is the
+        # `ffmpeg -version` line quoted in failure reasons.
+        p=subprocess.run([str(ffmpeg),"-encoders"],
                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                          stdin=subprocess.DEVNULL,timeout=30,check=False)
-    except (OSError,subprocess.TimeoutExpired):
+    except (OSError,subprocess.TimeoutExpired) as exc:
+        driver=_nvidia_driver_version()
         return fail("NVENC のエンコーダ一覧を確認できませんでした"
-                    "（試した候補0件）")
+                    "（試した候補0件）。"
+                    +_nvenc_failure_guidance(
+                        "",driver_version=driver),
+                    errors=[{"candidate":"-encoders",
+                             "returncode":None,"stderr":str(exc)}],
+                    driver_version=driver)
+    version_line=_ffmpeg_version_line(p.stdout,p.stderr)
     if b"h264_nvenc" not in (p.stdout or b""):
+        driver=_nvidia_driver_version()
         return fail("h264_nvenc が FFmpeg のエンコーダ一覧にありません"
-                    "（試した候補0件）")
-    # Actually encode with each candidate in ladder order.  The
-    # null muxer discards the output; only the encoder accepting
-    # the render matters.  A missing driver/GPU, or a profile the
-    # GPU generation rejects (Pascal vs p5/-tune), fails here even
-    # though the encoder is listed -- then the next candidate is
-    # tried instead of giving up on NVENC entirely.
-    last_detail=""
-    for index,profile in enumerate(NVENC_PROFILES):
-        try:
-            p=subprocess.run(
-                [str(ffmpeg),"-hide_banner","-v","error","-nostdin",
-                 "-f","lavfi",
-                 "-i","testsrc2=size=1920x1080:rate=60:duration=0.5",
-                 *_nvenc_args_for(profile),"-f","null","-"],
-                stdout=subprocess.PIPE,stderr=subprocess.PIPE,
-                stdin=subprocess.DEVNULL,timeout=30,check=False)
-        except subprocess.TimeoutExpired:
-            last_detail="テストエンコードが時間上限に達しました"
-            continue
-        except OSError as exc:
-            last_detail=f"テストエンコードを実行できませんでした（{exc}）"
-            continue
-        if p.returncode==0:
-            return {"ok":True,"reason":"","profile":profile,
-                    "tried":index+1}
-        lines=(p.stderr or b"").decode("utf-8","replace").strip().splitlines()
-        last_detail="; ".join(lines[-2:])[:300] if lines else \
-            f"終了コード {p.returncode}"
+                    "（試した候補0件）。"
+                    +_nvenc_failure_guidance(
+                        version_line,driver_version=driver),
+                    errors=[{"candidate":"-encoders",
+                             "returncode":p.returncode,
+                             "stderr":full_text(p.stderr)}],
+                    version_line=version_line,driver_version=driver)
+    # Actually encode with each candidate in ladder order.  A
+    # missing driver/GPU, or an option the GPU generation or the
+    # FFmpeg build rejects, fails here even though the encoder is
+    # listed -- then the next candidate is tried instead of
+    # giving up on NVENC entirely.  Identical argv (a confirmation
+    # encode that duplicates an earlier candidate) is never run
+    # twice.
+    failures=[]  # (candidate name, error summary) in ladder order
+    errors=[]    # full stderr per failed encode (fix36-D)
+    attempted=set()
+    with tempfile.TemporaryDirectory(prefix="ac-nvenc-probe-") as tmp:
+        for index,candidate in enumerate(NVENC_PROBE_CANDIDATES):
+            name,head,tail,source,extra,output,confirm=candidate
+            profile=(name,head,tail)
+            ok,detail,stderr,returncode=_run_nvenc_probe_encode(
+                ffmpeg,source,extra,_nvenc_args_for(profile),output,
+                tmp,index,attempted)
+            if ok and confirm:
+                # Diagnostic pass only: adopt solely if the exact
+                # production args also encode at production
+                # size/rate into a real .mp4.
+                ok,detail,stderr,returncode=_run_nvenc_probe_encode(
+                    ffmpeg,_NVENC_CONFIRM_INPUT,("-an",),
+                    _nvenc_args_for(profile),"mp4",tmp,index,attempted)
+                if not ok:
+                    detail=f"本番確認エンコード失敗: {detail}"
+                    name=f"{name}（本番確認）"
+            if ok:
+                return {"ok":True,"reason":"","profile":profile,
+                        "tried":index+1,"errors":errors,
+                        "ffmpeg_version":version_line,
+                        "driver_version":(_DRIVER_VERSION_CACHE["value"]
+                                          if _DRIVER_VERSION_CACHE["known"]
+                                          else None),
+                        "generation_mismatch":None}
+            failures.append((name,detail))
+            errors.append({"candidate":name,"returncode":returncode,
+                           "stderr":stderr})
+    last_detail=failures[-1][1] if failures else ""
+    # Group identical causes so the reason stays readable when
+    # every candidate dies the same way (the usual driver case).
+    grouped={}
+    for name,detail in failures:
+        grouped.setdefault(detail,[]).append(name)
+    def _names(names):
+        shown=", ".join(names[:4])
+        return shown+(f" ほか{len(names)-4}件" if len(names)>4 else "")
+    causes=" / ".join(
+        f"{detail}（候補: {_names(names)}）"
+        for detail,names in list(grouped.items())[:8])
+    if len(grouped)>8:
+        causes+=f" / ほか{len(grouped)-8}種類のエラー"
+    # Generation mismatch from the FULL retained stderr; when
+    # several candidates report one, the highest driver floor
+    # is the decisive requirement.
+    mismatches=[m for m in (_nvenc_generation_mismatch(e["stderr"])
+                            for e in errors) if m]
+    mismatch=max(mismatches,
+                 key=lambda m: float(m["minimum_driver"] or 0),
+                 default=None)
+    driver=_nvidia_driver_version()
     return fail("NVENC のテストエンコードに全て失敗しました"
-                f"（試した候補{len(NVENC_PROFILES)}件、"
-                f"最後のエラー: {last_detail}）",
-                tried=len(NVENC_PROFILES))
+                f"（試した候補{len(NVENC_PROBE_CANDIDATES)}件、"
+                f"最後のエラー: {last_detail}）。"
+                f"候補ごとの原因: {causes}。"
+                +_nvenc_failure_guidance(version_line,causes,
+                                         mismatch=mismatch,
+                                         driver_version=driver),
+                tried=len(NVENC_PROBE_CANDIDATES),errors=errors,
+                version_line=version_line,mismatch=mismatch,
+                driver_version=driver)
+
+
+def _run_nvenc_probe_encode(ffmpeg,source,extra,encode_args,output,
+                            tmp,index,attempted):
+    """One probe encode.
+
+    Returns (ok, error summary, full stderr text, returncode);
+    the full text is retained by the caller (fix36-D) so the
+    decisive driver/API line is never truncated away.
+    ``output`` is "null" (discard) or "mp4" (a temp file in
+    ``tmp``, removed with it; a zero-byte result counts as
+    failure even on exit code 0 -- "no packets" must never be
+    adopted).  An argv already in ``attempted`` is not re-run."""
+    if output=="mp4":
+        target=str(Path(tmp)/f"probe-{index}.mp4")
+        argv=[str(ffmpeg),"-hide_banner","-v","error","-nostdin",
+              "-y","-f","lavfi","-i",source,*extra,*encode_args,
+              target]
+    else:
+        argv=[str(ffmpeg),"-hide_banner","-v","error","-nostdin",
+              "-f","lavfi","-i",source,*extra,*encode_args,
+              "-f","null","-"]
+    signature=tuple(argv[:-1])+(output,)
+    if signature in attempted:
+        detail="同じ組み合わせは試行済みで失敗しています"
+        return False,detail,detail,None
+    attempted.add(signature)
+    try:
+        p=subprocess.run(argv,stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE,
+                         stdin=subprocess.DEVNULL,timeout=30,check=False)
+    except subprocess.TimeoutExpired:
+        detail="テストエンコードが時間上限に達しました"
+        return False,detail,detail,None
+    except OSError as exc:
+        detail=f"テストエンコードを実行できませんでした（{exc}）"
+        return False,detail,detail,None
+    stderr=p.stderr
+    if isinstance(stderr,(bytes,bytearray)):
+        stderr=bytes(stderr).decode("utf-8","replace")
+    else:
+        stderr=str(stderr or "")
+    if p.returncode!=0:
+        return False,_nvenc_error_summary(p.stderr,p.returncode),\
+            stderr,p.returncode
+    if output=="mp4":
+        try:
+            size=Path(target).stat().st_size
+        except OSError:
+            size=0
+        if size<=0:
+            return False,_nvenc_error_summary(
+                p.stderr,p.returncode)+"; 出力mp4が空です（パケット無し）",\
+                stderr,p.returncode
+    return True,"",stderr,p.returncode
 
 
 def _adopted_nvenc_profile(ffmpeg):
@@ -719,6 +1461,25 @@ def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
             "fps":fps,"video_seconds":vd,"audio_seconds":ad,"audio_peak_db":peak_db,
             "audio_mean_db":mean_db,"aspect":aspect,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
 
+def _music_fade_filter(total_seconds):
+    """(filter fragment, fade seconds) for the legacy render mix.
+
+    fix36-E: the old media.render path cut the music mid-phrase
+    at the end; fade the final mix (music + game audio, after
+    the limiter) out over the last 1.2s like production_render's
+    finale fade.  Degenerate totals get no fade."""
+    try:
+        total=float(total_seconds)
+    except (TypeError,ValueError):
+        return "",0.0
+    if not np.isfinite(total) or total<=0:
+        return "",0.0
+    fade=round(min(1.2,total/2),3)
+    if fade<0.05:
+        return "",0.0
+    return f",afade=t=out:st={total-fade:.3f}:d={fade:.3f}:curve=hsin",fade
+
+
 def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lambda x:None):
     source=local_file(source);music=local_file(music)
     if str(output).startswith(("//","\\\\")) or "://" in str(output):raise MediaError("local output required")
@@ -759,10 +1520,11 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
         lst=prepare_candidate(root/"segments.ffconcat");lst.write_text("ffconcat version 1.0\n"+"".join(entries),encoding="ascii")
         candidate=prepare_candidate(root/"candidate.mp4")
         # Continuous music track: never cut/restart BGM between clips.
+        fade_filter,fade_seconds=_music_fade_filter(float(d))
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            "alimiter=limit=0.94:latency=1[a]")
+            f"alimiter=limit=0.94:latency=1{fade_filter}[a]")
         emit(85,"楽曲・ゲーム音を合成中")
         call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1","-protocol_whitelist","file,pipe","-i",lst,
               "-ss",f"{music_start:.9f}","-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,"-map","0:v:0","-map","[a]",
@@ -779,6 +1541,9 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
                             "avg_fps":source_fps,"scaled_or_padded":(source_video.get("width"),source_video.get("height"))!=(1920,1080),
                             "fps_normalized":source_fps is None or abs(source_fps-60)>.03}
         qa["music_and_game_mix"]="source_audio_plus_continuous_music"
+        qa["audio_fade_out_seconds"]=fade_seconds
+        selection=tool_selection_detail()
+        if selection:qa["ffmpeg_selection"]=selection
         # Same-directory file link is create-only, even if a competing file appears.
         try:os.link(candidate,out)
         except OSError as e:raise MediaError("新規出力の安全な確定に失敗しました（既存ファイルは未変更）") from e

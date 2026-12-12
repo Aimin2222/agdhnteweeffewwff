@@ -49,6 +49,7 @@ MOTION_ACCEL_MEAN_WARN = 3.0  # px/frame^2
 MOTION_ACCEL_MEDIAN_WARN = 1.0
 MOTION_ACCEL_MAX_WARN = 6.0   # px/frame^2 (jump frame count)
 MOTION_REVERSAL_RATIO_WARN = 0.20
+MOTION_ACCEL_P95_WARN = 6.0   # px/frame^2 sustained tail
 MOTION_DUPLICATE_RATIO_WARN = 0.10
 
 
@@ -168,6 +169,13 @@ def measure_motion_frames(frames, source_width=1920, cut_frames=()):
             moving += 1
             if float(np.dot(a, b)) < 0:
                 reversals += 1
+    # Jerk: frame-to-frame change of acceleration.  A smooth
+    # orbit has near-zero jerk even while accelerating into a
+    # dolly; keyframe velocity steps show up here first.
+    if len(accel) > 1:
+        jerk = np.abs(np.diff(accel))
+    else:
+        jerk = np.zeros(0)
     kept_diffs = diffs[keep]
     duplicates = int((kept_diffs < 0.5).sum())
     return {
@@ -176,6 +184,7 @@ def measure_motion_frames(frames, source_width=1920, cut_frames=()):
         "frame_diff_mean": _stats(kept_diffs.tolist()),
         "velocity_px_per_frame": _stats(velocity.tolist()),
         "acceleration_px_per_frame2": _stats(accel.tolist()),
+        "jerk_px_per_frame3": _stats(jerk.tolist()),
         "direction_reversals": reversals,
         "reversal_ratio": round(reversals / moving, 4) if moving else 0.0,
         "duplicate_frames": duplicates,
@@ -246,7 +255,8 @@ def measure_video_motion(path, ffmpeg, ranges=None, cut_frames=None):
         merged["reversal_ratio"] = max(
             m["reversal_ratio"] for m in parts)
         for key in ("frame_diff_mean", "velocity_px_per_frame",
-                    "acceleration_px_per_frame2"):
+                    "acceleration_px_per_frame2",
+                    "jerk_px_per_frame3"):
             merged[key] = max(
                 (m[key] for m in parts if m[key]),
                 key=lambda st: st["p95"], default=None)
@@ -352,6 +362,13 @@ def _suspected_causes(shot):
         causes.append(
             "キーフレーム撮影が使えず従来方式で撮影しました"
             f"（理由：{sequence.get('reason')}）。")
+    key_smooth = sequence.get("keyframe_smoothness") or {}
+    if key_smooth.get("reversal_ratio", 0) > MOTION_REVERSAL_RATIO_WARN:
+        causes.append(
+            "キーフレーム自体の移動方向が頻繁に反転しています"
+            f"（反転率{key_smooth['reversal_ratio']:.0%}、"
+            f"速度変化p95 {key_smooth.get('velocity_change_p95')}）。"
+            "対象軌道の平滑化不足が疑われます。")
     motion = shot.get("video_motion") or {}
     accel = motion.get("acceleration_px_per_frame2") or {}
     if accel.get("mean", 0) > MOTION_ACCEL_MEAN_WARN or \
@@ -362,6 +379,13 @@ def _suspected_causes(shot):
             f"{accel.get('median', 0):.1f} px/フレーム²）。"
             "カメラ速度がフレームごとに跳ねています"
             "（演出のズーム・揺れが一部含まれる場合があります）。")
+    if accel.get("p95", 0) > MOTION_ACCEL_P95_WARN or \
+            motion.get("jump_frames", 0) > 0:
+        causes.append(
+            "完成映像に速度が跳ねるフレームがある"
+            f"（加速度p95 {accel.get('p95', 0):.1f} px/フレーム²、"
+            f"jump {motion.get('jump_frames', 0)}フレーム）。"
+            "切り替わり・演出の瞬間か、カメラ速度の段差が疑われます。")
     if motion.get("reversal_ratio", 0) > MOTION_REVERSAL_RATIO_WARN:
         causes.append(
             "完成映像でカメラの移動方向が頻繁に反転しています"

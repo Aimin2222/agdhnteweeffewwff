@@ -138,6 +138,11 @@ SLOW_REASON_LABELS = {
 # xfade shapes (circleopen, radial, pixelize, zoomin, smooth*)
 # never appear in the references and read as broken video.
 TRANSITION_CYCLE = ("fade", "dissolve", "fadewhite")
+# Scene-transition widths by tier (fix36-B, Aimin: scenes
+# should connect smoothly).  Lengthened from 0.30/0.24/0.18s;
+# assemble floors/caps them to [0.40, 0.65]s and never lets a
+# blend reach the next kill (production_render._plan_transitions).
+TRANSITION_SECONDS = {"hot": 0.55, "medium": 0.48, "quiet": 0.40}
 
 # One unified grade for the whole montage (measured references:
 # HSV saturation median 0.23-0.34 vs our old 0.48, R/B 1.10-1.22
@@ -769,8 +774,8 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     if chosen_transition in TRANSITION_CYCLE:
         pres["transition"] = {
             "name": chosen_transition,
-            "duration": round(0.30 if tier == "hot" else
-                              0.24 if tier == "medium" else 0.18, 3),
+            "duration": TRANSITION_SECONDS.get(
+                tier, TRANSITION_SECONDS["medium"]),
         }
 
     # 2. Music duck per kill (fix35: shallow; the references do
@@ -1006,7 +1011,10 @@ def validate_presentation(value):
                 "name", "duration"}:
             raise PlanError("遷移の形式が不正です")
         duration = number(transition["duration"], "遷移 duration")
-        if not 0.05 <= duration <= 0.45:
+        # fix36-B: upper bound 0.45 -> 0.70 for the lengthened
+        # scene transitions; old plans (<=0.45) stay valid and
+        # are floored at assemble time.
+        if not 0.05 <= duration <= 0.70:
             raise PlanError("遷移が範囲外です")
         # Old plans may carry geometric xfade names; they render
         # as a plain fade now instead of failing the production.

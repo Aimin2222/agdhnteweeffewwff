@@ -31,6 +31,7 @@ from .hud import hide_hud, restore_hud
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
                       Sync, norm, number, truncate_plan)
 from .production_render import cutaway_ranges
+from .render_fx import RenderFxSession
 
 CAMERA_KEYS=("selectionName","cameraMode","cameraAttached","selectionOffset","cameraRotation","fieldOfView")
 
@@ -709,7 +710,8 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
     """
     from .sequence_capture import (
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
-        build_sequence_keyframes, clear_sequence, make_camera_plan,
+        build_sequence_keyframes, clear_sequence, keyframe_smoothness,
+        make_camera_plan,
         sample_target_trajectory, sequence_enabled)
     if not sequence_enabled():
         take=backend.record(api,source,player,tpl,req.start,req.end,
@@ -770,6 +772,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                          len(sequence.get("cameraRotation") or []),
                      "suppressed_pose_writes":proxy.suppressed_writes,
                      "sequence_posts":proxy.sequence_posts,
+                     "keyframe_smoothness":keyframe_smoothness(sequence),
                      "trajectory_shared":trajectory_shared}
     except Exception as exc:
         if str(exc)=="CANCELLED_NO_RETRY" or (
@@ -1012,6 +1015,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     _cancel(stop)
     backend=backend or windows_backend();api=backend.api
     state=None;source=None;changed=False; results={}; saved_hud=None
+    fx_session=None
     try:
         aliases=project["player_aliases"]
         def target_player(roster):
@@ -1116,6 +1120,18 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         progress("HUD：体力バーだけ残して他は隠します"
                  if saved_hud else
                  "HUD：非表示にできませんでした。そのまま撮影します")
+        # fix36-E: modest game-engine DOF/fog for filming only,
+        # restored in finally.  Unsupported fields, a failed write
+        # or a readback mismatch disable it and filming proceeds
+        # exactly as before (render_fx.py).  Real-machine look is
+        # unverified; say so in the log and the capture QA.
+        fx_session=RenderFxSession(api).apply()
+        if fx_session.diagnostics["status"]=="applied":
+            progress("撮影FX：控えめな被写界深度と霧を適用します"
+                     "（実機未検証、撮影後に復元します）")
+        else:
+            progress("撮影FX：適用しませんでした。そのまま撮影します"
+                     f"（{fx_session.diagnostics['reason']}）")
         source=backend.source_factory()
         source.start()
         # One trajectory sampling per shot window, shared by the
@@ -1256,17 +1272,24 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 info["angle_label"]=entry["label"]
                 info["angle_key"]=entry.get("key")
                 info["angle_params"]=dict(entry.get("params") or {})
+            if fx_session is not None:
+                # Shared dict: restore() in finally updates the
+                # outcome in place, so the manifest QA shows it.
+                info["render_fx"]=fx_session.diagnostics
             results[req.shot_id+suffix]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
     finally:
         try:
             if source is not None:source.stop()
         finally:
             try:
-                restore_hud(api,saved_hud)  # unconditional: retries pending
+                if fx_session is not None:fx_session.restore()
             finally:
                 try:
-                    if changed:_leave_paused(api)
-                finally:api.close()
+                    restore_hud(api,saved_hud)  # unconditional: retries pending
+                finally:
+                    try:
+                        if changed:_leave_paused(api)
+                    finally:api.close()
     return results
 
 

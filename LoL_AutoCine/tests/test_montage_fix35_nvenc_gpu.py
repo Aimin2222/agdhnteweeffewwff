@@ -124,13 +124,15 @@ class LadderProbeTests(unittest.TestCase):
     def test_all_candidates_fail_reason_has_count_and_last_error(self):
         calls = []
         with patch("montage_studio.media.subprocess.run",
-                   _ladder_run([False] * 5, calls)):
+                   _ladder_run([False] * 23, calls)), \
+                patch.object(media, "_nvidia_driver_version",
+                             return_value=None):
             ok, reason = media.probe_nvenc(FF)
             self.assertIsNone(media.nvenc_encode_args(FF))
             self.assertIsNone(media.nvenc_profile_name(FF))
         self.assertFalse(ok)
-        self.assertEqual(len(calls), 6)  # list + all 5 candidates
-        self.assertIn("試した候補5件", reason)
+        self.assertEqual(len(calls), 24)  # list + all 23 candidates
+        self.assertIn("試した候補23件", reason)
         self.assertIn("Error initializing output stream", reason)
 
     def test_no_nvenc_in_list_tries_no_candidate(self):

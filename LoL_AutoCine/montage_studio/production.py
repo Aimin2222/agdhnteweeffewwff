@@ -966,6 +966,10 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     # (design section 4.3). The GUI shows the warning from this flag.
     qa["shorts_over_60s"]=aspect==ASPECT_VERTICAL and plan["duration_frames"]/FPS>60
     if probe_reason:qa["encoder_probe_reason"]=probe_reason
+    # fix36-E: how tools() chose this FFmpeg pair (candidates,
+    # probe outcomes, generation mismatch) for QA/logs.
+    selection=media.tool_selection_detail()
+    if selection:qa["ffmpeg_selection"]=selection
     return rows,candidate,qa
 
 
@@ -1433,6 +1437,21 @@ def _load_parent(path,ffmpeg,ffprobe):
     return p,root,m
 
 
+def _parent_prefer_nvenc_hint(manifest_path):
+    """False only when the parent manifest says encoder_policy=cpu.
+
+    A hint for media.tools() before _load_parent() validates the
+    manifest: unreadable/invalid manifests keep the default
+    (True) and fail later in _load_parent exactly as before.
+    CPU-policy revisions then never NVENC-probe (fix36-E)."""
+    try:
+        parent=_json_read(media.local_file(manifest_path,{".json"}))
+        project=parent.get("project") or {}
+        return project.get("encoder_policy","auto")!="cpu"
+    except Exception:
+        return True
+
+
 def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",
            camera_factor=None,capture=None,effects=None,callout=False,effects_auto=None,stop=None,progress=lambda s:None):
     """Whole intersecting shots only, cached bytes for every unchanged shot.
@@ -1453,7 +1472,9 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
     if camera_factor is not None and opts is None:raise PlanError("カメラ変更には実機再撮影の新規確認が必要")
     out,root=_output_paths(output)
     with production_lock():
-        ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
+        ffmpeg,ffprobe=media.tools(
+            ffmpeg,ffprobe,
+            prefer_nvenc=_parent_prefer_nvenc_hint(manifest_path))
         p,old_root,old=_load_parent(manifest_path,ffmpeg,ffprobe)
         parent_sha=_sha(p)
         if opts is not None and (
@@ -1604,7 +1625,9 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         raise PlanError("修正の指示が不正です")
     out,root=_output_paths(output)
     with production_lock():
-        ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
+        ffmpeg,ffprobe=media.tools(
+            ffmpeg,ffprobe,
+            prefer_nvenc=_parent_prefer_nvenc_hint(manifest_path))
         p,old_root,old=_load_parent(manifest_path,ffmpeg,ffprobe)
         parent_sha=_sha(p)
         if old.get("captures"):

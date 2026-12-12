@@ -427,7 +427,11 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         raise PlanError("input_mode must be 'both', 'recording_only' or 'replay_only'")
     replay_only=input_mode=="replay_only"
     recording_only=input_mode=="recording_only"
-    ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
+    # CPU encoder policy never NVENC-probes (fix36-E wiring);
+    # auto/nvenc keep candidate selection in tools().
+    ffmpeg,ffprobe=media.tools(
+        ffmpeg,ffprobe,
+        prefer_nvenc=project.get("encoder_policy","auto")!="cpu")
     music=media.local_file(project["music"],AUDIO)
     # ROFL is registered only. A local reference is analyzed separately below.
     # Recording-only has no replay: a registered value is ignored (the

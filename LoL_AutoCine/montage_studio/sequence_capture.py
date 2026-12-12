@@ -39,6 +39,7 @@ __all__ = [
     "SequenceApiProxy",
     "build_sequence_keyframes",
     "clear_sequence",
+    "keyframe_smoothness",
     "make_camera_plan",
     "post_sequence",
     "sample_target_trajectory",
@@ -135,43 +136,166 @@ def _validate_samples(samples) -> list:
     return validated
 
 
+#: 対象軌道の零位相平滑化の標準偏差（秒）。中心対称カーネルなので
+#: 遅れは出ない。チャンプのクリック方向転換・サンプリング時刻の
+#: ジッタ・render 値の量子化を、対象が画角中心から外れる量が
+#: 数十ユニット（距離 ~950 に対して数 %）に収まる範囲で均す。
+#: fix35 の三角 [1,2,3,2,1] 1 回（実効 sigma ~0.07 秒相当だが
+#: サンプル間隔が不均一だと時間幅が伸縮した）から、等間隔格子上の
+#: 時間基準ガウスに替えて強めた（fix36、PC診断: 加速度平均
+#: 3.0〜4.1、反転率 21%）。
+TARGET_SMOOTH_SIGMA_SECONDS = 0.11
+#: キーフレーム間隔の既定。0.1 秒だとゲーム側の線形補間で速度が
+#: 0.1 秒ごとに段差になる。1/30 秒に密化し、滑らかな曲線上の点を
+#: 渡すことで速度の段差を約 1/3 にする（fix36）。
+KEY_STEP_SECONDS = 1.0 / 30.0
+_GRID_STEP_SECONDS = 0.02
+
+
+def _gaussian_weights(sigma: float, step: float) -> list:
+    """Truncated (3 sigma) symmetric Gaussian kernel, normalised."""
+    radius = max(1, int(math.ceil(3.0 * sigma / step)))
+    weights = [math.exp(-0.5 * (i * step / sigma) ** 2)
+               for i in range(-radius, radius + 1)]
+    total = sum(weights)
+    return [w / total for w in weights]
+
+
+def _reflected_index(index: int, count: int) -> int:
+    """Point-reflection index mapping (linear motion stays exact)."""
+    if count == 1:
+        return 0
+    period = 2 * (count - 1)
+    index %= period
+    return index if index < count else period - index
+
+
+def _smooth_grid(values: list, sigma: float, step: float) -> list:
+    """Zero-phase Gaussian smoothing of vec3 rows on a uniform grid.
+
+    Ends use point reflection through the end values, so constant
+    and linear motion pass through unchanged (no end lag, no
+    pull-in at the shot boundaries)."""
+    if sigma <= 0 or len(values) < 3:
+        return list(values)
+    weights = _gaussian_weights(sigma, step)
+    radius = len(weights) // 2
+    n = len(values)
+    if radius >= n:
+        # Very short channel: shrink the kernel to fit the
+        # point-reflection range instead of wrapping around.
+        keep = 2 * (n - 1) + 1
+        start = (len(weights) - keep) // 2
+        weights = weights[start:start + keep]
+        total = sum(weights)
+        weights = [w / total for w in weights]
+        radius = len(weights) // 2
+    out = []
+    for i in range(n):
+        acc = [0.0, 0.0, 0.0]
+        for k, weight in enumerate(weights):
+            j = _reflected_index(i + k - radius, n)
+            # Point reflection: value beyond an end is the end
+            # value mirrored, not the wrapped sample itself.
+            src = values[j]
+            if i + k - radius < 0:
+                src = tuple(2.0 * values[0][a] - src[a]
+                            for a in range(3))
+            elif i + k - radius >= n:
+                src = tuple(2.0 * values[-1][a] - src[a]
+                            for a in range(3))
+            for axis in range(3):
+                acc[axis] += weight * src[axis]
+        out.append(tuple(acc))
+    return out
+
+
+class _TargetCurve:
+    """Smoothed target trajectory evaluated as a C1 curve.
+
+    Samples arrive at irregular poll times; smoothing them by
+    index (fix35) makes the smoothing width in seconds stretch
+    and shrink with API latency.  Instead the trajectory is
+    resampled onto a uniform grid, Gaussian-smoothed zero-phase
+    in time, and evaluated with Catmull-Rom interpolation, so
+    keyframe positions lie on a curve with continuous velocity
+    instead of a polyline whose velocity jumps at every sample.
+    Outside the sampled range the end values are held (clamp),
+    matching the previous behaviour."""
+
+    def __init__(self, samples, sigma=TARGET_SMOOTH_SIGMA_SECONDS):
+        rows = _validate_samples(samples)
+        self._rows = rows
+        self._t0 = rows[0][0]
+        self._t1 = rows[-1][0]
+        self._grid = None
+        if len(rows) < 3 or sigma <= 0:
+            return
+        span = self._t1 - self._t0
+        count = max(3, int(math.ceil(span / _GRID_STEP_SECONDS)) + 1)
+        step = span / (count - 1)
+        times = [row[0] for row in rows]
+        grid = [_target_at(rows, times, self._t0 + i * step)
+                for i in range(count)]
+        self._grid = _smooth_grid(grid, sigma, step)
+        self._step = step
+
+    def at(self, t: float) -> tuple:
+        if self._grid is None:
+            times = [row[0] for row in self._rows]
+            return _target_at(self._rows, times, t)
+        if t <= self._t0:
+            return self._grid[0]
+        if t >= self._t1:
+            return self._grid[-1]
+        pos = (t - self._t0) / self._step
+        index = int(math.floor(pos))
+        u = pos - index
+        grid = self._grid
+        n = len(grid)
+
+        def point(i):
+            if i < 0:
+                return tuple(2.0 * grid[0][a] - grid[-i][a]
+                             for a in range(3))
+            if i >= n:
+                return tuple(2.0 * grid[-1][a] - grid[2 * (n - 1) - i][a]
+                             for a in range(3))
+            return grid[i]
+
+        p0, p1, p2, p3 = (point(index - 1), point(index),
+                          point(index + 1), point(index + 2))
+        out = []
+        for axis in range(3):
+            # Catmull-Rom: tangents are centred differences, so
+            # velocity is continuous across grid points.
+            m1 = 0.5 * (p2[axis] - p0[axis])
+            m2 = 0.5 * (p3[axis] - p1[axis])
+            u2, u3 = u * u, u * u * u
+            out.append((2 * u3 - 3 * u2 + 1) * p1[axis]
+                       + (u3 - 2 * u2 + u) * m1
+                       + (-2 * u3 + 3 * u2) * p2[axis]
+                       + (u3 - u2) * m2)
+        return tuple(out)
+
+
 def smooth_trajectory(samples, radius=2) -> list:
-    """対象軌道の中心移動平均（ばらつき対策、2026-12-12）。
+    """対象軌道の零位相平滑化（fix36 で強化）。
 
     サンプリングはポーリング時刻のジッタと render 値の量子化を
-    そのまま含むため、生の軌道を絶対座標キーにするとカメラ位置
-    がサンプルごとに跳ねる。中心対称の三角重み [1,2,3,2,1] で
-    平滑化する（中心対称なので遅れは出ず、等速直線運動は不変。
-    端は反射で延長して端点も直線運動では不変）。急なダッシュは
-    数サンプル分だけ角が丸くなるが、カメラが対象から外れる量は
-    その丸みの範囲に収まる。"""
+    そのまま含み、チャンプ自体もクリックごとに方向を変えるため、
+    生の軌道を絶対座標キーにするとカメラ速度がサンプルごとに
+    跳ねる。等間隔格子へ再標本化し、時間基準のガウス
+    （sigma = 0.055 * radius 秒、既定 0.11 秒）で中心対称に
+    平滑化して元の時刻で評価する。中心対称なので遅れは出ず、
+    等速直線運動は端点含め不変。急なダッシュは角が丸くなるが、
+    カメラが対象から外れる量はその丸みの範囲（数十ユニット）に
+    収まる。"""
     rows = _validate_samples(samples)
     if radius < 1 or len(rows) < 3:
         return rows
-    weights = [radius + 1 - abs(i) for i in range(-radius, radius + 1)]
-    total = float(sum(weights))
-    n = len(rows)
-
-    def reflected(index):
-        # Point-reflect through the end samples (not mirror the
-        # values) so linear motion stays exact at the ends too.
-        if index < 0:
-            end, inner = rows[0][1], reflected(-index)
-            return tuple(2.0 * a - b for a, b in zip(end, inner))
-        if index >= n:
-            end, inner = rows[-1][1], reflected(2 * (n - 1) - index)
-            return tuple(2.0 * a - b for a, b in zip(end, inner))
-        return rows[index][1]
-
-    out = []
-    for i, (t, _xyz) in enumerate(rows):
-        acc = [0.0, 0.0, 0.0]
-        for offset, weight in zip(range(-radius, radius + 1), weights):
-            xyz = reflected(i + offset)
-            for axis in range(3):
-                acc[axis] += weight * xyz[axis]
-        out.append((t, tuple(v / total for v in acc)))
-    return out
+    curve = _TargetCurve(rows, sigma=0.055 * float(radius))
+    return [(t, curve.at(t)) for t, _xyz in rows]
 
 
 def _target_at(samples: list, times: list, t: float) -> tuple:
@@ -187,22 +311,113 @@ def _target_at(samples: list, times: list, t: float) -> tuple:
     return tuple(a + (b - a) * ratio for a, b in zip(xyz0, xyz1))
 
 
-def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
+def _smooth_key_channel(values: list, times: list,
+                        sigma: float) -> list:
+    """Zero-phase Gaussian smoothing of a keyframe channel.
+
+    ``values`` are vec3 rows at (near-)uniform ``times``.  Used
+    for the final position/rotation/FOV keys so analytic plan
+    kinks (cue windows, scene-keyframe joins) do not reach the
+    game as velocity steps.  Point-reflected ends keep constant
+    and linear channels unchanged."""
+    if sigma <= 0 or len(values) < 3:
+        return list(values)
+    step = (times[-1] - times[0]) / (len(times) - 1)
+    if step <= 0:
+        return list(values)
+    return _smooth_grid(values, sigma, step)
+
+
+def _unwrap_degrees(values: list) -> list:
+    """Remove +-360 jumps from an angle series (yaw wrap)."""
+    out = []
+    offset = 0.0
+    previous = None
+    for value in values:
+        if previous is not None:
+            delta = (value - previous + 180.0) % 360.0 - 180.0
+            offset += delta - (value - previous)
+        out.append(value + offset)
+        previous = value
+    return out
+
+
+def keyframe_smoothness(sequence) -> dict:
+    """Velocity/acceleration stats of the position keyframes.
+
+    Recorded in the diagnostics JSON so the next PC run shows
+    whether the keys themselves are smooth before blaming the
+    game-side interpolation or the presentation effects.
+    Acceleration is the per-key velocity change (world units/s
+    per key interval); direction reversals count consecutive
+    key steps pointing opposite ways while actually moving."""
+    keys = (sequence or {}).get("cameraPosition") or []
+    points = []
+    for key in keys:
+        try:
+            value = key["value"]
+            points.append((float(key["time"]),
+                           (float(value["x"]), float(value["y"]),
+                            float(value["z"]))))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if len(points) < 3:
+        return {"position_keyframes": len(points)}
+    velocities = []
+    for (t0, a), (t1, b) in zip(points, points[1:]):
+        dt = max(1e-9, t1 - t0)
+        velocities.append(tuple((b[i] - a[i]) / dt for i in range(3)))
+    speeds = [math.sqrt(sum(v * v for v in vel))
+              for vel in velocities]
+    accel = [math.sqrt(sum((b[i] - a[i]) ** 2 for i in range(3)))
+             for a, b in zip(velocities, velocities[1:])]
+    reversals = 0
+    moving = 0
+    for a, b in zip(velocities, velocities[1:]):
+        if math.sqrt(sum(v * v for v in a)) > 60.0 and \
+                math.sqrt(sum(v * v for v in b)) > 60.0:
+            moving += 1
+            if sum(x * y for x, y in zip(a, b)) < 0:
+                reversals += 1
+    accel_sorted = sorted(accel)
+    return {
+        "position_keyframes": len(points),
+        "key_step_seconds": round(
+            (points[-1][0] - points[0][0]) / (len(points) - 1), 4),
+        "camera_speed_mean": round(sum(speeds) / len(speeds), 1),
+        "camera_speed_max": round(max(speeds), 1),
+        "velocity_change_mean": round(sum(accel) / len(accel), 1),
+        "velocity_change_p95": round(
+            accel_sorted[min(len(accel) - 1,
+                             int(0.95 * len(accel)))], 1),
+        "velocity_change_max": round(max(accel), 1),
+        "direction_reversals": reversals,
+        "reversal_ratio": round(reversals / moving, 4) if moving else 0.0,
+    }
+
+
+def build_sequence_keyframes(samples, plan, start, end,
+                             step=KEY_STEP_SECONDS) -> dict:
     """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
 
     ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
     ``plan`` は ``offset_at(t) -> (x, y, z)`` / ``rotation_at(t) -> dict|None``
     / ``fov_at(t) -> float`` を持つ CameraPlan 互換オブジェクト。
-    ``start``..``end``（試合時刻・秒）を ``step`` 刻みで絶対座標化する。
-    対象位置はサンプル間を線形補間し、範囲外は端でクランプする。
-    ``rotation_at`` が None の時刻は回転キーフレームを省く（全時刻 None
-    なら cameraRotation は空リスト）。対象軌道は smooth_trajectory で
-    平滑化してから絶対座標化する。blend は両端キーだけ "smoothStep"
-    （ショット境界のイーズイン／アウト）、中間キーは "linear"。
-    全キー smoothStep だと 0.1 秒区間ごとに速度が 0→最大→0 と
-    脈打ち、それ自体がばらつきの原因になる（PC診断 2026-12-12:
-    加速度平均 3.0〜4.1、jump 6/34）。playbackSpeed は 1.0 固定
-    （開始・終了の 2 点、定数なので blend は無関係）。
+    ``start``..``end``（試合時刻・秒）を ``step`` 刻み（既定 1/30 秒）
+    で絶対座標化する。対象位置は等間隔格子＋零位相ガウス平滑化＋
+    Catmull-Rom の C1 曲線で評価し（範囲外は端でクランプ）、
+    最終的な位置・回転・FOV キーにも弱い零位相平滑化をかけて
+    計画側の折れ（キュー窓・シーンキー接合）が速度の段差として
+    ゲーム側へ渡らないようにする。回転は +-360 度の巻き戻しを
+    解いてから平滑化する（yaw が 179 -> -179 と跳ぶキー列は
+    ゲーム側補間で逆回転になる）。``rotation_at`` が None の時刻は
+    回転キーフレームを省く（全時刻 None なら cameraRotation は
+    空リスト）。blend は両端キーだけ "smoothStep"（ショット境界の
+    イーズイン／アウト）、中間キーは "linear"。全キー smoothStep
+    だと区間ごとに速度が 0→最大→0 と脈打ち、それ自体がばらつきの
+    原因になる（PC診断 2026-12-12: 加速度平均 3.0〜4.1、jump
+    6/34、反転率 21%）。playbackSpeed は 1.0 固定（開始・終了の
+    2 点、定数なので blend は無関係）。
 
     サンプル 2 点未満・時刻が単調増加でない・非有限値は ValueError。
     """
@@ -213,8 +428,7 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
         raise ValueError(f"end は start より後である必要があります: {start}..{end}")
     if step <= 0:
         raise ValueError(f"step は正の値である必要があります: {step}")
-    rows = smooth_trajectory(samples)
-    times = [row[0] for row in rows]
+    curve = _TargetCurve(samples)
 
     count = int(math.floor((end - start) / step + 1e-9))
     key_times = [start + i * step for i in range(count + 1)]
@@ -223,40 +437,57 @@ def build_sequence_keyframes(samples, plan, start, end, step=0.1) -> dict:
     else:
         key_times[-1] = end
 
-    def blend(index):
+    def blend(index, total):
         # Ease only at the shot boundaries; interior keys stay
         # linear so velocity does not pulse every step interval.
-        return "smoothStep" if index in (0, len(key_times) - 1) \
-            else "linear"
+        return "smoothStep" if index in (0, total - 1) else "linear"
 
-    positions = []
-    rotations = []
-    fovs = []
+    raw_positions = []
+    raw_rotations = []          # (key_index, vec3)
+    raw_fovs = []
     for index, t in enumerate(key_times):
-        target = _target_at(rows, times, t)
+        target = curve.at(t)
         offset = _finite_vec3(plan.offset_at(t), f"offset_at({t})")
-        positions.append({
-            "time": round(t, 6),
-            "value": {
-                "x": target[0] + offset[0],
-                "y": target[1] + offset[1],
-                "z": target[2] + offset[2],
-            },
-            "blend": blend(index),
-        })
+        raw_positions.append(tuple(target[a] + offset[a]
+                                   for a in range(3)))
         rotation = plan.rotation_at(t)
         if rotation is not None:
-            rot = _finite_vec3(rotation, f"rotation_at({t})")
-            rotations.append({
-                "time": round(t, 6),
-                "value": {"x": rot[0], "y": rot[1], "z": rot[2]},
-                "blend": blend(index),
-            })
-        fovs.append({
-            "time": round(t, 6),
-            "value": _finite_float(plan.fov_at(t), f"fov_at({t})"),
-            "blend": blend(index),
-        })
+            raw_rotations.append(
+                (index, _finite_vec3(rotation, f"rotation_at({t})")))
+        raw_fovs.append(_finite_float(plan.fov_at(t), f"fov_at({t})"))
+
+    # Final zero-phase pass over the keys themselves (sigma well
+    # under the target smoothing, so kill framing/timing is
+    # unchanged; it only rounds plan-side velocity kinks).
+    positions_xyz = _smooth_key_channel(raw_positions, key_times, 0.04)
+    fov_rows = _smooth_key_channel(
+        [(v, 0.0, 0.0) for v in raw_fovs], key_times, 0.05)
+    rotation_xyz = {}
+    if raw_rotations:
+        rot_times = [key_times[i] for i, _v in raw_rotations]
+        columns = [_unwrap_degrees([v[a] for _i, v in raw_rotations])
+                   for a in range(3)]
+        rows = [tuple(columns[a][k] for a in range(3))
+                for k in range(len(raw_rotations))]
+        rows = _smooth_key_channel(rows, rot_times, 0.05)
+        rotation_xyz = {raw_rotations[k][0]: rows[k]
+                        for k in range(len(rows))}
+
+    positions = [{
+        "time": round(t, 6),
+        "value": {"x": xyz[0], "y": xyz[1], "z": xyz[2]},
+        "blend": blend(index, len(key_times)),
+    } for index, (t, xyz) in enumerate(zip(key_times, positions_xyz))]
+    rotations = [{
+        "time": round(key_times[index], 6),
+        "value": {"x": xyz[0], "y": xyz[1], "z": xyz[2]},
+        "blend": blend(pos, len(raw_rotations)),
+    } for pos, (index, xyz) in enumerate(sorted(rotation_xyz.items()))]
+    fovs = [{
+        "time": round(t, 6),
+        "value": row[0],
+        "blend": blend(index, len(key_times)),
+    } for index, (t, row) in enumerate(zip(key_times, fov_rows))]
 
     return {
         "cameraPosition": positions,
@@ -280,7 +511,7 @@ def _render_vec3(render: dict, key: str) -> tuple:
 
 def sample_target_trajectory(api, start, end, stop=None,
                              progress=lambda s: None,
-                             poll_interval=0.05, timeout_margin=30.0) -> list:
+                             poll_interval=0.02, timeout_margin=30.0) -> list:
     """区間を 1 倍速で再生し、対象位置の軌道 [(t, xyz), ...] を記録する。
 
     ``api.seek(start)`` 後 ``set_playback(paused=False, speed=1.0)`` で

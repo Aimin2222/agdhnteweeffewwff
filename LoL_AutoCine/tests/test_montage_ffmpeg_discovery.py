@@ -17,7 +17,8 @@ Covers:
   an archive without ffprobe.exe
 * the GPU build URL / SHA point at the live BtbN 8.1.4 build (the old
   autobuild-2026-10-08-13-05 URL is dead / 404)
-* setup() skips the download when system FFmpeg is already available
+* setup() installs the pinned GPU build even when system FFmpeg
+  is on PATH (fix36-E), falling back to it if the download fails
 * START_MONTAGE_STUDIO.bat prepares FFmpeg before starting the GUI
 
 Run from this directory (the ffmpeg-fix-step1 staging root):
@@ -247,13 +248,21 @@ class SetupGpuFfmpegTests(unittest.TestCase):
         with patch.object(shutil, "which", return_value=None):
             self.assertFalse(setup_gpu_ffmpeg._system_ffmpeg_ready())
 
-    def test_setup_skips_download_when_system_ffmpeg_ready(self):
+    def test_setup_installs_gpu_build_even_when_system_ffmpeg_ready(self):
+        # fix36-E: PATH FFmpeg no longer skips the install (a new
+        # PATH build can demand a driver Pascal GPUs cannot
+        # install).  With the GPU cache missing, setup() must
+        # attempt the download; if it fails, it falls back to the
+        # system FFmpeg and returns instead of stopping the app.
         with patch.object(setup_gpu_ffmpeg.sys, "platform", "win32"), \
                 patch.object(setup_gpu_ffmpeg, "_system_ffmpeg_ready",
                              return_value=True), \
                 patch.object(setup_gpu_ffmpeg, "verified_gpu_binary",
-                             side_effect=AssertionError("must not be called")):
+                             return_value=None), \
+                patch.object(setup_gpu_ffmpeg.urllib.request, "urlopen",
+                             side_effect=OSError("no network")) as dl:
             self.assertIsNone(setup_gpu_ffmpeg.setup())
+            dl.assert_called_once()
 
     def test_start_bat_prepares_ffmpeg_before_gui(self):
         bat = (ROOT / "START_MONTAGE_STUDIO.bat").read_text(encoding="utf-8")

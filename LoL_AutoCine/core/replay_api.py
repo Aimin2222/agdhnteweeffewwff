@@ -122,6 +122,38 @@ def _check_vec3(payload: dict, field: str, where: str) -> None:
         raise ReplayApiError(f"{where}: {field} が x/y/z 数値の辞書ではありません")
 
 
+def _check_rgba(payload: dict, field: str, where: str) -> None:
+    if field not in payload or payload[field] is None:
+        return
+    color = payload[field]
+    if not isinstance(color, dict) \
+            or not all(_is_number(color.get(axis))
+                       for axis in ("r", "g", "b", "a")):
+        raise ReplayApiError(
+            f"{where}: {field} が r/g/b/a 数値の辞書ではありません")
+
+
+# fix36-E: graphical render fields (LeagueDirector Render.fields,
+# Riot's Replay API reference implementation): depth/height fog,
+# depth of field, skybox and sun direction.  Types only here --
+# value ranges are the caller's policy (montage_studio.render_fx
+# clamps its modest defaults), because restoration must be able
+# to write back whatever the client originally reported.
+RENDER_FX_NUMBER_FIELDS = (
+    "nearClip", "farClip",
+    "skyboxRotation", "skyboxRadius", "skyboxOffset",
+    "depthFogStart", "depthFogEnd", "depthFogIntensity",
+    "heightFogStart", "heightFogEnd", "heightFogIntensity",
+    "depthOfFieldCircle", "depthOfFieldWidth",
+    "depthOfFieldNear", "depthOfFieldMid", "depthOfFieldFar",
+)
+RENDER_FX_BOOL_FIELDS = (
+    "depthFogEnabled", "heightFogEnabled",
+    "depthOfFieldEnabled", "depthOfFieldDebug",
+)
+RENDER_FX_COLOR_FIELDS = ("depthFogColor", "heightFogColor")
+
+
 class ReplayAPI:
     def __init__(self, base: str = "https://127.0.0.1:2999", timeout: float = 3.0,
                  max_response_bytes: int = MAX_RESPONSE_BYTES):
@@ -318,13 +350,17 @@ class ReplayAPI:
         # preparation).  None means "no value": accept it here and
         # drop the key below so consumers see it as absent.  Sending
         # (set_render) stays strict.
-        _check_number_fields(r, ("fieldOfView",), "render",
-                             allow_none=True)
-        _check_bool_fields(r, ("cameraAttached",), "render",
-                           allow_none=True)
-        _check_str_fields(r, ("cameraMode", "selectionName"), "render")
-        for field in ("cameraPosition", "selectionOffset", "cameraRotation"):
+        _check_number_fields(r, ("fieldOfView",) + RENDER_FX_NUMBER_FIELDS,
+                             "render", allow_none=True)
+        _check_bool_fields(r, ("cameraAttached",) + RENDER_FX_BOOL_FIELDS,
+                           "render", allow_none=True)
+        _check_str_fields(r, ("cameraMode", "selectionName", "skyboxPath"),
+                          "render")
+        for field in ("cameraPosition", "selectionOffset",
+                      "cameraRotation", "sunDirection"):
             _check_vec3(r, field, "render")
+        for field in RENDER_FX_COLOR_FIELDS:
+            _check_rgba(r, field, "render")
         for key, value in r.items():
             if key.startswith(("interface", "healthBar")) \
                     or key in ("floatingText", "outlineSelect", "outlineHover"):
@@ -334,11 +370,17 @@ class ReplayAPI:
         return {k: v for k, v in r.items() if v is not None}
 
     def set_render(self, **kw) -> None:
-        _check_number_fields(kw, ("fieldOfView",), "set_render")
-        _check_bool_fields(kw, ("cameraAttached",), "set_render")
-        _check_str_fields(kw, ("cameraMode", "selectionName"), "set_render")
-        for field in ("cameraPosition", "selectionOffset", "cameraRotation"):
+        _check_number_fields(kw, ("fieldOfView",) + RENDER_FX_NUMBER_FIELDS,
+                             "set_render")
+        _check_bool_fields(kw, ("cameraAttached",) + RENDER_FX_BOOL_FIELDS,
+                           "set_render")
+        _check_str_fields(kw, ("cameraMode", "selectionName", "skyboxPath"),
+                          "set_render")
+        for field in ("cameraPosition", "selectionOffset",
+                      "cameraRotation", "sunDirection"):
             _check_vec3(kw, field, "set_render")
+        for field in RENDER_FX_COLOR_FIELDS:
+            _check_rgba(kw, field, "set_render")
         for key, value in kw.items():
             if key.startswith(("interface", "healthBar")) \
                     or key in ("floatingText", "outlineSelect", "outlineHover"):

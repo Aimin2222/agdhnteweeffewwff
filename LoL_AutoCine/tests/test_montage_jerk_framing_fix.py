@@ -153,10 +153,10 @@ class CutawayTests(unittest.TestCase):
         self.assertIn("fade=t=in", graph)
         self.assertIn("alpha=1", graph)
         self.assertIn("[v]", graph)
-        # Boundary-centred 0.40s crossfade: fade-in starts
-        # 0.20s before frame 300 (5.0s), i.e. at 4.8s.
-        self.assertIn("st=4.800000", graph)
-        self.assertIn("d=0.400", graph)
+        # Boundary-centred 0.70s crossfade: fade-in starts
+        # 0.35s before frame 300 (5.0s), i.e. at 4.65s.
+        self.assertIn("st=4.650000", graph)
+        self.assertIn("d=0.700", graph)
 
 
 class VignetteTests(unittest.TestCase):
