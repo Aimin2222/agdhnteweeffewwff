@@ -19,6 +19,28 @@ Safety rules (filming must never stop or break over FX):
   already reports it, keeping the original magnitude; callers
   may pass explicit ``extra`` values instead.  Both get the
   same save/restore.
+* Particles (fix41): the render schema does expose a boolean
+  ``particles`` visibility flag (and
+  ``simulateAllParticlesWhileOffScreen``), so on/off is
+  possible when the client reports it.  lolnam's per-name
+  particle preset (SHOW_ONLY / HIDE_SPECIFIC) is NOT a render
+  field -- no name list exists in the render schema -- so
+  name-level control cannot be done through the Replay API
+  render settings and is not attempted.  Default is the safe
+  side: particles are only forced back ON when the client
+  reports them OFF (skill effects are part of the kill shot);
+  hiding them needs an explicit ``particles=False``.
+* Skybox rotation/offset and farClip (fix41) are untouched by
+  default (no asset, and rotating the default sky can move a
+  horizon seam into frame); explicit ``extra`` values are
+  range-checked.  Only repairs are automatic: a reported
+  skyboxRadius that is missing-sized (<=0 or <20) is set to
+  100, a reported farClip under 6000 (closer than the filming
+  distance itself) is raised to 6000, and a reported nearClip
+  under 60 is raised to 60 so geometry right at the camera
+  (bush/terrain edge the camera sits inside) clips away
+  instead of filling the frame.  All gated on the client
+  reporting the field, all restored afterwards.
 * Fog/DOF/sun are keyframed per take (fix40): ``fx_keyframes``
   describes the time-varying values and ``apply_take(finale)``
   sends the finale state (slightly denser fog, wider DOF) for
@@ -85,6 +107,26 @@ FINALE_FX = {
     "heightFogIntensity": 0.16,
     "depthOfFieldCircle": 8.0,
 }
+
+# fix41: boolean visibility fields in the render schema.
+# ``particles`` is the only one touched by default (forced ON
+# when reported OFF); the rest are explicit-extra only, so a
+# caller can never hide characters/environment by accident
+# through the modest defaults.
+PARTICLE_BOOL_FIELDS = ("particles",
+                        "simulateAllParticlesWhileOffScreen")
+VISIBILITY_BOOL_FIELDS = PARTICLE_BOOL_FIELDS + (
+    "environment", "characters", "banners", "champions",
+    "minions", "fogOfWar")
+
+# fix41 modest clip/skybox repairs (see module docstring).
+# Filming distance is ~950-1600 units, so a nearClip of 60
+# only removes geometry essentially at the camera, and a
+# farClip under 6000 would clip the subject's own backdrop.
+NEAR_CLIP_MODEST = 60.0
+FAR_CLIP_MINIMUM = 6000.0
+SKYBOX_RADIUS_MODEST = 100.0
+SKYBOX_RADIUS_MINIMUM = 20.0
 
 
 def _blend_sun_direction(before_value):
@@ -179,8 +221,21 @@ def _is_number(value) -> bool:
 
 def _valid_value(key, value) -> bool:
     """Type/range check for one value we are about to send."""
-    if key.endswith("Enabled") or key == "depthOfFieldDebug":
+    if key.endswith("Enabled") or key == "depthOfFieldDebug" \
+            or key in VISIBILITY_BOOL_FIELDS:
         return isinstance(value, bool)
+    if key == "skyboxRotation":
+        return _is_number(value) and -360.0 <= value <= 360.0
+    if key == "skyboxOffset":
+        return _is_number(value) and -1000.0 <= value <= 1000.0
+    if key == "skyboxRadius":
+        return _is_number(value) and 0.0 < value <= 10000.0
+    if key == "nearClip":
+        # Cap well under the filming distance: an explicit
+        # extra must never clip the subject itself.
+        return _is_number(value) and 0.0 < value <= 300.0
+    if key == "farClip":
+        return _is_number(value) and 0.0 < value <= 1000000.0
     if key.endswith("Color"):
         return isinstance(value, dict) and all(
             _is_number(value.get(axis)) and 0.0 <= value[axis] <= 1.0
@@ -197,15 +252,19 @@ def _valid_value(key, value) -> bool:
     return _is_number(value) and value >= 0.0
 
 
-def modest_fx_values(before, extra=None) -> dict:
+def modest_fx_values(before, extra=None, particles=None) -> dict:
     """FX values to send, gated on what render() already reports.
 
     ``before`` is the client's current render dict.  Groups whose
     Enabled flag is absent (or not a bool) are skipped entirely;
     individual values failing validation are dropped.  ``extra``
     (e.g. skyboxPath / sunDirection) is included only for keys the
-    client already reports.  Returns {} when nothing is safe to
-    send -- the caller then films exactly as before.
+    client already reports.  ``particles`` (fix41): None (the
+    default) only forces particles back ON when reported OFF;
+    True forces ON, False hides them -- either way only when
+    the client reports the boolean flag.  Returns {} when
+    nothing is safe to send -- the caller then films exactly
+    as before.
     """
     if not isinstance(before, dict):
         return {}
@@ -222,11 +281,32 @@ def modest_fx_values(before, extra=None) -> dict:
         blended_sun = _blend_sun_direction(before.get("sunDirection"))
         if blended_sun is not None:
             values["sunDirection"] = blended_sun
+    # fix41 particles: safe-side default (see docstring).
+    if isinstance(before.get("particles"), bool):
+        if particles is None:
+            if before["particles"] is False:
+                values["particles"] = True
+        elif isinstance(particles, bool) \
+                and before["particles"] is not particles:
+            values["particles"] = particles
+    # fix41 clip/skybox repairs, only for reported numbers.
+    # Rotation/offset stay untouched without an explicit extra.
+    near = before.get("nearClip")
+    if _is_number(near) and 0.0 <= near < NEAR_CLIP_MODEST:
+        values["nearClip"] = NEAR_CLIP_MODEST
+    far = before.get("farClip")
+    if _is_number(far) and 0.0 < far < FAR_CLIP_MINIMUM:
+        values["farClip"] = FAR_CLIP_MINIMUM
+    radius = before.get("skyboxRadius")
+    if _is_number(radius) and radius < SKYBOX_RADIUS_MINIMUM:
+        values["skyboxRadius"] = SKYBOX_RADIUS_MODEST
     for key, value in (extra or {}).items():
         if key in before and _valid_value(key, value):
             values[key] = copy.deepcopy(value)
     # Ordering sanity the client may rely on; drop a broken pair
-    # rather than sending it.
+    # rather than sending it.  near/far are checked against the
+    # effective pair (sent value or reported value), so an extra
+    # nearClip beyond the client's farClip is dropped too.
     for start, end in (("depthFogStart", "depthFogEnd"),
                        ("heightFogStart", "heightFogEnd"),
                        ("depthOfFieldNear", "depthOfFieldFar")):
@@ -234,6 +314,12 @@ def modest_fx_values(before, extra=None) -> dict:
                 and not values[start] < values[end]:
             values.pop(start, None)
             values.pop(end, None)
+    eff_near = values.get("nearClip", before.get("nearClip"))
+    eff_far = values.get("farClip", before.get("farClip"))
+    if _is_number(eff_near) and _is_number(eff_far) \
+            and not eff_near < eff_far:
+        values.pop("nearClip", None)
+        values.pop("farClip", None)
     return values
 
 
@@ -281,9 +367,13 @@ class RenderFxSession:
     capture record reflects the final state.
     """
 
-    def __init__(self, api, extra=None):
+    def __init__(self, api, extra=None, particles=None):
         self.api = api
         self.extra = dict(extra or {})
+        # fix41: None = safe side (force ON only when reported
+        # OFF); False hides particles for this session.
+        self.particles = particles if isinstance(particles, bool) \
+            else None
         self.saved: dict = {}
         self.applied: dict = {}
         self.attempted = False
@@ -297,6 +387,9 @@ class RenderFxSession:
             "unverified_on_real_machine": True,
             "note": "DOF/霧は実機未検証（LeagueDirectorの"
                     "renderフィールド定義に基づく控えめな既定値）",
+            # fix41: on/off only; per-name particle control has
+            # no render field and is not attempted.
+            "particle_name_control": "unsupported_no_render_field",
             "reason": "",
         }
 
@@ -316,7 +409,8 @@ class RenderFxSession:
             self.diagnostics.update(
                 status="disabled", reason=f"render読み取り失敗: {exc}")
             return self
-        values = modest_fx_values(before, self.extra)
+        values = modest_fx_values(before, self.extra,
+                                  particles=self.particles)
         if not values:
             self.diagnostics.update(
                 status="disabled",
@@ -339,10 +433,14 @@ class RenderFxSession:
                 status="disabled", reason=f"FX適用失敗のため無効化: {exc}")
             self.restore()
             return self
-        # Readback verification: every Enabled flag we set must
-        # read back as set; otherwise disable and restore.
+        # Readback verification: every boolean flag we set
+        # (Enabled groups, particles/visibility) must read back
+        # as set; otherwise disable and restore.  Numeric
+        # clip/skybox values are not readback-checked: a client
+        # may legitimately clamp them, and disabling all FX
+        # over a clamped nearClip would lose the fog/DOF too.
         mismatched = [key for key, value in values.items()
-                      if key.endswith("Enabled")
+                      if isinstance(value, bool)
                       and isinstance(after, dict)
                       and after.get(key) is not value]
         if mismatched or not isinstance(after, dict):
@@ -422,9 +520,10 @@ class RenderFxSession:
 
 
 @contextmanager
-def filming_render_fx(api, extra=None):
+def filming_render_fx(api, extra=None, particles=None):
     """Apply modest render FX for the block; always restore after."""
-    session = RenderFxSession(api, extra=extra).apply()
+    session = RenderFxSession(api, extra=extra,
+                              particles=particles).apply()
     try:
         yield session
     finally:

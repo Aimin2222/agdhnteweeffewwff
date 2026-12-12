@@ -709,9 +709,10 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
     it only fixes the plan's base heading for that window.
     """
     from .sequence_capture import (
-        FINALE_SMOOTH_SIGMA_SECONDS,
+        CAMERA_CURVE_PRESETS,
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
-        build_sequence_keyframes, clear_sequence, keyframe_smoothness,
+        build_sequence_keyframes, choose_camera_curve_preset,
+        clear_sequence, keyframe_smoothness,
         make_camera_plan,
         sample_target_trajectory, sequence_enabled)
     if not sequence_enabled():
@@ -749,12 +750,19 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                 _restore_manual_camera(api,player,progress)
             if trajectory_cache is not None:
                 trajectory_cache[cache_key]=(samples,initial_offset)
+        # fix41: camera curve preset auto-judged per shot
+        # (finale=linger/余韻長め, multi-kill=push_in/寄り強め,
+        # otherwise standard=従来パラメータ).  Tier/energy are
+        # not carried on the capture request, so the live path
+        # judges from finale + kill count only.
+        curve_preset=choose_camera_curve_preset(
+            finale=finale,kill_count=len(req.kills))
         sequence=build_sequence_keyframes(
-            samples,plan,req.start,req.end,
-            smooth_sigma=(FINALE_SMOOTH_SIGMA_SECONDS
-                          if finale else None))
+            samples,plan,req.start,req.end,preset=curve_preset)
         progress(f"{req.shot_id}：キーフレームを準備しました"
                  f"（位置{len(sequence.get('cameraPosition') or [])}点、"
+                 f"カメラ曲線："
+                 f"{CAMERA_CURVE_PRESETS[curve_preset]['label_ja']}、"
                  "撮影開始時に送信します）。"
                  f"{SEQUENCE_UNVERIFIED_NOTE_JA}")
         proxy=SequenceApiProxy(api,sequence)
@@ -777,6 +785,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                      "suppressed_pose_writes":proxy.suppressed_writes,
                      "sequence_posts":proxy.sequence_posts,
                      "keyframe_smoothness":keyframe_smoothness(sequence),
+                     "camera_curve_preset":curve_preset,
                      "trajectory_shared":trajectory_shared}
     except Exception as exc:
         if str(exc)=="CANCELLED_NO_RETRY" or (

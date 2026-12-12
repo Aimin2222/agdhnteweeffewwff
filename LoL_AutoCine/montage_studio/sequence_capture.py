@@ -35,9 +35,11 @@ from core.camera import INTENSITY, CameraPlan, RigInfo
 
 __all__ = [
     "SEQUENCE_UNVERIFIED_NOTE_JA",
+    "CAMERA_CURVE_PRESETS",
     "DirectionalPlan",
     "SequenceApiProxy",
     "build_sequence_keyframes",
+    "choose_camera_curve_preset",
     "clear_sequence",
     "keyframe_smoothness",
     "make_camera_plan",
@@ -154,6 +156,103 @@ FINALE_SMOOTH_SIGMA_SECONDS = 0.17
 #: 渡すことで速度の段差を約 1/3 にする（fix36）。
 KEY_STEP_SECONDS = 1.0 / 30.0
 _GRID_STEP_SECONDS = 0.02
+
+#: fix41 camera curve presets.  Each preset is only a bundle
+#: of interpolation/smoothing parameters plus a modest
+#: distance/FOV shaping over the shot; the plan's framing
+#: (style, arc, dolly, third_dist) is unchanged.
+#:
+#: * ``standard`` （標準）: exactly the pre-fix41 parameters.
+#: * ``smooth`` （滑らか）: stronger zero-phase smoothing on
+#:   every channel; for quiet scenes where any velocity step
+#:   is visible because nothing else moves fast.
+#: * ``push_in`` （寄り強め）: distance eases to 88% and the
+#:   FOV swing is amplified 1.25x around its mean, with
+#:   lighter FOV smoothing so the push reads; for hot /
+#:   multi-kill scenes.
+#: * ``linger`` （余韻長め）: finale-strength target smoothing
+#:   (0.17s, the fix38 finale value), distance eases out to
+#:   106% and the FOV swing is damped to 0.85x, so the last
+#:   shot settles instead of still travelling at the cut.
+#:
+#: ``dist_end`` is the distance factor at the shot end (1.0 at
+#: the start, quintic-eased, so no velocity step at either
+#: boundary).  ``fov_gain`` scales (fov - mean_fov).
+CAMERA_CURVE_PRESETS = {
+    "standard": {
+        "label_ja": "標準",
+        "target_sigma": TARGET_SMOOTH_SIGMA_SECONDS,
+        "position_sigma": 0.04,
+        "rotation_sigma": 0.05,
+        "fov_sigma": 0.10,
+        "dist_end": 1.0,
+        "fov_gain": 1.0,
+    },
+    "smooth": {
+        "label_ja": "滑らか",
+        "target_sigma": 0.15,
+        "position_sigma": 0.07,
+        "rotation_sigma": 0.08,
+        "fov_sigma": 0.14,
+        "dist_end": 1.0,
+        "fov_gain": 0.9,
+    },
+    "push_in": {
+        "label_ja": "寄り強め",
+        "target_sigma": TARGET_SMOOTH_SIGMA_SECONDS,
+        "position_sigma": 0.04,
+        "rotation_sigma": 0.05,
+        "fov_sigma": 0.06,
+        "dist_end": 0.88,
+        "fov_gain": 1.25,
+    },
+    "linger": {
+        "label_ja": "余韻長め",
+        "target_sigma": FINALE_SMOOTH_SIGMA_SECONDS,
+        "position_sigma": 0.06,
+        "rotation_sigma": 0.07,
+        "fov_sigma": 0.14,
+        "dist_end": 1.06,
+        "fov_gain": 0.85,
+    },
+}
+
+
+def choose_camera_curve_preset(tier=None, finale=False,
+                               multi_kill=False, energy=None,
+                               kill_count=None) -> str:
+    """Auto-judge the camera curve preset for one shot (fix41).
+
+    Finale always lingers; a hot tier, a multi-kill, two or
+    more kills, or high energy pushes in; a quiet tier (or
+    very low energy) goes smooth; everything else is the
+    standard curve.  Unknown tier/energy values fall back to
+    standard rather than guessing."""
+    if finale:
+        return "linger"
+    kills = kill_count
+    if kills is not None:
+        try:
+            kills = int(kills)
+        except (TypeError, ValueError):
+            kills = None
+    energy_value = None
+    if energy is not None:
+        try:
+            energy_value = float(energy)
+        except (TypeError, ValueError):
+            energy_value = None
+        if energy_value is not None \
+                and not math.isfinite(energy_value):
+            energy_value = None
+    if tier == "hot" or multi_kill or (kills is not None
+                                       and kills >= 2) \
+            or (energy_value is not None and energy_value >= 0.75):
+        return "push_in"
+    if tier == "quiet" or (energy_value is not None
+                           and energy_value <= 0.25):
+        return "smooth"
+    return "standard"
 
 
 def _gaussian_weights(sigma: float, step: float) -> list:
@@ -402,7 +501,8 @@ def keyframe_smoothness(sequence) -> dict:
 
 def build_sequence_keyframes(samples, plan, start, end,
                              step=KEY_STEP_SECONDS,
-                             smooth_sigma=None) -> dict:
+                             smooth_sigma=None,
+                             preset=None) -> dict:
     """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
 
     ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
@@ -424,7 +524,14 @@ def build_sequence_keyframes(samples, plan, start, end,
     6/34、反転率 21%）。playbackSpeed は 1.0 固定（開始・終了の
     2 点、定数なので blend は無関係）。
 
-    サンプル 2 点未満・時刻が単調増加でない・非有限値は ValueError。
+    ``preset`` は fix41 のカメラ曲線プリセット名
+    （CAMERA_CURVE_PRESETS、None は "standard"＝従来パラメータ）。
+    平滑化 sigma・距離の寄り／引き・FOV 振幅に反映される。
+    ``smooth_sigma`` を明示した場合は対象軌道 sigma だけ
+    プリセットより優先する（従来呼び出し互換）。
+
+    サンプル 2 点未満・時刻が単調増加でない・非有限値・
+    未知のプリセット名は ValueError。
     """
     start = _finite_float(start, "start")
     end = _finite_float(end, "end")
@@ -433,9 +540,15 @@ def build_sequence_keyframes(samples, plan, start, end,
         raise ValueError(f"end は start より後である必要があります: {start}..{end}")
     if step <= 0:
         raise ValueError(f"step は正の値である必要があります: {step}")
+    preset_name = "standard" if preset is None else preset
+    if preset_name not in CAMERA_CURVE_PRESETS:
+        raise ValueError(
+            f"カメラ曲線プリセットが不正です: {preset!r}"
+            f"（{sorted(CAMERA_CURVE_PRESETS)} のどれか）")
+    curve_preset = CAMERA_CURVE_PRESETS[preset_name]
     curve = _TargetCurve(
         samples,
-        sigma=(TARGET_SMOOTH_SIGMA_SECONDS if smooth_sigma is None
+        sigma=(curve_preset["target_sigma"] if smooth_sigma is None
                else smooth_sigma))
 
     count = int(math.floor((end - start) / step + 1e-9))
@@ -453,9 +566,17 @@ def build_sequence_keyframes(samples, plan, start, end,
     raw_positions = []
     raw_rotations = []          # (key_index, vec3)
     raw_fovs = []
+    dist_end = curve_preset["dist_end"]
     for index, t in enumerate(key_times):
         target = curve.at(t)
         offset = _finite_vec3(plan.offset_at(t), f"offset_at({t})")
+        if dist_end != 1.0:
+            # fix41 preset distance shaping: quintic ease from
+            # 1.0 to dist_end, so push-in / pull-back starts
+            # and ends with zero added velocity.
+            u = (t - start) / (end - start)
+            factor = 1.0 + (dist_end - 1.0) * _ease5(u)
+            offset = tuple(v * factor for v in offset)
         raw_positions.append(tuple(target[a] + offset[a]
                                    for a in range(3)))
         rotation = plan.rotation_at(t)
@@ -467,15 +588,24 @@ def build_sequence_keyframes(samples, plan, start, end,
     # Final zero-phase pass over the keys themselves (sigma well
     # under the target smoothing, so kill framing/timing is
     # unchanged; it only rounds plan-side velocity kinks).
-    positions_xyz = _smooth_key_channel(raw_positions, key_times, 0.04)
+    positions_xyz = _smooth_key_channel(
+        raw_positions, key_times, curve_preset["position_sigma"])
     # fix40 (lolnam lolnamFov idea): FOV gets its own, gentler
     # interpolation than position/rotation -- stronger zero-phase
     # smoothing plus smoothStep on every key, so a push-in eases
     # continuously instead of following the dense linear keys.
     # FOV range is small, so the per-interval easing that would
     # pulse camera velocity only softens the zoom.
+    # fix41: the preset scales the FOV swing around its mean
+    # (push_in amplifies, linger/smooth damp) before smoothing.
+    fov_gain = curve_preset["fov_gain"]
+    if fov_gain != 1.0 and raw_fovs:
+        mean_fov = sum(raw_fovs) / len(raw_fovs)
+        raw_fovs = [mean_fov + (v - mean_fov) * fov_gain
+                    for v in raw_fovs]
     fov_rows = _smooth_key_channel(
-        [(v, 0.0, 0.0) for v in raw_fovs], key_times, 0.10)
+        [(v, 0.0, 0.0) for v in raw_fovs], key_times,
+        curve_preset["fov_sigma"])
     rotation_xyz = {}
     if raw_rotations:
         rot_times = [key_times[i] for i, _v in raw_rotations]
@@ -483,7 +613,8 @@ def build_sequence_keyframes(samples, plan, start, end,
                    for a in range(3)]
         rows = [tuple(columns[a][k] for a in range(3))
                 for k in range(len(raw_rotations))]
-        rows = _smooth_key_channel(rows, rot_times, 0.05)
+        rows = _smooth_key_channel(
+            rows, rot_times, curve_preset["rotation_sigma"])
         rotation_xyz = {raw_rotations[k][0]: rows[k]
                         for k in range(len(rows))}
 

@@ -1,0 +1,219 @@
+"""Game-side recording (/replay/recording) -- optional, default OFF.
+
+fix41 investigation (lolnam recording schema + LeagueDirector):
+the Replay API can record inside the game engine with
+``enforceFrameRate`` (frame-stepped output, no dropped frames
+from capture load), codec webm/png, start/end times and a
+replay speed.  That is how lolnam/LeagueDirector export.
+
+Why this is NOT wired as a replacement for the existing
+filming yet (切り替え不可の理由, honest blockers):
+
+* The existing backend (core/jobs.record_one_clip, PC only)
+  returns a take object -- rig, cam_errors, qa_event_times,
+  duration, native game-audio WAV -- and validate_take()
+  refuses anything without that evidence.  Game-side
+  recording returns only a media file (webm/png sequence):
+  no rig evidence, no event-sync observations, and NO audio.
+  The montage needs the native WAV, so a straight swap would
+  lose game audio and every capture QA gate.
+* ``enforceFrameRate`` recording drives playback itself
+  (seek + frame-stepped advance).  Running it in parallel
+  with the conventional screen-capture take would fight over
+  playback timing and break the take's event sync, so it
+  cannot be a sidecar either.
+* Output shape (webm vs PNG sequence, exact path semantics,
+  whether the directory must exist) is unverified on the real
+  machine; the renderer expects h264 MP4 at 60fps.
+
+So this module is the verified-shape building block only:
+an env gate (default OFF), request validation, and a
+start/stop session that restores the previous recording
+state and never raises into filming.  Wiring it in needs a
+PC-verified take adapter (audio capture alongside, rig/QA
+evidence synthesis or a validate_take variant) -- that is a
+separate, real-machine step, not something to guess here.
+"""
+from __future__ import annotations
+
+import math
+import os
+
+__all__ = [
+    "GAME_RECORDING_BLOCKERS_JA",
+    "GameRecordingSession",
+    "build_recording_request",
+    "game_recording_enabled",
+]
+
+_ENV_VAR = "MONTAGE_GAME_RECORDING"
+_ENABLED_VALUES = frozenset({"1", "true", "on", "yes"})
+
+#: Why the existing filming cannot simply switch to this yet.
+GAME_RECORDING_BLOCKERS_JA = (
+    "ゲーム側録画（/replay/recording）は既存撮影とそのまま"
+    "切り替えできません：音声（LoL専用WAV）が取れず、"
+    "validate_take が要求する rig／イベント同期の証拠も"
+    "返らないためです。enforceFrameRate 録画は再生自体を"
+    "駆動するので、画面キャプチャ撮影と並行実行もできません。"
+    "実機で出力形式を確認し、音声とQA証拠の受け皿を作って"
+    "から配線してください（既定OFF、環境変数 "
+    "MONTAGE_GAME_RECORDING=1 で部品だけ有効化）。"
+)
+
+_CODECS = frozenset({"webm", "png"})
+
+
+def game_recording_enabled(env=None) -> bool:
+    """Whether game-side recording is opted in.  Default OFF.
+
+    Only ``MONTAGE_GAME_RECORDING`` = 1/true/on/yes (case and
+    surrounding space ignored) enables it; unset, empty, or
+    anything else is OFF, so production filming is unchanged
+    unless someone deliberately opts in on the PC."""
+    source = os.environ if env is None else env
+    value = source.get(_ENV_VAR)
+    if value is None:
+        return False
+    return str(value).strip().lower() in _ENABLED_VALUES
+
+
+def _finite(value, what):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} が数値ではありません: {value!r}") \
+            from None
+    if not math.isfinite(number):
+        raise ValueError(f"{what} が有限値ではありません: {value!r}")
+    return number
+
+
+def build_recording_request(path, start, end, *, fps=60,
+                            width=1920, height=1080,
+                            codec="webm", enforce_frame_rate=True,
+                            replay_speed=1.0) -> dict:
+    """Validated /replay/recording POST body (recording=True).
+
+    Field names follow the recording schema (path, codec,
+    startTime, endTime, width, height, framesPerSecond,
+    enforceFrameRate, replaySpeed).  Raises ValueError on any
+    out-of-range value instead of sending a guess to the
+    client."""
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError(f"録画先パスが不正です: {path!r}")
+    start = _finite(start, "startTime")
+    end = _finite(end, "endTime")
+    if start < 0 or end <= start:
+        raise ValueError(f"録画区間が不正です: {start}..{end}")
+    if codec not in _CODECS:
+        raise ValueError(
+            f"codec が不正です: {codec!r}（{sorted(_CODECS)}）")
+    fps = _finite(fps, "framesPerSecond")
+    if not 1 <= fps <= 240:
+        raise ValueError(f"framesPerSecond が範囲外です: {fps}")
+    for what, value in (("width", width), ("height", height)):
+        if not isinstance(value, int) or isinstance(value, bool) \
+                or not 16 <= value <= 7680:
+            raise ValueError(f"{what} が不正です: {value!r}")
+    replay_speed = _finite(replay_speed, "replaySpeed")
+    if not 0.05 <= replay_speed <= 8.0:
+        raise ValueError(f"replaySpeed が範囲外です: {replay_speed}")
+    return {
+        "recording": True,
+        "path": path,
+        "codec": codec,
+        "startTime": start,
+        "endTime": end,
+        "width": width,
+        "height": height,
+        "framesPerSecond": fps,
+        "enforceFrameRate": bool(enforce_frame_rate),
+        "replaySpeed": replay_speed,
+    }
+
+
+class GameRecordingSession:
+    """One start/stop cycle; never raises out of start/stop.
+
+    ``diagnostics`` records what happened for logs/QA.  When
+    the env gate is OFF (the default) start() is a no-op and
+    nothing is sent.  The previous recording state is read
+    first when the client reports it and restored on stop;
+    a failed start disables the session without touching
+    filming (the caller keeps the conventional take)."""
+
+    def __init__(self, api, env=None):
+        self.api = api
+        self.enabled = game_recording_enabled(env)
+        self.started = False
+        self._previous = None
+        self.diagnostics = {
+            "status": "disabled_by_env" if not self.enabled
+                      else "not_started",
+            "unverified_on_real_machine": True,
+            "blockers_ja": GAME_RECORDING_BLOCKERS_JA,
+            "reason": "",
+        }
+
+    def start(self, path, start, end, **kwargs) -> bool:
+        """Begin game-side recording; True when it is running."""
+        if not self.enabled:
+            return False
+        if self.started:
+            return True
+        try:
+            request = build_recording_request(
+                path, start, end, **kwargs)
+        except ValueError as exc:
+            self.diagnostics.update(status="disabled",
+                                    reason=str(exc))
+            return False
+        try:
+            previous = self.api.get("/replay/recording")
+            if isinstance(previous, dict):
+                self._previous = previous
+        except Exception:
+            # A client that cannot report state may still
+            # accept the start; restore then just stops.
+            self._previous = None
+        try:
+            self.api.post("/replay/recording", request)
+        except Exception as exc:
+            self.diagnostics.update(
+                status="disabled",
+                reason=f"ゲーム側録画の開始失敗のため無効化: {exc}")
+            return False
+        self.started = True
+        self.diagnostics.update(status="recording", reason="",
+                                request=dict(request))
+        return True
+
+    def stop(self) -> bool:
+        """Stop recording and restore prior state; never raises."""
+        if not self.started:
+            return True
+        self.started = False
+        try:
+            if self._previous is not None:
+                restore = dict(self._previous)
+                restore["recording"] = bool(
+                    restore.get("recording", False))
+                self.api.post("/replay/recording", restore)
+            else:
+                self.api.post("/replay/recording",
+                              {"recording": False})
+        except Exception as exc:
+            self.diagnostics.update(
+                status="stop_failed",
+                reason=f"ゲーム側録画の停止失敗: {exc}")
+            return False
+        self.diagnostics["status"] = "stopped"
+        return True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.stop()
+        return False

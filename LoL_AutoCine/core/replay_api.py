@@ -150,6 +150,12 @@ RENDER_FX_NUMBER_FIELDS = (
 RENDER_FX_BOOL_FIELDS = (
     "depthFogEnabled", "heightFogEnabled",
     "depthOfFieldEnabled", "depthOfFieldDebug",
+    # fix41: visibility booleans in the render schema
+    # (particles on/off is possible; per-name particle control
+    # has no render field).  Types only, like the FX fields.
+    "particles", "simulateAllParticlesWhileOffScreen",
+    "environment", "characters", "banners",
+    "champions", "minions", "fogOfWar",
 )
 RENDER_FX_COLOR_FIELDS = ("depthFogColor", "heightFogColor")
 
