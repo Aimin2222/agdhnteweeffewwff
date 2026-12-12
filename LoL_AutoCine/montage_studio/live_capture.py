@@ -583,6 +583,88 @@ def windows_backend(require_capture=True):
     return Backend(ReplayAPI(),WGCWindowSource,scan_kills,parse_players,record_one_clip,PreferredGameAudio)
 
 
+
+def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
+                          progress):
+    """Film one shot, preferring keyframe (sequence) camera.
+
+    Two passes: sample the target trajectory while attached,
+    build absolute-coordinate keyframes from the camera plan,
+    POST them once to /replay/sequence, then film through a
+    proxy that drops the director's per-frame pose writes while
+    playing -- interpolation happens game-side, so HTTP jitter
+    cannot jerk the camera (League Director方式).  Any failure
+    before or during sequence filming falls back to the
+    conventional per-frame filming; production never stops for
+    this.  The sequence path is not yet verified on the real
+    machine, which the log and diagnostics say plainly.
+    Returns (take, sequence_info).
+    """
+    from .sequence_capture import (
+        SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
+        build_sequence_keyframes, clear_sequence, make_camera_plan,
+        post_sequence, sample_target_trajectory, sequence_enabled)
+    if not sequence_enabled():
+        take=backend.record(api,source,player,tpl,req.start,req.end,
+                            list(req.kills),raw,stop,progress,
+                            backend.audio_factory)
+        return take,{"mode":"conventional","reason":"disabled_by_env",
+                     "unverified":False}
+    try:
+        state=api.render()
+        initial_offset=state.get("selectionOffset") \
+            if isinstance(state,dict) else None
+        plan=make_camera_plan(tpl,player,list(req.kills),req.start,
+                              req.end,initial_offset=initial_offset)
+        progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
+                 "事前に読み取ります（2パス撮影）")
+        samples=sample_target_trajectory(
+            api,req.start,req.end,stop=stop,progress=progress)
+        sequence=build_sequence_keyframes(samples,plan,req.start,req.end)
+        post_sequence(api,sequence)
+        progress(f"{req.shot_id}：キーフレームを送信しました"
+                 f"（位置{len(sequence.get('cameraPosition') or [])}点）。"
+                 f"{SEQUENCE_UNVERIFIED_NOTE_JA}")
+        proxy=SequenceApiProxy(api)
+        try:
+            take=backend.record(proxy,source,player,tpl,req.start,
+                                req.end,list(req.kills),raw,stop,
+                                progress,backend.audio_factory)
+        finally:
+            try:
+                clear_sequence(api)
+            except Exception:
+                pass
+        return take,{"mode":"sequence","unverified":True,
+                     "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
+                     "trajectory_samples":len(samples),
+                     "position_keyframes":
+                         len(sequence.get("cameraPosition") or []),
+                     "rotation_keyframes":
+                         len(sequence.get("cameraRotation") or []),
+                     "suppressed_pose_writes":proxy.suppressed_writes}
+    except Exception as exc:
+        if str(exc)=="CANCELLED_NO_RETRY" or (
+                stop is not None and stop.is_set()):
+            raise
+        try:
+            clear_sequence(api)
+        except Exception:
+            pass
+        for partial in (raw,raw.with_suffix(".wav")):
+            try:
+                partial.unlink()
+            except FileNotFoundError:
+                pass
+        progress(f"{req.shot_id}：キーフレーム撮影が使えなかったため"
+                 f"従来方式で撮影します（理由：{exc}）")
+        take=backend.record(api,source,player,tpl,req.start,req.end,
+                            list(req.kills),raw,stop,progress,
+                            backend.audio_factory)
+        return take,{"mode":"conventional_fallback","unverified":True,
+                     "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
+                     "reason":str(exc)}
+
 def capture_selection(plan,scope,shot_ids=None,handoff=None):
     """Per-shot filming decision shared by production and preview.
 
@@ -811,10 +893,12 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 retaken=False
                 while True:
                     try:
-                        take=backend.record(api,source,player,tpl,req.start,req.end,list(req.kills),raw,
-                                            stop,progress,backend.audio_factory)
+                        take,sequence_info=_record_with_sequence(
+                            api,backend,source,player,tpl,req,raw,
+                            stop,progress)
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
+                        info["sequence_camera"]=sequence_info
                         break
                     except CaptureSyncOffsetError as exc:
                         if retaken or (stop is not None and stop.is_set()):

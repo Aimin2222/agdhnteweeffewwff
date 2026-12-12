@@ -31,7 +31,7 @@ from montage_studio.desktop import EFFECT_PRESETS, Studio
 from montage_studio.direction import EFFECT_DEFAULTS, EffectsState
 from montage_studio.music import MusicAnalysis
 from montage_studio.oneclick import validate_preset_values
-from montage_studio.planner import PlanError
+from montage_studio.planner import PlanError, Preferences
 
 BASE_STYLE = {"style": "cinematic", "grade": 0.38, "accent": 0.34}
 
@@ -97,16 +97,37 @@ class BuildAutoJudgmentTestCase(unittest.TestCase):
     def test_quiet_shot_has_no_strong_kill_moment_effect(self):
         quiet = build_auto_judgment(_plan())["shots"][0]
         for strong in ("flash", "glitch", "zoom_blur", "chroma_leak",
-                       "radial_blur"):
+                       "radial_blur", "motion_camera", "vignette_fx"):
             self.assertNotIn(strong, quiet["effects"])
+        # At most a faint sharpening; colour/glow/haze carry it.
+        self.assertLessEqual(set(quiet["effects"]), {"glint"})
 
     def test_effect_caps_and_strength_range(self):
+        # Exactly one kill punctuation per shot (2026-12-12):
+        # flash / chroma / glint are never stacked, and glitch,
+        # blur, shake and the dark vignette are out of auto mode.
+        punctuation = {"flash", "chroma_leak", "glitch", "zoom_blur",
+                       "radial_blur", "motion_camera"}
         for row in build_auto_judgment(_plan())["shots"]:
             self.assertLessEqual(len(row["effects"]),
                                  MAX_EFFECTS_PER_SHOT)
+            self.assertLessEqual(
+                len(punctuation & set(row["effects"])), 1)
+            for banned in ("glitch", "zoom_blur", "radial_blur",
+                           "motion_camera", "vignette_fx",
+                           "focus_blur"):
+                self.assertNotIn(banned, row["effects"])
             for name, strength in row["effects"].items():
                 self.assertGreater(strength, 0)
                 self.assertLessEqual(strength, EFFECT_DEFAULTS[name])
+            # Reference-level strengths: flash stays small (the
+            # render caps its amplitude at 0.12) and chroma at
+            # the 0.08 recipe (render caps it at 3px).
+            if "flash" in row["effects"]:
+                self.assertLessEqual(row["effects"]["flash"], 0.20)
+            if "chroma_leak" in row["effects"]:
+                self.assertLessEqual(row["effects"]["chroma_leak"],
+                                     0.08)
 
     def test_deterministic_and_structured_for_ai_layer(self):
         first = build_auto_judgment(_plan())
@@ -151,8 +172,20 @@ class StylesForPlanTestCase(unittest.TestCase):
         self.assertIs(judgment, plan["auto_judgment"])
         self.assertNotEqual(styles["shot-001"]["effects"],
                             styles["shot-003"]["effects"])
-        # Finale uses the quiet tail composition, not glitch.
-        self.assertIn("focus_blur", styles["shot-003"]["effects"])
+        # Finale: still exactly one small punctuation (flash);
+        # the linger is camera pull-back + fade + glow, so no
+        # focus blur / glitch / stacked effects on the finale.
+        finale_effects = styles["shot-003"]["effects"]
+        self.assertEqual(set(finale_effects), {"flash"})
+        self.assertLessEqual(finale_effects["flash"], 0.20)
+        # Unified grade + glow ride in every auto presentation.
+        for style in styles.values():
+            pres = style["presentation"]
+            self.assertEqual(pres["grade"]["name"], "unified")
+            self.assertEqual(pres["grade"]["hue"], 0.0)
+            self.assertIn("glow", pres)
+            self.assertIn(pres["transition"]["name"],
+                          ("fade", "dissolve", "fadewhite"))
         self.assertTrue(all(s["callout"] for s in styles.values()))
 
     def test_preview_and_production_share_calculation(self):
@@ -205,6 +238,11 @@ class DefaultsTestCase(unittest.TestCase):
             {"effects_preset": "既定", "music_section_auto": False})
         self.assertEqual(old["effects_preset"], "既定")
         self.assertFalse(old["music_section_auto"])
+
+    def test_post_kill_tail_default_is_one_second(self):
+        # Short post-kill tail (2026-12-12): 1.0s, not 1.6s;
+        # only the finale keeps its long linger cap.
+        self.assertEqual(Preferences().post, 1.0)
 
     def test_music_auto_summary_text(self):
         result = ClimaxResult(method="ENERGY_RISE_PLATEAU",

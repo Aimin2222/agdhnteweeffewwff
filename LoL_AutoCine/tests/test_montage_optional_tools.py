@@ -200,7 +200,7 @@ class OllamaPresentationTest(unittest.TestCase):
     def _choice(self):
         return {"shots": [
             {"shot_id": f"shot-{i + 1:03d}", "tier": "hot",
-             "grade": "teal", "transition": "zoomin",
+             "grade": "unified", "transition": "dissolve",
              "callout_scale": 1.2} for i in range(3)]}
 
     def test_validate_choice(self):
@@ -248,8 +248,8 @@ class OllamaPresentationTest(unittest.TestCase):
         for style in styles.values():
             pres = style["presentation"]
             self.assertEqual(pres["tier"], "hot")
-            self.assertEqual(pres["transition"]["name"], "zoomin")
-            self.assertEqual(pres["grade"]["name"], "teal")
+            self.assertEqual(pres["transition"]["name"], "dissolve")
+            self.assertEqual(pres["grade"]["name"], "unified")
 
         plan = _plan()
         plan["auto_judgment"] = build_auto_judgment(plan)
@@ -274,7 +274,14 @@ class AssAndTransitionTest(unittest.TestCase):
         shot = _shot(0, 120)
         doc = production_render.ass_callout_document(
             "KILL", shot, (1920, 1080), 1.2, "/fonts/meiryo.ttc")
-        self.assertIn("\\move(", doc)
+        # fix31 callout: small name-plate only -- ~4% of frame
+        # height (1080 * 0.04 * scale 1.2 ~= 51px), bottom-left
+        # (\an1 + \pos), fade only (no \move slide/pop),
+        # shown for 1.2s (2.00 -> 3.20).
+        self.assertNotIn("\\move(", doc)
+        self.assertIn("\\an1\\pos(48,1032)", doc)
+        self.assertIn("Style: Callout,Meiryo,51,", doc)
+        self.assertIn("Dialogue: 0,0:00:02.00,0:00:03.20,", doc)
         self.assertIn("\\fad(", doc)
         self.assertIn("Meiryo", doc)
         style = dict(BASE_STYLE, callout=True)
@@ -292,16 +299,32 @@ class AssAndTransitionTest(unittest.TestCase):
 
     def test_transition_validation_and_variety(self):
         plan = _plan()
+        # fix31: transitions are fade/dissolve/fadewhite only and
+        # the finale is forced to fade, so a 3-shot plan shows
+        # just fade/dissolve/fade; a 4th shot exposes the cycle.
+        plan["shots"].append(_shot(3, 840))
+        plan["duration_frames"] = 960
+        plan["beat_frames"] = list(range(0, 960, 30))
         judgment = build_auto_judgment(plan)
         names = [row["presentation"]["transition"]["name"]
                  for row in judgment["shots"]]
+        self.assertEqual(names,
+                         ["fade", "dissolve", "fadewhite", "fade"])
         self.assertEqual(len(set(names)), 3)
         for row in judgment["shots"]:
             validate_presentation(row["presentation"])
+        # fix31: an unknown / old geometric transition name is
+        # never rendered as-is; it is coerced to a plain fade
+        # instead of failing the production.  A malformed
+        # duration still raises.
+        coerced = validate_presentation(
+            {"tier": "hot", "energy": 0.5, "factor": 1.0,
+             "transition": {"name": "evil", "duration": 0.2}})
+        self.assertEqual(coerced["transition"]["name"], "fade")
         with self.assertRaises(Exception):
             validate_presentation(
                 {"tier": "hot", "energy": 0.5, "factor": 1.0,
-                 "transition": {"name": "evil", "duration": 0.2}})
+                 "transition": {"name": "fade", "duration": 9.9}})
 
     def test_transition_never_covers_kill(self):
         plan = _plan()

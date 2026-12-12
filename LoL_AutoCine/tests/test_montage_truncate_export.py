@@ -167,7 +167,7 @@ class CaptureTruncationTests(unittest.TestCase):
                 backend=self._backend(record), progress=log.append)
         self.assertEqual(sorted(results), ["shot-001"])
         self.assertEqual([s["shot_id"] for s in p["shots"]], ["shot-001"])
-        self.assertEqual(p["duration_frames"], 210)
+        self.assertEqual(p["duration_frames"], 180)
         events = p["truncation"]["events"]
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["kind"], "capture_failure")
@@ -204,14 +204,14 @@ class TruncatePlanTests(unittest.TestCase):
             "reason": "楽曲が1ショット目の終わりで終わるため、"
                       "そこで動画も終わりにします"})
         self.assertEqual(dropped, ["shot-002"])
-        self.assertEqual(p["duration_frames"], 210)
+        self.assertEqual(p["duration_frames"], 180)
         self.assertEqual(
             [r["shot_id"] for r in p["capture_handoff"]["shots"]],
             ["shot-001"])
         event = p["truncation"]["events"][0]
         self.assertEqual(event["original_shots"], 2)
         self.assertEqual(event["original_duration_frames"], 450)
-        self.assertEqual(event["new_duration_frames"], 210)
+        self.assertEqual(event["new_duration_frames"], 180)
 
     def test_truncate_to_zero_is_rejected(self):
         with self.assertRaises(PlanError):
@@ -284,15 +284,15 @@ class ProduceTruncationTests(unittest.TestCase):
         self.assertTrue(Path(out["output"]).is_file())
         manifest = _json_read(out["manifest"])
         self.assertEqual(len(manifest["segments"]), 1)
-        self.assertEqual(manifest["plan"]["duration_frames"], 210)
+        self.assertEqual(manifest["plan"]["duration_frames"], 180)
         self.assertEqual(sorted(manifest["captures"]), ["shot-001"])
         event = manifest["plan"]["truncation"]["events"][0]
         self.assertEqual(event["kind"], "capture_failure")
         self.assertEqual(event["dropped_shot_ids"], ["shot-002"])
         self.assertEqual(out["qa"]["truncation"],
                          manifest["plan"]["truncation"])
-        # Music (9s file) is trimmed to the 3.5s video, not used up.
-        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 3.5)
+        # Music (9s file) is trimmed to the 3.0s video, not used up.
+        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 3.0)
         self.assertTrue(any("終わりにして書き出します" in m
                             for m in log))
 
@@ -316,11 +316,11 @@ class ProduceTruncationTests(unittest.TestCase):
         self.assertTrue(Path(out["output"]).is_file())
         manifest = _json_read(out["manifest"])
         self.assertEqual(len(manifest["segments"]), 1)
-        self.assertEqual(manifest["plan"]["duration_frames"], 210)
+        self.assertEqual(manifest["plan"]["duration_frames"], 180)
         event = manifest["plan"]["truncation"]["events"][0]
         self.assertEqual(event["kind"], "music_end")
         self.assertEqual(event["dropped_shot_ids"], ["shot-002"])
-        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 3.5)
+        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 3.0)
         self.assertTrue(any("楽曲が終わるため" in m for m in log))
 
 

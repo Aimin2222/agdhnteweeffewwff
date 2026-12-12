@@ -10,11 +10,14 @@ Covers:
   not change for old styles)
 * unknown effect names / out-of-range strengths / non-bool callout
   raise PlanError (fail loudly, never silently ignored)
-* effect_filter with no "effects" is byte-identical to the old string
+* effect_filter with no "effects" is the unified grade only
+  (saturation 0.85, lifted blacks, warm balance, no hue rotation)
 * each adopted effect produces its expected filter fragment, in Trial
-  EFFECT_ORDER, kill-moment effects gated by enable around the anchor
+  EFFECT_ORDER; kill emphasis is one punctuation only (flash <=0.12,
+  chroma <=3px, window kill+0.10..+0.45s), gated around the anchor
 * kill callout (drawtext, default OFF): text from the shot's kill
-  count, 1.55s from the anchor, right-top; skipped without a font
+  count, 1.2s from the anchor, small (~4% of frame height) at the
+  bottom-left; skipped without a font
 * EffectsState (headless section-07 logic): presets, toggles, custom
 * real FFmpeg: a segment with the "キル強調" preset renders and passes
   verify_segment; a draft with effects renders 960x540; a callout
@@ -137,34 +140,48 @@ class WithEffectsTests(unittest.TestCase):
 
 class EffectFilterTests(unittest.TestCase):
     def test_no_effects_is_identical_to_old_string(self):
-        # The old formula, written out by hand: any drift here means
-        # the default output changed.
+        # Unified grade (2026-12-12 rebuild): same chain on every
+        # scene/mode -- saturation down to 0.85, lifted blacks,
+        # warm balance, no hue rotation; "grade" only nudges
+        # contrast.  Fragment checks (not byte-identical) so the
+        # grade can be retuned without rewriting this test.
         s = shot()
-        expected = ("eq=contrast=1.045600:saturation=1.038000"
-                    ":brightness='0.015300*max(0,1-abs(t-2.000000000)/0.16)':eval=frame"
-                    ",unsharp=5:5:0.18:5:5:0.0")
-        self.assertEqual(effect_filter(BASE, s), expected)
-        self.assertEqual(effect_filter(CLEAN, s),
-                         "eq=contrast=1.021600:saturation=1.018000")
-        self.assertEqual(
-            effect_filter(IMPACT, s),
-            "eq=contrast=1.057600:saturation=1.048000"
-            ":brightness='0.032400*max(0,1-abs(t-2.000000000)/0.16)':eval=frame"
-            ",tmix=frames=2:weights='1 4':enable='between(t,2.040000000,2.160000000)'")
+        for style, contrast in ((BASE, "1.055200"), (CLEAN, "1.047200"),
+                                (IMPACT, "1.059200")):
+            vf = effect_filter(style, s)
+            self.assertIn(f"eq=contrast={contrast}:saturation=0.85"
+                          ":brightness=-0.01", vf)
+            self.assertIn("curves=all='0/0.03 0.25/0.27 0.75/0.74 1/0.97'", vf)
+            self.assertIn("colorbalance=rm=0.04:gm=0.01:bm=-0.05"
+                          ":rh=0.02:bh=-0.03", vf)
+            self.assertNotIn("hue=", vf)
+        # Cinematic keeps its unsharp + soft anchor pulse; clean has
+        # neither; impact keeps the two-frame trailing blend.
+        self.assertIn("unsharp=5:5:0.18:5:5:0.0", effect_filter(BASE, s))
+        self.assertIn("0.015300*max(0,1-abs(t-2.000000000)/0.16)",
+                      effect_filter(BASE, s))
+        self.assertNotIn("unsharp", effect_filter(CLEAN, s))
+        self.assertIn("tmix=frames=2:weights='1 4'"
+                      ":enable='between(t,2.040000000,2.160000000)'",
+                      effect_filter(IMPACT, s))
 
     def test_each_effect_produces_its_fragment(self):
         s = shot()
+        # 2026-12-12 rebuild caps: gentle 98.5% drift (no shake),
+        # zoom punch without tmix ghosting, chroma/glitch <=3px,
+        # flash amplitude <=0.12, faint vignette/glint/light-leak.
         cases = {
-            "motion_camera": "crop=w=iw*0.94",
-            "zoom_blur": "tmix=frames=3:weights='1 2 1':scale=4",
-            "radial_blur": "tmix=frames=3:weights='1 2 1'",
-            "glitch": "rgbashift=rh=7:bh=-7",
-            "chroma_leak": "rgbashift=rh=15:bh=-15",
-            "flash": "eq=brightness=",
+            "motion_camera": "crop=w=iw*0.985",
+            "zoom_blur": "scale=w='1920*(1+0.0400*",
+            "radial_blur": "tmix=frames=2:weights='1 2'",
+            "glitch": "rgbashift=rh=3:bh=-3",
+            "chroma_leak": "rgbashift=rh=3:bh=-3",
+            "flash": "0.120*exp(-25*",
             "focus_blur": "gblur=sigma=2.60",
-            "vignette_fx": "vignette=angle=",
-            "glint": "unsharp=lx=5:ly=5:la=0.45",
-            "vr_light_leak": "colorize=hue=28",
+            "vignette_fx": "vignette=angle=0.180",
+            "glint": "unsharp=lx=5:ly=5:la=0.350",
+            "vr_light_leak": "colorize=hue=28:saturation=0.85"
+                             ":lightness=0.62:mix=0.048",
             "grain": "noise=alls=2:allf=t",
             "bars": "drawbox=x=0:y=0:w=iw:h=ih*0.007",
         }
@@ -174,21 +191,37 @@ class EffectFilterTests(unittest.TestCase):
                 self.assertIn(fragment, effect_filter(style, s))
 
     def test_effects_apply_in_trial_order(self):
+        # One punctuation only: flash/chroma/motion-camera no longer
+        # stack in the kill window -- the strongest single one
+        # (chroma here) survives, the rest are dropped.  The
+        # surviving effects still apply in Trial EFFECT_ORDER.
         s = shot()
         style = dict(BASE, effects={"flash": 0.55, "chroma_leak": 0.35,
-                                    "grain": 0.15, "motion_camera": 0.35})
+                                    "grain": 0.15, "motion_camera": 0.35,
+                                    "vignette_fx": 0.2})
         vf = effect_filter(style, s)
-        self.assertLess(vf.index("crop=w=iw*0.94"), vf.index("rgbashift=rh=15"))
-        self.assertLess(vf.index("rgbashift=rh=15"), vf.index("eq=brightness='if("))
-        self.assertLess(vf.index("eq=brightness='if("), vf.index("noise=alls=2"))
+        self.assertIn("rgbashift=rh=3:bh=-3", vf)
+        self.assertNotIn("crop=w=iw*0.985", vf)
+        self.assertNotIn("exp(-25*", vf)
+        self.assertLess(vf.index("rgbashift=rh=3"),
+                        vf.index("vignette=angle="))
+        self.assertLess(vf.index("vignette=angle="),
+                        vf.index("noise=alls=2"))
 
     def test_kill_moment_effects_are_gated_around_the_anchor(self):
         s = shot()
-        gate = "between(t,2.150,2.750)"  # delayed past the kill moment
-        for name in ("flash", "chroma_leak", "glitch", "zoom_blur", "radial_blur"):
+        # Kill window is kill+0.10..+0.45s (anchor 2.0s here).
+        gate = "between(t,2.100,2.450)"
+        for name in ("flash", "chroma_leak", "glitch", "radial_blur"):
             with self.subTest(effect=name):
                 style = dict(BASE, effects={name: EFFECT_DEFAULTS[name]})
                 self.assertIn(f"enable='{gate}'", effect_filter(style, s))
+        # zoom_blur gates its amplitude inside the scale expression
+        # (scale has no timeline option) and has no tmix ghosting.
+        style = dict(BASE, effects={"zoom_blur": EFFECT_DEFAULTS["zoom_blur"]})
+        vf = effect_filter(style, s)
+        self.assertIn("between(t,2.100000000,2.450000000)", vf)
+        self.assertNotIn("tmix", vf)
 
     def test_whole_shot_effects_have_no_gate(self):
         s = shot()
@@ -222,15 +255,18 @@ class EffectFilterTests(unittest.TestCase):
                                     "focus_blur": 0.2})
         vf = effect_filter(style, s, size=(960, 540))
         self.assertIn("scale=960:540:flags=lanczos", vf)
-        self.assertIn("crop=960:540:", vf)
+        # motion_camera is the surviving punctuation here (zoom_blur
+        # dropped): its gentle-drift crop scales back to draft size.
+        self.assertIn("crop=w=iw*0.985", vf)
         self.assertNotIn("1920:1080", vf)
+        self.assertNotIn("1920", vf)
 
     def test_multi_event_flash_uses_max_not_single_pulse(self):
         s = shot(events=(("kill", 120), ("kill", 150)))
         style = dict(BASE, effects={"flash": 0.55})
         vf = effect_filter(style, s)
-        self.assertIn("max(if(gte(t,2.150000000)", vf)
-        self.assertIn("if(gte(t,2.650000000)", vf)
+        self.assertIn("max(if(gte(t,2.100000000)", vf)
+        self.assertIn("if(gte(t,2.600000000)", vf)
 
     def test_handbuilt_shot_without_output_frame_renders(self):
         # Hand-built shots (e.g. replay-only filming tests) have
@@ -244,12 +280,13 @@ class EffectFilterTests(unittest.TestCase):
                          "source_frame": 36000}]}
         style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15})
         vf = effect_filter(style, s)
-        self.assertEqual(
-            vf, "eq=contrast=1.021600:saturation=1.018000"
-                ",noise=alls=2:allf=t")
+        self.assertIn("eq=contrast=1.047200:saturation=0.85", vf)
+        self.assertIn("noise=alls=2:allf=t", vf)
+        self.assertNotIn("exp(-25*", vf)
         # No effects at all must also never touch the events.
-        self.assertEqual(effect_filter(CLEAN, s),
-                         "eq=contrast=1.021600:saturation=1.018000")
+        vf = effect_filter(CLEAN, s)
+        self.assertIn("eq=contrast=1.047200:saturation=0.85", vf)
+        self.assertNotIn("noise=", vf)
 
     def test_mixed_events_gate_only_on_placed_ones(self):
         s = shot(events=(("kill", 120),))
@@ -259,8 +296,8 @@ class EffectFilterTests(unittest.TestCase):
                         "source_frame": 90})
         style = dict(BASE, effects={"flash": 0.55})
         vf = effect_filter(style, s)
-        self.assertIn("between(t,2.150,2.750)", vf)
-        self.assertIn("if(gte(t,2.150000000)", vf)
+        self.assertIn("between(t,2.100,2.450)", vf)
+        self.assertIn("if(gte(t,2.100000000)", vf)
         # No gate/pulse derived from the unplaced event's source_frame.
         self.assertNotIn("between(t,1.200,2.100)", vf)
         self.assertNotIn("if(gte(t,1.500000000)", vf)
@@ -290,9 +327,11 @@ class CalloutTests(unittest.TestCase):
         vf = effect_filter(style, s, fontfile="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
         self.assertIn("drawtext=fontfile=", vf)
         self.assertIn("text='DOUBLE KILL'", vf)
-        # Anchor 2.0s, shown 1.55s (Trial normalize_options).
-        self.assertIn("enable='between(t,2.000,3.550)'", vf)
-        self.assertIn("x=w-tw-40:y=40", vf)
+        # Anchor 2.0s, shown 1.2s, small name-plate (~4% of the
+        # 1080px frame height = 43px) at the bottom-left.
+        self.assertIn("enable='between(t,2.000,3.200)'", vf)
+        self.assertIn("fontsize=43", vf)
+        self.assertIn("x=48:y=h-th-48", vf)
 
     def test_callout_off_by_default(self):
         s = shot()

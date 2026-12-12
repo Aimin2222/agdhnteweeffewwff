@@ -1,10 +1,14 @@
 """Presentation vocabulary for おまかせ (auto) production.
 
-Aimin 2026-12-11 asked for all of: speed ramps (slow into the
-kill, accelerate out), music stop/duck + synthesized sound
-effects on kills, per-scene colour grades, big animated kill
-callouts, beat-synced zoom/shake, and music-structure-driven
-intensity (quiet parts stay quiet, the climax hits hard).
+Rebuilt 2026-12-12 from the lolnam / janetto analysis
+(research/lolnam-janetto-effects-analysis.md): the references do
+not stack effects on the kill.  One unified low-saturation warm
+grade for the whole montage, a bright haze instead of a dark
+vignette, highlight glow, exactly one small punctuation after
+the kill, a small name-plate callout, fade/dissolve/fog
+transitions only, no beat shake, and one smooth speed hill
+around the kill.  Scene variety comes from camera and speed,
+never from cycling hues.
 
 This module is pure logic: it turns one judged shot (tier, energy,
 BPM, events) into a bounded ``presentation`` dict that travels in
@@ -16,9 +20,8 @@ lives in production_render (per-shot video/audio) and assemble
 All strengths are scaled from PRESENTATION_INTENSITY below -- the
 single place to turn the whole vocabulary down if it ever feels
 too strong.  The kill moment itself is never covered: speed ramps
-keep the kill frame and both shot endpoints fixed, callouts start
-at the kill and sit in a corner, beat motion is a smooth pulse,
-and grades are mild.
+keep the kill frame and both shot endpoints fixed, and the
+callout is small, bottom-left, fade-only.
 """
 from __future__ import annotations
 
@@ -31,32 +34,29 @@ PRESENTATION_INTENSITY = {
     "music_duck": 1.0,   # music stop/duck on kills
     # No "sfx" intensity: Aimin 2026-12-12 rejected synthesized
     # kill sounds ("pon" etc.) -- never add them back.
-    "grade": 1.0,        # per-scene colour grade
-    "callout": 1.0,      # big animated kill callout
-    "beat_motion": 1.0,  # beat-synced zoom / shake
+    "grade": 1.0,        # unified colour grade (same every scene)
+    "callout": 1.0,      # small name-plate kill callout
+    "beat_motion": 1.0,  # section-boundary zoom punch (no shake)
+    "glow": 1.0,         # highlight glow + bright haze
     "structure": 1.0,    # energy-curve intensity scaling
 }
 
 TIER_FACTOR = {"quiet": 0.35, "medium": 0.7, "hot": 1.0}
 
-# Per-scene colour palettes, cycled by scene index so consecutive
-# shots differ.  Values are deliberately mild (hue degrees,
-# saturation/contrast multipliers, colorbalance midtone shifts).
-TRANSITION_CYCLE = (
-    "fade", "smoothleft", "zoomin", "smoothright", "circleopen",
-    "dissolve", "radial", "pixelize",
-)
+# Transitions: fade / dissolve / fog-fade only.  The geometric
+# xfade shapes (circleopen, radial, pixelize, zoomin, smooth*)
+# never appear in the references and read as broken video.
+TRANSITION_CYCLE = ("fade", "dissolve", "fadewhite")
 
-GRADE_PALETTES = (
-    {"name": "warm", "hue": 6.0, "saturation": 1.10, "contrast": 1.04,
-     "balance": (0.05, 0.01, -0.05)},
-    {"name": "cool", "hue": -7.0, "saturation": 1.04, "contrast": 1.05,
-     "balance": (-0.04, 0.0, 0.06)},
-    {"name": "teal", "hue": -12.0, "saturation": 1.08, "contrast": 1.06,
-     "balance": (-0.05, 0.03, 0.04)},
-    {"name": "vivid", "hue": 3.0, "saturation": 1.16, "contrast": 1.03,
-     "balance": (0.03, -0.01, 0.03)},
-)
+# One unified grade for the whole montage (measured references:
+# HSV saturation median 0.23-0.34 vs our old 0.48, R/B 1.10-1.22
+# warm, corners brighter than centre from haze).  Saturation is
+# pulled DOWN to 0.85, hue never rotates, blacks are lifted and
+# highlights rolled off in production_render's base chain.
+UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.85,
+                 "contrast": 1.04, "balance": (0.04, 0.01, -0.05)}
+# Kept as a one-entry tuple for callers that iterate palettes.
+GRADE_PALETTES = (UNIFIED_GRADE,)
 
 
 def _clamp(value, lo, hi):
@@ -66,52 +66,66 @@ def _clamp(value, lo, hi):
 def speed_breakpoints(n_frames, kill_frame, factor):
     """Piecewise-linear time map for one shot, or None.
 
+    One smooth hill (2026-12-12 rebuild): playback eases down
+    from 1.0 starting 0.6s before the kill to about 0.85 at the
+    kill instant (dip centre 0.15s before it, depth 0.30 at full
+    factor), then returns to 1.0 over about 0.8s.  The old
+    fast-approach / slow-glide / burst / settle four-piece map
+    felt busy and direction-changing.
+
     Returns [[out_frame, src_frame], ...] covering [0, n_frames].
     The kill frame and both endpoints map to themselves, so the
-    shot length, the kill position on the beat and A/V sync at the
-    kill are unchanged; only the approach and the exit change
-    speed.  Before the kill: a faster approach compensates a slow
-    0.45s glide into the kill.  After it: a fast 0.5s burst is
-    compensated by a gentler stretch, so the total source consumed
-    on each side equals the output length exactly.
+    shot length, the kill position on the beat and A/V sync at
+    the kill are unchanged; the small compensation for the dip
+    is spread over the whole side of the shot (a few percent),
+    never as a visible burst.
     """
     if factor <= 0.01 or n_frames < 2 * FPS:
         return None
     k = int(kill_frame)
     if k < int(0.8 * FPS) or n_frames - k < int(0.8 * FPS):
         return None
-    slow_len = min(int(0.45 * FPS), k // 2)
-    approach_len = min(int(0.75 * FPS), k - slow_len)
-    if approach_len < 6 or slow_len < 6:
+    import math
+
+    def speed(t):
+        # t: seconds relative to the kill frame.
+        dip = math.exp(-((t + 0.15) / 0.35) ** 2) if t < 0 else \
+            math.exp(-(t / 0.40) ** 2) * 0.85
+        return 1.0 - 0.30 * factor * dip
+
+    # Integrate each side separately and normalise so the source
+    # consumed on each side equals the output length exactly.
+    def side_points(out_lo, out_hi):
+        # Sample the speed profile, integrate, rescale to length.
+        steps = max(4, (out_hi - out_lo) // 12)
+        ts = [out_lo + (out_hi - out_lo) * i / steps
+              for i in range(steps + 1)]
+        src = [float(out_lo)]
+        for a, b in zip(ts, ts[1:]):
+            mid = (a + b) / 2.0
+            src.append(src[-1] + (b - a) * speed((mid - k) / FPS))
+        total = src[-1] - out_lo
+        length = out_hi - out_lo
+        if total <= 0:
+            return None
+        scale = length / total
+        return [(t, out_lo + (v - out_lo) * scale)
+                for t, v in zip(ts, src)]
+
+    pre = side_points(0, k)
+    post = side_points(k, n_frames)
+    if pre is None or post is None:
         return None
-    slow_slope = 1.0 - 0.5 * factor          # source per output frame
-    approach_slope = 1.0 + slow_len * (1.0 - slow_slope) / approach_len
-    burst_len = min(int(0.5 * FPS), (n_frames - k) // 2)
-    settle_len = min(int(0.8 * FPS), n_frames - k - burst_len)
-    if burst_len < 6 or settle_len < 6:
-        return None
-    burst_slope = 1.0 + 0.6 * factor
-    settle_slope = 1.0 - burst_len * (burst_slope - 1.0) / settle_len
-    if settle_slope < 0.55 or approach_slope > 1.6:
-        return None
-    points = [(0, 0)]
-    out = k - slow_len - approach_len
-    src = out
-    if out > 0:
-        points.append((out, src))
-    out += approach_len
-    src += approach_len * approach_slope
-    points.append((out, src))
-    points.append((k, float(k)))
-    out = k + burst_len
-    src = k + burst_len * burst_slope
-    points.append((out, src))
-    out += settle_len
-    src += settle_len * settle_slope
-    points.append((out, src))
-    if out < n_frames:
-        points.append((n_frames, float(n_frames)))
-    # Round to whole frames, keeping strict monotonicity.
+    # Keep breakpoints dense only near the kill (where the curve
+    # bends); far away the map is almost identity.
+    points = []
+    for out_f, src_f in pre + post[1:]:
+        if abs(out_f - k) <= int(1.4 * FPS) or \
+                out_f in (0, n_frames) or \
+                (points and out_f - points[-1][0] >= int(0.8 * FPS)):
+            points.append((out_f, src_f))
+    if points[-1][0] != n_frames:
+        points.append((float(n_frames), float(n_frames)))
     rounded = []
     for out_f, src_f in points:
         item = [int(round(out_f)), int(round(src_f))]
@@ -163,18 +177,32 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     if points:
         pres["speed"] = {"breakpoints": points, "kill_frame": ramp_at}
 
-    # 3. Per-scene colour grade.
-    palette = next((g for g in GRADE_PALETTES
-                    if g["name"] == grade_name),
-                   GRADE_PALETTES[index % len(GRADE_PALETTES)])
-    g = factor * PRESENTATION_INTENSITY["grade"]
-    if g > 0.01:
+    # 3. Unified colour grade: identical on every scene, never
+    # scaled by tier/energy (the references keep one grade for
+    # the whole montage; grade_name from the AI layer is accepted
+    # for compatibility and ignored).  Render applies it in the
+    # base chain; it is recorded here so the plan is explicit.
+    if PRESENTATION_INTENSITY["grade"] > 0.01:
         pres["grade"] = {
-            "name": palette["name"],
-            "hue": round(palette["hue"] * g, 3),
-            "saturation": round(1.0 + (palette["saturation"] - 1.0) * g, 4),
-            "contrast": round(1.0 + (palette["contrast"] - 1.0) * g, 4),
-            "balance": [round(v * g, 4) for v in palette["balance"]],
+            "name": UNIFIED_GRADE["name"],
+            "hue": UNIFIED_GRADE["hue"],
+            "saturation": UNIFIED_GRADE["saturation"],
+            "contrast": UNIFIED_GRADE["contrast"],
+            "balance": list(UNIFIED_GRADE["balance"]),
+        }
+
+    # 3b. Highlight glow + bright haze (replaces the dark
+    # vignette): a constant soft screen-blend of the blurred
+    # highlights, slightly stronger just after the kill and
+    # decaying over ~0.8s.  Haze brightens the frame edges.
+    glow_factor = PRESENTATION_INTENSITY["glow"]
+    if glow_factor > 0.01:
+        pres["glow"] = {
+            "base": round(0.20 * glow_factor, 4),
+            "kill_boost": round(
+                0.10 * glow_factor * _clamp(factor, 0.0, 1.0), 4),
+            "decay_seconds": 0.8,
+            "haze": round(0.14 * glow_factor, 4),
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).
@@ -191,31 +219,36 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         if diffs:
             period = sorted(diffs)[len(diffs) // 2] / FPS
     b = factor * PRESENTATION_INTENSITY["beat_motion"]
-    if period and 0.25 <= period <= 2.0 and b > 0.01 and tier != "quiet":
-        # Phase: pulses land on the plan's beat frames.  The anchor
-        # is beat-aligned by the planner, so phase from the anchor.
+    # Section boundaries only (drop / finale): one small zoom
+    # punch, never per-beat motion and never shake -- shake
+    # fights the camera-smoothness work directly.
+    if period and 0.25 <= period <= 2.0 and b > 0.01 \
+            and (row.get("climax_aligned") or row.get("is_final")):
         pres["beat_motion"] = {
             "period": round(period, 4),
             "phase": round((anchor_frame / FPS) % period, 4),
-            "zoom": round(0.035 * b, 4),
-            "shake_px": round(5.0 * b, 3),
+            "zoom": round(min(0.02, 0.02 * b), 4),
+            "shake_px": 0.0,
         }
 
-    # 4. Big animated kill callout (auto mode turns it on).
+    # 4. Small name-plate kill callout (auto mode turns it on):
+    # about 4% of frame height, bottom-left, fade only, no pop.
+    # scale is relative to that base size.
     if PRESENTATION_INTENSITY["callout"] > 0.01 and kill_frames:
-        scale = (0.9 + 0.5 * factor) * PRESENTATION_INTENSITY["callout"]
+        scale = (0.9 + 0.2 * _clamp(factor, 0.0, 1.0)) \
+            * PRESENTATION_INTENSITY["callout"]
         if callout_scale is not None:
             scale *= _clamp(callout_scale, 0.7, 1.4)
-        pres["callout"] = {"scale": round(_clamp(scale, 0.1, 2.0), 3)}
+        pres["callout"] = {"scale": round(_clamp(scale, 0.5, 1.4), 3)}
 
     # 6. xfade transition into the NEXT shot.  It is rendered in
     # assemble() over the next shot's pre-roll (never over a kill,
     # which sits >=~1s into its shot) while preserving total
     # duration, so beat/kill timing does not move.
     chosen_transition = transition or (
-        "fadeblack" if row.get("is_final") else
+        "fade" if row.get("is_final") else
         TRANSITION_CYCLE[index % len(TRANSITION_CYCLE)])
-    if chosen_transition in TRANSITION_CYCLE + ("fadeblack", "fadewhite"):
+    if chosen_transition in TRANSITION_CYCLE:
         pres["transition"] = {
             "name": chosen_transition,
             "duration": round(0.30 if tier == "hot" else
@@ -242,9 +275,9 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
 
 
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
-                      "beat_motion", "callout", "audio_events",
+                      "glow", "beat_motion", "callout", "audio_events",
                       "transition"}
-_TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"fadeblack", "fadewhite"}
+_TRANSITION_NAMES = set(TRANSITION_CYCLE)
 
 
 def validate_presentation(value):
@@ -271,7 +304,7 @@ def validate_presentation(value):
                 or set(speed) != {"breakpoints", "kill_frame"}:
             raise PlanError("速度緩急の形式が不正です")
         points = speed["breakpoints"]
-        if not isinstance(points, list) or not 2 <= len(points) <= 8:
+        if not isinstance(points, list) or not 2 <= len(points) <= 64:
             raise PlanError("速度緩急の区間数が不正です")
         checked = []
         for point in points:
@@ -294,7 +327,7 @@ def validate_presentation(value):
         hue = number(grade["hue"], "色味 hue")
         sat = number(grade["saturation"], "色味 saturation")
         con = number(grade["contrast"], "色味 contrast")
-        if not (-30 <= hue <= 30 and 0.7 <= sat <= 1.4
+        if not (-30 <= hue <= 30 and 0.7 <= sat <= 1.0
                 and 0.8 <= con <= 1.3):
             raise PlanError("色味が範囲外です")
         balance = grade["balance"]
@@ -303,9 +336,24 @@ def validate_presentation(value):
         bal = [number(v, "色味 balance") for v in balance]
         if any(not -0.2 <= v <= 0.2 for v in bal):
             raise PlanError("色味 balance が範囲外です")
-        out["grade"] = {"name": str(grade["name"])[:20], "hue": hue,
+        # Old plans may carry cycled hues; never rotate hue again.
+        out["grade"] = {"name": str(grade["name"])[:20], "hue": 0.0,
                         "saturation": sat, "contrast": con,
                         "balance": bal}
+    if "glow" in value:
+        glow = value["glow"]
+        if not isinstance(glow, dict) or set(glow) != {
+                "base", "kill_boost", "decay_seconds", "haze"}:
+            raise PlanError("グローの形式が不正です")
+        base = number(glow["base"], "グロー base")
+        boost = number(glow["kill_boost"], "グロー kill_boost")
+        decay = number(glow["decay_seconds"], "グロー decay")
+        haze = number(glow["haze"], "グロー haze")
+        if not (0 <= base <= 0.4 and 0 <= boost <= 0.25
+                and 0.1 <= decay <= 3.0 and 0 <= haze <= 0.35):
+            raise PlanError("グローが範囲外です")
+        out["glow"] = {"base": base, "kill_boost": boost,
+                       "decay_seconds": decay, "haze": haze}
     if "beat_motion" in value:
         beat = value["beat_motion"]
         if not isinstance(beat, dict) or set(beat) != {
@@ -318,8 +366,9 @@ def validate_presentation(value):
         if not (0.25 <= period <= 2.0 and 0 <= phase <= 2.0
                 and 0 <= zoom <= 0.08 and 0 <= shake <= 12):
             raise PlanError("ビート動きが範囲外です")
+        # Old plans may carry shake; it is never rendered again.
         out["beat_motion"] = {"period": period, "phase": phase,
-                              "zoom": zoom, "shake_px": shake}
+                              "zoom": min(zoom, 0.02), "shake_px": 0.0}
     if "callout" in value:
         callout = value["callout"]
         if not isinstance(callout, dict) or set(callout) != {"scale"}:
@@ -334,11 +383,13 @@ def validate_presentation(value):
                 "name", "duration"}:
             raise PlanError("遷移の形式が不正です")
         duration = number(transition["duration"], "遷移 duration")
-        if transition["name"] not in _TRANSITION_NAMES \
-                or not 0.05 <= duration <= 0.45:
+        if not 0.05 <= duration <= 0.45:
             raise PlanError("遷移が範囲外です")
-        out["transition"] = {"name": transition["name"],
-                             "duration": duration}
+        # Old plans may carry geometric xfade names; they render
+        # as a plain fade now instead of failing the production.
+        name = transition["name"] if transition["name"] \
+            in _TRANSITION_NAMES else "fade"
+        out["transition"] = {"name": name, "duration": duration}
     if "audio_events" in value:
         events = value["audio_events"]
         if not isinstance(events, list) or len(events) > 64:

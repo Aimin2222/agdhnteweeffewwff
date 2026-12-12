@@ -7,7 +7,8 @@ Synthetic fixtures only (no real player names).  Covers:
   with a wider FOV;
 - auto capture films only finale + biggest highlight;
 - short (<0.3s) cutaway blinks are dropped, boundaries crossfade;
-- vignette angle is faint and monotonic (measured FFmpeg
+- vignette angle is faint, non-decreasing and capped
+  (measured FFmpeg
   behaviour: larger angle = far stronger);
 - take duration/frame allowance scales with shot length so a
   +1.887s finale take is not truncated.
@@ -152,8 +153,10 @@ class CutawayTests(unittest.TestCase):
         self.assertIn("fade=t=in", graph)
         self.assertIn("alpha=1", graph)
         self.assertIn("[v]", graph)
-        # Boundary-centred: fade-in starts before frame 300.
-        self.assertIn("st=4.850000", graph)
+        # Boundary-centred 0.40s crossfade: fade-in starts
+        # 0.20s before frame 300 (5.0s), i.e. at 4.8s.
+        self.assertIn("st=4.800000", graph)
+        self.assertIn("d=0.400", graph)
 
 
 class VignetteTests(unittest.TestCase):
@@ -166,7 +169,12 @@ class VignetteTests(unittest.TestCase):
                 _effect_filters({"vignette_fx": k}, shot, (1920, 1080)))
             angle = float(joined.split("vignette=angle=")[1][:5])
             angles.append(angle)
-        self.assertTrue(all(a < b for a, b in zip(angles, angles[1:])))
+        # fix31: angle rises then saturates at the faint cap
+        # (0.18), so it is non-decreasing rather than strictly
+        # increasing across the whole strength range.
+        self.assertTrue(all(a <= b for a, b in zip(angles, angles[1:])))
+        self.assertLess(angles[0], angles[1])
+        self.assertLessEqual(max(angles), 0.18 + 1e-9)
         # Auto strengths stay in the faint measured range.
         self.assertLess(angles[1], 0.40)
 

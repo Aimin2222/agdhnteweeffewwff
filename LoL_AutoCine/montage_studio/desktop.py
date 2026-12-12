@@ -84,9 +84,10 @@ EFFECT_PRESETS = {
     # computed from the plan, never stored here.
     AUTO_EFFECTS_NAME: {},
     "既定": {},
-    "キル強調": {"flash": 0.55, "chroma_leak": 0.35, "zoom_blur": 0.25, "glitch": 0.3},
-    "シネマ強め": {"vignette_fx": 0.2, "glint": 0.25, "focus_blur": 0.2,
-                  "vr_light_leak": 0.25, "grain": 0.15, "bars": 0.06},
+    # Rebuilt 2026-12-12 (lolnam/janetto analysis): one small
+    # punctuation, no glitch/noise/dark vignette by default.
+    "キル強調": {"flash": 0.15},
+    "シネマ強め": {"glint": 0.2, "focus_blur": 0.15, "bars": 0.06},
 }
 EFFECT_LABELS = {
     "motion_camera": "モーションカメラ", "radial_blur": "放射ブラー",

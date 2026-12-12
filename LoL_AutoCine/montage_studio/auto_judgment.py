@@ -88,72 +88,38 @@ def _energy_at(climax_analysis, seconds):
 
 
 def _shot_effects(tier, energy, index, multi_kill, is_final):
-    """Tier recipe.  Quiet shots get no strong kill-moment effect;
-    hot shots get zoom / colour-shift / glitch, capped at four."""
-    # vr_light_leak (full-frame orange colorize) is not used as an
-    # automatic accent any more (Aimin 2026-12-11).
-    accent = "glint"
-    # Per-scene variety (Aimin 2026-12-11: same expression every
-    # scene is monotonous): deterministic cycle by scene index so
-    # consecutive shots differ in movement, punctuation and grade
-    # accents.  Kill-moment effects are gated after the kill in
-    # production_render, so none of these hide the kill itself.
+    """Tier recipe: exactly one punctuation after the kill.
+
+    Rebuilt 2026-12-12 from the lolnam / janetto analysis: the
+    references emphasise with camera, speed and glow, not with
+    stacked flash + chroma + glitch + zoom-blur (that read as
+    broken video).  Auto mode therefore picks ONE of flash /
+    chroma / glint per shot, at reference-level strength
+    (render caps flash amplitude at 0.12 and chroma at 3px).
+    Glitch, noise, radial/zoom blur, motion-camera shake and
+    the dark vignette are out of the auto vocabulary; the glow
+    and haze live in presentation.  MAX_EFFECTS_PER_SHOT now
+    means the four slots colour / haze / glow / punctuation.
+    """
     cycle = index % 3
     if tier == "quiet":
-        if cycle == 0:
-            return _round_effects({
-                "vignette_fx": 0.12 + 0.08 * energy,
-                accent: 0.12,
-            })
+        # Quiet shots: no punctuation at all, at most a faint
+        # sharpening.  Colour/glow/haze carry the look.
         if cycle == 1:
-            return _round_effects({accent: 0.22})
-        return _round_effects({
-            "vignette_fx": 0.18,
-            "focus_blur": 0.08,
-        })
+            return _round_effects({"glint": 0.12})
+        return {}
     if tier == "medium":
         if cycle == 0:
-            effects = {
-                "motion_camera": 0.15,
-                "flash": 0.18 + 0.10 * energy,
-                accent: 0.20,
-            }
-        elif cycle == 1:
-            effects = {
-                "vignette_fx": 0.16,
-                "flash": 0.14 + 0.08 * energy,
-                accent: 0.24,
-            }
-        else:
-            effects = {
-                "chroma_leak": 0.18,
-                "vignette_fx": 0.10,
-                accent: 0.18,
-            }
-        if multi_kill:
-            effects["chroma_leak"] = 0.25
-        return _round_effects(effects)
-    effects = {
-        "flash": 0.28 + 0.08 * energy,
-        "zoom_blur": 0.25,
-        "chroma_leak": 0.30,
-    }
-    # Finale / multi-kill shots get glitch; other hot shots alternate
-    # with radial blur so consecutive shots do not look identical.
-    if is_final or multi_kill or index % 2 == 0:
-        effects["glitch"] = 0.25
-    else:
-        effects["radial_blur"] = 0.25
-    if is_final:
-        # Janetto-style linger: aftermath DOF softening + vignette
-        # on the long finale tail (gated after the kill in render).
-        effects = {
-            "flash": 0.22 + 0.08 * energy,
-            "vignette_fx": 0.20,
-            "focus_blur": 0.10,
-            accent: 0.20,
-        }
-    return _round_effects(effects)
+            return _round_effects({"flash": 0.12 + 0.06 * energy})
+        if cycle == 1:
+            return _round_effects({"chroma_leak": 0.08})
+        return _round_effects({"glint": 0.18})
+    # Hot / finale / multi-kill: still one punctuation, slightly
+    # stronger flash.  The finale linger is camera pull-back +
+    # fade + glow, not extra effects.
+    if is_final or multi_kill or cycle != 1:
+        return _round_effects({"flash": 0.15 + 0.05 * energy})
+    return _round_effects({"chroma_leak": 0.08})
 
 
 def build_auto_judgment(plan):

@@ -67,9 +67,16 @@ class KillVisibleTests(unittest.TestCase):
                              "chroma_leak": 0.25, "zoom_blur": 0.25,
                              "radial_blur": 0.25}}
         vf = effect_filter(style, _shot())
-        # Kill at 2.0s; gate opens at 2.15s, never before the kill.
-        self.assertIn("between(t,2.150,2.750)", vf)
+        # Kill at 2.0s; the one-punctuation gate runs kill+0.10s
+        # to kill+0.45s, never before the kill.  The stacked
+        # flash/glitch/chroma/zoom/radial input collapses to a
+        # single punctuation (chroma, capped at 3px).
+        self.assertIn("between(t,2.100,2.450)", vf)
         self.assertNotIn("between(t,1.700", vf)
+        self.assertIn("rgbashift=rh=3:bh=-3", vf)
+        self.assertEqual(vf.count("rgbashift="), 1)
+        self.assertNotIn("noise=", vf)
+        self.assertNotIn("tmix=", vf)
 
     def test_focus_blur_only_in_aftermath(self):
         filters = _effect_filters({"focus_blur": 0.2}, _shot(),
@@ -143,8 +150,14 @@ class VarietyTests(unittest.TestCase):
 
     def test_finale_effects_are_linger_style(self):
         effects = _shot_effects("hot", 0.8, 5, False, True)
-        self.assertIn("focus_blur", effects)
-        self.assertIn("vignette_fx", effects)
+        # Linger is camera pull-back + long fade + glow (in
+        # presentation), not stacked effects: the finale recipe
+        # is a single flash punctuation.  Focus blur / dark
+        # vignette / glitch are out of the auto vocabulary.
+        self.assertEqual(set(effects), {"flash"})
+        self.assertLessEqual(effects["flash"], 0.20)
+        self.assertNotIn("focus_blur", effects)
+        self.assertNotIn("vignette_fx", effects)
         self.assertNotIn("glitch", effects)
 
     def test_transition_fades_vary_and_finale_eases_out(self):
@@ -158,7 +171,8 @@ class VarietyTests(unittest.TestCase):
         self.assertIn("fade=t=out", out)
         finale = effect_filter(
             style, _shot("shot-004", end=420, finale_tail=True))
-        self.assertIn("fade=t=out:s=372:n=48", finale)
+        # Finale ease-out fade is 72 frames (420 - 72 = 348).
+        self.assertIn("fade=t=out:s=348:n=72", finale)
 
     def test_clean_path_has_no_fade(self):
         style = {"style": "clean", "grade": 0.18, "accent": 0.0}

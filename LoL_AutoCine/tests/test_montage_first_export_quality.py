@@ -78,8 +78,19 @@ class OrangeEffectTests(unittest.TestCase):
 
     def test_flash_and_motion_weaker(self):
         medium = _shot_effects("medium", 1.0, 0, False, False)
-        self.assertLessEqual(medium["flash"], 0.28)
-        self.assertLessEqual(medium["motion_camera"], 0.15)
+        # One punctuation only, and motion-camera shake is out
+        # of the auto vocabulary entirely.
+        self.assertEqual(set(medium), {"flash"})
+        self.assertLessEqual(medium["flash"], 0.18)
+        self.assertNotIn("motion_camera", medium)
+        # Rendered flash amplitude is capped at 0.12, gated to
+        # kill+0.10s .. kill+0.45s (kill at 2.0s here).
+        shot = {"output_start": 0, "output_end": 216,
+                "events": [{"output_frame": 120, "role": "kill"}]}
+        joined = " ".join(_effect_filters(
+            {"flash": medium["flash"]}, shot, (1920, 1080)))
+        self.assertIn("0.120*exp(-25*", joined)
+        self.assertIn("between(t,2.100,2.450)", joined)
 
 
 class CameraAmplitudeTests(unittest.TestCase):

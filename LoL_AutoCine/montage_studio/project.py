@@ -603,7 +603,7 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
             # Only adapt coarse shot pacing, not the reference's frames or style identity.
             if stats.median_candidate_interval and "pre" not in overrides and "post" not in overrides:
                 pace=max(.80,min(1.30,stats.median_candidate_interval/(prefs.pre+prefs.post)))
-                prefs=replace(prefs,pre=round(prefs.pre*pace,3),post=round(prefs.post*pace,3))
+                prefs=replace(prefs,pre=round(min(5.0,prefs.pre*pace),3),post=round(min(1.0,prefs.post*pace),3))
                 reference_report["pace_scale"]=round(pace,3)
     start, sec, section_result=_select_music_section(
         project,selected,prefs,music,music_info,ffmpeg,progress)

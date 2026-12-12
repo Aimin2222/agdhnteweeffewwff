@@ -212,7 +212,12 @@ class Preferences:
     # trim to the clip range, so a short material just shortens
     # the lead-in instead of failing.
     pre: float = 4.0
-    post: float = 1.6
+    # Short post-kill tail (Aimin 2026-12-12: about 1s after the
+    # kill, then move to the next scene).  Importance scaling
+    # still applies (multi-kill 1.5s, assist/death-only 0.8s);
+    # only the finale keeps its long linger
+    # (FINALE_POST_SECONDS in importance_lengths).
+    post: float = 1.0
     group_gap: float = 2.2
     camera_intensity: float = .7
     grade: float = .28
@@ -254,7 +259,8 @@ class Shot:
     finale_tail: bool = False
 
 
-def _camera(group, sync, start, end, intensity, energy, index):
+def _camera(group, sync, start, end, intensity, energy, index,
+            is_finale=False):
     """Existing CameraPlan.scene_keyframes schema: offsets relative to first kill.
     Request only; no visual or live world-coordinate claim.
     """
@@ -278,7 +284,16 @@ def _camera(group, sync, start, end, intensity, energy, index):
     points = [(begin, -yaw*.35, 0., 0.)]
     for j,t in enumerate(events):
         points.append((t, yaw*(.3+.7*(j+1)/len(events)), zoom, fov))
-    points.append((finish,yaw*.65,0.,0.))
+    if is_finale:
+        # Finale pull-back (Aimin 2026-12-12): from the last
+        # kill the camera dollies out through the linger --
+        # keyframe zoom -12 widens the distance x1.12 (the
+        # validated keyframe range) and FOV +5 opens the frame,
+        # interpolated smoothly from the kill keyframe.  The
+        # segment fade-out finishes the ending in render.
+        points.append((finish,yaw*.65,-12.,5.))
+    else:
+        points.append((finish,yaw*.65,0.,0.))
     keys = []
     for t,y,z,f in points:
         if keys and t-keys[-1]["time"] < .04:
@@ -541,7 +556,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                   anchor.event_id,b,tuple({"id":e.event_id,"role":e.role,
                     "match_time":e.match_time,"source_frame":e.video_frame,
                     "output_frame":cursor+e.video_frame-start} for e in group),
-                  _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i),
+                  _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i,
+                          is_finale=is_last_group),
                   round(preferences.grade*(.7+.3*strength),4),
                   climax_aligned=aligned,
                   finale_tail=bool(is_last_group

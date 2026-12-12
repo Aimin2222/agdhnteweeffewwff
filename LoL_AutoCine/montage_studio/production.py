@@ -842,7 +842,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     return rows,candidate,qa
 
 
-def _finish(root,out,candidate,manifest,assets,stop):
+def _finish(root,out,candidate,manifest,assets,stop,ffmpeg=None):
     _stop(stop)
     media.verify_candidate(candidate)
     if not _same(_fingerprints(manifest["project"]),assets):raise PlanError("素材の原本変更を検出")
@@ -854,12 +854,16 @@ def _finish(root,out,candidate,manifest,assets,stop):
     try:
         from .camera_diagnostics import write_report
         write_report(root/"camera-diagnostics.json",
-                     manifest.get("plan"),manifest.get("captures"))
+                     manifest.get("plan"),manifest.get("captures"),
+                     ffmpeg=ffmpeg,root=root,
+                     segments=manifest.get("segments"))
         beside=Path(out).with_name(
             Path(out).stem+".camera-diagnostics.json")
         if not beside.exists():
             write_report(beside,manifest.get("plan"),
-                         manifest.get("captures"))
+                         manifest.get("captures"),
+                         ffmpeg=ffmpeg,root=root,
+                         segments=manifest.get("segments"))
         manifest["camera_diagnostics"]=str(beside)
     except Exception:
         manifest["camera_diagnostics"]=None
@@ -1116,7 +1120,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                                        "effects_mode":"auto" if effects_auto else "manual",**direction},"qa":qa,"parent":None,
                           "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if acaptures else "NOT_RUN",
                           "formal_montage_acceptance":False}
-                results[aspect]=_finish(aroot,aout,candidate,manifest,assets,stop)
+                results[aspect]=_finish(aroot,aout,candidate,manifest,assets,stop,ffmpeg=ffmpeg)
                 finished.add(aroot)
             if mode=="both":
                 # Horizontal result shape is unchanged; the vertical
@@ -1294,7 +1298,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
                "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
                "windows_replay_capture":"MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN" if captures else "NOT_RUN",
                "formal_montage_acceptance":False}
-            return _finish(root,out,candidate,m,old["assets"],stop)
+            return _finish(root,out,candidate,m,old["assets"],stop,ffmpeg=ffmpeg)
         except Exception as exc:_hold(root,exc);raise
 
 
@@ -1450,5 +1454,5 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
                "captures":{},"music_start":start,"direction":{"requested":style,"instruction":instruction,"preset":preset,"effects_mode":"auto" if effects_auto else "manual",**direction},
                "qa":qa,"parent":{"manifest_sha256":parent_sha,"changed_shots":sorted(changed)},
                "windows_replay_capture":"NOT_RUN","formal_montage_acceptance":False}
-            return _finish(root,out,candidate,m,old["assets"],stop)
+            return _finish(root,out,candidate,m,old["assets"],stop,ffmpeg=ffmpeg)
         except Exception as exc:_hold(root,exc);raise

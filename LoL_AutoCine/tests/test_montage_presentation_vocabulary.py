@@ -1,11 +1,13 @@
-"""Presentation vocabulary tests (Aimin 2026-12-11, all six).
+"""Presentation vocabulary tests (rebuilt 2026-12-12).
 
-New tests only; existing test files are untouched.  Covers:
-- speed ramp breakpoints (kill/endpoints fixed, slow-in/fast-out)
-- per-scene grade cycling, beat motion, animated callout,
-  music duck/stop + synthesized SFX events, energy structure
+Covers the lolnam/janetto-style vocabulary:
+- speed ramp breakpoints (kill/endpoints fixed, one smooth hill)
+- one unified grade (no hue cycling) + haze/glow, section-boundary
+  beat zoom (no shake), small bottom-left callout, fade/dissolve/
+  fadewhite transitions only, music duck/stop (no kill SFX),
+  energy structure
 - real synthetic render: segment with speed warp + grade + beat
-  motion + callout, and assemble() with ducking/SFX mix
+  motion + callout, and assemble() with ducking mix
 Synthetic media only; no real player names.
 """
 import shutil
@@ -21,7 +23,8 @@ from montage_studio.presentation import (
     GRADE_PALETTES, PRESENTATION_INTENSITY, speed_breakpoints,
     validate_presentation)
 from montage_studio.production_render import (
-    _music_presentation, assemble, effect_filter, render_segment)
+    CUTAWAY_CROSSFADE_SECONDS, _music_presentation, assemble,
+    effect_filter, render_segment)
 
 BASE_STYLE = {"style": "cinematic", "grade": 0.38, "accent": 0.34}
 FFMPEG = shutil.which("ffmpeg")
@@ -62,7 +65,7 @@ def _plan():
 
 
 class SpeedRampTests(unittest.TestCase):
-    def test_kill_and_endpoints_fixed_slow_in_fast_out(self):
+    def test_kill_and_endpoints_fixed_one_smooth_hill(self):
         points = speed_breakpoints(216, 120, 1.0)
         self.assertIsNotNone(points)
         self.assertEqual(points[0], [0, 0])
@@ -71,10 +74,18 @@ class SpeedRampTests(unittest.TestCase):
         slopes = [(points[i + 1][1] - points[i][1])
                   / (points[i + 1][0] - points[i][0])
                   for i in range(len(points) - 1)]
-        # Slow glide into the kill, fast burst out of it.
+        # One smooth hill (2026-12-12): playback eases down to
+        # ~0.75-0.85 around the kill and returns to ~1.0; there is
+        # no fast burst out of the kill any more.  The small
+        # compensation is spread over the whole shot, so far
+        # slopes stay only a few percent above 1.0.
         kill_idx = points.index([120, 120])
-        self.assertLess(slopes[kill_idx - 1], 0.75)
-        self.assertGreater(slopes[kill_idx], 1.3)
+        self.assertLessEqual(slopes[kill_idx - 1], 0.85)
+        self.assertLess(slopes[kill_idx], 1.0)
+        self.assertGreater(slopes[kill_idx], slopes[kill_idx - 1])
+        self.assertTrue(all(0.7 <= s <= 1.1 for s in slopes), slopes)
+        self.assertLess(min(slopes), slopes[0])
+        self.assertLess(min(slopes), slopes[-1])
         # Source consumed equals output on each side (sync kept).
         self.assertEqual(points[kill_idx][1], 120)
 
@@ -85,38 +96,59 @@ class SpeedRampTests(unittest.TestCase):
 
 
 class PresentationBuildTests(unittest.TestCase):
-    def test_all_six_families_present_and_structure_scales(self):
+    def test_all_families_present_and_structure_scales(self):
         judgment = build_auto_judgment(_plan())
         rows = judgment["shots"]
         for row in rows:
             pres = row["presentation"]
             self.assertIn("grade", pres)
+            self.assertIn("glow", pres)
             self.assertIn("audio_events", pres)
             validate_presentation(pres)
+            # Transitions are fade/dissolve/fadewhite only; the
+            # geometric xfade shapes never appear.
+            self.assertIn(pres["transition"]["name"],
+                          ("fade", "dissolve", "fadewhite"))
         quiet, _medium, hot = (r["presentation"] for r in rows)
         # Music structure: quiet section weaker than the climax.
         self.assertLess(quiet["factor"], hot["factor"])
-        self.assertLess(abs(quiet["grade"]["hue"]),
-                        abs(hot["grade"]["hue"]) + 12)
+        # Unified grade: identical on every scene, hue never
+        # rotates, saturation pulled down (no per-scene cycling).
+        self.assertEqual(quiet["grade"], hot["grade"])
+        self.assertEqual(hot["grade"]["hue"], 0.0)
+        self.assertAlmostEqual(hot["grade"]["saturation"], 0.85)
+        # Glow + bright haze on every shot; kill boost scales.
+        self.assertGreater(hot["glow"]["haze"], 0)
+        self.assertGreater(hot["glow"]["kill_boost"],
+                           quiet["glow"]["kill_boost"])
         # Finale multi-kill: music stop, no kill SFX (removed).
         finale_event = hot["audio_events"][0]
         self.assertTrue(finale_event["stop"])
         self.assertGreater(finale_event["depth"], 0.5)
         self.assertEqual(finale_event["sfx_volume"], 0.0)
-        # Beat motion on medium/hot, not on quiet.
+        # Beat motion only at the section boundary (finale/climax),
+        # a small zoom punch with no shake at all.
         self.assertNotIn("beat_motion", quiet)
         self.assertIn("beat_motion", hot)
         self.assertAlmostEqual(hot["beat_motion"]["period"],
                                60 / 140, places=3)
-        # Speed ramp + callout on kill shots.
+        self.assertEqual(hot["beat_motion"]["shake_px"], 0.0)
+        self.assertLessEqual(hot["beat_motion"]["zoom"], 0.02)
+        # Speed ramp + small callout on kill shots.
         self.assertIn("speed", hot)
         self.assertIn("callout", hot)
+        self.assertLessEqual(hot["callout"]["scale"], 1.4)
+        # Recording <-> 3D cutaway crossfade is 0.40s.
+        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.40)
 
-    def test_grade_cycles_per_scene(self):
+    def test_grade_is_unified_not_cycled_per_scene(self):
         judgment = build_auto_judgment(_plan())
-        names = [r["presentation"]["grade"]["name"]
-                 for r in judgment["shots"]]
-        self.assertEqual(names, [p["name"] for p in GRADE_PALETTES[:3]])
+        grades = [r["presentation"]["grade"]
+                  for r in judgment["shots"]]
+        self.assertEqual(len(GRADE_PALETTES), 1)
+        self.assertEqual([g["name"] for g in grades],
+                         ["unified"] * len(grades))
+        self.assertTrue(all(g == grades[0] for g in grades))
 
     def test_styles_carry_presentation_and_callout(self):
         plan = _plan()
@@ -143,7 +175,7 @@ class PresentationBuildTests(unittest.TestCase):
 
     def test_intensity_single_tuning_point(self):
         self.assertEqual(set(PRESENTATION_INTENSITY),
-                         {"speed", "music_duck", "grade",
+                         {"speed", "music_duck", "grade", "glow",
                           "callout", "beat_motion", "structure"})
 
     def test_music_presentation_expression_and_sfx(self):
@@ -157,7 +189,7 @@ class PresentationBuildTests(unittest.TestCase):
         manual = _plan()
         self.assertEqual(_music_presentation(manual), (None, []))
 
-    def test_effect_filter_has_grade_beat_and_animated_callout(self):
+    def test_effect_filter_unified_grade_glow_beat_small_callout(self):
         plan = _plan()
         styles, _ = styles_for_plan(plan, BASE_STYLE, effects_auto=True)
         shot = plan["shots"][2]
@@ -165,11 +197,35 @@ class PresentationBuildTests(unittest.TestCase):
                            fontfile="/usr/share/fonts/truetype/dejavu/"
                                     "DejaVuSans-Bold.ttf",
                            size=(1920, 1080))
-        self.assertIn("hue=h=", vf)
+        # Unified grade fragments: saturation down, warm balance,
+        # lifted blacks -- and no hue rotation anywhere.
+        self.assertNotIn("hue=h=", vf)
+        self.assertIn("saturation=0.85", vf)
         self.assertIn("colorbalance=", vf)
-        self.assertIn("mod(t-", vf)              # beat pulse
-        self.assertIn("fontsize='", vf)          # animated callout
+        self.assertIn("curves=all='0/0.03", vf)
+        # Highlight glow (screen blend) + bright haze edges.
+        self.assertIn("blend=all_mode=screen", vf)
+        self.assertIn("vignette=angle=", vf)
+        self.assertIn("mode=backward", vf)
+        # One kill punctuation only: the capped flash (<=0.12)
+        # inside the short kill+0.10..+0.45s window; no chroma.
+        self.assertIn("0.120*exp(-25*", vf)
+        self.assertIn("between(t,2.100,2.450)", vf)
+        self.assertNotIn("rgbashift", vf)
+        self.assertIn("mod(t-", vf)              # beat zoom pulse
+        # Small name-plate callout: ~4% of frame height (47px at
+        # 1080p with the finale scale), bottom-left, 1.2s window.
+        self.assertIn("fontsize=47", vf)
+        self.assertIn("x=48:y=h-th-48", vf)
+        self.assertIn("between(t,2.000,3.200)", vf)
         self.assertIn("DOUBLE KILL", vf)
+        # Finale tail: 72-frame fade-out at the shot end.
+        finale = dict(shot, finale_tail=True)
+        vf_finale = effect_filter(styles[shot["shot_id"]], finale,
+                                  fontfile="/usr/share/fonts/truetype/"
+                                           "dejavu/DejaVuSans-Bold.ttf",
+                                  size=(1920, 1080))
+        self.assertIn("fade=t=out:s=144:n=72", vf_finale)
 
 
 @unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg required")

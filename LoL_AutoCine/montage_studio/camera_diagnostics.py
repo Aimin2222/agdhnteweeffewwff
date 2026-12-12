@@ -8,15 +8,25 @@ offset, camera offset/rotation step sizes, angular speed, an
 estimate of duplicated/dropped frames, and playback-speed
 changes -- plus a plain-Japanese suspected-cause judgment.
 
-Pure logic: build_report(plan, captures) reads the manifest plan
-and capture QA rows (which may carry director samples recorded by
-core.camera.CameraDirector.diagnostics()).  No media access.
+build_report(plan, captures) reads the manifest plan and capture
+QA rows (which may carry director samples recorded by
+core.camera.CameraDirector.diagnostics()).  Director samples are
+often missing (the filming backend lives on the PC), so
+write_report can also measure the rendered segment video itself:
+per-frame translation (phase correlation on small grayscale
+frames), its velocity/acceleration variance, direction
+reversals and duplicated frames over the 3D cutaway ranges.
+That residual motion is what the viewer actually sees, so the
+cause judgment works even with no director samples.  Note the
+segment already carries presentation effects (beat zoom/shake,
+speed ramp), so a busy reading can partly be intentional.
 """
 from __future__ import annotations
 
 import json
 import math
 import statistics
+import subprocess
 from pathlib import Path
 
 SCHEMA = "AC_MONTAGE_CAMERA_DIAGNOSTICS_V1"
@@ -32,6 +42,14 @@ INTERVAL_JITTER_WARN_MS = 12.0
 LATENCY_WARN_MS = 45.0
 OFFSET_STEP_WARN = 90.0       # world units in one API write
 SYNC_RESIDUAL_WARN = 0.05     # seconds
+# Video-motion thresholds (translation scaled to 1920px width).
+# A smooth slow orbit has near-constant velocity, so acceleration
+# (velocity change per frame) is the jerk signal.
+MOTION_ACCEL_MEAN_WARN = 3.0  # px/frame^2
+MOTION_ACCEL_MEDIAN_WARN = 1.0
+MOTION_ACCEL_MAX_WARN = 6.0   # px/frame^2 (jump frame count)
+MOTION_REVERSAL_RATIO_WARN = 0.20
+MOTION_DUPLICATE_RATIO_WARN = 0.10
 
 
 def _num(value):
@@ -57,6 +75,153 @@ def _stats(values):
         "max": round(vals[-1], 4),
         "stdev": round(statistics.pstdev(vals), 4) if len(vals) > 1 else 0.0,
     }
+
+
+def _phase_shift(prev, cur):
+    """Subpixel (dx, dy) content shift prev -> cur.
+
+    Phase correlation with the peak search limited to +-24px
+    (a camera does not teleport between 60fps frames; an
+    unlimited search picks false peaks on repeating game
+    textures) and parabolic interpolation around the peak, so
+    sub-pixel jitter at the measurement size is not quantized
+    into 10px steps at 1920 width."""
+    import numpy as np
+    h, w = prev.shape
+    win = np.outer(np.hanning(h), np.hanning(w))
+    fa = np.fft.rfft2((prev - prev.mean()) * win)
+    fb = np.fft.rfft2((cur - cur.mean()) * win)
+    cross = fa * np.conj(fb)
+    cross /= np.abs(cross) + 1e-9
+    corr = np.fft.irfft2(cross, s=(h, w))
+    limit = 24
+    masked = np.full_like(corr, -np.inf)
+    masked[:limit + 1, :limit + 1] = corr[:limit + 1, :limit + 1]
+    masked[:limit + 1, -limit:] = corr[:limit + 1, -limit:]
+    masked[-limit:, :limit + 1] = corr[-limit:, :limit + 1]
+    masked[-limit:, -limit:] = corr[-limit:, -limit:]
+    y, x = np.unravel_index(int(np.argmax(masked)), corr.shape)
+
+    def subpixel(axis_values):
+        a, b, c = axis_values
+        denom = a - 2 * b + c
+        if denom == 0:
+            return 0.0
+        return max(-1.0, min(1.0, 0.5 * (a - c) / denom))
+
+    dx = subpixel((corr[y, (x - 1) % w], corr[y, x],
+                   corr[y, (x + 1) % w]))
+    dy = subpixel((corr[(y - 1) % h, x], corr[y, x],
+                   corr[(y + 1) % h, x]))
+    if x > w // 2:
+        x -= w
+    if y > h // 2:
+        y -= h
+    # corr peaks at the shift of prev relative to cur; content
+    # moved by the negation.
+    return -(x + dx), -(y + dy)
+
+
+def measure_motion_frames(frames, source_width=1920):
+    """Jerk metrics from a T x H x W uint8 grayscale stack.
+
+    Pure function (synthetic-testable).  Translation is scaled to
+    a 1920px-wide picture so thresholds are resolution-free.
+    Returns None for fewer than 3 frames."""
+    import numpy as np
+    arr = np.asarray(frames, dtype=np.float64)
+    if arr.ndim != 3 or len(arr) < 3:
+        return None
+    scale = source_width / arr.shape[2]
+    diffs = np.abs(np.diff(arr, axis=0)).mean(axis=(1, 2))
+    shifts = np.array([_phase_shift(arr[i], arr[i + 1])
+                      for i in range(len(arr) - 1)]) * scale
+    velocity = np.hypot(shifts[:, 0], shifts[:, 1])
+    accel = (np.hypot(*np.diff(shifts, axis=0).T)
+             if len(shifts) > 1 else np.zeros(0))
+    # Direction reversal: consecutive shifts pointing opposite
+    # ways while both actually move (>1px at 1920 width).
+    reversals = 0
+    moving = 0
+    for a, b in zip(shifts, shifts[1:]):
+        if np.hypot(*a) > 1.0 and np.hypot(*b) > 1.0:
+            moving += 1
+            if float(np.dot(a, b)) < 0:
+                reversals += 1
+    duplicates = int((diffs < 0.5).sum())
+    return {
+        "frames_measured": int(len(arr)),
+        "frame_diff_mean": _stats(diffs.tolist()),
+        "velocity_px_per_frame": _stats(velocity.tolist()),
+        "acceleration_px_per_frame2": _stats(accel.tolist()),
+        "direction_reversals": reversals,
+        "reversal_ratio": round(reversals / moving, 4) if moving else 0.0,
+        "duplicate_frames": duplicates,
+        "duplicate_ratio": round(duplicates / max(1, len(diffs)), 4),
+        "jump_frames": int((accel > MOTION_ACCEL_MAX_WARN).sum()),
+    }
+
+
+def measure_video_motion(path, ffmpeg, ranges=None):
+    """Measure motion of a rendered segment over frame ranges.
+
+    Extracts small grayscale frames once with FFmpeg and slices
+    the requested ranges (the 3D cutaway ranges; whole file when
+    ranges is empty/None).  Returns None on any failure --
+    diagnostics must never stop a production."""
+    import numpy as np
+    try:
+        width, height = 480, 270
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+             "-protocol_whitelist", "file,pipe", "-i", str(path),
+             "-vf", f"fps=60,scale={width}:{height},format=gray",
+             "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=300, check=False)
+        if proc.returncode:
+            return None
+        frame_bytes = width * height
+        count = len(proc.stdout) // frame_bytes
+        if count < 3:
+            return None
+        frames = np.frombuffer(
+            proc.stdout[:count * frame_bytes], dtype=np.uint8
+        ).reshape(count, height, width)
+        spans = [(a, b) for a, b in (ranges or [])
+                 if isinstance(a, int) and isinstance(b, int)
+                 and 0 <= a < b]
+        if not spans:
+            return measure_motion_frames(frames)
+        parts = [measure_motion_frames(frames[a:min(b, count)])
+                 for a, b in spans]
+        parts = [m for m in parts if m]
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return parts[0]
+        # Merge ranges: counts/ratios combine, stats keep the
+        # worst (max p95/max) so one jerky range is not averaged
+        # away by a calm one.
+        merged = dict(parts[0])
+        merged["frames_measured"] = sum(
+            m["frames_measured"] for m in parts)
+        for key in ("direction_reversals", "duplicate_frames",
+                    "jump_frames"):
+            merged[key] = sum(m[key] for m in parts)
+        total = max(1, merged["frames_measured"] - len(parts))
+        merged["duplicate_ratio"] = round(
+            merged["duplicate_frames"] / total, 4)
+        merged["reversal_ratio"] = max(
+            m["reversal_ratio"] for m in parts)
+        for key in ("frame_diff_mean", "velocity_px_per_frame",
+                    "acceleration_px_per_frame2"):
+            merged[key] = max(
+                (m[key] for m in parts if m[key]),
+                key=lambda st: st["p95"], default=None)
+        return merged
+    except Exception:
+        return None
 
 
 def _director_summary(raw):
@@ -144,20 +309,52 @@ def _suspected_causes(shot):
         causes.append(
             f"再生速度が{speed['min']:.2f}〜{speed['max']:.2f}倍で"
             "変化しています。速度変化の瞬間が不自然に見える場合があります。")
+    sequence = shot.get("sequence_camera") or {}
+    if sequence.get("mode") == "sequence":
+        causes.append(
+            "キーフレーム撮影（sequence方式）で撮影しました"
+            f"（位置キー{sequence.get('position_keyframes')}点／"
+            f"抑止した姿勢送信{sequence.get('suppressed_pose_writes')}回）。"
+            "実機未検証のため、画角がずれていたらこの方式が原因の"
+            "可能性があります（MONTAGE_SEQUENCE_CAMERA=0で従来方式）。")
+    elif sequence.get("mode") == "conventional_fallback":
+        causes.append(
+            "キーフレーム撮影が使えず従来方式で撮影しました"
+            f"（理由：{sequence.get('reason')}）。")
+    motion = shot.get("video_motion") or {}
+    accel = motion.get("acceleration_px_per_frame2") or {}
+    if accel.get("mean", 0) > MOTION_ACCEL_MEAN_WARN or \
+            accel.get("median", 0) > MOTION_ACCEL_MEDIAN_WARN:
+        causes.append(
+            "完成映像の動きの加速度が大きい"
+            f"（平均 {accel.get('mean', 0):.1f}、中央値"
+            f"{accel.get('median', 0):.1f} px/フレーム²）。"
+            "カメラ速度がフレームごとに跳ねています"
+            "（演出のズーム・揺れが一部含まれる場合があります）。")
+    if motion.get("reversal_ratio", 0) > MOTION_REVERSAL_RATIO_WARN:
+        causes.append(
+            "完成映像でカメラの移動方向が頻繁に反転しています"
+            f"（反転率{motion['reversal_ratio']:.0%}）。"
+            "対象追従の振動か送信の詰まりが疑われます。")
+    if motion.get("duplicate_ratio", 0) > MOTION_DUPLICATE_RATIO_WARN:
+        causes.append(
+            "完成映像にほぼ同じフレームが多い"
+            f"（{motion['duplicate_ratio']:.0%}）。"
+            "撮影側のフレーム取りこぼし・重複が疑われます。")
     if not causes:
-        if d:
+        if d or motion:
             causes.append(
                 "測定値に大きな異常はありません。ガクつきは録画と3Dの"
                 "切り替わり（角度差・クロスフェード）か、対象自体の"
                 "動きの可能性が高いです。")
         else:
             causes.append(
-                "撮影時のAPI測定値が記録されていません（旧撮影素材の"
-                "再利用など）。次回撮影時に測定値が入ります。")
+                "撮影時のAPI測定値も完成映像の動き測定もありません。"
+                "次回制作時に測定値が入ります。")
     return causes
 
 
-def build_report(plan, captures):
+def build_report(plan, captures, motion=None):
     """Diagnostics dict for one production (plan + capture QA)."""
     plan = plan if isinstance(plan, dict) else {}
     captures = captures if isinstance(captures, dict) else {}
@@ -208,6 +405,8 @@ def build_report(plan, captures):
                 qa.get("event_sync_residual_max_seconds")),
             "frames": frame_info,
             "director": _director_summary(qa.get("camera_diagnostics")),
+            "sequence_camera": qa.get("sequence_camera"),
+            "video_motion": (motion or {}).get(sid),
         }
         entry["suspected_causes_ja"] = _suspected_causes(entry) \
             if filmed else ["3D撮影していないショットです（録画映像のまま）。"]
@@ -223,9 +422,33 @@ def build_report(plan, captures):
     }
 
 
-def write_report(path, plan, captures):
-    """Write the diagnostics JSON; returns the report dict."""
-    report = build_report(plan, captures)
+def write_report(path, plan, captures, ffmpeg=None, root=None,
+                 segments=None):
+    """Write the diagnostics JSON; returns the report dict.
+
+    With ffmpeg + root + segment rows, each filmed shot's
+    rendered segment is measured over its 3D cutaway ranges
+    (whole segment for filming-only shots) so the judgment has
+    video evidence even without director samples."""
+    motion = {}
+    if ffmpeg and root and segments:
+        for row in segments:
+            if not isinstance(row, dict):
+                continue
+            sid = row.get("shot_id")
+            if sid not in (captures or {}):
+                continue
+            seg = Path(root) / str(row.get("filename") or "")
+            if not seg.is_file():
+                continue
+            ranges = [(a, b) for a, b in
+                      (row.get("cutaway_ranges") or [])
+                      if isinstance(a, int) and isinstance(b, int)]
+            measured = measure_video_motion(seg, ffmpeg, ranges)
+            if measured:
+                measured["stabilization"] = row.get("stabilization")
+                motion[sid] = measured
+    report = build_report(plan, captures, motion=motion)
     Path(path).write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")

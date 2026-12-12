@@ -77,7 +77,7 @@ def choose_scene_camera(roles, span_seconds, is_finale, approved_styles,
     kills = roles.count("kill")
     if is_finale:
         preference = ("lolnam_cinema", "third", "cinema_top")
-        reason = "フィナーレのためlolnamシネマ（回り込み）"
+        reason = "フィナーレのためlolnamシネマ（回り込み＋キル後に引いてフェードアウト）"
     elif kills >= 2:
         preference = ("third", "lolnam_cinema", "cinema_top")
         reason = f"マルチキル（{kills}キル）のため寄りの三人称追従"

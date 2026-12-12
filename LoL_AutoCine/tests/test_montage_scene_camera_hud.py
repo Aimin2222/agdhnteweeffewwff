@@ -49,11 +49,11 @@ class LongerShotTests(unittest.TestCase):
     def test_default_shot_is_longer(self):
         prefs = Preferences()
         self.assertGreaterEqual(prefs.pre, 2.0)
-        self.assertGreaterEqual(prefs.post, 1.6)
-        # Filmed camera parts outside the protected kill moment
-        # (-0.28s/+0.32s) are each over a second.
+        # fix30: kill後は約1秒で次のシーンへ (post 1.6 -> 1.0).
+        self.assertAlmostEqual(prefs.post, 1.0)
+        # Filmed camera part before the protected kill moment
+        # (-0.28s) is over a second.
         self.assertGreater(prefs.pre - 0.28, 1.0)
-        self.assertGreater(prefs.post - 0.32, 1.0)
 
 
 class FakeApi:

@@ -138,11 +138,15 @@ def protected_ranges(shot):
 # (0.2s) tail insert is dropped and that stretch stays recording.
 MIN_CUTAWAY_FRAMES=18
 # Crossfade half-width at each cutaway boundary (seconds).  The
-# fade is centred on the boundary: 0.15s before it the 3D camera
-# starts mixing in, 0.15s after it is fully 3D (and vice versa
+# fade is centred on the boundary: half before it the 3D camera
+# starts mixing in, half after it is fully 3D (and vice versa
 # on the way back).  The kill is >=1.2s from any boundary, so a
-# crossfade never touches the kill moment.
-CUTAWAY_CROSSFADE_SECONDS=0.30
+# crossfade never touches the kill moment.  Lengthened
+# 0.30 -> 0.40s (Aimin 2026-12-12: still a slight jump at the
+# recording <-> 3D switch); the descent start already matches
+# the recording angle, so a longer dissolve reads as a camera
+# move instead of a cut.
+CUTAWAY_CROSSFADE_SECONDS=0.40
 
 
 def cutaway_ranges(shot):
@@ -235,19 +239,18 @@ def _event_times(shot):
     return times
 
 
-def _gate_expr(shot, before=-0.15, after=0.75):
+def _gate_expr(shot, before=-0.10, after=0.45):
     """Numeric 0/1 gate expression for the kill-moment window around
-    each event.  The window starts 0.15s AFTER the kill (Aimin
-    2026-12-11: the kill scene was not visible -- flash / blur /
-    glitch used to cover the exact kill moment, anchor -0.3..+0.6).
-    Effects now punctuate the aftermath, never the kill itself.
+    each event: kill+0.10s to kill+0.45s (2026-12-12 rebuild; the
+    old +0.15..+0.90s window was far too long).  Effects
+    punctuate the aftermath, never the kill itself.
     "0" when the shot has no events."""
     parts = [f"between(t,{max(0., t - before):.3f},{t + after:.3f})"
              for t in _event_times(shot)]
     return "+".join(parts) if parts else "0"
 
 
-def _enable_gate(shot, before=-0.15, after=0.75):
+def _enable_gate(shot, before=-0.10, after=0.45):
     """FFmpeg enable='...' expression for the kill-moment window.
     None when the shot has no events: kill-moment effects then do
     not apply at all."""
@@ -315,38 +318,62 @@ def _effect_filters(effects, shot, size):
     e = {k: v for k, v in effects.items() if v > 0.001}
     if not e:
         return []
+    # One punctuation only (2026-12-12 rebuild): flash, chroma,
+    # glitch, zoom/radial blur and motion-camera shake used to
+    # stack in the same window and read as broken video.  Keep
+    # the strongest single one (flash wins ties); the rest are
+    # dropped even for old plans / manual presets.
+    punctuation = ("flash", "chroma_leak", "glitch", "zoom_blur",
+                   "radial_blur", "motion_camera")
+    reference = {"flash": 0.15, "chroma_leak": 0.08, "glitch": 0.1,
+                 "zoom_blur": 0.1, "radial_blur": 0.1,
+                 "motion_camera": 0.1}
+    present = [name for name in punctuation if name in e]
+    if len(present) > 1:
+        keep = max(present, key=lambda name: (
+            e[name] / reference[name], -punctuation.index(name)))
+        for name in present:
+            if name != keep:
+                del e[name]
     gate = _enable_gate(shot)
     f = []
     k = e.get("motion_camera")
     if k:
-        amp = 3 + 18 * k
-        f.append(f"crop=w=iw*0.94:h=ih*0.94:x='(iw-ow)/2+sin(2*PI*t/2.7)*{amp:.2f}':y='(ih-oh)/2+cos(2*PI*t/3.1)*{amp * 0.55:.2f}',scale={w}:{h}:flags=lanczos")
+        # Gentle drift only; the old 94% crop + sine shake fought
+        # the camera-smoothness work.
+        amp = 1.5 + 4.0 * k
+        f.append(f"crop=w=iw*0.985:h=ih*0.985:x='(iw-ow)/2+sin(2*PI*t/4.5)*{amp:.2f}':y='(ih-oh)/2+cos(2*PI*t/5.2)*{amp * 0.55:.2f}',scale={w}:{h}:flags=lanczos")
     k = e.get("zoom_blur")
     if k and gate:
-        z = 0.025 + 0.10 * k
-        g = _gate_expr(shot)
-        f.append(f"scale=w='{w}*(1+{z:.4f}*abs(sin(2*PI*t/1.6))*min({g},1))':h='{h}*(1+{z:.4f}*abs(sin(2*PI*t/1.6))*min({g},1))':eval=frame,crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2',tmix=frames=3:weights='1 2 1':scale=4:enable={gate}")
+        # Zoom punch 1.00 -> up to 1.04 -> 1.00 over 0.35s,
+        # ease-out, no tmix ghosting (2026-12-12 rebuild).
+        z = min(0.04, 0.16 * k)
+        pulses = [f"if(between(t,{t + 0.10:.9f},{t + 0.45:.9f}),"
+                  f"sin(PI*(t-{t + 0.10:.9f})/0.35),0)"
+                  for t in _event_times(shot)]
+        pulse = pulses[0] if len(pulses) == 1 else \
+            "max(" + ",".join(pulses) + ")"
+        f.append(f"scale=w='{w}*(1+{z:.4f}*{pulse})':h='{h}*(1+{z:.4f}*{pulse})':eval=frame,crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2'")
     k = e.get("radial_blur")
     if k and gate:
-        f.append(f"tmix=frames={3 if k < 0.6 else 5}:weights='1 2 1':enable={gate}")
+        f.append(f"tmix=frames=2:weights='1 2':enable={gate}")
     k = e.get("glitch")
     if k and gate:
-        px = int(2 + 18 * k)
+        # Manual-only now (out of auto/presets); still capped at
+        # 3px and faint noise so it cannot wreck the frame.
+        px = max(1, min(3, round(10 * k * w / 1920)))
         f.append(f"rgbashift=rh={px}:bh=-{px}:enable={gate}")
-        f.append(f"noise=alls={int(6 + 20 * k)}:allf=t+u:enable={gate}")
+        f.append(f"noise=alls={max(2, int(10 * k))}:allf=t+u:enable={gate}")
     k = e.get("chroma_leak")
     if k and gate:
-        px = int(4 + 32 * k)
+        px = max(1, min(3, round(12 * k * w / 1920)))
         f.append(f"rgbashift=rh={px}:bh=-{px}:enable={gate}")
     k = e.get("flash")
     if k and gate:
-        amp = 0.18 + 0.65 * k
-        # One decaying pulse per event (Trial causal_pts_v1 form);
-        # max() keeps simultaneous events distinct without adding
-        # their brightness. A single event needs no max() wrapper:
-        # max() with one argument is an FFmpeg expression error.
-        # Pulse starts after the kill moment (see _gate_expr).
-        pulses = [f"if(gte(t,{t + 0.15:.9f}),{amp:.3f}*exp(-18*(t-{t + 0.15:.9f})),0)"
+        # Amplitude capped at 0.12 (old: up to 0.54, the whole
+        # frame went white), decaying inside ~0.12s.
+        amp = min(0.12, 0.04 + 0.5 * k)
+        pulses = [f"if(gte(t,{t + 0.10:.9f}),{amp:.3f}*exp(-25*(t-{t + 0.10:.9f})),0)"
                   for t in _event_times(shot)]
         expr = pulses[0] if len(pulses) == 1 else "max(" + ",".join(pulses) + ")"
         f.append(f"eq=brightness='{expr}':eval=frame:enable={gate}")
@@ -370,11 +397,14 @@ def _effect_filters(effects, shot, size):
         # (k~0.1-0.2) at angle ~0.96-1.0, i.e. near-black
         # corners (Aimin 2026-12-11: too dark).  0.30+0.25k is
         # monotonic in k and stays a faint edge darkening.
-        f.append(f"vignette=angle={0.30 + 0.25 * k:.3f}")
+        # Manual-only now; capped faint (angle <= 0.18).  The
+        # auto look brightens edges with haze instead.
+        f.append(f"vignette=angle={min(0.18, 0.9 * k):.3f}")
     k = e.get("glint")
     if k:
-        f.append("unsharp=lx=5:ly=5:la=0.45")
-        f.append(f"eq=contrast={1.0 + 0.25 * k:.3f}:brightness={0.02 + 0.08 * k:.3f}")
+        # Sharpening only; the old contrast/brightness boost
+        # fought the unified grade.
+        f.append(f"unsharp=lx=5:ly=5:la={0.2 + 0.6 * k:.3f}")
     k = e.get("vr_light_leak")
     if k:
         # Whole shot (design section 3.3 table): Trial gates this one
@@ -423,20 +453,20 @@ def _ass_font_family(fontfile):
 def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
     """ASS document for one big animated kill callout.
 
-    ASS tags give pop-in scaling, slide-in movement and fade in one
-    libass render, replacing the drawtext expression chain.  The
-    callout sits in the top-right (or the vertical safe zone), starts
-    at the kill anchor and is gone after 1.55s, so it never covers
-    the kill scene itself.
+    Small name-plate callout (2026-12-12 rebuild, lolnam style):
+    about 4% of frame height, bottom-left, wide letter spacing,
+    fade in/out only -- no pop, no slide.  Starts at the kill
+    anchor and is gone after 1.2s.
     """
     anchor=shot.get("anchor_output")
     start=(anchor-shot["output_start"])/FPS if anchor is not None else 0.0
     width,height=size
-    fontsize=max(28,int(height//9*max(0.5,min(2.0,float(scale)))))
+    fontsize=max(16,int(height*0.04*max(0.5,min(1.4,float(scale)))))
     if width<height:
-        x=int(width*0.83); y=int(height*0.60)
+        # Vertical safe zone: above the bottom 24%.
+        x=int(width*0.06); y=int(height*0.74)
     else:
-        x=width-40; y=48
+        x=48; y=height-48
     safe=(str(text).replace("\\","").replace("{","")
           .replace("}","").replace("\n"," ")[:40])
     family=_ass_font_family(fontfile) if fontfile else "sans-serif"
@@ -452,14 +482,13 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
         "MarginV, Encoding\n"
         f"Style: Callout,{family},{fontsize},&H00FFFFFF,&H000000FF,"
-        "&H00000000,&H73000000,-1,0,0,0,100,100,0,0,1,4,2,9,10,10,10,1\n\n"
+        "&H00000000,&H73000000,-1,0,0,0,100,100,6,0,1,2,1,1,10,10,10,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
         "MarginV, Effect, Text\n"
-        f"Dialogue: 0,{_ass_time(start)},{_ass_time(start+1.55)},"
-        f"Callout,,0,0,0,,{{\\an9\\move({x+140},{y},{x},{y},0,260)"
-        f"\\fscx175\\fscy175\\t(0,260,\\fscx100\\fscy100)"
-        f"\\fad(60,450)}}{safe}\n")
+        f"Dialogue: 0,{_ass_time(start)},{_ass_time(start+1.2)},"
+        f"Callout,,0,0,0,,{{\\an1\\pos({x},{y})"
+        f"\\fad(250,300)}}{safe}\n")
 
 
 @lru_cache(maxsize=8)
@@ -490,10 +519,19 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
     # No time remapping, flashing, shake, arbitrary expressions from model,
     # or unsupported generation of skill coordinates. A soft single light
     # pulse at the anchor and at most two-frame trailing motion.
-    vf=f"eq=contrast={1+.12*grade:.6f}:saturation={1+.10*grade:.6f}"
+    # Unified grade (2026-12-12 rebuild, lolnam/janetto measured):
+    # saturation DOWN to 0.85 (was boosted twice to ~1.2), warm
+    # balance, lifted blacks, rolled-off highlights, no hue
+    # rotation.  Same chain on every scene and mode so recording
+    # and 3D footage match; the direction "grade" only nudges
+    # contrast a little.
+    vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.85"
+        ":brightness=-0.01"
+        ",curves=all='0/0.03 0.25/0.27 0.75/0.74 1/0.97'"
+        ",colorbalance=rm=0.04:gm=0.01:bm=-0.05:rh=0.02:bh=-0.03")
     if name!="clean" and accent>0:
         t=(shot["anchor_output"]-shot["output_start"])/FPS
-        vf+=f":brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
+        vf+=f",eq=brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
     if name=="cinematic":
         vf+=",unsharp=5:5:0.18:5:5:0.0"
     if name=="impact" and accent>0:
@@ -505,32 +543,42 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
     extra=_effect_filters(settings.get("effects",{}),shot,size)
     if extra:
         vf+=","+",".join(extra)
-    # Presentation vocabulary (auto mode, presentation.py):
-    # per-scene colour grade and beat-synced zoom/shake.  Both are
-    # mild and smooth; the kill moment stays readable.
+    # Presentation vocabulary (auto mode, presentation.py).  The
+    # unified grade is already in the base chain above; the
+    # recorded pres["grade"] is not applied a second time.
     pres=settings.get("presentation") or {}
-    grade=pres.get("grade")
-    if grade:
-        bal=grade["balance"]
-        vf+=(f",hue=h={grade['hue']:.3f}"
-             f",eq=saturation={grade['saturation']:.4f}"
-             f":contrast={grade['contrast']:.4f}"
-             f",colorbalance=rm={bal[0]:.4f}:gm={bal[1]:.4f}"
-             f":bm={bal[2]:.4f}")
     beat=pres.get("beat_motion")
     if beat:
-        # Smooth pulse on each beat: exp decay from the beat, so
-        # the zoom/shake eases in and out -- never a jump (the
-        # jerk Aimin reported must not come back through here).
+        # Section-boundary zoom punch only (<=2%, no shake).
         period=beat["period"]; phase=beat["phase"]
         pulse=(f"exp(-5*mod(t-{phase:.4f}+{period:.4f},{period:.4f}))")
-        zoom=beat["zoom"]; shake=beat["shake_px"]
+        zoom=min(0.02,beat["zoom"])
         vf+=(f",scale=w='{size[0]}*(1+{zoom:.4f}*{pulse})'"
              f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame"
-             f",crop={size[0]}:{size[1]}"
-             f":x='(iw-ow)/2+{shake:.2f}*{pulse}*sin(2*PI*t/{period:.4f})'"
-             f":y='(ih-oh)/2+{shake*0.6:.2f}*{pulse}"
-             f"*cos(2*PI*t/{period:.4f})'")
+             f",crop={size[0]}:{size[1]}:x='(iw-ow)/2':y='(ih-oh)/2'")
+    # Highlight glow + bright haze (2026-12-12 rebuild): blurred
+    # highlights screen-blended at low opacity, a little stronger
+    # just after the kill and decaying; haze brightens the frame
+    # edges (vignette backward) where the old look darkened them.
+    # format=gbrp keeps blend planes aligned (yuv blend shifts
+    # colours, measured).  Applied before the finale fade so the
+    # fade still reaches black.
+    glow=pres.get("glow")
+    if glow:
+        sigma=max(4.0,16.0*size[1]/1080)
+        boost=glow["kill_boost"]; decay=glow["decay_seconds"]
+        pulses=[f"if(gte(t,{t+0.10:.9f}),{boost:.4f}*"
+                f"exp(-(t-{t+0.10:.9f})/{decay/3:.4f}),0)"
+                for t in _event_times(shot)]
+        pulse=(pulses[0] if len(pulses)==1 else
+               "max("+",".join(pulses)+")") if pulses else "0"
+        vf+=(f",vignette=angle={0.32*glow['haze']/0.14:.3f}:mode=backward"
+             ",format=gbrp,split[glowbase][glowsrc];"
+             "[glowsrc]curves=all='0/0 0.6/0 1/1'"
+             f",gblur=sigma={sigma:.1f}"
+             f",eq=brightness='{pulse}':eval=frame[glowmix];"
+             f"[glowbase][glowmix]blend=all_mode=screen"
+             f":all_opacity={glow['base']:.4f},format=yuv420p")
     # Transition variety (Aimin 2026-12-11: same expression every
     # scene is monotonous): deterministic per-shot fades.  Only when
     # effects are in play (auto mode) or on the finale tail, so the
@@ -538,10 +586,30 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
     # long janetto-style ease-out fade; other shots cycle
     # cut / dip / fade-out.  Fades live at the shot edges and never
     # cover the kill moment in the middle.
+    if shot.get("finale_tail"):
+        # Finale pull-back (Aimin 2026-12-12): after the last
+        # kill, dolly/zoom out through the linger and fade out.
+        # The 3D finale does this with real camera distance
+        # (planner keyframe zoom -12); on recording footage this
+        # smooth scale-down to 86% with black padding is the
+        # substitute.  Starts 1s after the anchor so the kill
+        # itself stays full-frame.
+        n_frames = shot["output_end"] - shot["output_start"]
+        anchor = shot.get("anchor_output")
+        t_anchor = ((anchor - shot["output_start"]) / FPS
+                    if isinstance(anchor, int) else n_frames / FPS - 3.0)
+        t0 = max(0.0, t_anchor + 1.0)
+        dur = max(0.5, n_frames / FPS - t0)
+        prog = f"clip((t-{t0:.4f})/{dur:.4f},0,1)"
+        smooth = f"({prog}*{prog}*(3-2*{prog}))"
+        vf += (f",scale=w='trunc(iw*(1-0.14*{smooth})/2)*2'"
+               f":h='trunc(ih*(1-0.14*{smooth})/2)*2':eval=frame"
+               f",pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black")
     if extra or shot.get("finale_tail"):
         n_frames = shot["output_end"] - shot["output_start"]
         if shot.get("finale_tail") and n_frames > 60:
-            vf += f",fade=t=out:s={n_frames - 48}:n=48"
+            fade_frames = min(72, n_frames // 2)
+            vf += f",fade=t=out:s={n_frames - fade_frames}:n={fade_frames}"
         else:
             try:
                 scene_index = int(str(shot.get("shot_id", "")).split("-")[-1]) - 1
@@ -553,16 +621,10 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
                 vf += f",fade=t=out:s={n_frames - 9}:n=9"
             elif cycle == 2 and n_frames > 36:
                 vf += f",fade=t=out:s={n_frames - 12}:n=12"
-    # Kill callout (design section 3.5): drawtext, default OFF. One
-    # callout per shot at the anchor, shown 1.55s (Trial
-    # kill_icons.normalize_options), right-top (Trial position).
-    # fontfile=None means no font was found: the callout is skipped
-    # (render_checked records it), never a production stop.
+    # Kill callout: small name-plate, bottom-left, fade only
+    # (2026-12-12 rebuild).  fontfile=None means no font was
+    # found: the callout is skipped, never a production stop.
     if settings.get("callout") and ass_path:
-        # ASS/libass animated callout (preferred).  render_segment
-        # only supplies ass_path when a font and the subtitles
-        # filter exist; otherwise the drawtext path below is the
-        # fallback, and with no font at all the callout is skipped.
         fontsdir=str(Path(str(fontfile)).parent) if fontfile else "."
         vf+=(f",subtitles=filename='{_esc_font(ass_path)}'"
              f":fontsdir='{_esc_font(fontsdir)}'")
@@ -571,37 +633,21 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None):
         anchor=shot.get("anchor_output")
         if text and anchor is not None:
             t=(anchor-shot["output_start"])/FPS
-            fontsize=max(24,size[1]//15)
+            anim=(settings.get("presentation") or {}).get("callout") or {}
+            scale=max(0.5,min(1.4,float(anim.get("scale",1.0))))
+            fontsize=max(16,int(size[1]*0.04*scale))
             if size[0]<size[1]:
-                # Vertical: OpenShorts safe zone (design section 4.5).
-                # Avoid the top 14%, bottom 24% and right 17%; the
-                # caption sweet spot is 56-74% of the height. The
-                # right edge sits just inside the right 17% margin
-                # and the text sits at 60% of the height.
-                pos=(f"x=w-tw-{int(size[0]*0.17)+6}:y={int(size[1]*0.60)}")
+                pos=f"x={int(size[0]*0.06)}:y={int(size[1]*0.74)}-th"
             else:
-                pos="x=w-tw-40:y=40"
-            anim=(settings.get("presentation") or {}).get("callout")
-            if anim and size[0]>=size[1]:
-                # Big animated callout: pops in large at the kill,
-                # settles, slides from the right edge, fades out.
-                # Corner placement keeps the kill scene visible.
-                scale=anim["scale"]
-                big=max(28,int(size[1]//9*scale))
-                vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}'"
-                     f":text='{text}'"
-                     f":fontsize='{big}*(1+0.7*exp(-6*max(0,t-{t:.3f})))'"
-                     f":fontcolor=white:borderw=3:bordercolor=black"
-                     f":x='w-tw-40+120*exp(-5*max(0,t-{t:.3f}))':y=48"
-                     f":alpha='if(lt(t,{t+1.1:.3f}),1,"
-                     f"max(0,1-(t-{t+1.1:.3f})/0.45))'"
-                     f":enable='between(t,{t:.3f},{t+1.55:.3f})'"
-                     f":box=1:boxcolor=black@0.45:boxborderw=18")
-            else:
-                vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
-                     f":fontsize={fontsize}:fontcolor=white:borderw=2:bordercolor=black"
-                     f":{pos}:enable='between(t,{t:.3f},{t+1.55:.3f})'"
-                     f":box=1:boxcolor=black@0.5:boxborderw=16")
+                pos="x=48:y=h-th-48"
+            vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
+                 f":fontsize={fontsize}:fontcolor=white:borderw=2"
+                 f":bordercolor=black:{pos}"
+                 f":alpha='if(lt(t,{t+0.25:.3f}),(t-{t:.3f})/0.25,"
+                 f"if(lt(t,{t+0.9:.3f}),1,"
+                 f"max(0,1-(t-{t+0.9:.3f})/0.3)))'"
+                 f":enable='between(t,{t:.3f},{t+1.2:.3f})'"
+                 f":box=1:boxcolor=black@0.45:boxborderw=10")
     return vf
 
 
@@ -686,7 +732,72 @@ def _warp_audio(label, points, tag):
     return ";".join(parts) + ";"
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None):
+
+# Post-capture stabilization (Aimin 2026-12-12: the 3D camera
+# still jerks a little).  The filmed take is stabilized before it
+# enters the segment graph: vidstab two-pass when the FFmpeg
+# build has it, single-pass deshake otherwise, and the original
+# take when neither is available or stabilization fails -- it
+# must never stop a production.  Smoothing 20 (41-frame window)
+# damps the API-cadence jitter without flattening the slow
+# janetto orbit; maxshift caps the correction so a genuine fast
+# move is not fought; optzoom=1 applies one small static zoom
+# so no black borders appear (crop stays minimal).  The
+# intermediate is CRF 12 so the extra encode does not visibly
+# soften the take.  Draft previews skip it (timing check only).
+# MONTAGE_STABILIZE=0 disables it.
+STABILIZE_SMOOTHING=20
+STABILIZE_MAXSHIFT=32
+
+
+def _stabilized_capture(capture,ffmpeg,dst):
+    """(path, method) for a stabilized copy of the filmed take,
+    or (None, reason) to use the original.  Never raises."""
+    if os.environ.get("MONTAGE_STABILIZE")=="0":
+        return None,"disabled"
+    out=Path(str(dst)+".stab.mp4")
+    trf=Path(str(dst)+".stab.trf")
+    encode=["-an","-c:v","libx264","-preset","veryfast","-crf","12",
+            "-pix_fmt","yuv420p",str(out)]
+    try:
+        if _ffmpeg_has_filter(ffmpeg,"vidstabdetect") and \
+                _ffmpeg_has_filter(ffmpeg,"vidstabtransform"):
+            media.prepare_candidate(trf)
+            media.prepare_candidate(out)
+            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                        "-protocol_whitelist","file,pipe","-i",str(capture),
+                        "-vf","vidstabdetect=result='"
+                        +media.escape_filter_path(trf)
+                        +"':shakiness=5:accuracy=8",
+                        "-f","null","-"],timeout=600)
+            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                        "-protocol_whitelist","file,pipe","-i",str(capture),
+                        "-vf","vidstabtransform=input='"
+                        +media.escape_filter_path(trf)
+                        +f"':smoothing={STABILIZE_SMOOTHING}"
+                        f":maxshift={STABILIZE_MAXSHIFT}"
+                        ":crop=keep:optzoom=1:interpol=bicubic"
+                        ",format=yuv420p",
+                        *encode],timeout=600)
+            media.verify_candidate(out)
+            return out,"vidstab"
+        if _ffmpeg_has_filter(ffmpeg,"deshake"):
+            media.prepare_candidate(out)
+            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+                        "-protocol_whitelist","file,pipe","-i",str(capture),
+                        "-vf","deshake=rx=16:ry=16:edge=mirror"
+                        ":blocksize=16,format=yuv420p",
+                        *encode],timeout=600)
+            media.verify_candidate(out)
+            return out,"deshake"
+        return None,"no_stabilize_filter"
+    except Exception as exc:
+        return None,f"failed:{type(exc).__name__}"
+    finally:
+        trf.unlink(missing_ok=True)
+
+
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -790,7 +901,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                     encoder=encoder,fontfile=font,aspect=aspect,
                     progress_fraction=progress_fraction,
                     source_has_audio=source_has_audio,
-                    ass_path=str(ass_candidate))
+                    ass_path=str(ass_candidate),
+                    stabilize_report=stabilize_report)
             finally:
                 ass_candidate.unlink(missing_ok=True)
         except media.MediaError:
@@ -804,9 +916,39 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                 capture_offset=capture_offset,draft=draft,
                 encoder=encoder,fontfile=font,aspect=aspect,
                 progress_fraction=progress_fraction,
-                source_has_audio=source_has_audio,ass_path="")
+                source_has_audio=source_has_audio,ass_path="",
+                stabilize_report=stabilize_report)
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
+    stabilized=None
+    if capture is not None and not draft:
+        stabilized,method=_stabilized_capture(
+            media.local_file(capture),ffmpeg,dst)
+        if stabilize_report is not None:
+            stabilize_report.update(
+                {"method":method if stabilized else None,
+                 "fallback_reason":None if stabilized else method})
+        if stabilized is not None:
+            capture=stabilized
+    try:
+        return _render_segment_paths(
+            source,shot,dst,ffmpeg,style,capture=capture,
+            capture_audio=capture_audio,
+            capture_audio_offset=capture_audio_offset,
+            capture_offset=capture_offset,draft=draft,encoder=encoder,
+            font=font,normalize=normalize,encode=encode,size=size,
+            aspect=aspect,progress_fraction=progress_fraction,
+            source_has_audio=source_has_audio,ass_path=ass_path,n=n,d=d)
+    finally:
+        if stabilized is not None:
+            Path(stabilized).unlink(missing_ok=True)
+
+
+def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
+                          capture_audio,capture_audio_offset,
+                          capture_offset,draft,encoder,font,normalize,
+                          encode,size,aspect,progress_fraction,
+                          source_has_audio,ass_path,n,d):
     if source is None:
         # Filming-only: the filmed take is the video, the filmed WAV is
         # the game audio. Both are required.
@@ -995,7 +1137,9 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                 segment_kwargs={}
                 if progress_fraction is not None:
                     segment_kwargs["progress_fraction"]=progress_fraction
+                stabilize_report={}
                 rendered=render_segment(source,shot,candidate,ffmpeg,actual,capture=capture,
+                                        stabilize_report=stabilize_report,
                                         capture_audio=capture_audio,capture_audio_offset=capture_audio_offset,
                                         capture_offset=capture_offset,
                                         draft=draft,encoder=enc,aspect=aspect,
@@ -1041,7 +1185,8 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                 "encoder":rendered,"encoder_fallback":encoder=="h264_nvenc" and rendered=="libx264",
                 "aspect":aspect,
                 "bars_disabled_vertical":aspect==ASPECT_VERTICAL and (actual.get("effects") or {}).get("bars",0)>0.001,
-                "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None}
+                "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None,
+                "stabilization":stabilize_report or None}
     raise media.MediaError("segment HOLD")
 
 
