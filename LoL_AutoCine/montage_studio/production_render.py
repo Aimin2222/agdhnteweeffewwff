@@ -44,11 +44,14 @@ NORMALIZE_DRAFT_VERTICAL=("fps=60,scale=960:540:force_original_aspect_ratio=decr
 ASPECT_HORIZONTAL="16:9"
 ASPECT_VERTICAL="9:16"
 ASPECTS=(ASPECT_HORIZONTAL,ASPECT_VERTICAL)
-ENCODE=["-c:v","libx264","-preset","fast","-crf","17","-threads","4",
+# fix38: CRF17 -> 20 (CQ21 twin, lighter files).
+ENCODE=["-c:v","libx264","-preset","fast","-crf","20","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # NVENC (Trial encoder_args, ported): same tail as ENCODE so only the
-# codec head differs. CQ 18 is roughly comparable to CRF 17 for game
+# codec head differs. CQ 21 is roughly comparable to CRF 20 for game
+# (fix38: CQ18/CRF17 gave ~40Mbps / 110MB for 22s; CQ21/CRF20
+# targets 15-20Mbps with no visible loss on game footage).
 # footage (Trial comment, effects.py:694-695). -r is not added: the
 # NORMALIZE fps=60 filter already fixes the frame rate, same as ENCODE.
 # fix35-A: this constant is now only the FIRST ladder profile
@@ -57,7 +60,7 @@ ENCODE=["-c:v","libx264","-preset","fast","-crf","17","-threads","4",
 # adopted on this GPU (the p5/-tune head is rejected by the user's
 # Pascal GTX 1070 Ti), via _nvenc_segment_encode() below.
 ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
-              "-cq","18","-b:v","0","-threads","4",
+              "-cq","21","-b:v","0","-threads","4",  # fix38: CQ18->21
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # Draft stays libx264 on purpose (fix35-A): a draft is a fast
@@ -754,7 +757,7 @@ def write_grade_lut(path, size=17):
                 # curves lift/roll-off, then warm balance, then
                 # saturation 0.85 around luma (approx. of eq).
                 rgb=[0.03+0.94*(v**1.04) for v in rgb]
-                rgb=[rgb[0]*1.03,rgb[1]*1.005,rgb[2]*0.955]
+                rgb=[rgb[0]*1.10+0.015,rgb[1]*1.01,rgb[2]*0.88-0.01]  # fix38 warm
                 luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
                 rgb=[luma+(v-luma)*0.85 for v in rgb]
                 lines.append(" ".join(
@@ -815,7 +818,9 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.85"
             ":brightness=-0.01"
             ",curves=all='0/0.03 0.25/0.27 0.75/0.74 1/0.97'"
-            ",colorbalance=rm=0.04:gm=0.01:bm=-0.05:rh=0.02:bh=-0.03")
+            ",colorbalance=rs=0.11:gs=0.02:bs=-0.13:rm=0.13:gm=0.02:bm=-0.15:rh=0.06:bh=-0.08")
+        # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
+        # synthetic R/B multiplier ~1.3x vs the old balance).
     if name!="clean" and accent>0:
         t=(shot["anchor_output"]-shot["output_start"])/FPS
         vf+=f",eq=brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
@@ -859,7 +864,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 for t in _event_times(shot)]
         pulse=(pulses[0] if len(pulses)==1 else
                "max("+",".join(pulses)+")") if pulses else "0"
-        vf+=(f",vignette=angle={0.32*glow['haze']/0.14:.3f}:mode=backward"
+        vf+=(f",vignette=angle={min(0.56,0.32*glow['haze']/0.14):.3f}:mode=backward"
              ",format=gbrp,split[glowbase][glowsrc];"
              "[glowsrc]curves=all='0/0 0.6/0 1/1'"
              f",gblur=sigma={sigma:.1f}"
@@ -900,7 +905,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                f"[finbg]scale={size[0]}:{size[1]},setsar=1,format=yuv420p,"
                f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black:eval=frame,"
                f"setsar=1,format=yuv420p,"
-               f"drawbox=x=0:y=0:w=iw:h=ih:color=black:t=fill[finblack];"
+               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x201914:t=fill[finblack];"  # fix38 fog, not black
                f"[finfg]scale=w='trunc({size[0]}*(1-0.14*{smooth})/2)*2'"
                f":h='trunc({size[1]}*(1-0.14*{smooth})/2)*2':eval=frame,"
                f"setsar=1,format=yuv420p[finshrunk];"
@@ -912,7 +917,13 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             # FINALE_FADE_FRAMES is defined with the audio fade
             # below; picture and sound share the one length.
             fade_frames = min(FINALE_FADE_FRAMES, n_frames // 2)
-            vf += f",fade=t=out:s={n_frames - fade_frames}:n={fade_frames}"
+            # fix38: fog fade, not to black (19:00 near-black
+            # frame).  Brightness eases down by at most 0.45
+            # over the same 1.2s the music fades; the picture
+            # never reaches a true-black frame.
+            vf += (f",eq=brightness='-0.45*clip((t-"
+                   f"{(n_frames-fade_frames)/FPS:.4f})/"
+                   f"{fade_frames/FPS:.4f},0,1)':eval=frame")
         else:
             try:
                 scene_index = int(str(shot.get("shot_id", "")).split("-")[-1]) - 1
@@ -922,11 +933,17 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             # (0.30s) so a scene eases into the next instead of
             # blinking through black under the xfade dissolve.
             cycle = scene_index % 3
+            # fix38: partial fog dips (brightness -0.22 max),
+            # never fade to black -- stacked with the xfade
+            # these made the near-black frame at ~9s (19:00).
+            dip_in = "-0.22*max(0,1-t/0.3)"
+            dip_out = (f"-0.22*max(0,(t-{(n_frames-18)/FPS:.4f})"
+                       f"/0.3)")
             if cycle == 1 and n_frames > 36:
-                vf += ",fade=t=in:s=0:n=18"
-                vf += f",fade=t=out:s={n_frames - 18}:n=18"
+                vf += (f",eq=brightness='min({dip_in},{dip_out})'"
+                       f":eval=frame")
             elif cycle == 2 and n_frames > 36:
-                vf += f",fade=t=out:s={n_frames - 18}:n=18"
+                vf += f",eq=brightness='{dip_out}':eval=frame"
     # Kill callout: small name-plate, bottom-left, fade only
     # (2026-12-12 rebuild).  fontfile=None means no font was
     # found: the callout is skipped, never a production stop.
@@ -1007,7 +1024,7 @@ def _warp_video(label, points, tag, interpolate=True):
     # setpts renumbers by frame count: minterpolate's output
     # timestamps otherwise let trim=end_frame pass extra frames
     # (measured 124 instead of 120 on a synthetic warp).
-    resample = ("minterpolate=fps=60:mi_mode=blend,"
+    resample = ("minterpolate=fps=60:mi_mode=blend:scd=none,"  # fix38: never duplicate on scene-change detect
                 "setpts=N/(60*TB)"
                 if interpolate else "fps=60")
     labels = "".join(f"[{tag}s{i}]" for i in range(pieces))
@@ -1682,6 +1699,16 @@ def _finale_audio_fade_seconds(plan):
     return round(fade,3) if fade>=0.05 else 0.0
 
 
+# fix38: -14 LUFS target (19:00 measured -17.7 LUFS).
+# loudnorm single-pass on the final mix, true-peak ceiling
+# -1dB, then back to 48kHz for the AAC encode; the limiter
+# and finale fade stay after it.
+AUDIO_TARGET_LUFS=-14.0
+def _loudness_filter():
+    return (f"loudnorm=I={AUDIO_TARGET_LUFS:.0f}:TP=-1.0:LRA=11,"
+            "aresample=48000,")
+
+
 def _audio_fade_filter(plan):
     """Filter fragment (leading comma) fading the final mix --
     music AND game audio together, after the limiter so the
@@ -1747,7 +1774,7 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"alimiter=limit=0.94:latency=1{audio_fade}[a]")
+            f"{_loudness_filter()}alimiter=limit=0.94:latency=1{audio_fade}[a]")
     else:
         parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g]",
                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
@@ -1756,7 +1783,7 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
         parts.append("".join(labels)
                      +f"amix=inputs={len(labels)}:duration=first"
                      ":dropout_transition=0:normalize=0,"
-                     f"alimiter=limit=0.94:latency=1{audio_fade}[a]")
+                     f"{_loudness_filter()}alimiter=limit=0.94:latency=1{audio_fade}[a]")
         ag=";".join(parts)
     progress("連続BGMと実プレイ音を合成中")
     media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1",
@@ -1843,6 +1870,10 @@ def _plan_transitions(plan):
         if not name or not isinstance(duration, (int, float)) \
                 or isinstance(duration, bool):
             return None
+        # fix38: old plans may carry fadewhite/fadeblack;
+        # render them as a dissolve, never through white/black.
+        if name not in ("fade","dissolve"):
+            name = "dissolve"
         duration = min(max(float(duration), TRANSITION_MIN_SECONDS),
                        TRANSITION_MAX_SECONDS)
         anchor = next_shot.get("anchor_output")
@@ -1964,7 +1995,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     parts.append("".join(labels)
                  +f"amix=inputs={len(labels)}:duration=first"
                  ":dropout_transition=0:normalize=0,"
-                 f"alimiter=limit=0.94:latency=1"
+                 f"{_loudness_filter()}alimiter=limit=0.94:latency=1"
                  f"{_audio_fade_filter(plan)}[a]")
     candidate=media.prepare_candidate(root/"candidate.mp4")
     # fix35-A: xfade re-encodes, so it follows the NVENC profile
@@ -1985,7 +2016,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     else:
         encode=["-c:v","libx264","-preset",
                 "ultrafast" if draft else "fast",
-                "-crf","28" if draft else "17",
+                "-crf","28" if draft else "20",  # fix38
                 "-pix_fmt","yuv420p","-r",str(FPS)]
     inputs=[]
     for name in segments:

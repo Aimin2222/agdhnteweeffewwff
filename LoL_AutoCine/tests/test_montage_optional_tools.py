@@ -299,9 +299,9 @@ class AssAndTransitionTest(unittest.TestCase):
 
     def test_transition_validation_and_variety(self):
         plan = _plan()
-        # fix31: transitions are fade/dissolve/fadewhite only and
-        # the finale is forced to fade, so a 3-shot plan shows
-        # just fade/dissolve/fade; a 4th shot exposes the cycle.
+        # fix38: transitions are fade/dissolve only (fadewhite
+        # removed: near-white frame) and the finale is forced
+        # to fade, so names cycle fade/dissolve/fade/fade.
         plan["shots"].append(_shot(3, 840))
         plan["duration_frames"] = 960
         plan["beat_frames"] = list(range(0, 960, 30))
@@ -309,8 +309,8 @@ class AssAndTransitionTest(unittest.TestCase):
         names = [row["presentation"]["transition"]["name"]
                  for row in judgment["shots"]]
         self.assertEqual(names,
-                         ["fade", "dissolve", "fadewhite", "fade"])
-        self.assertEqual(len(set(names)), 3)
+                         ["fade", "dissolve", "fade", "fade"])
+        self.assertEqual(len(set(names)), 2)
         for row in judgment["shots"]:
             validate_presentation(row["presentation"])
         # fix31: an unknown / old geometric transition name is

@@ -152,17 +152,24 @@ class SceneTransitionTests(unittest.TestCase):
                     duration, anchor_at / FPS - 0.10 + 1e-9)
                 self.assertGreater(duration, 0)
 
-    def test_edge_dips_lengthened_finale_fade_unchanged(self):
+    def test_edge_dips_lengthened_finale_fog_fade(self):
         style = {"style": "clean", "grade": 0., "accent": 0.,
                  "effects": {"grain": 0.1}}
         dip = effect_filter(style, _shot(1, 0, length=216))
-        self.assertIn("fade=t=in:s=0:n=18", dip)
-        self.assertIn("fade=t=out:s=198:n=18", dip)
+        # fix38: partial fog dips (brightness -0.22 max over
+        # 0.3s at both edges), never fade to black.
+        self.assertIn("-0.22*max(0,1-t/0.3)", dip)
+        self.assertIn("-0.22*max(0,(t-3.3000)/0.3)", dip)
+        self.assertNotIn("fade=t=in:s=0:n=18", dip)
         finale = effect_filter(
             {"style": "clean", "grade": 0., "accent": 0.},
             _shot(3, 0, length=420, finale=True))
-        self.assertIn(f"fade=t=out:s={420 - FINALE_FADE_FRAMES}"
-                      f":n={FINALE_FADE_FRAMES}", finale)
+        # Finale fog fade: brightness eases to -0.45 over the
+        # shared FINALE_FADE_FRAMES window, never true black.
+        start = (420 - FINALE_FADE_FRAMES) / 60
+        self.assertIn(f"-0.45*clip((t-{start:.4f})/"
+                      f"{FINALE_FADE_FRAMES / 60:.4f},0,1)", finale)
+        self.assertNotIn("fade=t=out", finale)
 
 
 class FinaleAudioFadeTests(unittest.TestCase):

@@ -684,7 +684,7 @@ def _restore_manual_camera(api,player,progress=lambda s:None):
 
 
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
-                          progress,trajectory_cache=None):
+                          progress,trajectory_cache=None,finale=False):
     """Film one shot, preferring keyframe (sequence) camera.
 
     Two passes: sample the target trajectory while fps-attached,
@@ -709,6 +709,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
     it only fixes the plan's base heading for that window.
     """
     from .sequence_capture import (
+        FINALE_SMOOTH_SIGMA_SECONDS,
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
         build_sequence_keyframes, clear_sequence, keyframe_smoothness,
         make_camera_plan,
@@ -748,7 +749,10 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                 _restore_manual_camera(api,player,progress)
             if trajectory_cache is not None:
                 trajectory_cache[cache_key]=(samples,initial_offset)
-        sequence=build_sequence_keyframes(samples,plan,req.start,req.end)
+        sequence=build_sequence_keyframes(
+            samples,plan,req.start,req.end,
+            smooth_sigma=(FINALE_SMOOTH_SIGMA_SECONDS
+                          if finale else None))
         progress(f"{req.shot_id}：キーフレームを準備しました"
                  f"（位置{len(sequence.get('cameraPosition') or [])}点、"
                  "撮影開始時に送信します）。"
@@ -1093,9 +1097,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 session_info.setdefault("angle_meta",{})
                 session_info.setdefault("replayonly_meta",{})
                 session_info.setdefault("replayonly_shots",{})
-            # Replay-only takes: every shot the normal selection
-            # does not film gets one tolerant scene-camera take,
-            # so normal takes + these cover all shots in 3D.
+            # Replay-only takes: every shot gets one tolerant
+            # closer scene-camera take (fix38), so the
+            # replay-only version is all-3D and closer than
+            # the normal takes.
             replayonly_requests={}
             if unified_replayonly:
                 status={}
@@ -1103,15 +1108,13 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                     if isinstance(row,dict) \
                             and row.get("shot_id") is not None:
                         status[row["shot_id"]]=row
-                selected_ids={row["shot_id"] for row in selection
-                              if row["selected"]}
                 for shot in shots:
                     sid=shot["shot_id"]
-                    if sid in selected_ids:
-                        if session_info is not None:
-                            session_info["replayonly_shots"][sid]={
-                                "source":"normal_take"}
-                        continue
+                    # fix38: a dedicated closer take for EVERY
+                    # shot, selected ones included (19:00
+                    # replay-only camera was too far, target a
+                    # few % of frame height).  The normal take
+                    # stays the fallback if this take fails.
                     # Camera work carries the replay-only
                     # version (Aimin 2026-12-12; camera-
                     # direction / janetto research): every
@@ -1125,6 +1128,12 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         "motion_profile":"smooth",
                         "intensity":"natural",
                         "third_elev":38.0,
+                        # fix38: 0.75x distance (third_dist
+                        # 1300 -> 975; descent/dolly factors
+                        # unchanged, so start ~1316 / end ~878
+                        # units).  Target ~15-25% of frame
+                        # height around the kill.
+                        "third_dist":975.0,
                         "elev_start":52.0,"elev_end":34.0,
                         "dist_start":1.35,"dist_end":0.9}
                     entry={"shot_id":sid,"suffix":"-replayonly",
@@ -1167,8 +1176,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             "source":"replayonly_take",
                             "style":req.style}
             # Film in plan order: each selected shot's normal
-            # take followed by its direction takes, each
-            # unselected shot's replay-only take in its place.
+            # take, its direction takes, then its replay-only
+            # take; unselected shots film replay-only only.
             # One trajectory sampling per shot window is shared
             # by all of that shot's takes either way.
             normal_requests={req.shot_id:(req,entry)
@@ -1176,19 +1185,17 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             interleaved=[];angle_total=0
             for shot in shots:
                 sid=shot["shot_id"]
-                if sid in replayonly_requests:
-                    interleaved.append(replayonly_requests[sid])
-                    continue
                 if sid not in normal_requests:
+                    if sid in replayonly_requests:
+                        interleaved.append(replayonly_requests[sid])
                     continue
                 req,entry=normal_requests[sid]
                 interleaved.append((req,entry))
-                if not unified_multiangle:
-                    continue
-                angles=extra_angles(
+                angles=(extra_angles(
                     req.style,approved_union,
                     is_finale=(sid==last_shot_id))
-                if session_info is not None:
+                    if unified_multiangle else [])
+                if unified_multiangle and session_info is not None:
                     session_info["shots"][sid]={
                         "normal_style":req.style,"angles":angles}
                 for index,angle in enumerate(angles,1):
@@ -1214,6 +1221,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         session_info["angle_meta"][
                             sid+angle_entry["suffix"]]=angle_entry
                     interleaved.append((angle_req,angle_entry))
+                if sid in replayonly_requests:
+                    interleaved.append(replayonly_requests[sid])
             requests=interleaved
             parts=[f"通常{len(select)}テイク"]
             if unified_multiangle:
@@ -1300,7 +1309,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             take,sequence_info=_record_with_sequence(
                                 api,backend,source,player,tpl,req,raw,
                                 stop,progress,
-                                trajectory_cache=trajectory_cache)
+                                trajectory_cache=trajectory_cache,
+                                finale=(req.shot_id==last_shot_id))
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
                         info["sequence_camera"]=sequence_info

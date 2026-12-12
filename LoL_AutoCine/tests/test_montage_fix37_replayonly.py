@@ -181,7 +181,9 @@ class CaptureReplayonlyTests(unittest.TestCase):
         self.assertEqual(sorted(result["normal"]), ["shot-001"])
         self.assertEqual(result["multiangle"]["takes"], {})
         takes = result["replayonly"]["takes"]
-        self.assertEqual(sorted(takes), ["shot-002"])
+        # fix38: every shot gets a dedicated closer replay-only
+        # take, selected ones included.
+        self.assertEqual(sorted(takes), ["shot-001", "shot-002"])
         self.assertEqual(takes["shot-002"]["video"],
                          "shot-002-replayonly-capture.mp4")
         self.assertTrue(
@@ -189,7 +191,7 @@ class CaptureReplayonlyTests(unittest.TestCase):
         self.assertEqual(result["replayonly"]["failures"], [])
         self.assertEqual(
             result["replayonly"]["shots"]["shot-001"]["source"],
-            "normal_take")
+            "replayonly_take")
         self.assertEqual(
             result["replayonly"]["shots"]["shot-002"]["source"],
             "replayonly_take")
@@ -206,7 +208,10 @@ class CaptureReplayonlyTests(unittest.TestCase):
         api, _root, result, _logs = self.run_session("bundle2")
         self.assertEqual(api.scan_calls, 1)
         self.assertIn("shot-001", result["normal"])
-        self.assertEqual(result["replayonly"]["takes"], {})
+        # fix38: shot-001 replay-only take succeeded; only the
+        # late shot-002 take failed.
+        self.assertEqual(sorted(result["replayonly"]["takes"]),
+                         ["shot-001"])
         failures = result["replayonly"]["failures"]
         self.assertEqual([f["shot_id"] for f in failures],
                          ["shot-002"])

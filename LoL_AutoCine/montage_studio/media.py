@@ -640,15 +640,17 @@ _DRIVER_VERSION_CACHE={"known":False,"value":None}
 #   (e) minimal fixed bitrate -- almost any NVENC accepts this.
 # Order matters: quality first, compatibility last.  Each entry
 # is (profile name for QA/logs, codec-head args after -c:v).
+# fix38: CQ18 -> CQ21 (19:00: ~40Mbps/110MB per 22s clip;
+# CQ21 targets 15-20Mbps).  Fallback rungs move +3 likewise.
 NVENC_PROFILES=(
-    ("p5_hq_vbr_cq18",
-     ("-preset","p5","-tune","hq","-rc","vbr","-cq","18","-b:v","0")),
-    ("p4_vbr_cq19_bf0",
-     ("-preset","p4","-rc","vbr","-cq","19","-b:v","0","-bf","0")),
-    ("medium_vbr_hq_cq19",
-     ("-preset","medium","-rc","vbr_hq","-cq","19","-b:v","0")),
-    ("medium_constqp_qp18",
-     ("-preset","medium","-rc","constqp","-qp","18")),
+    ("p5_hq_vbr_cq21",
+     ("-preset","p5","-tune","hq","-rc","vbr","-cq","21","-b:v","0")),
+    ("p4_vbr_cq22_bf0",
+     ("-preset","p4","-rc","vbr","-cq","22","-b:v","0","-bf","0")),
+    ("medium_vbr_hq_cq22",
+     ("-preset","medium","-rc","vbr_hq","-cq","22","-b:v","0")),
+    ("medium_constqp_qp21",
+     ("-preset","medium","-rc","constqp","-qp","21")),
     ("minimal_b12m",
      ("-b:v","12M")),
 )
@@ -734,26 +736,26 @@ NVENC_PROBE_CANDIDATES=(
       for name,head in NVENC_PROFILES),
     # Production-form variants: nv12 / explicit GPU / old and new
     # presets / constqp, vbr and cbr / explicit profile+level.
-    ("p5_hq_vbr_cq18_nv12_mp4",
+    ("p5_hq_vbr_cq21_nv12_mp4",
      _P5_HEAD,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_vbr_hq_cq19_nv12_gpu0_mp4",
+    ("medium_vbr_hq_cq22_nv12_gpu0_mp4",
      _MEDIUM_VBR_HQ_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_constqp_qp18_nv12_gpu0_high42_mp4",
+    ("medium_constqp_qp21_nv12_gpu0_high42_mp4",
      _MEDIUM_CONSTQP_HEAD+_GPU0+("-profile:v","high",
                                  "-level:v","4.2"),
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("fast_vbr_cq19_nv12_gpu0_mp4",
-     ("-preset","fast","-rc","vbr","-cq","19","-b:v","0","-bf","0")
+    ("fast_vbr_cq22_nv12_gpu0_mp4",
+     ("-preset","fast","-rc","vbr","-cq","22","-b:v","0","-bf","0")
      +_GPU0,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("slow_constqp_qp18_nv12_gpu0_mp4",
-     ("-preset","slow","-rc","constqp","-qp","18")+_GPU0,
+    ("slow_constqp_qp21_nv12_gpu0_mp4",
+     ("-preset","slow","-rc","constqp","-qp","21")+_GPU0,
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
     ("medium_cbr_b12m_nv12_gpu0_mp4",
      ("-preset","medium","-rc","cbr","-b:v","12M",
       "-maxrate","12M","-bufsize","24M")+_GPU0,
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_constqp_qp18_delay0_nv12_gpu0_mp4",
+    ("medium_constqp_qp21_delay0_nv12_gpu0_mp4",
      _MEDIUM_CONSTQP_HEAD+_GPU0+("-delay","0"),
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
     ("minimal_b12m_nv12_gpu0_mp4",
@@ -784,10 +786,10 @@ NVENC_PROBE_CANDIDATES=(
     ("trial_color_p5_1frame",
      _P5_HEAD,_NVENC_VIDEO_TAIL,"color=s=1920x1080:r=60:d=0.1",
      ("-frames:v","1","-an"),"null",True),
-    ("vf_nv12_medium_constqp_qp18_gpu0",
+    ("vf_nv12_medium_constqp_qp21_gpu0",
      _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,("-vf","format=nv12","-an"),"mp4",True),
-    ("color720p30_medium_constqp_qp18_nv12_gpu0",
+    ("color720p30_medium_constqp_qp21_nv12_gpu0",
      _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
      "color=s=1280x720:r=30:d=0.5",("-an",),"mp4",True),
     ("testsrc720p30_minimal_b12m_nv12_gpu0",
@@ -1415,7 +1417,7 @@ def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
     # One shot per process, normalized H264 + lossless PCM, bounded threads.
     call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",_sec(shot["source_start"]),
         "-protocol_whitelist","file,pipe","-i",source,"-t",d,"-map","0:v:0","-map","0:a:0","-vf",vf,"-af",af,
-        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","17",
+        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","20",
         "-pix_fmt","yuv420p","-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000",
         "-ac","2",dst],timeout=1200,progress_fraction=progress_fraction,
         total_seconds=float(d) if progress_fraction is not None else None)
@@ -1524,7 +1526,7 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"alimiter=limit=0.94:latency=1{fade_filter}[a]")
+            f"loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,alimiter=limit=0.94:latency=1{fade_filter}[a]")  # fix38 -14 LUFS
         emit(85,"楽曲・ゲーム音を合成中")
         call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1","-protocol_whitelist","file,pipe","-i",lst,
               "-ss",f"{music_start:.9f}","-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,"-map","0:v:0","-map","[a]",

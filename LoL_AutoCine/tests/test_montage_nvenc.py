@@ -29,8 +29,8 @@ from montage_studio.desktop import project_from_fields
 from test_montage_studio_preview import EVENTS, BEATS, plan, pulses
 
 
-NVENC_HEAD=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr","-cq","18","-b:v","0"]
-LIBX264_HEAD=["-c:v","libx264","-preset","fast","-crf","17"]
+NVENC_HEAD=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr","-cq","21","-b:v","0"]
+LIBX264_HEAD=["-c:v","libx264","-preset","fast","-crf","20"]
 
 
 def swap_nvenc_to_libx264(args):
@@ -138,7 +138,7 @@ class EncodeArgsTests(unittest.TestCase):
         self.assertEqual(ENCODE_NVENC[12:],ENCODE[6:])
 
     def test_encode_libx264_unchanged(self):
-        self.assertEqual(ENCODE[:6],["-c:v","libx264","-preset","fast","-crf","17"])
+        self.assertEqual(ENCODE[:6],["-c:v","libx264","-preset","fast","-crf","20"])
 
 
 class RenderCheckedTests(unittest.TestCase):

@@ -537,8 +537,10 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                      key=lambda t:t.get("angle_index",0))
         meta=(extra.get("shots") or {}).get(sid) or {}
         duration=(shot["output_end"]-shot["output_start"])/FPS
-        windows=slice_windows(duration,shot_kill_offsets(shot),
-                              1+len(takes))
+        windows=slice_windows(
+            duration,shot_kill_offsets(shot),1+len(takes),
+            finale=bool(shot.get("finale_tail"))
+            or shot is plan["shots"][-1])  # fix38 one-take linger
         labels=[{"angle":0,"key":"normal","label":"通常",
                  "style":(record.get("qa") or {}).get("camera_style")}]
         labels+=[{"angle":i+1,"key":t.get("key"),"label":t.get("label"),
@@ -659,10 +661,11 @@ def _replayonly_styles(styles):
         glow=pres.get("glow")
         if not isinstance(glow,dict):
             pres["glow"]={"base":0.20,"kill_boost":0.06,
-                          "decay_seconds":1.2,"haze":0.18}
+                          "decay_seconds":1.2,"haze":0.25}
         else:
             glow["base"]=max(float(glow.get("base") or 0),0.18)
-            glow["haze"]=max(float(glow.get("haze") or 0),0.16)
+            # fix38: haze floor 0.16 -> 0.23 (corners/centre).
+            glow["haze"]=max(float(glow.get("haze") or 0),0.23)
     return out
 
 
@@ -671,9 +674,9 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
 
     Aimin 2026-12-12: a montage made from the in-game replay
     alone -- no recording footage.  Every shot uses a 3D take:
-    the normal take for normally-filmed shots, the dedicated
-    "-replayonly" take filmed in the same session for the
-    rest, copied (verified) into the replay-only root under
+    the dedicated closer "-replayonly" take filmed in the
+    same session for every shot (fix38), the normal take only
+    as fallback, copied (verified) into the replay-only root under
     the standard <shot>-capture.mp4 name.  A shot that could
     not be filmed is filled with recording footage at render
     time and recorded here with its reason, so the version is
@@ -685,22 +688,18 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
     diag={"enabled":True,"status":"pending","shots":{},
           "failures":failures,
           "camera":"方向一貫の滑らかな回り込み（角速度上限）＋"
-                   "降下（仰角52→34°）＋寄り（距離1.35→0.9倍）",
+                   "降下（仰角52→34°）＋寄り（距離0.75倍、"
+                   "1.35→0.9倍の寄り）",
           "look":"統一グレード＋グロー＋明るい霧（撮影時DOF/霧）"}
     planned={}
     for shot in plan["shots"]:
         sid=shot["shot_id"]
         record=captures.get(sid)
         take=takes.get(sid)
-        if record is not None:
-            diag["shots"][sid]={"filmed":True,
-                                "source":"normal_take",
-                                "style":(record.get("qa") or {})
-                                    .get("camera_style")}
-            planned[sid]=(record["video"],record["audio"],
-                          record["video_info"],record["audio_info"],
-                          record["qa"])
-        elif take is not None:
+        # fix38: the dedicated closer replay-only take wins
+        # over the normal take; the normal take is only the
+        # fallback when the closer take failed.
+        if take is not None:
             diag["shots"][sid]={"filmed":True,
                                 "source":"replayonly_take",
                                 "style":(take.get("qa") or {})
@@ -709,6 +708,14 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
                           _file_info(root/take["video"]),
                           _file_info(root/take["audio"]),
                           take["qa"])
+        elif record is not None:
+            diag["shots"][sid]={"filmed":True,
+                                "source":"normal_take",
+                                "style":(record.get("qa") or {})
+                                    .get("camera_style")}
+            planned[sid]=(record["video"],record["audio"],
+                          record["video_info"],record["audio_info"],
+                          record["qa"])
         else:
             reason=None
             for failure in failures:

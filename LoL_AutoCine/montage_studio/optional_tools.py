@@ -38,7 +38,7 @@ from pathlib import Path
 from .planner import FPS, PlanError
 
 SCHEMA = "AC_MONTAGE_OPTIONAL_TOOLS_V1"
-TRANSITIONS = ("fade", "dissolve", "fadewhite")
+TRANSITIONS = ("fade", "dissolve")  # fix38: no fadewhite/black
 GRADE_NAMES = ("unified",)
 TIERS = ("quiet", "medium", "hot")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$")
@@ -486,7 +486,7 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         "Choose montage presentation vocabulary for each shot. "
         "Use only the schema values. Vary grade and transition "
         "between neighbouring shots, keep quiet shots restrained, "
-        "and reserve fadeblack for a finale. Return JSON only.\n"
+        "and never fade through black or white. Return JSON only.\n"
         "Features: " + json.dumps(features, ensure_ascii=False,
                                   allow_nan=False)
         + "\nSchema: " + json.dumps(schema))

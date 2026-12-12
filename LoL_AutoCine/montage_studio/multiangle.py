@@ -160,7 +160,7 @@ def extra_angles(normal_style, approved_styles=None,
     return out
 
 
-def slice_windows(duration, kill_offsets, angle_count):
+def slice_windows(duration, kill_offsets, angle_count, finale=False):
     """Tile [0, duration] into viewpoint windows.
 
     Returns [{"start": s, "end": e, "angle": i}, ...] with
@@ -194,7 +194,13 @@ def slice_windows(duration, kill_offsets, angle_count):
     protected = []
     for t in kills:
         a = max(0.0, t - KILL_WINDOW_SECONDS)
-        b = min(duration, t + KILL_WINDOW_SECONDS)
+        # fix38: finale linger stays on ONE take (the normal
+        # take) -- direction switches only before the kill.
+        # The 19:00 finale multi-angle shot was the roughest
+        # (reversal 50%, jump 10) because switch windows cut
+        # the post-kill linger.
+        b = duration if finale else min(
+            duration, t + KILL_WINDOW_SECONDS)
         if protected and a <= protected[-1][1]:
             protected[-1][1] = max(protected[-1][1], b)
         else:

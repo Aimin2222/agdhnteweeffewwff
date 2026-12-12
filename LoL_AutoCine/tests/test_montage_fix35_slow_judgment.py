@@ -74,7 +74,7 @@ class SlowJudgmentTests(unittest.TestCase):
         judgment = pres["slow_judgment"]
         self.assertTrue(judgment["applied"])
         self.assertEqual(judgment["placement"], "kill")
-        self.assertEqual(judgment["min_speed"], 0.40)
+        self.assertEqual(judgment["min_speed"], 0.45)
         self.assertIn("drop_aligned", judgment["codes"])
         self.assertIn("speed", pres)
 
@@ -85,10 +85,10 @@ class SlowJudgmentTests(unittest.TestCase):
         self.assertEqual(judgment["placement"], "kill")
         self.assertEqual(judgment["anchor_offset_seconds"], 0.2)
         self.assertEqual(judgment["anchor_frame"], 252)
-        self.assertEqual(judgment["min_speed"], 0.30)
+        self.assertEqual(judgment["min_speed"], 0.40)
         self.assertEqual(pres["speed"]["placement"], "kill")
         self.assertLessEqual(min(_slopes(pres["speed"]["breakpoints"])),
-                             0.35)
+                             0.45)
 
     def test_insufficient_margin_no_slow(self):
         # 1.0s before / 1.0s after: no placement fits its entry

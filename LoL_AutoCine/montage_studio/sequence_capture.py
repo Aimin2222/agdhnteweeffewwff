@@ -45,6 +45,7 @@ __all__ = [
     "sample_target_trajectory",
     "sequence_enabled",
     "smooth_trajectory",
+    "FINALE_SMOOTH_SIGMA_SECONDS",
 ]
 
 #: 実機未検証である旨の注記。ログや診断表示にそのまま使える。
@@ -145,6 +146,9 @@ def _validate_samples(samples) -> list:
 #: 時間基準ガウスに替えて強めた（fix36、PC診断: 加速度平均
 #: 3.0〜4.1、反転率 21%）。
 TARGET_SMOOTH_SIGMA_SECONDS = 0.11
+#: fix38: finale trajectory smoothing is stronger (19:00
+#: finale reversal/jump was the worst of every shot).
+FINALE_SMOOTH_SIGMA_SECONDS = 0.17
 #: キーフレーム間隔の既定。0.1 秒だとゲーム側の線形補間で速度が
 #: 0.1 秒ごとに段差になる。1/30 秒に密化し、滑らかな曲線上の点を
 #: 渡すことで速度の段差を約 1/3 にする（fix36）。
@@ -397,7 +401,8 @@ def keyframe_smoothness(sequence) -> dict:
 
 
 def build_sequence_keyframes(samples, plan, start, end,
-                             step=KEY_STEP_SECONDS) -> dict:
+                             step=KEY_STEP_SECONDS,
+                             smooth_sigma=None) -> dict:
     """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
 
     ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
@@ -428,7 +433,10 @@ def build_sequence_keyframes(samples, plan, start, end,
         raise ValueError(f"end は start より後である必要があります: {start}..{end}")
     if step <= 0:
         raise ValueError(f"step は正の値である必要があります: {step}")
-    curve = _TargetCurve(samples)
+    curve = _TargetCurve(
+        samples,
+        sigma=(TARGET_SMOOTH_SIGMA_SECONDS if smooth_sigma is None
+               else smooth_sigma))
 
     count = int(math.floor((end - start) / step + 1e-9))
     key_times = [start + i * step for i in range(count + 1)]

@@ -52,7 +52,7 @@ def _slope_at(points, out_frame):
 class SlowDepthTests(unittest.TestCase):
     def test_constants_pin_the_research_values(self):
         self.assertEqual(SLOW_MIN_SPEED,
-                         {"medium": 0.55, "hot": 0.40, "finale": 0.30})
+                         {"medium": 0.55, "hot": 0.45, "finale": 0.40})
         self.assertEqual(SLOW_ENTRY_SECONDS, 1.2)
         self.assertEqual(SLOW_MIN_OFFSET_SECONDS, 0.2)
         self.assertEqual(SLOW_EXIT_SECONDS, 1.5)
@@ -65,10 +65,10 @@ class SlowDepthTests(unittest.TestCase):
         # by) reach the target depth within integer-frame
         # quantisation, on a shot with room for the full exit.
         cases = [("medium", {}, 360, (240,), 0.55),
-                 ("hot", {}, 360, (240,), 0.40),
-                 ("hot", {"is_final": True}, 510, (240,), 0.30),
+                 ("hot", {}, 360, (240,), 0.45),
+                 ("hot", {"is_final": True}, 510, (240,), 0.40),
                  ("medium", {"multi_kill": True}, 390,
-                  (180, 300), 0.30)]
+                  (180, 300), 0.45)]  # short tail: slope quantises to ~0.50
         for tier, row, length, kills, target in cases:
             pres = _pres(tier=tier, shot=_shot(length, kills), **row)
             points = pres["speed"]["breakpoints"]

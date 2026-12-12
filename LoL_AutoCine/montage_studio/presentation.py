@@ -55,7 +55,10 @@ TIER_FACTOR = {"quiet": 0.35, "medium": 0.7, "hot": 1.0}
 # frame and both endpoints are fixed, so the source frames the
 # dip saves are repaid as a low compensation plateau spread over
 # the rest of each side of the shot, never as a burst.
-SLOW_MIN_SPEED = {"medium": 0.55, "hot": 0.40, "finale": 0.30}
+# fix38: finale floor 0.30 -> 0.40 and hot 0.40 -> 0.45
+# (19:00 analysis: duplicate-frame judder in the deep slow
+# sections; the selective-slow judgment itself is unchanged).
+SLOW_MIN_SPEED = {"medium": 0.55, "hot": 0.45, "finale": 0.40}
 SLOW_ENTRY_SECONDS = 1.2
 SLOW_MIN_OFFSET_SECONDS = 0.2
 SLOW_EXIT_SECONDS = 1.5
@@ -134,10 +137,13 @@ SLOW_REASON_LABELS = {
     "score_below_threshold": "合う要素が足りない",
 }
 
-# Transitions: fade / dissolve / fog-fade only.  The geometric
-# xfade shapes (circleopen, radial, pixelize, zoomin, smooth*)
-# never appear in the references and read as broken video.
-TRANSITION_CYCLE = ("fade", "dissolve", "fadewhite")
+# Transitions: fade / dissolve only (fix38, 19:00 clip
+# analysis: a near-white frame at ~14s from fadewhite and a
+# near-black frame at ~9s from the stacked edge dips; neither
+# exists in the references).  fadeblack/fadewhite and the
+# geometric xfade shapes never appear; old plans carrying
+# them render as a plain fade (validate_presentation).
+TRANSITION_CYCLE = ("fade", "dissolve")
 # Scene-transition widths by tier (fix36-B, Aimin: scenes
 # should connect smoothly).  Lengthened from 0.30/0.24/0.18s;
 # assemble floors/caps them to [0.40, 0.65]s and never lets a
@@ -149,8 +155,12 @@ TRANSITION_SECONDS = {"hot": 0.55, "medium": 0.48, "quiet": 0.40}
 # warm, corners brighter than centre from haze).  Saturation is
 # pulled DOWN to 0.85, hue never rotates, blacks are lifted and
 # highlights rolled off in production_render's base chain.
+# fix38: the 19:00 clips measured R/B 0.82 (still cold) with
+# the old balance; the midtone balance below is ~1.3x warmer
+# in R/B on synthetic frames, landing near the reference
+# 1.10-1.22.  production_render's colorbalance mirrors it.
 UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.85,
-                 "contrast": 1.04, "balance": (0.04, 0.01, -0.05)}
+                 "contrast": 1.04, "balance": (0.13, 0.02, -0.15)}
 # Kept as a one-entry tuple for callers that iterate palettes.
 GRADE_PALETTES = (UNIFIED_GRADE,)
 
@@ -194,7 +204,7 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
     if k < int(0.8 * FPS) or n_frames - k < int(0.8 * FPS):
         return None
     if min_speed is None:
-        target = _clamp(1.0 - 0.60 * factor, 0.30, 0.95)
+        target = _clamp(1.0 - 0.60 * factor, 0.40, 0.95)
     else:
         depth = (1.0 - _clamp(min_speed, 0.20, 0.95)) \
             * _clamp(factor, 0.0, 1.0)
@@ -719,7 +729,9 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
                              1.2 if tier == "hot" else 0.8,
-            "haze": round(0.14 * glow_factor, 4),
+            # fix38: 0.14 -> 0.23 (19:00 corners/centre
+            # 0.80-0.99 vs reference 1.18-1.40 bright haze).
+            "haze": round(0.23 * glow_factor, 4),
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).

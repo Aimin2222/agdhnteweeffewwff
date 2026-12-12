@@ -38,7 +38,7 @@ class UnifiedGradeTests(unittest.TestCase):
             SHOT, size=(640, 360))
         self.assertIn("saturation=0.85", vf)
         self.assertIn("curves=all='0/0.03", vf)
-        self.assertIn("colorbalance=rm=0.04", vf)
+        self.assertIn("colorbalance=rs=0.11:gs=0.02:bs=-0.13:rm=0.13", vf)
         self.assertNotIn("hue=", vf)
         self.assertNotIn("vignette=angle=0.30", vf)
 
@@ -95,7 +95,7 @@ class GlowCalloutTransitionTests(unittest.TestCase):
              "presentation": pres}, SHOT, size=(640, 360))
         self.assertIn("blend=all_mode=screen:all_opacity=0.2000", vf)
         self.assertIn("curves=all='0/0 0.6/0 1/1'", vf)
-        self.assertIn("vignette=angle=0.320:mode=backward", vf)
+        self.assertIn("vignette=angle=0.526:mode=backward", vf)
         self.assertIn("format=gbrp", vf)
 
     def test_callout_small_bottom_left_no_pop(self):
@@ -108,7 +108,7 @@ class GlowCalloutTransitionTests(unittest.TestCase):
 
     def test_transitions_fade_family_only(self):
         self.assertEqual(TRANSITION_CYCLE,
-                         ("fade", "dissolve", "fadewhite"))
+                         ("fade", "dissolve"))
         for index in range(6):
             self.assertIn(_pres(index=index)["transition"]["name"],
                           TRANSITION_CYCLE)

@@ -217,13 +217,15 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("x=48:y=h-th-48", vf)
         self.assertIn("between(t,2.000,3.200)", vf)
         self.assertIn("DOUBLE KILL", vf)
-        # Finale tail: 72-frame fade-out at the shot end.
+        # Finale tail: 72-frame fog fade (brightness -0.45 max,
+        # never true black) at the shot end.
         finale = dict(shot, finale_tail=True)
         vf_finale = effect_filter(styles[shot["shot_id"]], finale,
                                   fontfile="/usr/share/fonts/truetype/"
                                            "dejavu/DejaVuSans-Bold.ttf",
                                   size=(1920, 1080))
-        self.assertIn("fade=t=out:s=144:n=72", vf_finale)
+        self.assertIn("-0.45*clip((t-2.4000)/1.2000,0,1)", vf_finale)
+        self.assertNotIn("fade=t=out:s=144:n=72", vf_finale)
 
 
 @unittest.skipUnless(FFMPEG and FFPROBE, "ffmpeg required")
