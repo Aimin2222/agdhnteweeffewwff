@@ -905,7 +905,8 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
 def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None,
                         angle_style=None,angle_params=None,output_suffix="",
                         angle_entries=None,tolerant=False,failures=None,
-                        unified_multiangle=False,session_info=None):
+                        unified_multiangle=False,unified_replayonly=False,
+                        replayonly_failures=None,session_info=None):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
 
@@ -933,20 +934,42 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     receives {"shots": {shot_id: {"normal_style", "angles"}},
     "angle_meta": {result_key: entry}} for the caller to split
     normal and extra takes apart.
+
+    unified_replayonly=True (Aimin 2026-12-12: a montage made
+    from the in-game replay alone) additionally films every
+    shot the normal selection does NOT film, in this same
+    session, as a tolerant "-replayonly" take with the
+    scene-chosen camera.  Selected shots reuse their normal
+    take, so together every shot has a 3D take.  A shot whose
+    capture proposal is on HOLD, or whose take fails, is
+    recorded in ``replayonly_failures`` and skipped -- the
+    replay-only version then fills that shot with recording
+    footage (recorded in its diagnostics); the normal and
+    multi-angle versions are never stopped by it.  No cutaway
+    range is required: the whole shot is 3D footage, nothing
+    switches back to the recording inside it.
     """
-    if unified_multiangle and angle_entries is not None:
+    if (unified_multiangle or unified_replayonly) \
+            and angle_entries is not None:
         raise PlanError("複数視点の撮影指定が重複しています")
     if not isinstance(output_suffix,str) or (
             output_suffix and not re.fullmatch(r"-[A-Za-z0-9_-]+",output_suffix)):
         raise PlanError("撮影出力の接尾辞が不正です")
     if failures is None:failures=[]
+    if replayonly_failures is None:replayonly_failures=[]
     def record_failure(shot_id,entry,reason):
-        failures.append({"shot_id":shot_id,
-                         "key":(entry or {}).get("key"),
-                         "label":(entry or {}).get("label"),
-                         "style":(entry or {}).get("style") or angle_style,
-                         "suffix":(entry or {}).get("suffix",output_suffix),
-                         "reason":str(reason)})
+        record={"shot_id":shot_id,
+                "key":(entry or {}).get("key"),
+                "label":(entry or {}).get("label"),
+                "style":(entry or {}).get("style") or angle_style,
+                "suffix":(entry or {}).get("suffix",output_suffix),
+                "reason":str(reason)}
+        if (entry or {}).get("key")=="replayonly":
+            replayonly_failures.append(record)
+            progress(f"リプレイのみ版：{shot_id}の3D撮影を飛ばし、"
+                     f"録画映像で補います（理由：{reason}）")
+            return
+        failures.append(record)
         progress(f"複数視点：{shot_id}の{(entry or {}).get('label') or '追加視点'}"
                  f"撮影を飛ばします（理由：{reason}）")
     def entry_tolerant(entry):
@@ -1060,7 +1083,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             progress("複数視点：追加視点を撮影できませんでした。"
                      "通常版だけで制作します")
             return {}
-        if unified_multiangle:
+        if unified_multiangle or unified_replayonly:
             from .multiangle import extra_angles
             approved_union=[style for styles in
                             opts["approved"].values()
@@ -1068,19 +1091,108 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             if session_info is not None:
                 session_info.setdefault("shots",{})
                 session_info.setdefault("angle_meta",{})
-            interleaved=[]
-            angle_total=0
-            for req,entry in requests:
+                session_info.setdefault("replayonly_meta",{})
+                session_info.setdefault("replayonly_shots",{})
+            # Replay-only takes: every shot the normal selection
+            # does not film gets one tolerant scene-camera take,
+            # so normal takes + these cover all shots in 3D.
+            replayonly_requests={}
+            if unified_replayonly:
+                status={}
+                for row in handoff.get("shots") or []:
+                    if isinstance(row,dict) \
+                            and row.get("shot_id") is not None:
+                        status[row["shot_id"]]=row
+                selected_ids={row["shot_id"] for row in selection
+                              if row["selected"]}
+                for shot in shots:
+                    sid=shot["shot_id"]
+                    if sid in selected_ids:
+                        if session_info is not None:
+                            session_info["replayonly_shots"][sid]={
+                                "source":"normal_take"}
+                        continue
+                    # Camera work carries the replay-only
+                    # version (Aimin 2026-12-12; camera-
+                    # direction / janetto research): every
+                    # shot descends while pushing in, orbiting
+                    # slowly in the same direction as the
+                    # normal takes (positive arc, angular-
+                    # speed cap in bind), on lolnam cinema
+                    # when approved.
+                    camera_params={
+                        "motion_arc":8.0,"motion_dolly":3.0,
+                        "motion_profile":"smooth",
+                        "intensity":"natural",
+                        "third_elev":38.0,
+                        "elev_start":52.0,"elev_end":34.0,
+                        "dist_start":1.35,"dist_end":0.9}
+                    entry={"shot_id":sid,"suffix":"-replayonly",
+                           "tolerant":True,"key":"replayonly",
+                           "label":"リプレイのみ","style":None,
+                           "params":dict(camera_params)}
+                    row=status.get(sid) or {}
+                    if row.get("status")!="WAIT_LIVE_EVIDENCE":
+                        detail=str(row.get("reason")
+                                   or row.get("status") or "不明")
+                        record_failure(
+                            sid,entry,
+                            f"撮影計画HOLD（{detail}）")
+                        continue
+                    try:
+                        req=bind_capture_arguments(
+                            shot,sync,events,scan,player,aliases,
+                            opts["approved"],
+                            same_replay_confirmed=True,
+                            is_finale=(sid==last_shot_id),
+                            angle_style=("lolnam_cinema"
+                                         if "lolnam_cinema"
+                                         in approved_union
+                                         else None),
+                            angle_params=(camera_params
+                                          if "lolnam_cinema"
+                                          in approved_union
+                                          else None))
+                    except Exception as exc:
+                        if stop is not None and stop.is_set():
+                            raise
+                        record_failure(sid,entry,exc)
+                        continue
+                    entry["style"]=req.style
+                    replayonly_requests[sid]=(req,entry)
+                    if session_info is not None:
+                        session_info["replayonly_meta"][
+                            sid+"-replayonly"]=entry
+                        session_info["replayonly_shots"][sid]={
+                            "source":"replayonly_take",
+                            "style":req.style}
+            # Film in plan order: each selected shot's normal
+            # take followed by its direction takes, each
+            # unselected shot's replay-only take in its place.
+            # One trajectory sampling per shot window is shared
+            # by all of that shot's takes either way.
+            normal_requests={req.shot_id:(req,entry)
+                             for req,entry in requests}
+            interleaved=[];angle_total=0
+            for shot in shots:
+                sid=shot["shot_id"]
+                if sid in replayonly_requests:
+                    interleaved.append(replayonly_requests[sid])
+                    continue
+                if sid not in normal_requests:
+                    continue
+                req,entry=normal_requests[sid]
                 interleaved.append((req,entry))
-                shot=by_id[req.shot_id]
+                if not unified_multiangle:
+                    continue
                 angles=extra_angles(
                     req.style,approved_union,
-                    is_finale=(req.shot_id==last_shot_id))
+                    is_finale=(sid==last_shot_id))
                 if session_info is not None:
-                    session_info["shots"][req.shot_id]={
+                    session_info["shots"][sid]={
                         "normal_style":req.style,"angles":angles}
                 for index,angle in enumerate(angles,1):
-                    angle_entry={"shot_id":req.shot_id,
+                    angle_entry={"shot_id":sid,
                                  "suffix":f"-angle{index}",
                                  "angle_index":index,
                                  "tolerant":True,**angle}
@@ -1090,22 +1202,28 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             shot,sync,events,scan,player,aliases,
                             opts["approved"],
                             same_replay_confirmed=True,
-                            is_finale=(req.shot_id==last_shot_id),
+                            is_finale=(sid==last_shot_id),
                             angle_style=angle["style"],
                             angle_params=angle["params"])
                     except Exception as exc:
                         if stop is not None and stop.is_set():
                             raise
-                        record_failure(req.shot_id,angle_entry,exc)
+                        record_failure(sid,angle_entry,exc)
                         continue
                     if session_info is not None:
                         session_info["angle_meta"][
-                            req.shot_id+angle_entry["suffix"]]=angle_entry
+                            sid+angle_entry["suffix"]]=angle_entry
                     interleaved.append((angle_req,angle_entry))
             requests=interleaved
-            progress(f"1回スキャンで全カメラ撮影：通常{len(select)}"
-                     f"テイク＋方向視点{angle_total}テイクを"
-                     "同じセッションで撮影します"
+            parts=[f"通常{len(select)}テイク"]
+            if unified_multiangle:
+                parts.append(f"方向視点{angle_total}テイク")
+            if unified_replayonly:
+                parts.append("リプレイのみ用"
+                             f"{len(replayonly_requests)}テイク")
+            progress("1回スキャンで全カメラ撮影："
+                     +"＋".join(parts)
+                     +"を同じセッションで撮影します"
                      "（失敗した視点は飛ばします）")
         progress(f"撮影カメラ：キルシーンごとに選びます"
                  f"（対象：{_target_label(player)}）")
@@ -1439,7 +1557,8 @@ def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
 
 def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
                                   stop=None,progress=lambda s:None,
-                                  backend=None):
+                                  backend=None,multiangle=True,
+                                  replayonly=False):
     """Normal + direction takes in ONE filming session.
 
     Aimin 2026-12-12: do not scan twice -- one same-match scan,
@@ -1452,20 +1571,37 @@ def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
     failed direction take is recorded and skipped; normal-take
     failures keep capture_shots' behaviour (truncate/stop).
     capture_shots / capture_multiangle_shots remain available
-    for standalone use."""
+    for standalone use.
+
+    multiangle=False films no direction takes (the session is
+    then only for replayonly).  replayonly=True also films
+    every shot the normal selection does not film, in the
+    same session, and returns it under "replayonly":
+    {"takes": {shot_id: record}, "failures": [...],
+    "shots": {shot_id: {"source": ...}}} -- selected shots
+    reuse their normal take, so normal + replayonly takes
+    cover every shot in 3D.  A failed replay-only take is
+    recorded and skipped, never fatal."""
     opts=validate_capture_options(options)
     empty={"takes":{},"failures":[],"shots":{}}
     if opts is None or opts["scope"]=="scan":
-        return {"normal":{},"multiangle":empty}
-    failures=[];session_info={}
+        return {"normal":{},"multiangle":dict(empty),
+                "replayonly":dict(empty)}
+    failures=[];replayonly_failures=[];session_info={}
     raw=_convert_replay_error(lambda: _capture_shots_impl(
         project,plan,opts,root,ffmpeg,ffprobe,stop=stop,
         progress=progress,backend=backend,tolerant=False,
-        failures=failures,unified_multiangle=True,
+        failures=failures,unified_multiangle=bool(multiangle),
+        unified_replayonly=bool(replayonly),
+        replayonly_failures=replayonly_failures,
         session_info=session_info))
-    normal={};takes={}
+    normal={};takes={};replayonly_takes={}
     meta=session_info.get("angle_meta") or {}
+    replayonly_meta=session_info.get("replayonly_meta") or {}
     for key,record in raw.items():
+        if key in replayonly_meta:
+            replayonly_takes[replayonly_meta[key]["shot_id"]]=record
+            continue
         entry=meta.get(key)
         if entry is None:
             normal[key]=record
@@ -1478,12 +1614,21 @@ def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
         takes.setdefault(entry["shot_id"],[]).append(take)
     for shot_takes in takes.values():
         shot_takes.sort(key=lambda t:t["angle_index"])
-    filmed=sum(len(v) for v in takes.values())
-    progress(f"複数視点：方向視点{filmed}テイク撮影できました"
-             "（通常テイクと同じ1回のスキャンで撮影）")
+    if multiangle:
+        filmed=sum(len(v) for v in takes.values())
+        progress(f"複数視点：方向視点{filmed}テイク撮影できました"
+                 "（通常テイクと同じ1回のスキャンで撮影）")
+    if replayonly:
+        progress("リプレイのみ版：通常ショット"
+                 f"{len(replayonly_takes)}テイク撮影できました"
+                 "（通常テイクと同じ1回のスキャンで撮影）")
     return {"normal":normal,
             "multiangle":{"takes":takes,"failures":failures,
-                          "shots":session_info.get("shots") or {}}}
+                          "shots":session_info.get("shots") or {}},
+            "replayonly":{"takes":replayonly_takes,
+                          "failures":replayonly_failures,
+                          "shots":session_info.get(
+                              "replayonly_shots") or {}}}
 
 
 def collect_event_export(project,options,dest,*,stop=None,progress=lambda s:None,backend=None):

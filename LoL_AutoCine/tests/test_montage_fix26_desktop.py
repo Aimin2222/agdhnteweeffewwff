@@ -433,6 +433,7 @@ class LaunchSnapshotTests(unittest.TestCase):
         studio.encoder_policy = FakeVar("auto")
         studio.output_mode = FakeVar("horizontal")
         studio.multiangle = FakeVar(True)
+        studio.replayonly = FakeVar(True)
         studio.selected_preset = FakeVar("")
         studio.output_dir = FakeVar("")
         studio.manual_events = []

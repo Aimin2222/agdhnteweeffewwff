@@ -171,7 +171,7 @@ class ProductionGuardTests(unittest.TestCase):
             manifest.write_text("{}", encoding="utf-8")
             with patch.object(production, "production_lock", no_lock), \
                     patch.object(production.media, "tools",
-                                 lambda *a: ("ffmpeg", "ffprobe")), \
+                                 lambda *a, **k: ("ffmpeg", "ffprobe")), \
                     patch.object(production, "_load_parent",
                                  lambda *a: (manifest, Path(tmp), old)):
                 with self.assertRaises(PlanError) as ctx:

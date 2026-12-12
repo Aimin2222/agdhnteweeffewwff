@@ -264,7 +264,9 @@ def estimate_production_bytes(duration_frames,aspects=1,capture=False):
     """
     if type(duration_frames) is not int or duration_frames<=0:
         raise PlanError("制作の長さが不正です")
-    if type(aspects) is not int or not 1<=aspects<=2:
+    # "aspects" counts rendered bundles: horizontal/vertical
+    # plus the multi-angle and replay-only versions (fix37).
+    if type(aspects) is not int or not 1<=aspects<=6:
         raise PlanError("出力の縦横数が不正です")
     seconds=duration_frames/FPS
     per_aspect=seconds*(3.5+1.2)*1024*1024
@@ -622,6 +624,128 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
     return _capture_record(multi_root,raw),diag
 
 
+def _replayonly_paths(out):
+    """(output, root) for the replay-only file:
+    <stem>_replayonly.mp4 with its own
+    <stem>_replayonly.autocine root, validated the same
+    create-only way as the primary/multi-angle outputs."""
+    replay=out.with_name(out.stem+"_replayonly.mp4")
+    return _output_paths(str(replay))
+
+
+def _replayonly_styles(styles):
+    """Styles for the replay-only bundle: unified grade + glow.
+
+    Camera work and colour carry a replay-only montage
+    (Aimin 2026-12-12; lolnam/じゃねっとさん research): one
+    warm unified grade on every shot, highlight glow and a
+    bright haze (the filming session already applies the
+    game-engine DOF/fog to every take).  Existing おまかせ
+    presentation values are kept, only floored so the look
+    never drops out on a quiet shot or a manual preset."""
+    from .presentation import UNIFIED_GRADE
+    out=copy.deepcopy(styles)
+    for style in out.values():
+        if not isinstance(style,dict):
+            continue
+        pres=style.get("presentation")
+        if not isinstance(pres,dict):
+            pres={};style["presentation"]=pres
+        pres["grade"]={"name":UNIFIED_GRADE["name"],
+                       "hue":UNIFIED_GRADE["hue"],
+                       "saturation":UNIFIED_GRADE["saturation"],
+                       "contrast":UNIFIED_GRADE["contrast"],
+                       "balance":list(UNIFIED_GRADE["balance"])}
+        glow=pres.get("glow")
+        if not isinstance(glow,dict):
+            pres["glow"]={"base":0.20,"kill_boost":0.06,
+                          "decay_seconds":1.2,"haze":0.18}
+        else:
+            glow["base"]=max(float(glow.get("base") or 0),0.18)
+            glow["haze"]=max(float(glow.get("haze") or 0),0.16)
+    return out
+
+
+def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
+    """Capture records for the replay-only bundle, or (None, diag).
+
+    Aimin 2026-12-12: a montage made from the in-game replay
+    alone -- no recording footage.  Every shot uses a 3D take:
+    the normal take for normally-filmed shots, the dedicated
+    "-replayonly" take filmed in the same session for the
+    rest, copied (verified) into the replay-only root under
+    the standard <shot>-capture.mp4 name.  A shot that could
+    not be filmed is filled with recording footage at render
+    time and recorded here with its reason, so the version is
+    never silently impure; when no shot has a 3D take at all,
+    no replay-only version is made.  The diagnostics dict is
+    recorded in plan["replayonly"]."""
+    failures=list((extra or {}).get("failures") or [])
+    takes=(extra or {}).get("takes") or {}
+    diag={"enabled":True,"status":"pending","shots":{},
+          "failures":failures,
+          "camera":"方向一貫の滑らかな回り込み（角速度上限）＋"
+                   "降下（仰角52→34°）＋寄り（距離1.35→0.9倍）",
+          "look":"統一グレード＋グロー＋明るい霧（撮影時DOF/霧）"}
+    planned={}
+    for shot in plan["shots"]:
+        sid=shot["shot_id"]
+        record=captures.get(sid)
+        take=takes.get(sid)
+        if record is not None:
+            diag["shots"][sid]={"filmed":True,
+                                "source":"normal_take",
+                                "style":(record.get("qa") or {})
+                                    .get("camera_style")}
+            planned[sid]=(record["video"],record["audio"],
+                          record["video_info"],record["audio_info"],
+                          record["qa"])
+        elif take is not None:
+            diag["shots"][sid]={"filmed":True,
+                                "source":"replayonly_take",
+                                "style":(take.get("qa") or {})
+                                    .get("camera_style")}
+            planned[sid]=(take["video"],take["audio"],
+                          _file_info(root/take["video"]),
+                          _file_info(root/take["audio"]),
+                          take["qa"])
+        else:
+            reason=None
+            for failure in failures:
+                if failure.get("shot_id")==sid:
+                    reason=failure.get("reason")
+            diag["shots"][sid]={
+                "filmed":False,"source":"recording_fallback",
+                "reason":reason or "3D撮影できませんでした"}
+    if not planned:
+        diag["status"]="no_filmed_shots"
+        progress("リプレイのみ版：3D撮影できたショットがないため、"
+                 "リプレイのみ版は作らず通常版だけで制作します")
+        return None,diag
+    replay_root.mkdir()
+    raw={}
+    for sid,(video,audio,video_info,audio_info,qa) in planned.items():
+        _copy_verified(root/video,replay_root/(sid+"-capture.mp4"),
+                       video_info)
+        _copy_verified(root/audio,replay_root/(sid+"-capture.wav"),
+                       audio_info)
+        qa=copy.deepcopy(qa)
+        qa["replayonly"]={"source":diag["shots"][sid]["source"]}
+        raw[sid]={"video":sid+"-capture.mp4",
+                  "audio":sid+"-capture.wav","qa":qa}
+    fallback=[sid for sid,row in diag["shots"].items()
+              if not row["filmed"]]
+    diag["filmed_shots"]=len(planned)
+    diag["recording_fallback_shots"]=fallback
+    diag["status"]=("ready_with_recording_fallback" if fallback
+                    else "ready")
+    if fallback:
+        progress("リプレイのみ版："
+                 f"{len(fallback)}ショットは3D撮影できなかったため"
+                 "録画映像で補います（理由は制作履歴に記録します）")
+    return _capture_record(replay_root,raw),diag
+
+
 def _parent_aspect(manifest):
     """Aspect a revision must render in: the parent manifest's first
     segment row ("aspect"), or "16:9" for old manifests (no aspect
@@ -696,6 +820,7 @@ def _snapshot(project):
     # after the snapshot to decide which orientations to render.
     # multiangle is kept too (multi-angle feature): produce()
     # needs it after the snapshot; absent means the default ON.
+    # replayonly is kept too (replay-only version): same deal.
     # project_preset is kept too (one-click feature): the name of the
     # preset the values came from, recorded in the manifest only.
     # produce() never uses it; it is not fingerprinted and does not
@@ -704,7 +829,7 @@ def _snapshot(project):
         raise PlanError("制作情報が空です")
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools","multiangle")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools","multiangle","replayonly")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -818,6 +943,13 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             or not styles or not isinstance(captures,dict):
         raise PlanError("制作情報が不正です")
     replay_only=project.get("input_mode")=="replay_only"
+    # Replay-only version (Aimin 2026-12-12): a transient flag
+    # like _render_aspect.  Shots with a 3D take render from
+    # the take alone (no recording footage, no cutaway
+    # switching); a shot whose take is missing falls back to
+    # the recording render below and is recorded in the
+    # plan["replayonly"] diagnostics by produce().
+    replay_bundle=bool(project.get("_replayonly_bundle"))
     shots=_plan_check(plan,project.get("recording") if not replay_only else None,project["music"],start,ffprobe)
     # fix26-10: segments + candidate must fit before drawing starts.
     ensure_disk_space(root,estimate_production_bytes(
@@ -874,7 +1006,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             qa=verify_segment(root/name,n,ffmpeg,ffprobe,aspect)
             row={**old,"qa":qa,"reused":True}
             encode_progress.segment_done(i,len(shots),n)
-        elif replay_only:
+        elif replay_only or (replay_bundle and capture is not None):
             # Filming-only: every shot must have a filmed take (there is
             # no recording to fall back to). A missing take stops the
             # production instead of silently rendering a wrong shot.
@@ -926,7 +1058,9 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         "sync_basis":shot.get("sync_basis"),
                         "source_has_audio":has_audio})
         row["aspect"]=aspect
-        row["cutaway_ranges"]=cutaway_ranges(shot) if capture else []
+        row["cutaway_ranges"]=([] if replay_bundle and capture
+                               else cutaway_ranges(shot) if capture
+                               else [])
         rows.append(row)
     _stop(stop)
     candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,
@@ -1056,6 +1190,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
         raise PlanError("除外イベントID一覧が不正です")
     if "multiangle" in project and type(project["multiangle"]) is not bool:
         raise PlanError("複数視点版の指定が不正です")
+    if "replayonly" in project and type(project["replayonly"]) is not bool:
+        raise PlanError("リプレイのみ版の指定が不正です")
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
     replay_only=project.get("input_mode")=="replay_only"
@@ -1104,6 +1240,22 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             multi_path_error=str(exc)
             progress("複数視点版の出力先が使えないため、通常版だけ"
                      f"制作します（{exc}）")
+    # Replay-only version (Aimin 2026-12-12): default ON
+    # whenever 3D filming happens, beside the normal and
+    # multi-angle versions; the checkbox turns it off.  In
+    # replay_only input mode the normal version already is
+    # replay-only, so no duplicate is made.  A name clash
+    # disables only this version.
+    replay_enabled=project.get("replayonly",True)
+    replay_out=replay_root=None;replay_path_error=None
+    if replay_enabled and not replay_only and opts is not None \
+            and opts["scope"]!="scan":
+        try:
+            replay_out,replay_root=_replayonly_paths(out)
+        except PlanError as exc:
+            replay_path_error=str(exc)
+            progress("リプレイのみ版の出力先が使えないため、"
+                     f"リプレイのみ版なしで制作します（{exc}）")
     with production_lock():
         root.mkdir()
         if shorts_root is not None:
@@ -1172,7 +1324,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             ensure_disk_space(out.parent,estimate_production_bytes(
                 plan["duration_frames"],
                 aspects=len(_aspects_for_mode(mode))
-                        +(1 if multi_root is not None else 0),
+                        +(1 if multi_root is not None else 0)
+                        +(1 if replay_root is not None else 0),
                 capture=opts is not None))
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
@@ -1225,12 +1378,18 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # failures are tolerant inside the session, so an
             # exception here is a normal-take/session failure and
             # propagates exactly as capture_shots did.
-            extra=None
-            if opts and multi_enabled and multi_root is not None:
+            extra=None;replay_extra=None
+            if opts and ((multi_enabled and multi_root is not None)
+                         or replay_root is not None):
                 unified=capture_shots_with_multiangle(
                     project,plan,opts,root,ffmpeg,ffprobe,
-                    stop=stop,progress=progress)
-                raw=unified["normal"];extra=unified["multiangle"]
+                    stop=stop,progress=progress,
+                    multiangle=bool(multi_enabled
+                                    and multi_root is not None),
+                    replayonly=replay_root is not None)
+                raw=unified["normal"]
+                extra=unified.get("multiangle")
+                replay_extra=unified.get("replayonly")
             elif opts:
                 raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress)
             else:
@@ -1286,6 +1445,53 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     progress("複数視点：合成に失敗したため複数視点版は"
                              f"作らず通常版だけで制作します（{exc}）")
             plan["multiangle"]=multi_diag
+            # Replay-only version: assemble its capture records
+            # from the normal takes + the dedicated takes filmed
+            # in the same session.  Failures are recorded in
+            # plan["replayonly"]; the normal version renders
+            # regardless.
+            replay_captures=None;replay_diag=None
+            if not replay_enabled:
+                replay_diag={"enabled":False,"status":"disabled",
+                             "shots":{},"failures":[]}
+            elif replay_only:
+                replay_diag={"enabled":True,
+                             "status":"skipped_already_replay_only",
+                             "reason":"通常版自体がリプレイのみのため"
+                                      "別版は作りません",
+                             "shots":{},"failures":[]}
+            elif replay_root is None:
+                replay_diag={"enabled":True,
+                             "status":("skipped_no_capture"
+                                       if opts is None
+                                       or opts["scope"]=="scan"
+                                       else "skipped_output_path"),
+                             "reason":replay_path_error
+                                 or "3D撮影がないためリプレイのみ版は"
+                                    "作りません",
+                             "shots":{},"failures":[]}
+            else:
+                try:
+                    replay_captures,replay_diag=_replayonly_captures(
+                        root,replay_root,plan,captures,
+                        replay_extra,progress)
+                except Exception as exc:
+                    if str(exc)=="CANCELLED_NO_RETRY" or (
+                            stop is not None and stop.is_set()):
+                        raise
+                    replay_captures=None
+                    replay_diag={"enabled":True,
+                                 "status":"composite_failed",
+                                 "reason":str(exc)
+                                     or exc.__class__.__name__,
+                                 "shots":{},
+                                 "failures":list(
+                                     (replay_extra or {})
+                                     .get("failures") or [])}
+                    progress("リプレイのみ版：準備に失敗したため"
+                             "リプレイのみ版は作らず通常版だけで"
+                             f"制作します（{exc}）")
+            plan["replayonly"]=replay_diag
             # "both": the filmed takes live in the horizontal root;
             # copy them into the vertical root so the vertical bundle
             # renders from its own root (each bundle is self-contained,
@@ -1394,17 +1600,81 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         "skipped_no_capture",):
                 multi_error=(multi_diag.get("reason")
                              or multi_diag.get("status"))
+            # Replay-only version last, in its own root/output:
+            # its failure is logged and reported, never fatal
+            # to the finished normal version.
+            replay_result=None;replay_error=None
+            if replay_captures:
+                try:
+                    progress("リプレイのみ版を制作中")
+                    raspect=(ASPECT_VERTICAL if mode=="vertical"
+                             else ASPECT_HORIZONTAL)
+                    vproject=dict(project)
+                    vproject["_render_aspect"]=raspect
+                    vproject["_replayonly_bundle"]=True
+                    replay_styles=_replayonly_styles(styles)
+                    rows,candidate,qa=_render_bundle(
+                        replay_root,vproject,plan,replay_styles,
+                        replay_captures,assets,engine,ffmpeg,
+                        ffprobe,start,stop,progress)
+                    qa=dict(qa);qa["replayonly"]={
+                        "status":replay_diag.get("status"),
+                        "filmed_shots":replay_diag.get(
+                            "filmed_shots"),
+                        "recording_fallback_shots":replay_diag.get(
+                            "recording_fallback_shots")}
+                    manifest={"schema":SCHEMA,
+                              "status":"PASS_LOCAL_MEDIA_CANDIDATE",
+                              "project":project,"assets":assets,
+                              "engine":engine,"plan":plan,
+                              "styles":replay_styles,"segments":rows,
+                              "captures":replay_captures,
+                              "music_start":start,
+                              "direction":{"requested":style,
+                                           "instruction":instruction,
+                                           "preset":preset,
+                                           "effects_mode":"auto"
+                                               if effects_auto
+                                               else "manual",
+                                           **direction},
+                              "qa":qa,"parent":None,
+                              "replayonly":replay_diag,
+                              "windows_replay_capture":
+                                  "MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN",
+                              "formal_montage_acceptance":False}
+                    replay_result=_finish(replay_root,replay_out,
+                                          candidate,manifest,assets,
+                                          stop,ffmpeg=ffmpeg)
+                    finished.add(replay_root)
+                    progress("リプレイのみ版が完成しました: "
+                             +replay_result["output"])
+                except Exception as exc:
+                    replay_error=str(exc) or exc.__class__.__name__
+                    _hold(replay_root,exc)
+                    progress("リプレイのみ版は作れませんでしたが、"
+                             "通常版は完成しています"
+                             f"（理由：{replay_error}）")
+            elif replay_enabled and replay_diag is not None and \
+                    replay_diag.get("status") not in (
+                        "skipped_no_capture",
+                        "skipped_already_replay_only"):
+                replay_error=(replay_diag.get("reason")
+                              or replay_diag.get("status"))
             return {**base,
                     "multiangle_output":(multi_result or {}).get("output"),
                     "multiangle_manifest":(multi_result or {}).get("manifest"),
                     "multiangle_qa":(multi_result or {}).get("qa"),
-                    "multiangle_error":multi_error}
+                    "multiangle_error":multi_error,
+                    "replayonly_output":(replay_result or {}).get("output"),
+                    "replayonly_manifest":(replay_result or {}).get("manifest"),
+                    "replayonly_qa":(replay_result or {}).get("qa"),
+                    "replayonly_error":replay_error}
         except Exception as exc:
             # A root that finished _finish() keeps its valid output:
             # only the unfinished roots are held (a shared-work
             # failure holds both roots; a vertical failure after a
             # finished horizontal holds only the vertical root).
-            for r in (root,shorts_root,multi_root):
+            for r in (root,shorts_root,multi_root,replay_root):
                 if r is not None and r not in finished:
                     _hold(r,exc)
             raise

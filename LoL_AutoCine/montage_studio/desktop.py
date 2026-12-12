@@ -283,6 +283,14 @@ def project_from_fields(values):
     if type(multiangle) is not bool:
         raise ValueError("複数視点版の指定が不正です")
     project["multiangle"]=multiangle
+    # Replay-only version (step 5 checkbox). Default ON: beside
+    # the normal montage, a _replayonly version made from the
+    # in-game replay alone (every shot 3D-filmed in the same
+    # one-scan session); unchecking turns it off.
+    replayonly=values.get("replayonly",True)
+    if type(replayonly) is not bool:
+        raise ValueError("リプレイのみ版の指定が不正です")
+    project["replayonly"]=replayonly
     # Project preset (one-click, design section 5.2): the name of the
     # preset the values came from, recorded in the manifest only.
     # produce() never uses it; it is not fingerprinted and does not
@@ -442,6 +450,7 @@ class Studio:
         self.encoder_status=tk.StringVar(value="")
         self.output_mode=tk.StringVar(value="horizontal")
         self.multiangle=tk.BooleanVar(value=True)
+        self.replayonly=tk.BooleanVar(value=True)
         # Destination folder only; the production folder/file name
         # is decided by the app at start (Aimin 2026-12-11).
         self.output_dir=tk.StringVar(value="")
@@ -1209,6 +1218,8 @@ class Studio:
                             value=value).pack(side="left",padx=(0,8))
         ttk.Checkbutton(ori,text="複数視点版も作る（テスト）",
                         variable=self.multiangle).pack(side="left",padx=(8,0))
+        ttk.Checkbutton(ori,text="リプレイのみ版も作る",
+                        variable=self.replayonly).pack(side="left",padx=(8,0))
         eff=ttk.Frame(step5);eff.pack(fill="x",pady=(2,0))
         ttk.Label(eff,text="エフェクト").pack(side="left")
         self._simple_effects_combo=ttk.Combobox(eff,textvariable=self.effects_preset,
@@ -3025,6 +3036,7 @@ class Studio:
         values["encoder_policy"]=self.encoder_policy.get()
         values["output_mode"]=self.output_mode.get()
         values["multiangle"]=self.multiangle.get()
+        values["replayonly"]=self.replayonly.get()
         values["project_preset"]=self.selected_preset.get()
         if not self._apply_simple_sync(values):return
         # dor.gg sync decision (design 3.2): when the dor material /
@@ -3259,6 +3271,7 @@ class Studio:
             "music_section_auto":self.music_section_auto.get(),
             "encoder_policy":self.encoder_policy.get(),"output_mode":self.output_mode.get(),
             "multiangle":self.multiangle.get(),
+            "replayonly":self.replayonly.get(),
             "preset":self.preset.get(),"instruction":self.instruction.get(),
             "model":self.model.get(),"capture_scope":capture_scope,
             "mode":self.mode.get(),"project_preset":self.selected_preset.get(),
@@ -3322,6 +3335,7 @@ class Studio:
         self.output_dir.set(values.get("output_dir","") or "")
         self.output_mode.set(values["output_mode"])
         self.multiangle.set(values.get("multiangle",True))
+        self.replayonly.set(values.get("replayonly",True))
         self.preset.set(values["preset"])
         self.instruction.set(values["instruction"])
         self.model.set(values["model"])
@@ -3776,6 +3790,7 @@ class Studio:
         values["encoder_policy"] = self.encoder_policy.get()
         values["output_mode"] = self.output_mode.get()
         values["multiangle"] = self.multiangle.get()
+        values["replayonly"] = self.replayonly.get()
         if not self._apply_simple_sync(values):
             return None
         # Same dor sync decision as production start (design 3.3):
@@ -4569,6 +4584,13 @@ class Studio:
                 elif data.get("multiangle_error"):
                     self.append("複数視点版は作れませんでした（通常版は完成）: "
                                 +str(data["multiangle_error"]))
+                if data.get("replayonly_output"):
+                    self.append("リプレイのみ版: "+data["replayonly_output"])
+                    self.append("リプレイのみ版の制作履歴: "
+                                +data["replayonly_manifest"])
+                elif data.get("replayonly_error"):
+                    self.append("リプレイのみ版は作れませんでした（通常版は完成）: "
+                                +str(data["replayonly_error"]))
                 if data["qa"].get("freeze_candidate_shots"):
                     self.append("停止画候補の目視確認が必要です。")
                 self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")

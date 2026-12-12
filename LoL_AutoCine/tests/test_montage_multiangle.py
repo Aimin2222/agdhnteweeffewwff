@@ -574,7 +574,8 @@ class ProduceMultiangleTests(unittest.TestCase):
                           side_effect=self._fake_normal), \
                 patch.object(production,
                              "capture_shots_with_multiangle") as extra:
-            result = produce(dict(self.project, multiangle=False), out,
+            result = produce(dict(self.project, multiangle=False,
+                                  replayonly=False), out,
                              self.ff, self.fp, capture=self.opts,
                              preset="clean")
         extra.assert_not_called()

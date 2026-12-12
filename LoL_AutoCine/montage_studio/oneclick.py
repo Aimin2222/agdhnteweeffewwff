@@ -73,6 +73,9 @@ PRESET_DEFAULTS = {
     # Multi-angle version (Aimin 2026-12-12): default ON, the
     # checkbox on the main screen turns it off.
     "multiangle": True,
+    # Replay-only version (Aimin 2026-12-12): default ON, the
+    # checkbox on the main screen turns it off.
+    "replayonly": True,
     "effects": {},
     # Step 5 (combined preset consistency): material combination and
     # the dor/combined setup.  material_source "" marks a legacy

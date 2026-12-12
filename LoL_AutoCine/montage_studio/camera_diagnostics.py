@@ -480,6 +480,18 @@ def build_report(plan, captures, motion=None):
                 if isinstance(by_shot, dict) else None
             if isinstance(record, dict):
                 entry["multiangle"] = record
+    # Replay-only record (Aimin 2026-12-12): per shot, whether
+    # the replay-only version used a 3D take or fell back to
+    # recording footage, with the reason.
+    replayonly = plan.get("replayonly") \
+        if isinstance(plan.get("replayonly"), dict) else None
+    if replayonly is not None:
+        by_shot = replayonly.get("shots") or {}
+        for entry in shots:
+            record = by_shot.get(entry["shot_id"]) \
+                if isinstance(by_shot, dict) else None
+            if isinstance(record, dict):
+                entry["replayonly"] = record
     return {
         "schema": SCHEMA,
         "説明": "3Dカメラのガクガク原因を特定するための測定値です。"
@@ -488,6 +500,7 @@ def build_report(plan, captures, motion=None):
         "total_shots": len(shots),
         "shots": shots,
         "multiangle": multiangle,
+        "replayonly": replayonly,
     }
 
 
