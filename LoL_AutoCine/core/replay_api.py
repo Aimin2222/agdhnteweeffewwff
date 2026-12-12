@@ -87,16 +87,20 @@ def _is_number(value) -> bool:
         and math.isfinite(value)
 
 
-def _check_number_fields(payload: dict, fields, where: str) -> None:
+def _check_number_fields(payload: dict, fields, where: str,
+                         allow_none: bool = False) -> None:
     for field in fields:
-        if field in payload and not _is_number(payload[field]):
+        if field in payload and not _is_number(payload[field]) \
+                and not (allow_none and payload[field] is None):
             raise ReplayApiError(
                 f"{where}: {field} が数値ではありません: {payload[field]!r}")
 
 
-def _check_bool_fields(payload: dict, fields, where: str) -> None:
+def _check_bool_fields(payload: dict, fields, where: str,
+                       allow_none: bool = False) -> None:
     for field in fields:
-        if field in payload and not isinstance(payload[field], bool):
+        if field in payload and not isinstance(payload[field], bool) \
+                and not (allow_none and payload[field] is None):
             raise ReplayApiError(
                 f"{where}: {field} が真偽値ではありません: {payload[field]!r}")
 
@@ -291,9 +295,11 @@ class ReplayAPI:
         if not isinstance(r, dict):
             raise ReplayApiError(
                 f"playback 応答が辞書ではありません: {type(r).__name__}")
-        _check_number_fields(r, ("time", "length", "speed"), "playback")
-        _check_bool_fields(r, ("paused", "seeking"), "playback")
-        return r
+        _check_number_fields(r, ("time", "length", "speed"), "playback",
+                             allow_none=True)
+        _check_bool_fields(r, ("paused", "seeking"), "playback",
+                           allow_none=True)
+        return {k: v for k, v in r.items() if v is not None}
 
     def set_playback(self, **kw) -> None:
         _check_number_fields(kw, ("time", "speed"), "set_playback")
@@ -307,18 +313,25 @@ class ReplayAPI:
         if not isinstance(r, dict):
             raise ReplayApiError(
                 f"render 応答が辞書ではありません: {type(r).__name__}")
-        _check_number_fields(r, ("fieldOfView",), "render")
-        _check_bool_fields(r, ("cameraAttached",), "render")
+        # The real client returns None for flags it does not have
+        # (observed 2026-12-12: interfaceQuests=None stopped filming
+        # preparation).  None means "no value": accept it here and
+        # drop the key below so consumers see it as absent.  Sending
+        # (set_render) stays strict.
+        _check_number_fields(r, ("fieldOfView",), "render",
+                             allow_none=True)
+        _check_bool_fields(r, ("cameraAttached",), "render",
+                           allow_none=True)
         _check_str_fields(r, ("cameraMode", "selectionName"), "render")
         for field in ("cameraPosition", "selectionOffset", "cameraRotation"):
             _check_vec3(r, field, "render")
         for key, value in r.items():
             if key.startswith(("interface", "healthBar")) \
                     or key in ("floatingText", "outlineSelect", "outlineHover"):
-                if not isinstance(value, bool):
+                if value is not None and not isinstance(value, bool):
                     raise ReplayApiError(
                         f"render: {key} が真偽値ではありません: {value!r}")
-        return r
+        return {k: v for k, v in r.items() if v is not None}
 
     def set_render(self, **kw) -> None:
         _check_number_fields(kw, ("fieldOfView",), "set_render")
