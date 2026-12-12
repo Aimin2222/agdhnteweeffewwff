@@ -18,8 +18,13 @@ file with file-local source frames: clip footage preferred, the full
 recording fills scenes without a clip, scenes with no material are
 dropped with a warning (never silently).  Shot ranges are clamped
 to the material range protecting the kill moment (1.2s before /
-1.4s after); a clip that cannot protect the kill is not used for
-that scene (full-recording fallback, else the scene is dropped).
+1.4s after) whenever any material can: a clip that cannot protect
+the kill falls back to the full recording, and when no material
+reaches the full protection window the shot is still kept with a
+shortened lead-in/out (the kill moment itself stays in frame)
+instead of being dropped (PC 2026-12-12: the 4s lead-in dropped
+3 of 4 shots).  Only material that does not contain the kill
+moment at all drops the scene.
 """
 from __future__ import annotations
 
@@ -239,31 +244,79 @@ def assign_clips(kill_rows, clips, full_available):
     return result
 
 
-def _material_for_shot(shot, clips_by_name, assignments, full):
-    """Pick (kind, clip_or_None, match_lo, match_hi, basis) or None.
+def _material_candidates(shot, clips_by_name, assignments, full):
+    """All usable materials for a shot, best-first preference order.
 
-    The material must cover every event in the shot.  Clip first
-    (the anchor event's assigned clip, then any clip covering all
-    events), full recording second.
+    Returns [(kind, clip_or_None, match_lo, match_hi, basis), ...]:
+    the anchor event's assigned clip, then any other existing clip,
+    then the full recording.  Coverage/protection is judged by the
+    caller, so a short assigned clip no longer hides a full
+    recording that could protect the kill (PC 2026-12-12).
     """
-    times = [e["match_time"] for e in shot["events"]]
     anchor_id = int(shot["anchor_event"])
     assigned = assignments.get(anchor_id, {})
-    candidates = []
+    ordered = []
     if assigned.get("clip") in clips_by_name:
-        candidates.append(clips_by_name[assigned["clip"]])
+        ordered.append(clips_by_name[assigned["clip"]])
     for clip in clips_by_name.values():
-        if clip not in candidates and clip.get("file_exists"):
-            candidates.append(clip)
-    for clip in candidates:
-        if clip.get("file_exists") and all(_clip_covers(clip, t)
-                                           for t in times):
-            return ("clip", clip, clip["start_match"], clip["clip_end"],
-                    clip["sync_basis"])
-    if full:
-        return ("full", None, full["match_lo"], full["match_hi"],
-                "full_recording")
-    return None
+        if clip not in ordered:
+            ordered.append(clip)
+    candidates = []
+    for clip in ordered:
+        if clip.get("file_exists"):
+            candidates.append(("clip", clip, clip["start_match"],
+                               clip["clip_end"], clip["sync_basis"]))
+    if full and _is_number(full.get("match_lo")) \
+            and _is_number(full.get("match_hi")) \
+            and float(full["match_hi"]) > float(full["match_lo"]):
+        candidates.append(("full", None, float(full["match_lo"]),
+                           float(full["match_hi"]), "full_recording"))
+    return candidates
+
+
+def _choose_material(shot, clips_by_name, assignments, full):
+    """Pick material + clamped range for a shot, or None to drop.
+
+    Returns (kind, clip, match_lo, match_hi, basis, lo, hi,
+    protects).  The planned shot window is clamped to the
+    material.  "Protects" means the material does not cut into
+    the protection window (1.2s before the first event / 1.4s
+    after the last) beyond what the plan itself already cuts:
+    since the post-kill tail became 1.0s (Aimin 2026-12-12), an
+    uncapped 1.4s requirement failed every normal shot and
+    dropped 3 of 4 on PC.  Preference: material that protects
+    (clip before full recording); otherwise the material keeping
+    the most protection on the weaker side, so the shot survives
+    with a shortened lead-in instead of dropping.  Material that
+    does not contain every event moment is unusable.
+    """
+    start_m = shot["source_start"] / FPS
+    end_m = shot["source_end"] / FPS
+    first_t = min(e["match_time"] for e in shot["events"])
+    last_t = max(e["match_time"] for e in shot["events"])
+    need_before = min(PROTECT_BEFORE, max(0.0, first_t - start_m))
+    need_after = min(PROTECT_AFTER, max(0.0, end_m - last_t))
+    best = None
+    for priority, (kind, clip, match_lo, match_hi, basis) in enumerate(
+            _material_candidates(shot, clips_by_name, assignments, full)):
+        lo = max(start_m, match_lo)
+        hi = min(end_m, match_hi)
+        if lo > first_t or hi < last_t or hi - lo < 0.5:
+            continue  # kill moment itself is not in this material
+        protects = lo <= first_t - need_before + 1e-9 \
+            and hi >= last_t + need_after - 1e-9
+        # Weaker-side protection ratio decides among unprotected
+        # candidates; preference order breaks ties (clip first).
+        ratio = min((first_t - lo) / need_before if need_before else 1.0,
+                    (hi - last_t) / need_after if need_after else 1.0)
+        key = (0 if protects else 1, -ratio if not protects else 0.0,
+               priority)
+        if best is None or key < best[0]:
+            best = (key, kind, clip, match_lo, match_hi, basis,
+                    lo, hi, protects)
+    if best is None:
+        return None
+    return best[1:]
 
 
 def apply_clip_sources(plan, spec):
@@ -324,40 +377,30 @@ def apply_clip_sources(plan, spec):
     kept, dropped = [], []
     cursor = 0
     for shot in plan["shots"]:
-        material = _material_for_shot(shot, clips_by_name, assignments,
-                                      full)
+        material = _choose_material(shot, clips_by_name, assignments,
+                                    full)
         if material is None:
             dropped.append(shot["shot_id"])
             warnings.append(
-                f"{shot['shot_id']} はクリップも全体録画もないため"
+                f"{shot['shot_id']} はキル場面を含む素材がないため"
                 "入りません")
             continue
-        kind, clip, match_lo, match_hi, basis = material
+        (kind, clip, match_lo, match_hi, basis,
+         lo, hi, protects) = material
         # Virtual source range in match seconds.
         start_m = shot["source_start"] / FPS
         end_m = shot["source_end"] / FPS
         first_t = min(e["match_time"] for e in shot["events"])
         last_t = max(e["match_time"] for e in shot["events"])
-        # Clamp to the material, protecting the kill moment last.
-        lo = max(start_m, match_lo)
-        hi = min(end_m, match_hi)
-        if lo > first_t - PROTECT_BEFORE or hi < last_t + PROTECT_AFTER:
-            # Material cannot protect the kill: full fallback or drop.
-            if kind == "clip" and full:
-                kind, clip = "full", None
-                match_lo, match_hi, basis = (full["match_lo"],
-                                             full["match_hi"],
-                                             "full_recording")
-                lo = max(start_m, match_lo)
-                hi = min(end_m, match_hi)
-            if lo > first_t - PROTECT_BEFORE \
-                    or hi < last_t + PROTECT_AFTER:
-                dropped.append(shot["shot_id"])
-                warnings.append(
-                    f"{shot['shot_id']} は素材が短くキル場面を守れない"
-                    "ため入りません")
-                continue
-        if lo > start_m or hi < end_m:
+        if not protects:
+            # No material reaches the full protection window: keep
+            # the shot with a shortened lead-in/out (kill moment
+            # itself is in frame) instead of dropping it.
+            warnings.append(
+                f"{shot['shot_id']} は素材が短いためキル前"
+                f"{first_t - lo:.1f}秒／キル後{hi - last_t:.1f}秒に"
+                "短くして残しました")
+        elif lo > start_m or hi < end_m:
             warnings.append(
                 f"{shot['shot_id']} はクリップの範囲に合わせて"
                 f"{end_m - start_m:.1f}秒から{hi - lo:.1f}秒に"

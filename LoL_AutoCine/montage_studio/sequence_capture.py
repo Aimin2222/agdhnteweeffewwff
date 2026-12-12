@@ -15,10 +15,12 @@ sequence のカメラは絶対座標のみで対象追従できないため、�
 
 1. ``sequence_enabled()`` が真なら、撮影前に ``sample_target_trajectory``
    で対象軌道を取り、``make_camera_plan`` + ``build_sequence_keyframes``
-   でキーフレーム列を作って ``post_sequence`` する。
-2. 撮影本体へは実 api の代わりに ``SequenceApiProxy`` を渡す。再生中の
-   カメラ姿勢 set_render はプロキシが落とすので、sequence の補間と
-   60Hz 書込みが競合しない。HUD 等の書込みはそのまま通る。
+   でキーフレーム列を作る。ここではまだ POST しない（撮影本体の
+   基準座標取得を sequence が壊すため。PC 2026-12-12）。
+2. 撮影本体へは実 api の代わりに ``SequenceApiProxy(api, sequence)``
+   を渡す。プロキシは再生中の最初の姿勢書込みで sequence を POST し、
+   以後の姿勢 set_render を落とすので、sequence の補間と 60Hz 書込みが
+   競合しない。HUD 等の書込みはそのまま通る。一時停止で解除する。
 3. 撮影終了後（成功・失敗とも）に ``clear_sequence`` で解除する。
    どこかで例外が出たら中央が従来方式へフォールバックする。
 """
@@ -241,7 +243,8 @@ def sample_target_trajectory(api, start, end, stop=None,
     一時停止して RuntimeError("CANCELLED_NO_RETRY")。タイムアウト
     （区間長 + ``timeout_margin`` 秒）や必須フィールド欠落・サンプル
     不足は一時停止のうえ RuntimeError。時刻が進まないサンプルは捨てる。
-    ``progress`` には進捗文字列を渡す。
+    ``progress`` には進捗文字列を渡すが、試合時刻で 1 秒ごとに
+    間引く（毎サンプル出すと 100 行以上になる。PC 2026-12-12）。
     """
     start = _finite_float(start, "start")
     end = _finite_float(end, "end")
@@ -264,6 +267,7 @@ def sample_target_trajectory(api, start, end, stop=None,
         raise RuntimeError("CANCELLED_NO_RETRY")
 
     samples = []
+    last_progress_t = None
     deadline = time.monotonic() + (end - start) + timeout_margin
     try:
         api.seek(start)
@@ -290,7 +294,10 @@ def sample_target_trajectory(api, start, end, stop=None,
             target = tuple(c - o for c, o in zip(camera, offset))
             if not samples or t > samples[-1][0]:
                 samples.append((t, target))
-                progress(f"対象軌道サンプリング中 {t:.1f}/{end:.1f}s")
+                if last_progress_t is None \
+                        or t - last_progress_t >= 1.0 or t >= end:
+                    last_progress_t = t
+                    progress(f"対象軌道サンプリング中 {t:.1f}/{end:.1f}s")
             if t >= end:
                 break
             if poll_interval:
@@ -383,19 +390,38 @@ class SequenceApiProxy:
     再生前・一時停止後の set_render はそのまま委譲する（初期姿勢や
     HUD 設定を通すため）。
 
+    ``sequence`` を渡すと送信タイミングもプロキシが管理する。
+    PC 実測（2026-12-12）では、撮影前に sequence を POST しておくと
+    撮影本体の基準座標取得（top/fps の読み戻し）が sequence に
+    固定されたカメラを読んでしまい、対象/モード不一致で手動カメラへ
+    フォールバックして撮影が成立しなかった。そこで sequence は
+    撮影本体が再生中に最初の姿勢書込みを送ってきた時点（＝基準取得が
+    終わり Director が動き出した時点）で初めて POST し、一時停止で
+    解除する。再開時は再生開始前に再 POST する。一時停止中の
+    render 読み戻し・姿勢書込みでも念のため解除してから委譲する。
+
     ``suppressed_writes`` は姿勢キーを 1 つ以上落とした set_render
     呼び出しの回数（1 呼び出し = 1 回。キー数ではない）。
+    ``sequence_posts`` は sequence を POST した回数。
     playback / render / playerlist / events / seek / post / get / close
     等、その他の属性アクセスは実 api へ委譲する。post("/replay/sequence",
     ...) も委譲するので、中央はプロキシ経由で解除できる。
     """
 
-    _OWN_ATTRS = frozenset({"_api", "_playing", "suppressed_writes"})
+    _OWN_ATTRS = frozenset({
+        "_api", "_playing", "suppressed_writes",
+        "_sequence", "_sequence_active", "_sequence_armed",
+        "sequence_posts",
+    })
 
-    def __init__(self, api):
+    def __init__(self, api, sequence=None):
         object.__setattr__(self, "_api", api)
         object.__setattr__(self, "_playing", False)
         object.__setattr__(self, "suppressed_writes", 0)
+        object.__setattr__(self, "_sequence", sequence)
+        object.__setattr__(self, "_sequence_active", False)
+        object.__setattr__(self, "_sequence_armed", False)
+        object.__setattr__(self, "sequence_posts", 0)
 
     @property
     def api(self):
@@ -406,6 +432,29 @@ class SequenceApiProxy:
     def playing(self) -> bool:
         """set_playback(paused=False) 後〜(paused=True) 前の間 True。"""
         return object.__getattribute__(self, "_playing")
+
+    @property
+    def sequence_active(self) -> bool:
+        """sequence を POST 済みで未解除の間 True。"""
+        return object.__getattribute__(self, "_sequence_active")
+
+    def _post_sequence(self):
+        sequence = object.__getattribute__(self, "_sequence")
+        if sequence is None or self.sequence_active:
+            return
+        self.api.post("/replay/sequence", sequence)
+        object.__setattr__(self, "_sequence_active", True)
+        object.__setattr__(self, "_sequence_armed", True)
+        object.__setattr__(
+            self, "sequence_posts", self.sequence_posts + 1)
+
+    def _clear_sequence(self):
+        if not self.sequence_active:
+            return
+        # Mark inactive first: a failed clear must not wedge the
+        # proxy into retrying on every paused read.
+        object.__setattr__(self, "_sequence_active", False)
+        self.api.post("/replay/sequence", {})
 
     def __getattr__(self, name):
         # 通常の属性探索で見つからなかったものだけがここに来る。
@@ -422,18 +471,48 @@ class SequenceApiProxy:
             setattr(object.__getattribute__(self, "_api"), name, value)
 
     def set_playback(self, **kw):
+        if kw.get("paused") is False \
+                and object.__getattribute__(self, "_sequence_armed"):
+            # Resume after a pause cleared the sequence: re-post
+            # before playback restarts so interpolation owns the
+            # camera from the first resumed frame.
+            self._post_sequence()
         result = self.api.set_playback(**kw)
         if kw.get("paused") is False:
             object.__setattr__(self, "_playing", True)
         elif kw.get("paused") is True:
             object.__setattr__(self, "_playing", False)
+            # Baseline reads happen while paused; a live sequence
+            # would pin the camera they read back (PC 2026-12-12).
+            try:
+                self._clear_sequence()
+            except Exception:
+                pass
         return result
+
+    def render(self):
+        if not self.playing and self.sequence_active:
+            try:
+                self._clear_sequence()
+            except Exception:
+                pass
+        return self.api.render()
 
     def set_render(self, **kw):
         if not self.playing:
+            if self.sequence_active and POSE_RENDER_KEYS & kw.keys():
+                try:
+                    self._clear_sequence()
+                except Exception:
+                    pass
             return self.api.set_render(**kw)
         kept = {k: v for k, v in kw.items() if k not in POSE_RENDER_KEYS}
         if len(kept) != len(kw):
+            # First director pose write while playing: baseline
+            # acquisition is done, so the sequence may take over
+            # now.  A failed POST propagates and the caller falls
+            # back to conventional filming.
+            self._post_sequence()
             object.__setattr__(
                 self, "suppressed_writes", self.suppressed_writes + 1)
         if not kept:
@@ -441,7 +520,10 @@ class SequenceApiProxy:
         return self.api.set_render(**kept)
 
     def post(self, path, body):
-        return self.api.post(path, body)
+        result = self.api.post(path, body)
+        if path == "/replay/sequence" and not body:
+            object.__setattr__(self, "_sequence_active", False)
+        return result
 
     def __repr__(self):
         return (f"SequenceApiProxy({self.api!r}, playing={self.playing}, "

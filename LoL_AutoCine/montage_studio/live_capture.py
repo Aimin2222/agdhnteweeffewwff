@@ -584,26 +584,116 @@ def windows_backend(require_capture=True):
 
 
 
+_ZERO_OFFSET={"x":0.0,"y":0.0,"z":0.0}
+
+
+def _vec3_or_none(value):
+    if not isinstance(value,dict):
+        return None
+    try:
+        return tuple(number(value[k],"camera vector") for k in ("x","y","z"))
+    except Exception:
+        return None
+
+
+def _attach_for_sampling(api,player,attempts=3,interval=.25):
+    """Attach fps camera to the target for trajectory sampling.
+
+    With cameraMode=fps, cameraAttached and selectionOffset=0 the
+    reported cameraPosition is the target position itself, which
+    is what sample_target_trajectory estimates as
+    cameraPosition - selectionOffset.  Sampling from the manual
+    top camera instead (offset 0 there means the default top
+    offset, not the target) both skews the trajectory and leaves
+    the camera state the filming baseline then misreads
+    (PC 2026-12-12).  Returns the top-minus-fps camera delta as
+    the plan's initial offset (same baseline the conventional
+    rig derives its heading from), or None.  Raises RuntimeError
+    when the attached state cannot be verified; the caller then
+    falls back to conventional filming.
+    """
+    selection=_target_selection_name(player)
+    if not selection:
+        raise RuntimeError("対象のカメラ追従名を決められませんでした")
+    aliases=_player_aliases(player)
+    top=api.render()
+    top_pos=_vec3_or_none(top.get("cameraPosition")) \
+        if isinstance(top,dict) else None
+    state=None
+    for attempt in range(max(1,attempts)):
+        api.set_render(selectionName=selection,cameraMode="fps",
+                       cameraAttached=True,
+                       selectionOffset=dict(_ZERO_OFFSET))
+        if interval>0:
+            time.sleep(interval)
+        state=api.render()
+        offset=_vec3_or_none(state.get("selectionOffset")) \
+            if isinstance(state,dict) else None
+        if (isinstance(state,dict)
+                and state.get("cameraMode")=="fps"
+                and state.get("cameraAttached") is True
+                and isinstance(state.get("selectionName"),str)
+                and norm(state["selectionName"]) in aliases
+                and offset is not None
+                and math.sqrt(sum(v*v for v in offset))<=1.0
+                and _vec3_or_none(state.get("cameraPosition")) is not None):
+            break
+    else:
+        raise RuntimeError(
+            "対象軌道サンプリング用のカメラ追従を確認できませんでした"
+            f"（cameraMode={state.get('cameraMode') if isinstance(state,dict) else state}"
+            f"／selectionName={state.get('selectionName') if isinstance(state,dict) else '-'}"
+            f"／selectionOffset={state.get('selectionOffset') if isinstance(state,dict) else '-'}）")
+    fps_pos=_vec3_or_none(state.get("cameraPosition"))
+    if top_pos is not None and fps_pos is not None:
+        return tuple(c-p for c,p in zip(top_pos,fps_pos))
+    return None
+
+
+def _restore_manual_camera(api,player,progress=lambda s:None):
+    """Back to paused manual top camera following the target.
+
+    The filming backend acquires its baseline from this state;
+    leaving the fps sampling attach (or a live sequence) in place
+    made that acquisition fail on PC (2026-12-12).  Best effort:
+    the backend re-attaches top itself, so a restore failure is
+    logged, never fatal.
+    """
+    selection=_target_selection_name(player)
+    if not selection:
+        return
+    try:
+        api.set_playback(paused=True,speed=1.)
+        api.set_render(selectionName=selection,cameraMode="top",
+                       cameraAttached=True,
+                       selectionOffset=dict(_ZERO_OFFSET))
+    except Exception as exc:
+        progress(f"手動カメラへの復帰に失敗しました（{exc}）。"
+                 "撮影本体の基準取得に任せます")
+
+
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                           progress):
     """Film one shot, preferring keyframe (sequence) camera.
 
-    Two passes: sample the target trajectory while attached,
-    build absolute-coordinate keyframes from the camera plan,
-    POST them once to /replay/sequence, then film through a
-    proxy that drops the director's per-frame pose writes while
-    playing -- interpolation happens game-side, so HTTP jitter
-    cannot jerk the camera (League Director方式).  Any failure
-    before or during sequence filming falls back to the
-    conventional per-frame filming; production never stops for
-    this.  The sequence path is not yet verified on the real
-    machine, which the log and diagnostics say plainly.
-    Returns (take, sequence_info).
+    Two passes: sample the target trajectory while fps-attached,
+    restore the manual top camera, build absolute-coordinate
+    keyframes from the camera plan, then film through a proxy
+    that POSTs the sequence only when the director's first pose
+    write arrives while playing (posting earlier pins the camera
+    the backend's baseline acquisition reads back -- PC
+    2026-12-12) and drops later pose writes -- interpolation
+    happens game-side, so HTTP jitter cannot jerk the camera
+    (League Director方式).  Any failure before or during
+    sequence filming falls back to the conventional per-frame
+    filming; production never stops for this.  The sequence path
+    is not yet verified on the real machine, which the log and
+    diagnostics say plainly.  Returns (take, sequence_info).
     """
     from .sequence_capture import (
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
         build_sequence_keyframes, clear_sequence, make_camera_plan,
-        post_sequence, sample_target_trajectory, sequence_enabled)
+        sample_target_trajectory, sequence_enabled)
     if not sequence_enabled():
         take=backend.record(api,source,player,tpl,req.start,req.end,
                             list(req.kills),raw,stop,progress,
@@ -611,21 +701,24 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         return take,{"mode":"conventional","reason":"disabled_by_env",
                      "unverified":False}
     try:
-        state=api.render()
-        initial_offset=state.get("selectionOffset") \
-            if isinstance(state,dict) else None
-        plan=make_camera_plan(tpl,player,list(req.kills),req.start,
-                              req.end,initial_offset=initial_offset)
         progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
                  "事前に読み取ります（2パス撮影）")
-        samples=sample_target_trajectory(
-            api,req.start,req.end,stop=stop,progress=progress)
+        try:
+            initial_offset=_attach_for_sampling(api,player)
+            plan=make_camera_plan(tpl,player,list(req.kills),req.start,
+                                  req.end,initial_offset=initial_offset)
+            samples=sample_target_trajectory(
+                api,req.start,req.end,stop=stop,progress=progress)
+        finally:
+            # Whatever happened, hand the backend the manual top
+            # camera its baseline acquisition expects.
+            _restore_manual_camera(api,player,progress)
         sequence=build_sequence_keyframes(samples,plan,req.start,req.end)
-        post_sequence(api,sequence)
-        progress(f"{req.shot_id}：キーフレームを送信しました"
-                 f"（位置{len(sequence.get('cameraPosition') or [])}点）。"
+        progress(f"{req.shot_id}：キーフレームを準備しました"
+                 f"（位置{len(sequence.get('cameraPosition') or [])}点、"
+                 "撮影開始時に送信します）。"
                  f"{SEQUENCE_UNVERIFIED_NOTE_JA}")
-        proxy=SequenceApiProxy(api)
+        proxy=SequenceApiProxy(api,sequence)
         try:
             take=backend.record(proxy,source,player,tpl,req.start,
                                 req.end,list(req.kills),raw,stop,
@@ -642,7 +735,8 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                          len(sequence.get("cameraPosition") or []),
                      "rotation_keyframes":
                          len(sequence.get("cameraRotation") or []),
-                     "suppressed_pose_writes":proxy.suppressed_writes}
+                     "suppressed_pose_writes":proxy.suppressed_writes,
+                     "sequence_posts":proxy.sequence_posts}
     except Exception as exc:
         if str(exc)=="CANCELLED_NO_RETRY" or (
                 stop is not None and stop.is_set()):
@@ -651,6 +745,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
             clear_sequence(api)
         except Exception:
             pass
+        _restore_manual_camera(api,player,progress)
         for partial in (raw,raw.with_suffix(".wav")):
             try:
                 partial.unlink()
@@ -891,11 +986,24 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # files are removed so the retake writes the same
                 # output path (no overwrite of a kept take).
                 retaken=False
+                force_conventional=False
+                sequence_fallback_reason=None
+                sequence_info={}
                 while True:
                     try:
-                        take,sequence_info=_record_with_sequence(
-                            api,backend,source,player,tpl,req,raw,
-                            stop,progress)
+                        if force_conventional:
+                            take=backend.record(
+                                api,source,player,tpl,req.start,req.end,
+                                list(req.kills),raw,stop,progress,
+                                backend.audio_factory)
+                            sequence_info={
+                                "mode":"conventional_fallback",
+                                "unverified":True,
+                                "reason":sequence_fallback_reason}
+                        else:
+                            take,sequence_info=_record_with_sequence(
+                                api,backend,source,player,tpl,req,raw,
+                                stop,progress)
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
                         info["sequence_camera"]=sequence_info
@@ -911,6 +1019,27 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         for failed in (raw,raw.with_suffix(".wav")):
                             try:failed.unlink()
                             except FileNotFoundError:pass
+                    except PlanError as exc:
+                        # A sequence take that fails validation (e.g.
+                        # the camera rig fell back to manual top,
+                        # PC 2026-12-12) must not stop production:
+                        # retake this shot once the conventional
+                        # way.  A conventional take failing the same
+                        # way still falls through to truncate/stop.
+                        if force_conventional \
+                                or sequence_info.get("mode")!="sequence" \
+                                or (stop is not None and stop.is_set()):
+                            raise
+                        force_conventional=True
+                        sequence_fallback_reason=str(exc)
+                        progress(
+                            f"{req.shot_id}：キーフレーム撮影の結果が"
+                            f"使えなかったため従来方式で撮り直します"
+                            f"（理由：{exc}）")
+                        for failed in (raw,raw.with_suffix(".wav")):
+                            try:failed.unlink()
+                            except FileNotFoundError:pass
+                        _restore_manual_camera(api,player,progress)
             except Exception as exc:
                 # Aimin's rule: a clip that runs out or a shot that
                 # cannot be filmed ends the montage there and the
