@@ -485,15 +485,31 @@ def write_combined_export(export, dest):
     return write_export(export, dest)
 
 
-def _file_stamp(path):
+def _file_stamp(path, content_hash=False):
     if not path:
         return None
     p = Path(path)
     try:
         stat = p.stat()
     except OSError:
-        return (str(p), None, None)
-    return (str(p), stat.st_size, stat.st_mtime_ns)
+        return (str(p), None, None, None) if content_hash else (str(p), None, None)
+    if not content_hash:
+        return (str(p), stat.st_size, stat.st_mtime_ns)
+    # fix26-13: JSON identity is its CONTENT, not only path/size/
+    # mtime -- dor.gg overwriting a same-size JSON in the same
+    # folder (next match) must invalidate the verification even if
+    # the timestamps happen to match. Streamed hash, so a large
+    # export is fine; an unreadable file hashes as None, which
+    # still differs from any readable content.
+    digest = hashlib.sha256()
+    try:
+        with p.open("rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        content = digest.hexdigest()
+    except OSError:
+        content = None
+    return (str(p), stat.st_size, stat.st_mtime_ns, content)
 
 
 def combined_fingerprint(dor_flow, replay_flow, combined_export=None):
@@ -502,12 +518,20 @@ def combined_fingerprint(dor_flow, replay_flow, combined_export=None):
     Any material/target/scan change changes the fingerprint, so a
     stale report can never authorize filming (design 3.6).
     """
+    if dor_flow is None or not hasattr(dor_flow, "events"):
+        raise PlanError("dor.gg の読み込み情報が不正です")
     scan = replay_flow.scan_result if replay_flow else None
+    if scan is not None and (isinstance(scan.length,bool) or not isinstance(scan.length,(int,float)) or not math.isfinite(scan.length)
+                             or scan.length < 0):
+        raise PlanError("リプレイスキャンの長さが不正です")
     payload = {
         "recording": _file_stamp(dor_flow.recording_path),
-        "total_events": _file_stamp(dor_flow.total_events_path),
-        "clip_events": _file_stamp(dor_flow.clip_events_path),
-        "combined_export": _file_stamp(combined_export),
+        "total_events": _file_stamp(dor_flow.total_events_path,
+                                    content_hash=True),
+        "clip_events": _file_stamp(dor_flow.clip_events_path,
+                                   content_hash=True),
+        "combined_export": _file_stamp(combined_export,
+                                       content_hash=True),
         "rofl": _file_stamp(replay_flow.rofl_path if replay_flow else None),
         "dor_target": (dor_flow.selected.riot_id
                        if dor_flow.selected else None),

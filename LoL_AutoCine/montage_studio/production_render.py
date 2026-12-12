@@ -288,8 +288,10 @@ def find_jp_font():
 
 
 def _esc_font(path):
-    # Trial gpu_full.esc: forward slashes, escaped colon and quote.
-    return str(path).replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    # Common filtergraph path escaping (fix26-11): colon, quote,
+    # backslash, comma, semicolon, brackets and '=' are all escaped;
+    # Windows drive paths keep forward slashes.
+    return media.escape_filter_path(path)
 
 
 def _effect_filters(effects, shot, size):
@@ -398,6 +400,16 @@ def _effect_filters(effects, shot, size):
 
 
 def effect_filter(style,shot,*,fontfile=None,size=(1920,1080)):
+    if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
+            or type(shot.get("output_end")) is not int \
+            or shot["output_end"]<=shot["output_start"]:
+        raise media.MediaError("ショットの区間が不正です")
+    if (not isinstance(size,(tuple,list)) or len(size)!=2
+            or any(type(v) is not int or v<=0 for v in size)):
+        raise media.MediaError("描画サイズが不正です")
+    if fontfile is not None and (not isinstance(fontfile,(str,os.PathLike))
+                                 or not str(fontfile).strip()):
+        raise media.MediaError("フォントのパスが空です")
     settings=validate_style(style)
     grade,accent=settings["grade"],settings["accent"]
     name=settings["style"]
@@ -653,6 +665,19 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     """
     if encoder not in ("libx264","h264_nvenc"):
         raise media.MediaError("エンコーダの指定が不正です")
+    if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
+            or type(shot.get("output_end")) is not int:
+        raise media.MediaError("ショットの区間が不正です")
+    if source is not None and type(shot.get("source_start")) is not int:
+        raise media.MediaError("ショットの素材区間が不正です")
+    for label,value in (("撮影音声のオフセット",capture_audio_offset),
+                        ("撮影映像のオフセット",capture_offset)):
+        media._finite_number(value,label)
+    if not ffmpeg or (isinstance(ffmpeg,str) and not ffmpeg.strip()):
+        raise media.MediaError("FFmpeg が指定されていません")
+    # fix26-8: a stale candidate at dst must never be adopted by
+    # the -n render below; delete it first, verify after.
+    dst=media.prepare_candidate(dst)
     if draft:
         encoder="libx264"
     normalize=_normalize_for(draft,aspect)
@@ -690,6 +715,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
         media.call(args,timeout=1200,progress_fraction=progress_fraction,
                    total_seconds=float(d) if progress_fraction is not None else None)
+        media.verify_candidate(dst)
         return encoder
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
@@ -723,6 +749,7 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
            "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
     media.call(args,timeout=1200,progress_fraction=progress_fraction,
                total_seconds=float(d) if progress_fraction is not None else None)
+    media.verify_candidate(dst)
     return encoder
 
 
@@ -730,6 +757,9 @@ def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
     """Segment readback for a full segment. `aspect` is the expected
     shape: "16:9" expects 1920x1080, "9:16" expects 1080x1920. An
     unknown aspect fails loudly."""
+    if type(frames) is not int or frames<=0:
+        raise media.MediaError("検証する区間のフレーム数が不正です")
+    media.verify_candidate(path)
     info=media.probe(path,ffprobe,count=True)
     v,a=media.stream(info,"video"),media.stream(info,"audio")
     try:
@@ -762,6 +792,9 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
     timing check, and the slow second FFmpeg pass would defeat the
     point of a fast draft). Expects 960x540 for "16:9" and 540x960
     for "9:16"."""
+    if type(frames) is not int or frames<=0:
+        raise media.MediaError("検証する区間のフレーム数が不正です")
+    media.verify_candidate(path)
     info=media.probe(path,ffprobe,count=True)
     v,a=media.stream(info,"video"),media.stream(info,"audio")
     try:
@@ -810,7 +843,18 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     stopped for it.
     """
     style=validate_style(style)
+    if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
+            or type(shot.get("output_end")) is not int:
+        raise media.MediaError("ショットの区間が不正です")
+    if not isinstance(filename,str) or not filename.strip() \
+            or "/" in filename or "\\" in filename or filename in (".",".."):
+        raise media.MediaError("区間ファイル名が不正です")
+    root=Path(root)
+    if not root.is_dir():
+        raise media.MediaError("描画先フォルダがありません")
     n=shot["output_end"]-shot["output_start"]
+    if n<1:
+        raise media.MediaError("ショットの区間が不正です")
     dest=root/filename
     if dest.exists():raise media.MediaError("segment destination already exists")
     fallback={"style":"clean","grade":0.,"accent":0.}
@@ -824,6 +868,9 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
         rendered=None
         last_exc=None
         for enc in attempts:
+            # fix26-8: delete any stale try-candidate before drawing
+            # (render_segment also does), so -n can never adopt it.
+            media.prepare_candidate(candidate)
             try:
                 segment_kwargs={}
                 if progress_fraction is not None:
@@ -851,8 +898,15 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
             if candidate.exists():candidate.unlink()
             if index or style==fallback:raise
             continue
-        # Candidate is private to this new work directory.
+        # Candidate is private to this new work directory. Verify
+        # existence/size/duration once more before it becomes the
+        # segment (verify_segment above already checked frames).
+        media.verify_candidate(candidate,expected_seconds=n/FPS,
+                               ffprobe=ffprobe,tolerance=0.15)
+        if dest.exists() or dest.is_symlink():
+            raise media.MediaError("segment destination already exists")
         candidate.rename(dest)
+        media.verify_candidate(dest)
         # The fallback flag describes the successful render only: True
         # when NVENC was selected but this segment was saved by the
         # libx264 retry. A failed NVENC attempt on an earlier style
@@ -944,18 +998,32 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
     (verify_output) takes the aspect, so a vertical output is checked
     against 1080x1920 instead of 1920x1080.
     """
+    if not isinstance(plan,dict) or type(plan.get("duration_frames")) is not int \
+            or plan["duration_frames"]<=0 or not isinstance(plan.get("shots"),list) \
+            or not plan["shots"]:
+        raise media.MediaError("結合する計画が不正です")
+    media._finite_number(start,"楽曲の開始位置")
+    if start<0:
+        raise media.MediaError("楽曲の開始位置が不正です")
+    if isinstance(segments,(str,bytes)) or not segments:
+        raise media.MediaError("結合する区間がありません")
+    root=Path(root)
+    if not root.is_dir():
+        raise media.MediaError("結合先フォルダがありません")
     n=plan["duration_frames"];d=sec(n)
     # Fixed safe filenames only, 0-based sequential segment ordering.
     if len(segments)!=len(plan["shots"]):raise media.MediaError("segment count mismatch")
     for i,name in enumerate(segments):
         if name!=f"segment-{i:04d}.mov":
             raise media.MediaError("invalid segment name")
-    lst=root/"segments.ffconcat"
+    # fix26-8: stale concat list / candidate from an earlier attempt
+    # in a reused work directory must not block or be adopted.
+    lst=media.prepare_candidate(root/"segments.ffconcat")
     with lst.open("x",encoding="ascii") as f:
         f.write("ffconcat version 1.0\n")
         for name,shot in zip(segments,plan["shots"]):
             f.write(f"file '{name}'\nduration {sec(shot['output_end']-shot['output_start'])}\n")
-    candidate=root/"candidate.mp4"
+    candidate=media.prepare_candidate(root/"candidate.mp4")
     music_expr,sfx_events=_music_presentation(plan)
     if music_expr is None:
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
@@ -983,6 +1051,8 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
                 "-ar","48000","-ac","2","-movflags","+faststart",candidate],timeout=1200,
                 progress_fraction=progress_fraction,
                 total_seconds=float(d) if progress_fraction is not None else None)
+    media.verify_candidate(candidate,expected_seconds=float(d),
+                           ffprobe=ffprobe,tolerance=0.15)
     progress("下書きの軽い確認中" if draft else "最終MP4の客観品質検査中")
     if draft:
         info=media.probe(candidate,ffprobe)

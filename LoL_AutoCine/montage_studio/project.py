@@ -31,6 +31,8 @@ OUTPUT_MODES=("horizontal","vertical","both")
 def output_mode_of(project):
     """Validated output_mode for a project dict. Unknown values fail
     loudly instead of silently rendering the wrong orientation."""
+    if not isinstance(project,dict):
+        raise PlanError("制作情報が不正です")
     mode=project.get("output_mode","horizontal")
     if mode not in OUTPUT_MODES:
         raise PlanError("出力モードが不正です（horizontal / vertical / both）")
@@ -270,10 +272,7 @@ def _climax_frame(result, project, sec):
         return None
     override = project.get("climax_override")
     if override is not None:
-        try:
-            t = float(override)
-        except (TypeError, ValueError):
-            raise PlanError("クライマックス時刻は秒数で入力してください")
+        t = number(override, "climax override")
         if not 0 <= t < sec:
             raise PlanError("クライマックス時刻は選択区間の範囲内で入力してください")
         return int(round(t * FPS))
@@ -404,8 +403,23 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     When the exclusion leaves no kill for the plan, prepare() fails
     loudly with a clear message instead of building an empty plan.
     """
-    if not isinstance(project,dict) or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
+    if not isinstance(project,dict) or not project \
+            or project.get("schema")!="AC_MONTAGE_PROJECT_V1":
         raise PlanError("unsupported project schema")
+    if not project.get("music") or (isinstance(project.get("music"),str)
+                                    and not project["music"].strip()):
+        raise PlanError("楽曲ファイルが指定されていません")
+    if exclude_event_ids is not None and isinstance(
+            exclude_event_ids,(str,bytes,dict)):
+        raise PlanError("除外イベントID一覧が不正です")
+    if "preferences" in project and not isinstance(
+            project["preferences"],dict):
+        raise PlanError("制作設定（preferences）が不正です")
+    if "beats" in project and (not isinstance(project["beats"],(list,tuple))
+                               or not project["beats"]):
+        raise PlanError("ビート一覧が空です")
+    if "sync" in project and not isinstance(project["sync"],dict):
+        raise PlanError("同期情報（sync）が不正です")
     input_mode=project.get("input_mode","both")
     if input_mode not in ("both","recording_only","replay_only"):
         raise PlanError("input_mode must be 'both', 'recording_only' or 'replay_only'")
@@ -453,9 +467,12 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         spec=project["dor_clips"]
         if not isinstance(spec,dict) or not spec.get("clips"):
             raise PlanError("dor.ggクリップ情報が不正です。フォルダを読み込み直してください")
-        game_length=float(spec.get("game_length") or 0)
+        game_length=number(spec.get("game_length"),"game length") \
+            if spec.get("game_length") is not None else 0
         if game_length<5:
             raise PlanError("試合長が分かりません。dor.ggフォルダを読み込み直してください")
+        if not project.get("recording"):
+            raise PlanError("録画ファイルが指定されていません")
         video=media.local_file(project["recording"],VIDEO)
         sync=Sync(match0=0.0,video0=0.0,match1=game_length,video1=game_length)
         combined=project.get("sync_method")=="COMBINED_DOR_JSON"
@@ -470,6 +487,8 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         events=scan_rows(load_json(project["events_json"]))
         vf=int(game_length*FPS+1e-6)
     else:
+        if not project.get("recording"):
+            raise PlanError("録画ファイルが指定されていません")
         video=media.local_file(project["recording"],VIDEO)
         source_info=media.probe(video,ffprobe)
         media.stream(source_info,"audio")  # never silently discard game audio
@@ -525,9 +544,10 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                     sync_report["sync_offset_seconds"]=sync.video0-sync.match0
             if sync.video1>vf/FPS:raise PlanError("sync anchor outside video duration")
             events=scan_rows(load_json(project["events_json"]))
-    aliases=project["player_aliases"]
-    if not isinstance(aliases,list) or not all(isinstance(a,str) for a in aliases):
-        raise PlanError("player_aliases must be a list of strings")
+    aliases=project.get("player_aliases")
+    if not isinstance(aliases,list) or not aliases or not all(
+            isinstance(a,str) and a.strip() for a in aliases):
+        raise PlanError("対象プレイヤーの名前（player_aliases）が空です")
     events, manual_rows=_merge_manual_events(project,events)
     if recording_only:
         # Manual kills are the only event source in this mode. Zero
@@ -566,7 +586,10 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
     manual_applied, manual_dropped=_manual_outcome(
         manual_rows,selected,aliases,sync,progress)
     overrides=project.get("preferences",{})
-    prefs=Preferences(**overrides)
+    try:
+        prefs=Preferences(**overrides)
+    except TypeError as exc:
+        raise PlanError(f"制作設定（preferences）が不正です：{exc}") from exc
     reference_report={"status":"NOT_REGISTERED"}
     if reference:
         if reference.startswith(("https://","http://")):
@@ -658,7 +681,11 @@ def revise_plan(plan,begin_seconds,end_seconds,*,camera_factor=None,grade=None):
     Actual partial re-render/cached capture is a separate later milestone.
     """
     import copy
-    if plan.get("schema")!="AC_MONTAGE_PLAN_V1":raise PlanError("invalid plan")
+    if not isinstance(plan,dict) or plan.get("schema")!="AC_MONTAGE_PLAN_V1" \
+            or type(plan.get("duration_frames")) is not int \
+            or plan["duration_frames"]<=0 \
+            or not isinstance(plan.get("shots"),list) or not plan["shots"]:
+        raise PlanError("invalid plan")
     begin=number(begin_seconds,"begin");end=number(end_seconds,"end")
     if not 0<=begin<end<=plan["duration_frames"]/FPS+.000001:raise PlanError("invalid revision range")
     if camera_factor is None and grade is None:raise PlanError("revision has no requested change")

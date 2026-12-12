@@ -145,9 +145,10 @@ class TestBeatFallback(unittest.TestCase):
         # plan exceeds the section and says so, but still produces.
         plan = make_plan(impacts([100.0, 200.0, 300.0, 400.0]), SYNC,
                          VIDEO_FRAMES, [20.0, 24.0, 28.0], 4 * FPS)
-        self.assertEqual(len(plan["shots"]), 4)
+        # Plan is truncated to the music section at planning time.
+        self.assertEqual(len(plan["shots"]), 1)
         assert_gapless(self, plan)
-        self.assertGreater(plan["duration_frames"], 4 * FPS)
+        self.assertLessEqual(plan["duration_frames"], 4 * FPS)
         self.assertTrue(any("BGMが終わります" in w
                             for w in plan["warnings"]))
 

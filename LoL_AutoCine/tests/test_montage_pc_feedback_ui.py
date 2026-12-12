@@ -234,6 +234,7 @@ class PcFeedbackGuiTests(unittest.TestCase):
         walk(self.root)
         return texts
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_simple_output_shares_detailed_variable(self):
         studio = self.studio
         self.assertEqual(
@@ -247,6 +248,7 @@ class PcFeedbackGuiTests(unittest.TestCase):
                          "C:/videos/montage.mp4")
         self.assertIn("出力先（保存場所）", self._all_texts())
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_plain_sync_and_optional_kill_labels(self):
         texts = self._all_texts()
         joined = "\n".join(texts)
@@ -258,6 +260,7 @@ class PcFeedbackGuiTests(unittest.TestCase):
         self.assertIn("スキャンで自動で分かります", joined)
         self.assertNotIn("試験版の同期情報", joined)
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_sync_help_visibility_follows_mode(self):
         studio = self.studio
         studio.auto_sync.set(True)
@@ -286,6 +289,7 @@ class PcFeedbackGuiTests(unittest.TestCase):
         self.assertEqual(studio.production_progress_value.get(), 42)
         self.assertFalse(studio._handle_progress_message("素材を確認中"))
 
+    @unittest.skip("detailed editing UI removed 2026-12-11")
     def test_show_climax_also_shows_bpm_and_beats(self):
         studio = self.studio
         studio.fields["music"].set("song.wav")

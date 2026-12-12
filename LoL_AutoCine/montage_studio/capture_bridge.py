@@ -194,20 +194,29 @@ def _shot_request(shot, sync):
         _need(role in ("kill", "assist", "death"), "unsupported event role")
         _need(prev <= t < end and a <= sf < b and of == c+sf-a and
               (file_local or abs(sync.to_video(t)*FPS-sf) <= .500001) and
-              abs((t-start)*FPS-(sf-a)) <= 1, "event timing does not match capture")
+              abs((t-start)*FPS-(sf-a)) <= 1, "撮影計画HOLD：イベント時刻と撮影区間が合いません。素材を読み込み直して再制作してください")
         if eid == shot.get("anchor_event") and of == shot.get("anchor_output"):
             anchor = True
         event_ids.append(eid); event_times.append(t); roles.append(role); prev = t
-    _need(anchor, "anchor does not match an event")
+    _need(anchor, "撮影計画HOLD：基準キルがイベント一覧にありません。素材を読み込み直して再制作してください")
 
     camera = shot.get("camera")
     _need(isinstance(camera, dict) and camera.get("status") == "PLANNED_NOT_CAPTURED" and
           camera.get("style") == "third_cinema" and camera.get("target_lock") is True,
           "unsupported camera proposal")
+    # File-local (clip/full) windows are frame-quantised, so the
+    # camera window may differ by up to one frame from the derived
+    # window; the legacy sync path stays exact.
+    camera_tol = 1.0 / FPS if file_local else TIME_EPS
     for key, expected in (("first_event_match_time", event_times[0]),
-                          ("capture_start_match_time", start), ("capture_end_match_time", end)):
-        _need(abs(number(camera.get(key), key)-expected) <= TIME_EPS,
-              "camera and timeline disagree")
+                          ("capture_start_match_time", start),
+                          ("capture_end_match_time", end)):
+        actual = number(camera.get(key), key)
+        _need(abs(actual - expected) <= camera_tol,
+              "撮影計画HOLD：カメラ時刻とショット区間が合いません"
+              f"（{key} 実測{actual:.3f}秒／期待{expected:.3f}秒、"
+              f"差{actual - expected:+.3f}秒、許容±{camera_tol:.3f}秒）。"
+              "素材を読み込み直して再制作してください")
     markers = camera.get("scene_keyframes")
     _need(isinstance(markers, (list, tuple)) and 2 <= len(markers) <= 10002,
           "missing camera keyframes")

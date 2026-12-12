@@ -169,6 +169,9 @@ def sanitize_preset_name(name):
 
 def preset_path(projects_dir, name):
     """Path of a named preset file inside the projects folder."""
+    if projects_dir is None or (isinstance(projects_dir,str)
+                                and not projects_dir.strip()):
+        raise ValueError("プリセットの保存先フォルダが空です")
     return Path(projects_dir) / (sanitize_preset_name(name) + ".json")
 
 
@@ -185,6 +188,8 @@ def list_presets(projects_dir):
 def save_preset(path, values):
     """Write a preset file (atomic: temp file + replace). The values
     are validated first, so a bad preset never reaches the disk."""
+    if path is None or (isinstance(path,str) and not path.strip()):
+        raise ValueError("プリセットの保存先が空です")
     payload = {"schema": PRESET_SCHEMA,
                "values": validate_preset_values(values)}
     target = Path(path)
@@ -204,6 +209,8 @@ def load_preset(path):
     "no preset yet" from a corrupt file); a bad schema or bad values
     raises ValueError.
     """
+    if path is None or (isinstance(path,str) and not path.strip()):
+        raise ValueError("プリセットのパスが空です")
     target = Path(path)
     try:
         raw = target.read_text(encoding="utf-8")
@@ -246,6 +253,11 @@ def one_click_output_path(output_dir, recording_path, output_mode="horizontal"):
     must be free too (produce() validates it upfront). A missing
     output folder or an empty recording stem fails loudly.
     """
+    if output_mode not in ("horizontal","vertical","both"):
+        raise PlanError("出力モードが不正です（horizontal / vertical / both）")
+    if recording_path is None or (isinstance(recording_path,str)
+                                  and not recording_path.strip()):
+        raise PlanError("録画ファイルが指定されていません")
     recording = Path(recording_path)
     stem = recording.stem
     if not stem:
@@ -277,6 +289,8 @@ def auto_output_path(output_dir, champion="", recording_path="",
     while the file, its ``.autocine`` root, or the Shorts sibling
     already exists. Never overwrites.
     """
+    if output_mode not in ("horizontal","vertical","both"):
+        raise PlanError("出力モードが不正です（horizontal / vertical / both）")
     directory = Path(output_dir) if output_dir else None
     if directory is None or not directory.is_dir():
         raise PlanError("保存先フォルダを選択してください")
@@ -315,6 +329,8 @@ def instruction_for_mode(mode, instruction):
     field (fully automatic); 指示する / 部分修正 use it as-is."""
     if mode not in MODES:
         raise ValueError("制作モードが不正です")
+    if not isinstance(instruction,str):
+        raise ValueError("制作の指示は文字列で指定してください")
     return "" if mode == MODE_AUTO else instruction
 
 

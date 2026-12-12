@@ -1429,6 +1429,9 @@ class Studio:
             self.replay_flow.same_match_confirmed=True
         self._scanning=True
         self._scan_stop.clear()
+        # Snapshot plain state on the main thread too: the worker
+        # must not observe a later ROFL switch mid-scan.
+        rofl_path=self.replay_flow.rofl_path
         self._simple_scan_btn.configure(state="disabled")
         self._simple_scan_stop_btn.configure(state="normal")
         self.simple_scan_status.set("スキャン中…（リプレイを8倍速で再生しています）")
@@ -1443,7 +1446,7 @@ class Studio:
                     # the client on the real machine).
                     result=scan_match(api,progress=lambda *a:self.messages.put(("scan_progress",a)),
                                       stop=self._scan_stop,
-                                      rofl_path=self.replay_flow.rofl_path)
+                                      rofl_path=rofl_path)
                 finally:
                     api.close()
                 self.messages.put(("scan_done",result))
@@ -2055,7 +2058,8 @@ class Studio:
         """
         return
 
-    def _detect_sync_sync(self, progress=lambda s: None):
+    def _detect_sync_sync(self, progress=lambda s: None,
+                          recording=None, same_match=None):
         """Detect the sync by auto clock-OCR (synchronous core).
 
         Returns (sync, error): sync is a planner.Sync, or None when
@@ -2064,17 +2068,27 @@ class Studio:
         otherwise runs read_clock_sync_auto() once and caches it.
         progress is a plain callback (no tkinter use here) so the
         caller can show progress on its own thread.
+
+        ``recording`` / ``same_match`` are main-thread snapshots of
+        the Tk variables: worker-thread callers MUST pass them (a
+        worker must never read Tk vars).  The None defaults read the
+        vars directly and are only for synchronous main-thread
+        callers (_manual_anchors).
         """
         from . import media
         from .project import VIDEO
         from .sync_ocr import read_clock_sync_auto
-        recording = self.fields["recording"].get().strip()
+        if recording is None:
+            recording = self.fields["recording"].get()
+        recording = recording.strip()
         if not recording:
             return None, "録画を登録してください"
         cached = self.derived_sync.get(recording)
         if cached is not None:
             return cached, None
-        if not self.same_match.get():
+        if same_match is None:
+            same_match = self.same_match.get()
+        if not same_match:
             return None, "同じ試合の連続録画であることを確認してください"
         try:
             ffmpeg, _ffprobe = media.tools()
@@ -2119,12 +2133,14 @@ class Studio:
             return
         self._detecting = True
         self.sync_status.set("時刻合わせを自動検出中…（録画画面の試合時計を読み取っています。最大1〜2分かかります）")
-        pass
+        # Snapshot Tk state on the main thread for the worker.
+        same_match = self.same_match.get()
 
         def worker():
             try:
                 sync, error = self._detect_sync_sync(
-                    lambda s: self.messages.put(("progress", s)))
+                    lambda s: self.messages.put(("progress", s)),
+                    recording=recording, same_match=same_match)
                 if error is not None:
                     self.messages.put(("sync_failed", error))
                 else:
@@ -2939,6 +2955,11 @@ class Studio:
         return opts
 
     def _launch(self,job):
+        # ``job`` runs in the worker thread, so anything it reads
+        # (including lambda arguments, which are only evaluated when
+        # the worker calls the lambda) must be snapshotted by the
+        # caller on this main thread first -- never Tk vars or
+        # mutable GUI state objects such as effects_state.
         self.running=True;self.stop.clear()
         self.preview_build_btn.configure(state="disabled")
         # The simple frame's start / one-click / stop buttons mirror the
@@ -3096,11 +3117,19 @@ class Studio:
             "場面の選び方：キル＋アシスト（アシスト場面も入ります）"
             if self.simple_include_assists.get()
             else "場面の選び方：キルだけ")
+        # Snapshot effects on the main thread: the lambda body is
+        # evaluated in the worker thread, where reading the mutable
+        # effects_state would race the GUI.  (instruction / preset /
+        # model / capture scope are already snapshotted into opts
+        # by settings() above, on this thread.)
+        effects_snapshot=dict(self.effects_state.effects_dict())
+        callout_snapshot=self.effects_state.callout
+        effects_auto_snapshot=self.effects_state.is_auto
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
                                                   exclude_event_ids=excluded,
-                                                  effects=self.effects_state.effects_dict(),
-                                                  callout=self.effects_state.callout,
-                                                  effects_auto=self.effects_state.is_auto,**opts))
+                                                  effects=effects_snapshot,
+                                                  callout=callout_snapshot,
+                                                  effects_auto=effects_auto_snapshot,**opts))
 
     def start_revision(self):
         if self.running:return
@@ -3164,9 +3193,13 @@ class Studio:
             messagebox.showwarning("手動イベント","手動イベントファイルがありません。先にキル時刻を追加・修正して保存してください");return
         output=filedialog.asksaveasfilename(defaultextension=".mp4",filetypes=[("MP4","*.mp4")],confirmoverwrite=False)
         if not output:return
+        # Snapshot Tk vars on the main thread: the lambda body is
+        # evaluated in the worker thread.
+        instruction_snapshot=self.instruction.get()
+        preset_snapshot=self.preset.get()
         self._launch(lambda stop,progress:revise_events(
             manifest,output,manual_events_json=mpath,
-            instruction=self.instruction.get(),preset=self.preset.get(),
+            instruction=instruction_snapshot,preset=preset_snapshot,
             stop=stop,progress=progress))
 
     # ------------------------------------------------------------------
@@ -3789,6 +3822,44 @@ class Studio:
         return scope if scope in ("off","scan","first","all","auto") \
             else "off"
 
+    def _restore_preview_buttons(self):
+        """Undo build_preview's flag/button changes (main thread).
+
+        Best-effort per widget: one failing configure must not stop
+        the flag or the remaining buttons from being restored, so
+        the GUI can never be left with production permanently
+        disabled after a preview failure.  The one-click button
+        returns to its preset-dependent state; the play button is
+        enabled only when a ready draft actually exists.
+        """
+        self._preview_building = False
+        for name in ("preview_build_btn", "simple_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
+        try:
+            self._refresh_oneclick_button()
+        except Exception:
+            btn = getattr(self, "simple_oneclick_btn", None)
+            if btn is not None:
+                try:
+                    btn.configure(state="normal")
+                except Exception:
+                    pass
+        btn = getattr(self, "preview_play_btn", None)
+        if btn is not None:
+            try:
+                ready = self.preview_state.is_ready()
+            except Exception:
+                ready = False
+            try:
+                btn.configure(state="normal" if ready else "disabled")
+            except Exception:
+                pass
+
     def build_preview(self):
         """Build the draft preview in a worker thread (section 05).
 
@@ -3796,48 +3867,65 @@ class Studio:
         immediately, then renders the draft video. Results arrive
         through poll() so the GUI stays responsive. While a draft is
         building, production start is disabled (CPU contention); while
-        a production runs, this button is disabled."""
+        a production runs, this button is disabled.
+
+        Any failure before the worker is running -- project
+        building, snapshots, draft cleanup, button updates, or the
+        thread start itself -- restores the building flag and every
+        button and is reported in the status line / log instead of
+        leaving the GUI stuck disabled (or crashing on a widget
+        that no longer exists)."""
         if self.running or self._preview_building:
             return
-        project = self._preview_project()
-        if project is None:
-            return
-        # Snapshot the unchecked kills on the Tk main thread, using
-        # exactly the same simple/detailed decision as production
-        # start. The worker must not read the edit-mode var or the
-        # checkbox state after the user has moved on.
-        excluded = kill_exclude_event_ids(self._active_kill_flow(),
-                                          self._is_simple_mode())
-        capture_scope = self._preview_capture_scope(project)
-        # Snapshot direction/effects on the Tk main thread; the
-        # worker must not read Tk vars after the user has moved on.
-        direction_snapshot = {
-            "instruction": self.instruction.get(),
-            "preset": self.preset.get(),
-            "effects": self.effects_state.effects_dict(),
-            "callout": self.effects_state.callout,
-            "effects_auto": self.effects_state.is_auto,
-        }
-        # A rebuild discards the previous draft: its plan is stale now.
-        self._cleanup_preview_draft()
-        self.stop_preview(silent=True)
-        self._preview_building = True
-        self.preview_build_btn.configure(state="disabled")
+        try:
+            project = self._preview_project()
+            if project is None:
+                return
+            # Snapshot the unchecked kills on the Tk main thread, using
+            # exactly the same simple/detailed decision as production
+            # start. The worker must not read the edit-mode var or the
+            # checkbox state after the user has moved on.
+            excluded = kill_exclude_event_ids(self._active_kill_flow(),
+                                              self._is_simple_mode())
+            capture_scope = self._preview_capture_scope(project)
+            # Snapshot direction/effects on the Tk main thread; the
+            # worker must not read Tk vars after the user has moved on.
+            direction_snapshot = {
+                "instruction": self.instruction.get(),
+                "preset": self.preset.get(),
+                "effects": dict(self.effects_state.effects_dict()),
+                "callout": self.effects_state.callout,
+                "effects_auto": self.effects_state.is_auto,
+            }
+            # A rebuild discards the previous draft: its plan is stale now.
+            self._cleanup_preview_draft()
+            self.stop_preview(silent=True)
+            self._preview_building = True
+            self.preview_build_btn.configure(state="disabled")
+            self.simple_btn.configure(state="disabled")
+            self.simple_oneclick_btn.configure(state="disabled")
+            self.preview_play_btn.configure(state="disabled")
+            self.preview_status.set("下書きプレビュー：計画を作成中…")
+            self._set_production_progress(0,"下書きプレビュー準備中")
 
-        self.simple_btn.configure(state="disabled")
-        self.simple_oneclick_btn.configure(state="disabled")
-        self.reveventsbtn.configure(state="disabled")
-        self.preview_play_btn.configure(state="disabled")
-        self.preview_status.set("下書きプレビュー：計画を作成中…")
-        self._set_production_progress(0,"下書きプレビュー準備中")
-
-        def worker():
+            def worker():
+                try:
+                    self._preview_worker(project, excluded, capture_scope,
+                                         direction_snapshot)
+                except Exception as e:
+                    self.messages.put(("preview_failed", str(e)))
+            threading.Thread(target=worker, daemon=True).start()
+        except Exception as e:
+            self._restore_preview_buttons()
+            msg = f"下書きプレビューの作成に失敗しました：{e}"
             try:
-                self._preview_worker(project, excluded, capture_scope,
-                                     direction_snapshot)
-            except Exception as e:
-                self.messages.put(("preview_failed", str(e)))
-        threading.Thread(target=worker, daemon=True).start()
+                self.preview_status.set(msg)
+            except Exception:
+                pass
+            try:
+                self.append(msg)
+            except Exception:
+                pass
 
     def _preview_worker(self, project, exclude_event_ids=None,
                         capture_scope="off", direction_snapshot=None):
@@ -3852,14 +3940,20 @@ class Studio:
                     progress=lambda s: self.messages.put(("progress", s))))
             model = timeline_model(plan, capture_scope=capture_scope)
             # Rule-based direction only: the preview must never wait
-            # on an Ollama call.
-            snap = direction_snapshot or {
-                "instruction": self.instruction.get(),
-                "preset": self.preset.get(),
-                "effects": self.effects_state.effects_dict(),
-                "callout": self.effects_state.callout,
-                "effects_auto": self.effects_state.is_auto,
+            # on an Ollama call.  The snapshot is taken by
+            # build_preview on the main thread; when it is missing
+            # (direct/headless callers) fall back to the fresh-GUI
+            # defaults -- never read Tk vars or effects_state here,
+            # this runs in the worker thread.
+            snap = {
+                "instruction": "",
+                "preset": "auto",
+                "effects": {},
+                "callout": False,
+                "effects_auto": True,
             }
+            if direction_snapshot:
+                snap.update(direction_snapshot)
             style, _info = choose_direction(snap["instruction"],
                                             snap["preset"], model=None)
             # Section 07 effects apply to the draft too (the same
@@ -4185,239 +4279,287 @@ class Studio:
         self.status.set(f"{label}（{value:.0f}%）")
         return True
 
+    def _log_poll_error(self, context, error):
+        """Record a poll() failure in the log / status (best effort).
+
+        Each sink is guarded separately: a broken log widget must
+        not hide the status update, and neither may stop poll().
+        """
+        msg = f"内部処理でエラーが起きました（{context}）：{error}"
+        try:
+            self.append(msg)
+        except Exception:
+            pass
+        try:
+            self.status.set(msg)
+        except Exception:
+            pass
+
     def poll(self):
+        """Drain worker messages; never let one bad message kill us.
+
+        Each message is handled in its own try/except: a handler
+        exception is logged and the next message is still
+        processed.  queue.Empty is the normal end of the drain.
+        The ffplay-exit check is guarded the same way, and the
+        next poll is re-registered in a finally block so the
+        async loop survives any of the above.
+        """
         try:
             while True:
-                tag,data=self.messages.get_nowait()
-                if tag=="progress":
-                    if not self._handle_progress_message(data):
-                        self.status.set(data);self.append(data)
-                elif tag=="sync_detected":
-                    self._detecting=False
-                    pass
-                    self._show_derived_sync(data)
-                    # A new sync changes the plan: the draft is stale.
-                    self._mark_preview_stale()
-                elif tag=="sync_failed":
-                    self._detecting=False
-                    pass
-                    msg=f"自動同期に失敗しました：{data}。手動アンカー（試合の時刻と録画の時刻の対応）を入力してください"
-                    self.sync_status.set(msg);self.append(msg)
-                    messagebox.showwarning("自動同期",msg)
-                    self._show_simple_sync_fail(data)
-                elif tag=="climax_detected":
-                    self._climax_detecting=False
-                    pass
-                    self._show_climax(*data)
-                    # A climax result is display-only here; the plan
-                    # detects on its own selected section, so the draft
-                    # is not marked stale.
-                elif tag=="climax_failed":
-                    self._climax_detecting=False
-                    pass
-                    error,auto=(data if isinstance(data,tuple)
-                                else (data,False))
-                    msg=f"盛り上がり・BPM・ビートの検出に失敗しました：{error}"
-                    self.climax_status.set(msg)
-                    self.beat_status.set("BPM・ビート：検出できませんでした")
-                    self.music_auto_status.set(
-                        msg+"（制作開始時に再確認します）")
-                    self.append(msg)
-                    if not auto:
-                        messagebox.showwarning("盛り上がり・BPM",msg)
-                elif tag=="replay_players":
-                    players,warning,method,rofl=data
-                    self._replay_loading=False
-                    self.replay_flow.set_players(players,warning)
-                    self._simple_player_list.delete(0,"end")
-                    for player in players:
-                        self._simple_player_list.insert("end",player.label())
-                    self.simple_status.set(f"リプレイを読み込みました（{method}）：{Path(rofl).name}／{len(players)}人")
-                    self._simple_player_note.configure(text=warning or "対象を1人クリックして選んでください")
-                    self.append(f"リプレイを読み込みました（{method}）：{rofl}／{len(players)}人")
-                    if warning:
-                        self.append(warning)
-                    self._after_replay_players()
-                elif tag=="replay_auto_loaded":
-                    players,warning,basis,rofl=data
-                    self._replay_loading=False
-                    self._invalidate_combined(
-                        "リプレイが変わったため、確認し直してください")
-                    self.replay_flow.load_rofl(Path(rofl))
-                    self.fields["replay"].set(rofl)
-                    self.replay_flow.set_players(players,warning)
-                    self._simple_player_list.delete(0,"end")
-                    for player in players:
-                        self._simple_player_list.insert(
-                            "end",player.label())
-                    msg=(f"起動中のリプレイを自動で読み取りました"
-                         f"（{basis}）：{Path(rofl).name}／{len(players)}人")
-                    self.simple_status.set(msg)
-                    self.append(msg)
-                    self._after_replay_players()
-                elif tag=="replay_auto_candidate":
-                    self._replay_loading=False
-                    msg=("起動中のリプレイが見つからなかったため、"
-                         f"最新のリプレイを読み込みます：{Path(data).name}")
-                    self.simple_status.set(msg)
-                    self.append(msg)
-                    self._start_rofl_load(Path(data))
-                elif tag=="replay_auto_none":
-                    self._replay_loading=False
-                    msg=("起動中のリプレイも、リプレイフォルダの"
-                         ".roflも見つかりませんでした。"
-                         "LoLクライアントでリプレイを再生するか、"
-                         "「選択」で.roflを選んでください")
-                    self.simple_status.set(msg)
-                    self.append(msg)
-                elif tag=="replay_failed":
-                    self._replay_loading=False
-                    self.simple_status.set(f"リプレイを読み込めませんでした：{data}")
-                    self.append(f"リプレイを読み込めませんでした：{data}")
-                    messagebox.showwarning("リプレイの読み込み",f"リプレイを読み込めませんでした：{data}")
-                elif tag=="scan_progress":
-                    pct,cur,length,_n_events,n_kills=data
-                    self.simple_scan_status.set(
-                        f"スキャン中… {pct:.0f}%（{int(cur//60):02d}:{cur%60:04.1f} / "
-                        f"{int(length//60):02d}:{length%60:04.1f}・キル {n_kills}件）")
-                elif tag=="scan_done":
-                    self._scanning=False
-                    self._simple_scan_btn.configure(state="normal")
-                    self._simple_scan_stop_btn.configure(state="disabled")
-                    try:
-                        self._finish_scan(data)
-                    except PlanError as e:
-                        self.simple_scan_status.set(str(e))
-                        self.append(str(e))
-                        messagebox.showwarning("スキャン",str(e))
-                elif tag=="scan_failed":
-                    self._scanning=False
-                    self._simple_scan_btn.configure(state="normal")
-                    self._simple_scan_stop_btn.configure(state="disabled")
-                    self.simple_scan_status.set(f"スキャンに失敗しました：{data}")
-                    self.append(f"スキャンに失敗しました：{data}")
-                    messagebox.showwarning("スキャン",str(data))
-                elif tag=="dor_loaded":
-                    self._dor_loading=False
-                    flow,export_path=data
-                    self._finish_dor_load(flow,export_path)
-                elif tag=="dor_failed":
-                    self._dor_loading=False
-                    self._pending_preset_restore=None
-                    self.dor_status.set(
-                        f"dor.gg録画とJSONを読み込めませんでした：{data}")
-                    self.append(
-                        f"dor.gg録画とJSONを読み込めませんでした：{data}")
-                    messagebox.showwarning(
-                        "dor.gg読み込み",
-                        f"dor.gg録画とJSONを読み込めませんでした：{data}")
-                elif tag=="preview_plan":
-                    plan, model, key = data
-                    self._apply_music_section(plan)
-                    self._show_plan_beats(plan)
-                    self.preview_state.set_building(plan, key)
-                    self.preview_timeline = model
-                    self._preview_selected = model["shots"][0]["shot_id"] if model["shots"] else None
-                    self.preview_status.set("下書きプレビュー：タイムラインを表示中（下書き描画中）")
-                    self._refresh_preview_window()
-                elif tag=="preview_thumbnails":
-                    self.preview_thumbs = data
-                    self._refresh_preview_window()
-                elif tag=="preview_progress":
-                    if self._handle_progress_message(data):
-                        self.preview_status.set(
-                            f"下書きプレビュー：{self.production_progress_label.get()}")
-                    else:
-                        self.preview_status.set(data)
-                elif tag=="preview_ready":
-                    self._preview_building=False
-                    self.simple_btn.configure(state="normal")
-                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
-                    if self.preview_state.state == "building":
-                        self._preview_root = data["root"]
-                        self.preview_state.set_ready(data["draft_path"])
-                        qa = data["qa"]
-                        self._set_production_progress(100,"下書きプレビュー完成")
-                        self.preview_status.set(f"下書きプレビュー：再生できます（{qa.get('width', 960)}×{qa.get('height', 540)}・60fps・{qa.get('video_seconds', 0):.1f}秒）")
-                        self.preview_play_btn.configure(state="normal")
-                    else:
-                        # Became stale while building: discard the fresh draft.
-                        discard_draft(data["root"])
-                        self.preview_status.set("下書きプレビュー：古いプレビューです — 作り直してください")
-                    self._refresh_preview_window()
-                elif tag=="preview_failed":
-                    self._preview_building=False
-                    self.simple_btn.configure(state="normal")
-                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
-                    self.preview_state.clear()
-                    self.production_progress_label.set(
-                        f"制作進捗 {self.production_progress_value.get():.0f}%｜下書きプレビュー停止")
-                    self.preview_status.set(f"下書きプレビューの作成に失敗しました：{data}")
-                    self.append(f"下書きプレビューの作成に失敗しました：{data}")
-                    self._refresh_preview_window()
-                elif tag=="preview_no_draft":
-                    self._preview_building=False
-                    self.simple_btn.configure(state="normal")
-                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
-                    self.production_progress_label.set(
-                        f"制作進捗 {self.production_progress_value.get():.0f}%｜タイムラインのみ")
-                    self.preview_status.set(data + "（タイムラインで確認してください）")
-                    self._refresh_preview_window()
+                try:
+                    message = self.messages.get_nowait()
+                except queue.Empty:
+                    break
+                tag = "?"
+                try:
+                    tag, data = message
+                    self._handle_poll_message(tag, data)
+                except Exception as e:
+                    self._log_poll_error(f"メッセージ {tag}", e)
+        except Exception as e:
+            self._log_poll_error("メッセージ受信", e)
+        finally:
+            try:
+                # Notice when the user closes the ffplay window.
+                if self._ffplay_proc is not None \
+                        and self._ffplay_proc.poll() is not None:
+                    self._ffplay_proc = None
+                    self.preview_stop_btn.configure(state="disabled")
+                    if self.preview_state.is_ready():
+                        self.preview_status.set("再生が終了しました")
+            except Exception as e:
+                self._log_poll_error("プレビュー再生の確認", e)
+            finally:
+                self.root.after(150, self.poll)
+
+    def _handle_poll_message(self, tag, data):
+        """Handle one worker message (main thread; may raise).
+
+        poll() isolates exceptions per message, so handlers here
+        do not need their own blanket try/except.
+        """
+        if tag=="progress":
+            if not self._handle_progress_message(data):
+                self.status.set(data);self.append(data)
+        elif tag=="sync_detected":
+            self._detecting=False
+            pass
+            self._show_derived_sync(data)
+            # A new sync changes the plan: the draft is stale.
+            self._mark_preview_stale()
+        elif tag=="sync_failed":
+            self._detecting=False
+            pass
+            msg=f"自動同期に失敗しました：{data}。手動アンカー（試合の時刻と録画の時刻の対応）を入力してください"
+            self.sync_status.set(msg);self.append(msg)
+            messagebox.showwarning("自動同期",msg)
+            self._show_simple_sync_fail(data)
+        elif tag=="climax_detected":
+            self._climax_detecting=False
+            pass
+            self._show_climax(*data)
+            # A climax result is display-only here; the plan
+            # detects on its own selected section, so the draft
+            # is not marked stale.
+        elif tag=="climax_failed":
+            self._climax_detecting=False
+            pass
+            error,auto=(data if isinstance(data,tuple)
+                        else (data,False))
+            msg=f"盛り上がり・BPM・ビートの検出に失敗しました：{error}"
+            self.climax_status.set(msg)
+            self.beat_status.set("BPM・ビート：検出できませんでした")
+            self.music_auto_status.set(
+                msg+"（制作開始時に再確認します）")
+            self.append(msg)
+            if not auto:
+                messagebox.showwarning("盛り上がり・BPM",msg)
+        elif tag=="replay_players":
+            players,warning,method,rofl=data
+            self._replay_loading=False
+            self.replay_flow.set_players(players,warning)
+            self._simple_player_list.delete(0,"end")
+            for player in players:
+                self._simple_player_list.insert("end",player.label())
+            self.simple_status.set(f"リプレイを読み込みました（{method}）：{Path(rofl).name}／{len(players)}人")
+            self._simple_player_note.configure(text=warning or "対象を1人クリックして選んでください")
+            self.append(f"リプレイを読み込みました（{method}）：{rofl}／{len(players)}人")
+            if warning:
+                self.append(warning)
+            self._after_replay_players()
+        elif tag=="replay_auto_loaded":
+            players,warning,basis,rofl=data
+            self._replay_loading=False
+            self._invalidate_combined(
+                "リプレイが変わったため、確認し直してください")
+            self.replay_flow.load_rofl(Path(rofl))
+            self.fields["replay"].set(rofl)
+            self.replay_flow.set_players(players,warning)
+            self._simple_player_list.delete(0,"end")
+            for player in players:
+                self._simple_player_list.insert(
+                    "end",player.label())
+            msg=(f"起動中のリプレイを自動で読み取りました"
+                 f"（{basis}）：{Path(rofl).name}／{len(players)}人")
+            self.simple_status.set(msg)
+            self.append(msg)
+            self._after_replay_players()
+        elif tag=="replay_auto_candidate":
+            self._replay_loading=False
+            msg=("起動中のリプレイが見つからなかったため、"
+                 f"最新のリプレイを読み込みます：{Path(data).name}")
+            self.simple_status.set(msg)
+            self.append(msg)
+            self._start_rofl_load(Path(data))
+        elif tag=="replay_auto_none":
+            self._replay_loading=False
+            msg=("起動中のリプレイも、リプレイフォルダの"
+                 ".roflも見つかりませんでした。"
+                 "LoLクライアントでリプレイを再生するか、"
+                 "「選択」で.roflを選んでください")
+            self.simple_status.set(msg)
+            self.append(msg)
+        elif tag=="replay_failed":
+            self._replay_loading=False
+            self.simple_status.set(f"リプレイを読み込めませんでした：{data}")
+            self.append(f"リプレイを読み込めませんでした：{data}")
+            messagebox.showwarning("リプレイの読み込み",f"リプレイを読み込めませんでした：{data}")
+        elif tag=="scan_progress":
+            pct,cur,length,_n_events,n_kills=data
+            self.simple_scan_status.set(
+                f"スキャン中… {pct:.0f}%（{int(cur//60):02d}:{cur%60:04.1f} / "
+                f"{int(length//60):02d}:{length%60:04.1f}・キル {n_kills}件）")
+        elif tag=="scan_done":
+            self._scanning=False
+            self._simple_scan_btn.configure(state="normal")
+            self._simple_scan_stop_btn.configure(state="disabled")
+            try:
+                self._finish_scan(data)
+            except PlanError as e:
+                self.simple_scan_status.set(str(e))
+                self.append(str(e))
+                messagebox.showwarning("スキャン",str(e))
+        elif tag=="scan_failed":
+            self._scanning=False
+            self._simple_scan_btn.configure(state="normal")
+            self._simple_scan_stop_btn.configure(state="disabled")
+            self.simple_scan_status.set(f"スキャンに失敗しました：{data}")
+            self.append(f"スキャンに失敗しました：{data}")
+            messagebox.showwarning("スキャン",str(data))
+        elif tag=="dor_loaded":
+            self._dor_loading=False
+            flow,export_path=data
+            self._finish_dor_load(flow,export_path)
+        elif tag=="dor_failed":
+            self._dor_loading=False
+            self._pending_preset_restore=None
+            self.dor_status.set(
+                f"dor.gg録画とJSONを読み込めませんでした：{data}")
+            self.append(
+                f"dor.gg録画とJSONを読み込めませんでした：{data}")
+            messagebox.showwarning(
+                "dor.gg読み込み",
+                f"dor.gg録画とJSONを読み込めませんでした：{data}")
+        elif tag=="preview_plan":
+            plan, model, key = data
+            self._apply_music_section(plan)
+            self._show_plan_beats(plan)
+            self.preview_state.set_building(plan, key)
+            self.preview_timeline = model
+            self._preview_selected = model["shots"][0]["shot_id"] if model["shots"] else None
+            self.preview_status.set("下書きプレビュー：タイムラインを表示中（下書き描画中）")
+            self._refresh_preview_window()
+        elif tag=="preview_thumbnails":
+            self.preview_thumbs = data
+            self._refresh_preview_window()
+        elif tag=="preview_progress":
+            if self._handle_progress_message(data):
+                self.preview_status.set(
+                    f"下書きプレビュー：{self.production_progress_label.get()}")
+            else:
+                self.preview_status.set(data)
+        elif tag=="preview_ready":
+            self._preview_building=False
+            self.simple_btn.configure(state="normal")
+            self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
+            if self.preview_state.state == "building":
+                self._preview_root = data["root"]
+                self.preview_state.set_ready(data["draft_path"])
+                qa = data["qa"]
+                self._set_production_progress(100,"下書きプレビュー完成")
+                self.preview_status.set(f"下書きプレビュー：再生できます（{qa.get('width', 960)}×{qa.get('height', 540)}・60fps・{qa.get('video_seconds', 0):.1f}秒）")
+                self.preview_play_btn.configure(state="normal")
+            else:
+                # Became stale while building: discard the fresh draft.
+                discard_draft(data["root"])
+                self.preview_status.set("下書きプレビュー：古いプレビューです — 作り直してください")
+            self._refresh_preview_window()
+        elif tag=="preview_failed":
+            self._preview_building=False
+            self.simple_btn.configure(state="normal")
+            self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
+            self.preview_state.clear()
+            self.production_progress_label.set(
+                f"制作進捗 {self.production_progress_value.get():.0f}%｜下書きプレビュー停止")
+            self.preview_status.set(f"下書きプレビューの作成に失敗しました：{data}")
+            self.append(f"下書きプレビューの作成に失敗しました：{data}")
+            self._refresh_preview_window()
+        elif tag=="preview_no_draft":
+            self._preview_building=False
+            self.simple_btn.configure(state="normal")
+            self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
+            self.production_progress_label.set(
+                f"制作進捗 {self.production_progress_value.get():.0f}%｜タイムラインのみ")
+            self.preview_status.set(data + "（タイムラインで確認してください）")
+            self._refresh_preview_window()
+        else:
+            self.running=False;self.simple_btn.configure(state="normal");pass
+            self.simple_cancel_btn.configure(state="disabled")
+            self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
+            if tag=="result":
+                self.result=data
+                self._set_production_progress(100,"制作完了")
+                self._apply_music_section(data.get("plan"))
+                self._show_plan_beats(data.get("plan"))
+                capture=data["qa"].get("captured_shots",0)
+                self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
+                enc=data["qa"].get("video_encoder","libx264")
+                reason=data["qa"].get("encoder_probe_reason","")
+                if enc=="h264_nvenc":
+                    self.encoder_status.set("エンコーダ：NVENC で書き出しました")
+                elif data["qa"].get("encoder_fallback_segments"):
+                    self.encoder_status.set("エンコーダ：NVENC が使えなかったため libx264 で書き出しました"
+                                            +(f"（{reason}）" if reason else ""))
                 else:
-                    self.running=False;self.simple_btn.configure(state="normal");pass
-                    self.simple_cancel_btn.configure(state="disabled")
-                    self.preview_build_btn.configure(state="normal");self._refresh_oneclick_button()
-                    if tag=="result":
-                        self.result=data
-                        self._set_production_progress(100,"制作完了")
-                        self._apply_music_section(data.get("plan"))
-                        self._show_plan_beats(data.get("plan"))
-                        capture=data["qa"].get("captured_shots",0)
-                        self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
-                        enc=data["qa"].get("video_encoder","libx264")
-                        reason=data["qa"].get("encoder_probe_reason","")
-                        if enc=="h264_nvenc":
-                            self.encoder_status.set("エンコーダ：NVENC で書き出しました")
-                        elif data["qa"].get("encoder_fallback_segments"):
-                            self.encoder_status.set("エンコーダ：NVENC が使えなかったため libx264 で書き出しました"
-                                                    +(f"（{reason}）" if reason else ""))
-                        else:
-                            self.encoder_status.set("エンコーダ：libx264 で書き出しました"
-                                                    +(f"（{reason}）" if reason else ""))
-                        self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
-                        self.append("制作履歴: "+data["manifest"])
-                        # Shorts: the vertical file (and its manifest)
-                        # when the production rendered one; the 60s
-                        # warning when the vertical cut is longer than
-                        # a Short (design section 4.3).
-                        if data.get("shorts_output"):
-                            self.append("縦版（Shorts）: "+data["shorts_output"])
-                            self.append("縦版の制作履歴: "+data["shorts_manifest"])
-                            if data.get("shorts_qa",{}).get("shorts_over_60s"):
-                                self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
-                        elif data["qa"].get("shorts_over_60s"):
-                            self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
-                        if data["qa"].get("freeze_candidate_shots"):
-                            self.append("停止画候補の目視確認が必要です。")
-                        self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")
-                        # A production changed the plan: the draft is stale.
-                        self._mark_preview_stale()
-                    else:
-                        self.status.set("HOLD: 出力未確定");self.append(data)
-                        self.production_progress_label.set(
-                            f"制作進捗 {self.production_progress_value.get():.0f}%｜制作停止（HOLD）")
-                        # Auto-sync failed at production time (design 5.3):
-                        # in simple mode, show the way to manual anchors.
-                        if "自動同期に失敗しました" in str(data):
-                            self._show_simple_sync_fail(str(data))
-        except queue.Empty:pass
-        # Notice when the user closes the ffplay window.
-        if self._ffplay_proc is not None and self._ffplay_proc.poll() is not None:
-            self._ffplay_proc = None
-            self.preview_stop_btn.configure(state="disabled")
-            if self.preview_state.is_ready():
-                self.preview_status.set("再生が終了しました")
-        self.root.after(150,self.poll)
+                    self.encoder_status.set("エンコーダ：libx264 で書き出しました"
+                                            +(f"（{reason}）" if reason else ""))
+                self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
+                self.append("制作履歴: "+data["manifest"])
+                # Shorts: the vertical file (and its manifest)
+                # when the production rendered one; the 60s
+                # warning when the vertical cut is longer than
+                # a Short (design section 4.3).
+                if data.get("shorts_output"):
+                    self.append("縦版（Shorts）: "+data["shorts_output"])
+                    self.append("縦版の制作履歴: "+data["shorts_manifest"])
+                    if data.get("shorts_qa",{}).get("shorts_over_60s"):
+                        self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
+                elif data["qa"].get("shorts_over_60s"):
+                    self.append("60秒を超えています。Shorts に上げる場合は分割が必要です")
+                if data["qa"].get("freeze_candidate_shots"):
+                    self.append("停止画候補の目視確認が必要です。")
+                self.append("実際のLoL映像の芸術品質・対象追従の正式受入は別工程です。")
+                # A production changed the plan: the draft is stale.
+                self._mark_preview_stale()
+            else:
+                self.status.set("HOLD: 出力未確定");self.append(data)
+                self.production_progress_label.set(
+                    f"制作進捗 {self.production_progress_value.get():.0f}%｜制作停止（HOLD）")
+                # Auto-sync failed at production time (design 5.3):
+                # in simple mode, show the way to manual anchors.
+                if "自動同期に失敗しました" in str(data):
+                    self._show_simple_sync_fail(str(data))
     def save_result(self):
         if self.result is None or self.running:return
         v=filedialog.asksaveasfilename(defaultextension=".json",filetypes=[("JSON","*.json")],confirmoverwrite=False)

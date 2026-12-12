@@ -59,7 +59,8 @@ from pathlib import Path
 from core.players import Player, norm as _player_norm
 from core.scanner import Kill
 from .dor_clips import (REPLAY_OFFSETS_NAME, assign_clips, build_clips,
-                        clip_status_label, parse_replay_offsets)
+                        clip_status_label, parse_replay_offsets,
+                        safe_folder_path, validate_dor_filename)
 from .planner import FPS, PlanError, Sync, norm
 
 EXPORT_SCHEMA = "AC_MONTAGE_EVENT_EXPORT_V1"
@@ -122,6 +123,10 @@ def load_dor_json(path, label):
     Every failure is a PlanError naming the file, never a raw
     OSError/JSONDecodeError leaking into the GUI.
     """
+    if path is None or (isinstance(path, str) and not path.strip()):
+        raise PlanError(f"{label} のパスが空です")
+    if not isinstance(label, str) or not label.strip():
+        raise PlanError("dor.gg JSON の名前が不正です")
     p = Path(path)
     if not p.is_file():
         raise PlanError(
@@ -275,9 +280,12 @@ def _parse_clip_events(data, players, events_by_id):
     for filename, entry in data.items():
         if filename == "basicGameData":
             continue
-        _require(isinstance(filename, str) and isinstance(entry, dict)
+        _require(isinstance(entry, dict)
                  and isinstance(entry.get("clipData"), dict),
                  _PAIR_MISMATCH)
+        # fix26-12: entry names become paths in the match folder;
+        # traversal / separator / absolute names stop here.
+        validate_dor_filename(filename)
         clip = entry["clipData"]
         event_type = clip.get("eventType")
         clip_end = clip.get("clipEndTime")
@@ -560,6 +568,14 @@ class DorFlow:
         dict and sync anchors are ready. Any inconsistency raises
         PlanError and leaves the previous state untouched.
         """
+        if recording_path is None or (isinstance(recording_path, str)
+                                      and not recording_path.strip()):
+            raise PlanError("録画ファイルが指定されていません")
+        if not _is_number(recording_duration) or recording_duration <= 0:
+            raise PlanError(
+                "録画の長さが取得できませんでした。録画ファイルを確認してください")
+        if clip_durations is not None and not isinstance(clip_durations, dict):
+            raise PlanError("dor.ggクリップ長情報が不正です")
         recording = Path(recording_path)
         total_data = load_dor_json(total_events_path, TOTAL_EVENTS_NAME)
         clip_data = load_dor_json(clip_events_path, CLIP_EVENTS_NAME)
@@ -740,6 +756,11 @@ class DorFlow:
         footage alone carries the production and the sync anchors
         become the identity over the match length.
         """
+        if folder_path is None or (isinstance(folder_path, str)
+                                   and not folder_path.strip()):
+            raise PlanError("dor.ggの試合フォルダを選んでください")
+        if not callable(duration_probe):
+            raise PlanError("録画の長さを確認する方法が不正です")
         folder = Path(folder_path)
         if not folder.is_dir():
             raise PlanError(
@@ -758,11 +779,11 @@ class DorFlow:
             _parse_total_events(total_data)
         (full_filename, _full_end, _basic, _cw,
          highlights) = _parse_clip_events(clip_data, players, by_id)
-        full_path = folder / full_filename
+        full_path = safe_folder_path(folder, full_filename)
         full_available = full_path.is_file()
         clip_durations = {}
         for filename, *_rest in highlights:
-            candidate = folder / filename
+            candidate = safe_folder_path(folder, filename)
             if candidate.is_file():
                 try:
                     clip_durations[filename] = float(
@@ -781,8 +802,9 @@ class DorFlow:
         # No full recording: clips only.  Anchor the virtual
         # timeline on the first existing clip; prepare() rebuilds
         # the plan on match time from the clip spec.
-        existing = [folder / name for name, *_r in highlights
-                    if (folder / name).is_file()]
+        existing = [safe_folder_path(folder, name)
+                    for name, *_r in highlights
+                    if safe_folder_path(folder, name).is_file()]
         if not existing:
             raise PlanError(
                 "全体録画もクリップも見つかりません。"
@@ -843,6 +865,9 @@ class DorFlow:
 
     def load_from_recording(self, recording_path, recording_duration):
         """Load with TotalEvents/ClipEvents auto-detected beside it."""
+        if recording_path is None or (isinstance(recording_path, str)
+                                      and not recording_path.strip()):
+            raise PlanError("録画ファイルが指定されていません")
         recording = Path(recording_path)
         return self.load(
             recording,

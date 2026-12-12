@@ -49,6 +49,51 @@ def clip_status_label(state):
     return _LABELS.get(state, "")
 
 
+def validate_dor_filename(filename):
+    """A dor.gg JSON entry name must be a plain file name (fix26-12).
+
+    The ClipEvents.json keys become paths inside the match folder,
+    so a crafted ``../outside.mp4`` / ``sub/clip.mp4`` / absolute or
+    drive-qualified name must never point outside that folder.
+    Separators (both kinds, whichever OS), ``..``/``.`` components,
+    empty names and control characters are rejected.
+    """
+    if not isinstance(filename, str) or not filename.strip():
+        raise PlanError(
+            "dor.gg JSON のファイル名が空です。"
+            "同じ試合のフォルダか確認してください")
+    if (filename != filename.strip() or filename in (".", "..")
+            or "/" in filename or "\\" in filename
+            or "\x00" in filename
+            or any(ord(ch) < 0x20 for ch in filename)
+            or (len(filename) >= 2 and filename[1] == ":")):
+        raise PlanError(
+            f"dor.gg JSON のファイル名が不正です（{filename}）。"
+            "フォルダの外を指す名前は使えません。"
+            "同じ試合のフォルダか確認してください")
+    return filename
+
+
+def safe_folder_path(folder, filename):
+    """``folder / filename`` proven to stay inside ``folder``.
+
+    The name is validated as a plain file name and the resolved
+    path (symlinks followed) must sit directly in the resolved
+    folder, so a symlink planted in the folder cannot smuggle
+    footage from outside it either.
+    """
+    validate_dor_filename(filename)
+    if folder is None or (isinstance(folder, str) and not folder.strip()):
+        raise PlanError("dor.ggフォルダが指定されていません")
+    base = Path(folder).expanduser().resolve()
+    candidate = (base / filename).resolve()
+    if candidate.parent != base:
+        raise PlanError(
+            f"dor.gg JSON のファイルがフォルダの外を指しています"
+            f"（{filename}）。同じ試合のフォルダか確認してください")
+    return candidate
+
+
 def _is_number(value):
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value))
@@ -61,7 +106,11 @@ def parse_replay_offsets(data):
     if not isinstance(data, dict):
         return out
     for name, entry in data.items():
-        if isinstance(name, str) and isinstance(entry, dict) \
+        try:
+            validate_dor_filename(name)
+        except PlanError:
+            continue  # tolerant: a traversal name is simply ignored
+        if isinstance(entry, dict) \
                 and _is_number(entry.get("offsetSec")) \
                 and float(entry["offsetSec"]) >= 0:
             out[name] = float(entry["offsetSec"])
@@ -76,15 +125,39 @@ def build_clips(highlights, offsets, folder, durations=None):
     filename -> probed seconds (optional; used only to flag a clip
     whose real length disagrees with its declared interval).
     """
+    if highlights is None or isinstance(highlights, (str, bytes, dict)):
+        raise PlanError("dor.ggクリップ一覧が不正です")
+    if offsets is None:
+        offsets = {}
+    if not isinstance(offsets, dict):
+        raise PlanError("dor.ggクリップ位置情報が不正です")
+    if durations is not None and not isinstance(durations, dict):
+        raise PlanError("dor.ggクリップ長情報が不正です")
     durations = durations or {}
     clips = []
-    for filename, event_type, rec_offset, clip_end, event_ids in highlights:
+    for entry in highlights:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 5:
+            raise PlanError("dor.ggクリップ情報が不正です")
+        filename, event_type, rec_offset, clip_end, event_ids = entry
+        validate_dor_filename(filename)
+        if not isinstance(event_type, str) or not event_type.strip():
+            raise PlanError("dor.ggクリップの種類が不正です")
+        if not _is_number(rec_offset) or not _is_number(clip_end) \
+                or rec_offset < 0 or clip_end <= 0 or rec_offset > clip_end:
+            raise PlanError("dor.ggクリップの時刻が不正です")
+        if event_ids is None or isinstance(event_ids, (str, bytes)):
+            raise PlanError("dor.ggクリップのイベント一覧が不正です")
+        event_ids = list(event_ids)
+        if any(type(i) is not int or i < 0 for i in event_ids):
+            raise PlanError("dor.ggクリップのイベントIDが不正です")
         offset = offsets.get(filename)
-        if offset is not None and offset <= clip_end:
+        if offset is not None and not _is_number(offset):
+            offset = None
+        if offset is not None and 0 <= offset <= clip_end:
             start, basis = offset, "offsetSec"
         else:
             start, basis = float(rec_offset), "recOffsetSec"
-        path = Path(folder) / filename if folder else Path(filename)
+        path = safe_folder_path(folder, filename) if folder else Path(filename)
         duration = durations.get(filename)
         declared_start = float(start)
         if _is_number(duration) and float(duration) > \
@@ -121,6 +194,15 @@ def assign_clips(kill_rows, clips, full_available):
     closest to the kill).  Object clips only count via interval.
     Missing clip files never count as material.
     """
+    if kill_rows is None or isinstance(kill_rows, (str, bytes, dict)) \
+            or clips is None or isinstance(clips, (str, bytes, dict)):
+        raise PlanError("dor.ggクリップ割り当て情報が不正です")
+    kill_rows = list(kill_rows)
+    clips = list(clips)
+    if any(not isinstance(c, dict) for c in clips):
+        raise PlanError("dor.ggクリップ情報が不正です")
+    for c in clips:
+        validate_dor_filename(c.get("filename"))
     usable = [c for c in clips if c.get("file_exists")]
     by_event = {}
     for clip in usable:
@@ -128,6 +210,9 @@ def assign_clips(kill_rows, clips, full_available):
             by_event.setdefault(event_id, []).append(clip)
     result = {}
     for row in kill_rows:
+        if not isinstance(row, dict) or type(row.get("event_id")) is not int \
+                or not _is_number(row.get("time")):
+            raise PlanError("dor.ggキル情報が不正です")
         event_id, t = row["event_id"], float(row["time"])
         main = [c for c in by_event.get(event_id, [])
                 if c["event_type"] != "Object"]
@@ -193,7 +278,32 @@ def apply_clip_sources(plan, spec):
     surviving anchor beats (clamping/dropping can shift anchors off
     the original beats -- recorded as a warning, never hidden).
     """
+    if not isinstance(plan, dict) or not isinstance(plan.get("shots"), list) \
+            or not plan["shots"]:
+        raise PlanError("クリップを割り当てる計画が不正です")
+    if not isinstance(spec, dict):
+        raise PlanError("dor.ggクリップ情報が不正です。フォルダを読み込み直してください")
     clips = spec.get("clips") or []
+    if not isinstance(clips, list) or not clips \
+            or any(not isinstance(c, dict) for c in clips):
+        raise PlanError("dor.ggクリップ情報が不正です。フォルダを読み込み直してください")
+    folder = spec.get("folder")
+    for clip in clips:
+        validate_dor_filename(clip.get("filename"))
+        if folder:
+            # The spec may come from a saved project: the clip path
+            # must still resolve inside the dor folder (fix26-12).
+            expected = safe_folder_path(folder, clip["filename"])
+            raw_path = clip.get("path")
+            if raw_path and Path(raw_path).expanduser().resolve() != expected:
+                raise PlanError(
+                    "dor.ggクリップがフォルダの外を指しています"
+                    f"（{clip['filename']}）。"
+                    "フォルダを読み込み直してください")
+            clip["path"] = str(expected)
+        for key in ("start_match", "clip_end"):
+            if not _is_number(clip.get(key)):
+                raise PlanError("dor.ggクリップの時刻が不正です")
     clips_by_name = {c["filename"]: c for c in clips}
     assignments = {}
     for key, value in (spec.get("assignments") or {}).items():
@@ -202,6 +312,14 @@ def apply_clip_sources(plan, spec):
         except (TypeError, ValueError):
             continue
     full = spec.get("full")
+    if full is not None and not isinstance(full, dict):
+        raise PlanError("dor.gg全体録画の情報が不正です")
+    if folder and full and full.get("path"):
+        base = Path(folder).expanduser().resolve()
+        if Path(full["path"]).expanduser().resolve().parent != base:
+            raise PlanError(
+                "dor.gg全体録画がフォルダの外を指しています。"
+                "フォルダを読み込み直してください")
     warnings = plan.setdefault("warnings", [])
     kept, dropped = [], []
     cursor = 0
@@ -274,15 +392,33 @@ def apply_clip_sources(plan, spec):
         camera = shot.get("camera")
         if isinstance(camera, dict):
             camera = dict(camera)
-            camera["capture_start_match_time"] = round(lo, 5)
-            camera["capture_end_match_time"] = round(hi, 5)
-            keys = [dict(k) for k in camera.get("scene_keyframes", [])
-                    if lo - first_t - 0.001 <= k.get("time", 0)
-                    <= hi - first_t + 0.001]
+            # The capture bridge derives the shot window from the
+            # first event and its file-local frame, so the camera
+            # window must use that same frame-quantised derivation.
+            # Writing the unquantised material bounds (lo/hi) here
+            # disagreed by up to a frame and held every clip shot
+            # ("camera and timeline disagree", PC 2026-12-11).
+            ev0 = events[0]
+            cap_start = ev0["match_time"] - \
+                (ev0["source_frame"] - local_start) / FPS
+            cap_end = cap_start + length / FPS
+            camera["first_event_match_time"] = ev0["match_time"]
+            camera["capture_start_match_time"] = round(cap_start, 5)
+            camera["capture_end_match_time"] = round(cap_end, 5)
+            lo_t = cap_start - first_t
+            hi_t = cap_end - first_t
+            keys = []
+            for k in camera.get("scene_keyframes", []):
+                k = dict(k)
+                k["time"] = round(min(max(k.get("time", 0), lo_t),
+                                      hi_t), 5)
+                if keys and k["time"] - keys[-1]["time"] < 0.04:
+                    continue
+                keys.append(k)
             if len(keys) < 2:
-                keys = [{"time": round(lo - first_t, 5), "yaw": 0.0,
+                keys = [{"time": round(lo_t, 5), "yaw": 0.0,
                          "zoom": 0.0, "fov": 0.0},
-                        {"time": round(hi - first_t, 5), "yaw": 0.0,
+                        {"time": round(hi_t, 5), "yaw": 0.0,
                          "zoom": 0.0, "fov": 0.0}]
             camera["scene_keyframes"] = keys
             shot["camera"] = camera

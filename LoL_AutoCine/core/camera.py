@@ -967,6 +967,14 @@ class CameraDirector:
         self._smooth_rot = None
         self._stop = threading.Event()
         self._th: Optional[threading.Thread] = None
+        # fix26: every start/stop bumps the generation.  A worker from
+        # an older generation (e.g. stuck in a slow API call while
+        # stop()+start() already happened) must never write again.
+        self._generation = 0
+        self._state_lock = threading.Lock()
+        self._started = False
+        self._speed_restored = True
+        self.consecutive_errors = 0
         self.errors = 0
         self.min_cam_height: Optional[float] = None
         self.heartbeats = 0
@@ -986,12 +994,46 @@ class CameraDirector:
         self._last_render_at = 0.0
         self._recent_render_ms = 0.0
 
+    # Backoff between failed worker iterations: 50ms doubling to a
+    # 1s cap, so a dead API / broken plan can never spin at 144Hz.
+    _BACKOFF_BASE = 0.05
+    _BACKOFF_CAP = 1.0
+
+    def _is_current(self, generation: int, stop_event) -> bool:
+        return not stop_event.is_set() \
+            and generation == self._generation
+
     def start(self) -> None:
+        # Restarting is supported: invalidate any previous worker
+        # (even one still stuck in an API call) before starting anew.
+        # The old code never cleared _stop, so stop()->start() left
+        # the new thread exiting immediately.
+        with self._state_lock:
+            self._generation += 1
+            generation = self._generation
+            self._stop.set()
+            stop_event = threading.Event()
+            self._stop = stop_event
+            previous = self._th
+        if previous is not None and previous.is_alive() \
+                and previous is not threading.current_thread():
+            previous.join(timeout=0.5)
         try:
             pb = self.api.playback()
-            self._playback_t0 = float(pb.get("time", 0.0))
-        except ReplayApiError:
-            self._playback_t0 = float(self.plan.kill_time) - 0.001
+            start_time = pb.get("time", 0.0) if isinstance(pb, dict) else None
+            if not isinstance(start_time, (int, float)) \
+                    or isinstance(start_time, bool) \
+                    or not math.isfinite(start_time):
+                raise ReplayApiError("playback time is not a finite number")
+            self._playback_t0 = float(start_time)
+        except Exception:
+            try:
+                kill_time = float(self.plan.kill_time)
+            except Exception:
+                kill_time = 0.0
+            if not math.isfinite(kill_time):
+                kill_time = 0.0
+            self._playback_t0 = kill_time - 0.001
         self._clock = SmoothReplayClock(self._playback_t0)
         self._wall_t0 = time.perf_counter()
         self._last_sync = self._wall_t0
@@ -1002,37 +1044,72 @@ class CameraDirector:
         self._last_render_at = 0.0
         self._recent_render_ms = 0.0
         self._adaptive_api_dt = self.api_dt
-        self._th = threading.Thread(target=self._run, daemon=True)
+        self._smooth_fov = self._smooth_offset = self._smooth_rot = None
+        self._last_speed = None
+        self._sent_speed = None
+        self.consecutive_errors = 0
+        self._started = True
+        self._speed_restored = False
+        self._th = threading.Thread(
+            target=self._run, args=(generation, stop_event), daemon=True)
         self._th.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._th:
-            self._th.join(timeout=2.0)
+        """Stop the worker and restore playback speed to 1x.
+
+        The generation bump invalidates a worker that outlives the
+        join timeout, so it cannot re-apply slow motion after the
+        1x restore below.  Speed restoration is best effort but is
+        retried by a later stop() if the write failed.
+        """
+        with self._state_lock:
+            self._generation += 1
+            self._stop.set()
+            thread = self._th
+        if thread is not None \
+                and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        if self._started and not self._speed_restored:
+            try:
+                self.api.set_playback(speed=1.0)
+            except Exception:
+                pass  # _speed_restored stays False: next stop retries
+            else:
+                self._speed_restored = True
+                self._sent_speed = 1.0
 
     def _estimate_time(self, now: float) -> float:
         return self._playback_t0 + (now - self._wall_t0) * (self._last_speed if self._last_speed not in (None, 0) else 1.0)
 
-    def _run(self) -> None:
+    def _run(self, generation: int, stop_event) -> None:
         next_tick = time.perf_counter()
         last_now = next_tick
         current_speed = 1.0
         clock = self._clock
-        while not self._stop.is_set():
+        while self._is_current(generation, stop_event):
             now = time.perf_counter()
             try:
                 # HTTPS playback observations never modify camera time in steps.
                 # Only a real external seek resets the continuous clock.
                 if self._last_sync <= 0.0 or now - self._last_sync >= 0.50:
-                    try:
-                        pb = self.api.playback()
-                        if clock.observe(pb.get("time", clock.time)):
-                            # A seek is exceptional: avoid interpolating across a cut.
-                            self._smooth_fov = self._smooth_offset = self._smooth_rot = None
-                            self._last_render_body = None
-                        self.max_clock_drift = max(self.max_clock_drift, abs(clock.drift))
-                    except ReplayApiError:
-                        self.errors += 1
+                    # A sync failure propagates to the outer handler:
+                    # continuing to write poses against a dead API at
+                    # 60Hz is exactly the retry storm backoff prevents.
+                    pb = self.api.playback()
+                    if not self._is_current(generation, stop_event):
+                        return
+                    observed = pb.get("time", clock.time) \
+                        if isinstance(pb, dict) else None
+                    if not isinstance(observed, (int, float)) \
+                            or isinstance(observed, bool) \
+                            or not math.isfinite(observed):
+                        raise ReplayApiError(
+                            "playback time is not a finite number")
+                    if clock.observe(observed):
+                        # A seek is exceptional: avoid interpolating across a cut.
+                        self._smooth_fov = self._smooth_offset = self._smooth_rot = None
+                        self._last_render_body = None
+                    self.max_clock_drift = max(self.max_clock_drift, abs(clock.drift))
                     self._last_sync = time.perf_counter()
                 # Include HTTP latency rather than dropping it from the clock.
                 now = time.perf_counter()
@@ -1041,8 +1118,12 @@ class CameraDirector:
                 t = clock.advance(real_dt, current_speed)
                 plan, rig = self.plan, self.plan.rig
                 target_speed = float(plan.speed_at(t))
+                if not math.isfinite(target_speed) or target_speed <= 0:
+                    raise ValueError(f"plan speed is not positive/finite: {target_speed!r}")
                 speed_alpha = 1.0 - math.exp(-real_dt / 0.12)
                 current_speed += (target_speed - current_speed) * speed_alpha
+                if not self._is_current(generation, stop_event):
+                    return
                 self._last_speed = current_speed
 
                 body = {}
@@ -1052,11 +1133,16 @@ class CameraDirector:
                 t_pose = t + predict_lead_seconds(self._recent_render_ms)
                 if plan.style in CINEMA_STYLES or plan.camera_control_mode in ("fixed_auto", "full_auto"):
                     target_fov = float(plan.fov_at(t_pose))
+                    if not math.isfinite(target_fov):
+                        raise ValueError(f"plan fov is not finite: {target_fov!r}")
                     alpha = ema_alpha(real_dt, FOV_FILTER_TAU) if self._smooth_fov is not None else 1.0
                     self._smooth_fov = target_fov if self._smooth_fov is None else self._smooth_fov + (target_fov - self._smooth_fov) * alpha
                     body["fieldOfView"] = round(self._smooth_fov, 3)
                 if rig is not None and rig.mode == "fps":
                     target_offset = tuple(float(v) for v in plan.offset_at(t_pose))
+                    if len(target_offset) != 3 or not all(
+                            math.isfinite(v) for v in target_offset):
+                        raise ValueError(f"plan offset is not finite xyz: {target_offset!r}")
                     smoothing = 0.16 if plan.smart_composition else OFFSET_FILTER_TAU
                     alpha = ema_alpha(real_dt, smoothing) if self._smooth_offset is not None else 1.0
                     self._smooth_offset = target_offset if self._smooth_offset is None else tuple(a + (b - a) * alpha for a, b in zip(self._smooth_offset, target_offset))
@@ -1065,6 +1151,11 @@ class CameraDirector:
                     self.min_cam_height = y if self.min_cam_height is None else min(self.min_cam_height, y)
                     rot = plan.rotation_at(t_pose)
                     if rot is not None:
+                        if not isinstance(rot, dict) or not all(
+                                isinstance(v, (int, float))
+                                and not isinstance(v, bool)
+                                and math.isfinite(v) for v in rot.values()):
+                            raise ValueError(f"plan rotation is not finite: {rot!r}")
                         alpha_r = ema_alpha(real_dt, ROTATION_FILTER_TAU) if self._smooth_rot is not None else 1.0
                         if self._smooth_rot is None:
                             self._smooth_rot = {k: float(v) for k, v in rot.items()}
@@ -1101,8 +1192,12 @@ class CameraDirector:
                             aimed["x"] = previous_yaw + (aimed["x"] - previous_yaw + 180.0) % 360.0 - 180.0
                         body["cameraRotation"] = aimed
                         self._smooth_rot = dict(aimed)
+                    if not self._is_current(generation, stop_event):
+                        return
                     api_t0 = time.perf_counter()
                     self.api.set_render(**body)
+                    if not self._is_current(generation, stop_event):
+                        return
                     api_ms = (time.perf_counter() - api_t0) * 1000.0
                     self._last_render_body = body
                     self._last_render_at = api_t0
@@ -1129,15 +1224,35 @@ class CameraDirector:
                         ((now - self._last_speed_send) >=
                          (0.13 if abs(current_speed - self._sent_speed) >= 0.12 else 0.28) and
                          abs(current_speed - self._sent_speed) > 0.035)):
+                    if not self._is_current(generation, stop_event):
+                        return
                     self.api.set_playback(speed=round(current_speed, 3))
+                    if not self._is_current(generation, stop_event):
+                        return
                     self._sent_speed = current_speed
                     self._last_speed_send = time.perf_counter()
-            except ReplayApiError:
+                self.consecutive_errors = 0
+            except Exception:
+                # Every failure (API, plan math, type errors) keeps
+                # the worker alive with exponential backoff instead
+                # of killing the thread silently or retrying at
+                # 144Hz.  stop_event.wait keeps stop() responsive.
+                if not self._is_current(generation, stop_event):
+                    return
                 self.errors += 1
+                self.consecutive_errors += 1
+                backoff = min(
+                    self._BACKOFF_CAP,
+                    self._BACKOFF_BASE
+                    * (2 ** min(self.consecutive_errors - 1, 10)))
+                stop_event.wait(backoff)
+                next_tick = time.perf_counter()
+                last_now = next_tick
+                continue
             next_tick += self.dt
             sleep_for = next_tick - time.perf_counter()
             if sleep_for > 0:
-                time.sleep(sleep_for)
+                stop_event.wait(sleep_for)
             elif sleep_for < -0.05:
                 next_tick = time.perf_counter()
 

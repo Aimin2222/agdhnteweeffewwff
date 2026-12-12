@@ -23,6 +23,15 @@ EXTENSION_PENALTY = 10000
 # Finale linger cap (janetto analysis 2026-12-11): the last shot may
 # run this long past its final kill for the slow ease-out tail.
 FINALE_POST_SECONDS = 4.5
+# Hard cap on one shot (fix26-14): a chained multi-kill group or a
+# Tier C plain-timing fallback must never become a giant shot, and
+# the plan as a whole must never run past the music section.
+# Groups whose span cannot fit under the cap are split into
+# consecutive shots; groups that no longer fit in the remaining
+# music are omitted with a warning (production used to truncate
+# them later anyway, after filming decisions were made).
+MAX_SHOT_SECONDS = 12.0
+MAX_SHOT_FRAMES = int(MAX_SHOT_SECONDS * FPS)
 
 
 def importance_lengths(roles, preferences, is_finale=False):
@@ -36,7 +45,11 @@ def importance_lengths(roles, preferences, is_finale=False):
     (FINALE_POST_SECONDS) regardless; only its pre-roll scales.
     Pure function of the group's roles.
     """
-    roles = list(roles or ())
+    if roles is None or isinstance(roles, (str, bytes)):
+        raise PlanError("場面の役割一覧が不正です")
+    roles = list(roles)
+    if not isinstance(preferences, Preferences):
+        raise PlanError("制作設定（Preferences）が不正です")
     kills = roles.count("kill")
     if kills >= 2:
         pre_scale, post_scale = 1.25, 1.5
@@ -129,11 +142,25 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
     event never enters the seen/pair dedup, so it cannot suppress a
     later kill with the same killer/victim pair.
     """
+    if not isinstance(sync, Sync):
+        raise PlanError("同期情報（Sync）が不正です")
+    if type(total_frames) is not int or total_frames <= 0:
+        raise PlanError("録画のフレーム数が不正です")
+    if events is None or isinstance(events, (str, bytes, dict)):
+        raise PlanError("イベント一覧が不正です")
+    if aliases is None or isinstance(aliases, (str, bytes)):
+        raise PlanError("対象プレイヤーの名前一覧が不正です")
+    aliases = list(aliases)
+    if not aliases or any(not isinstance(a, str) or not a.strip()
+                           for a in aliases):
+        raise PlanError("対象プレイヤーの名前が空です")
     names = {norm(x) for x in aliases if norm(x)}
     if not names:
         raise PlanError("target player alias required")
     excluded = set()
     if exclude_event_ids:
+        if isinstance(exclude_event_ids, (str, bytes)):
+            raise PlanError("除外イベントID一覧が不正です")
         for raw_id in exclude_event_ids:
             text = str(raw_id).strip()
             if text:
@@ -146,7 +173,9 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
     for raw in sorted(events, key=lambda r: number(r.get("time"), "event time")):
         killer, victim = norm(raw.get("killer")), norm(raw.get("victim"))
         assists = raw.get("assisters", [])
-        if not killer or not victim or not isinstance(assists, list):
+        if not killer or not victim or not isinstance(assists, list) \
+                or any(not isinstance(a, str) or not a.strip()
+                       for a in assists):
             raise PlanError("malformed normalized ChampionKill")
         role = "kill" if killer in names else "death" if victim in names else "assist" if names.intersection(norm(a) for a in assists) else ""
         if not role:
@@ -286,14 +315,35 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
     stops when there is no kill to show or every kill sits on the
     recording edge where no shot can be cut.
     """
-    if not isinstance(video_frames,int) or not isinstance(music_frames,int) or min(video_frames,music_frames)<=0:
+    if type(video_frames) is not int or type(music_frames) is not int \
+            or min(video_frames, music_frames) <= 0:
         raise PlanError("映像または楽曲の長さが不正です")
+    if not isinstance(sync, Sync):
+        raise PlanError("同期情報（Sync）が不正です")
+    if not isinstance(preferences, Preferences):
+        raise PlanError("制作設定（Preferences）が不正です")
+    if events is None or isinstance(events, (str, bytes, dict)):
+        raise PlanError("キルイベント一覧が不正です")
+    events = list(events)
+    if beat_times is None or isinstance(beat_times, (str, bytes, dict)):
+        raise PlanError("ビート一覧が不正です（空の場合は空リストにしてください）")
+    beat_times = list(beat_times)
+    for beat in beat_times:
+        number(beat, "beat time")
+        if beat < 0:
+            raise PlanError("ビート時刻が負です")
     if climax_frame is not None:
         climax_frame = int(round(number(climax_frame, "climax frame")))
     use_climax = (climax_frame is not None
                   and 0 <= climax_frame < music_frames)
-    if not all(isinstance(e,Impact) and 0<=e.video_frame<video_frames for e in events):
+    if not all(isinstance(e,Impact) and type(e.video_frame) is int
+               and 0<=e.video_frame<video_frames
+               and isinstance(e.event_id, str) and e.event_id.strip()
+               and e.role in ("kill", "death", "assist")
+               for e in events):
         raise PlanError("キルの位置が録画の範囲外です")
+    for e in events:
+        number(e.match_time, "event time")
     beats = sorted(set(frame(x) for x in beat_times))
     beats = [b for b in beats if 0 <= b < music_frames]
     selected = sorted((e for e in events
@@ -313,7 +363,32 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             groups[-1].append(e)
         else:
             groups.append([e])
+    # Split a chained group whose span alone cannot fit under the
+    # shot cap (fix26-14): consecutive sub-shots keep every kill on
+    # screen instead of one giant shot. The span budget leaves room
+    # for the normal pre/post rolls inside MAX_SHOT_FRAMES.
+    span_budget = MAX_SHOT_FRAMES - frame(preferences.pre) \
+        - frame(max(preferences.post, 1.6))
+    split_groups = []
+    split_hi_caps = {}
+    for group in groups:
+        chunk = [group[0]]
+        for e in group[1:]:
+            if e.video_frame - chunk[0].video_frame > span_budget:
+                # The head chunk must end before the next chunk's
+                # first kill (source ranges never overlap), sharing
+                # the gap between the boundary kills.
+                gap = e.video_frame - chunk[-1].video_frame
+                split_hi_caps[len(split_groups)] = \
+                    chunk[-1].video_frame + max(1, gap // 2)
+                split_groups.append(chunk)
+                chunk = [e]
+            else:
+                chunk.append(e)
+        split_groups.append(chunk)
+    groups = split_groups
     shots=[]; omitted=[]; cursor=0; prev_source_end=0
+    music_omitted = []
     aligned_shots=[]; extended_shots=[]; unaligned_shots=[]
     unaligned_event_ids=[]; max_extended_pre=0.0
     for i,group in enumerate(groups):
@@ -337,6 +412,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # validation rejects shots outside them, and a finale tail
         # must not turn the last shot unfilmable.
         hi=min(video_frames,frame(sync.video1),last+frame(post_cap))
+        if i in split_hi_caps:
+            hi=min(hi,split_hi_caps[i])
         if first<lo or hi<=last:
             omitted.extend(e.event_id for e in group);continue
         # The kill itself must be on screen with room around it
@@ -353,6 +430,18 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # previous shot's source range.
         lo_ext=max(0,prev_source_end,first-frame(EXTENDED_PRE_SECONDS))
         max_before_ext=max(max_before,anchor.video_frame-lo_ext)
+        # Music cap (fix26-14): never plan past the music section.
+        # Hard minimums keep every event of the group inside the
+        # shot; the ~1s protection (min_before/min_after) is shrunk
+        # only when the remaining music forces it.
+        hard_before = anchor.video_frame - first + 1
+        hard_after = last - anchor.video_frame + 1
+        remaining = music_frames - cursor
+        if remaining < min_before + min_after:
+            # This and every later group no longer fit in the music.
+            for rest in groups[i:]:
+                music_omitted.extend(e.event_id for e in rest)
+            break
         opts=[]
         if len(beats)>=3:
             for b in beats:
@@ -365,6 +454,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                     ends=[min(music_frames,b+max_after)]
                 for end in ends:
                     if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
+                    if end-cursor>MAX_SHOT_FRAMES:continue
                     score=abs(before-max_before)+abs((end-b)-max_after)
                     if before>max_before:
                         # Tier B: only when no normal-window beat fits.
@@ -382,19 +472,32 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             # the warning below says so with the numbers.
             before=min(max_before,max(min_before,frame(pre_seconds)))
             after=min(max_after,max(min_after,frame(post_cap)))
-            if cursor+before+after>music_frames:
-                # Shrink the tail to fit the music before giving up
-                # on it: a shorter finale linger still beats none,
-                # and dropping the finale shot is never an option.
-                after=max(min_after,music_frames-cursor-before)
-            if cursor+before+after>music_frames:
-                before=min_before
+            # Cap by both the shot maximum and the remaining music
+            # (fix26-14): shrink the tail first (a shorter finale
+            # linger still beats none), then the pre-roll, down to
+            # the hard minimums that keep the kill on screen. The
+            # remaining-music check above guarantees the hard
+            # minimums fit, so this shot always ends inside the
+            # music and under MAX_SHOT_FRAMES.
+            cap=min(MAX_SHOT_FRAMES,remaining)
+            if before+after>cap:
+                after=max(min_after,cap-before)
+            if before+after>cap:
+                before=max(min_before,cap-after)
+            if before+after>cap:
+                # Only reachable when the group span itself is near
+                # the cap: shrink the ~1s protection, never the
+                # events themselves (hard_before/hard_after).
+                after=max(hard_after,cap-before)
+                before=cap-after
             b=cursor+before; end=b+after; extended=False
         start=anchor.video_frame-(b-cursor)
         source_end=start+(end-cursor)
         if not(lo_ext<=start<=first<=last<source_end<=hi):
             raise PlanError("ショット区間の計算が不正です（内部エラー）")
-        strength=float(energy_at(b/FPS)) if energy_at else .5
+        if energy_at is not None and not callable(energy_at):
+            raise PlanError("楽曲エネルギー関数が不正です")
+        strength=number(energy_at(b/FPS),"music energy") if energy_at else .5
         strength=max(0., min(1.,strength))
         aligned = bool(
             opts and i == len(groups) - 1 and use_climax
@@ -420,6 +523,11 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             max_extended_pre=max(max_extended_pre,(first-start)/FPS)
         else:
             aligned_shots.append(shot_id)
+    if not shots and music_omitted:
+        raise PlanError(
+            f"楽曲区間{music_seconds:.1f}秒が短すぎて、最初のキル場面が"
+            "収まりません。楽曲区間を長くするか、別の楽曲を"
+            "選んでください")
     if not shots:
         raise PlanError(
             f"キル{len(selected)}件すべてが録画の端にあり、ショットを"
@@ -443,7 +551,13 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             f"最初のビート{first_beat_seconds:.1f}秒／"
             f"楽曲区間{music_seconds:.1f}秒）。"
             "そのキルは通常タイミングで制作します")
-    if cursor>music_frames:
+    if music_omitted:
+        omitted.extend(music_omitted)
+        warnings.append(
+            f"楽曲区間{music_seconds:.1f}秒でBGMが終わります。"
+            f"残りのキル{len(music_omitted)}件は楽曲に収まらないため"
+            "入りません。楽曲区間を長くすると改善します")
+    if cursor>music_frames:  # defensive: the cap above prevents this
         warnings.append(
             f"ショットの合計{cursor/FPS:.1f}秒が楽曲区間{music_seconds:.1f}秒"
             "より長いため、後半はBGMが終わります。"
@@ -518,6 +632,8 @@ def truncate_plan(plan, keep_count, event):
     are NOT truncation reasons and never reach this helper.
     Returns the dropped shot ids ([] when nothing was dropped).
     """
+    if not isinstance(event, dict):
+        raise PlanError("切り捨ての理由が不正です")
     shots = plan.get("shots") if isinstance(plan, dict) else None
     if not isinstance(shots, list) or not shots:
         raise PlanError("切り捨てる計画にショットがありません")

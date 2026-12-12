@@ -19,6 +19,7 @@ seeking が終わるまで待ち、一時停止してから seek(0) し、最初
 """
 from __future__ import annotations
 import json
+import math
 import time
 from dataclasses import dataclass, asdict, field
 from pathlib import Path
@@ -64,15 +65,95 @@ class ScanResult:
     duplicates_removed: int = 0
 
 
-def _norm_event(e: dict) -> Optional[dict]:
-    if e.get("EventName") != "ChampionKill":
+def _is_finite_number(value) -> bool:
+    return isinstance(value, (int, float)) \
+        and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _valid_event_id(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0
+
+
+def _valid_name_list(value) -> bool:
+    return isinstance(value, list) \
+        and all(isinstance(name, str) for name in value)
+
+
+def _validate_raw_event(e, length: Optional[float] = None) -> bool:
+    """Full type check of one raw LiveClientData event.
+
+    Times must be finite numbers (NaN/inf and numeric strings are
+    rejected, never coerced), names strings, assisters a string
+    list.  ChampionKill events additionally need a non-negative
+    integer EventID and non-empty killer/victim.  Anything else is
+    dropped by callers instead of crashing or being half-trusted.
+    """
+    if not isinstance(e, dict):
+        return False
+    name = e.get("EventName")
+    if not isinstance(name, str) or not name:
+        return False
+    event_time = e.get("EventTime")
+    if not _is_finite_number(event_time) or event_time < 0:
+        return False
+    if length is not None and event_time > length + 1.0:
+        return False
+    if not _valid_event_id(e.get("EventID")):
+        return False
+    for field in ("KillerName", "VictimName"):
+        if field in e and e[field] is not None \
+                and not isinstance(e[field], str):
+            return False
+    if "Assisters" in e and e["Assisters"] is not None \
+            and not _valid_name_list(e["Assisters"]):
+        return False
+    if name == "ChampionKill":
+        if not _valid_event_id(e.get("EventID")):
+            return False
+        for field in ("KillerName", "VictimName"):
+            if not isinstance(e.get(field), str) or not e[field].strip():
+                return False
+    return True
+
+
+def _validate_normalized_event(e, length: Optional[float] = None) -> Optional[dict]:
+    """Clean copy of a normalized kill dict, or None when invalid."""
+    if not isinstance(e, dict):
+        return None
+    event_id = e.get("event_id")
+    event_time = e.get("time")
+    killer = e.get("killer")
+    victim = e.get("victim")
+    assisters = e.get("assisters", [])
+    if not _valid_event_id(event_id):
+        return None
+    if not _is_finite_number(event_time) or event_time < 0:
+        return None
+    if length is not None and event_time > length + 1.0:
+        return None
+    if not isinstance(killer, str) or not killer.strip() \
+            or not isinstance(victim, str) or not victim.strip():
+        return None
+    if not _valid_name_list(assisters):
+        return None
+    return {"event_id": event_id, "time": float(event_time),
+            "killer": killer, "victim": victim,
+            "assisters": list(assisters)}
+
+
+def _norm_event(e) -> Optional[dict]:
+    """Normalized ChampionKill, or None for other/invalid events."""
+    if not isinstance(e, dict) or e.get("EventName") != "ChampionKill":
+        return None
+    if not _validate_raw_event(e):
         return None
     return {
-        "event_id": int(e.get("EventID", -1)),
-        "time": float(e.get("EventTime", 0.0)),
-        "killer": str(e.get("KillerName", "")),
-        "victim": str(e.get("VictimName", "")),
-        "assisters": list(e.get("Assisters", []) or []),
+        "event_id": e["EventID"],
+        "time": float(e["EventTime"]),
+        "killer": e["KillerName"],
+        "victim": e["VictimName"],
+        "assisters": list(e.get("Assisters") or []),
     }
 
 
@@ -91,12 +172,19 @@ def dedupe_normalized_events(events, window=DUPLICATE_KILL_WINDOW):
     ``window``).  The first copy is kept and assister lists are
     merged.  Returns (deduped_events, removed_count), time-ordered.
     """
+    if not _is_finite_number(window) or window < 0:
+        raise ValueError(f"dedupe window is not a finite number: {window!r}")
+    if not isinstance(events, (list, tuple)):
+        raise ValueError("events must be a list of normalized kill dicts")
+    # Invalid rows (NaN time, non-string names, ...) are dropped,
+    # never coerced: a coerced copy could pass same-match checks
+    # with invented content.
+    clean = [event for raw in events
+             if (event := _validate_normalized_event(raw)) is not None]
     out = []
     last_by_pair = {}
     removed = 0
-    for raw in sorted(events, key=lambda e: float(e.get("time", 0.0))):
-        event = dict(raw)
-        event["assisters"] = list(raw.get("assisters", []) or [])
+    for event in sorted(clean, key=lambda e: e["time"]):
         pair = (str(event.get("killer", "")).strip().casefold(),
                 str(event.get("victim", "")).strip().casefold())
         prev = last_by_pair.get(pair)
@@ -121,17 +209,34 @@ DEFAULT_SCAN_SPEED = 8.0
 PARTIAL_SCHEMA = "AC_MONTAGE_SCAN_PARTIAL_V1"
 
 
+# A partial holds at most a match worth of events; anything bigger
+# is corrupt and must not be buffered whole.
+MAX_PARTIAL_BYTES = 16 * 1024 * 1024
+# Sanity bound for a replay length (4 hours); NaN/inf are rejected
+# separately by the finite check.
+MAX_MATCH_LENGTH = 4 * 3600.0
+
+
 def _load_partial(partial_path, length):
     """Saved mid-scan progress, or None.
 
-    Only a partial for the same replay length is resumed; anything
-    missing / corrupt / mismatched is ignored and the scan starts
-    from the beginning (the partial is overwritten as it goes).
+    Only a partial for the same replay length is resumed.  The whole
+    file is validated -- schema, finite length/last_time, and every
+    event's types (finite time within the match, integer EventID,
+    string names, string assisters, no duplicate EventIDs).  Any
+    invalid part discards the partial entirely and the scan starts
+    from the beginning (the partial is overwritten as it goes);
+    a half-trusted resume could silently skip or invent kills.
     """
     if not partial_path:
         return None
+    if not _is_finite_number(length) or not 0 < length <= MAX_MATCH_LENGTH:
+        return None
+    path = Path(partial_path)
     try:
-        data = json.loads(Path(partial_path).read_text(encoding="utf-8"))
+        if path.stat().st_size > MAX_PARTIAL_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("schema") != PARTIAL_SCHEMA:
@@ -139,16 +244,21 @@ def _load_partial(partial_path, length):
     saved_length = data.get("length")
     last_time = data.get("last_time")
     events = data.get("events")
-    if not isinstance(saved_length, (int, float)) \
+    if not _is_finite_number(saved_length) \
             or abs(float(saved_length) - length) > 0.05:
         return None
-    if not isinstance(last_time, (int, float)) \
+    if not _is_finite_number(last_time) \
             or not 0 < float(last_time) < length:
         return None
-    if not isinstance(events, list) \
-            or not all(isinstance(e, dict) and "EventID" in e
-                       for e in events):
+    if not isinstance(events, list):
         return None
+    seen_ids = set()
+    for event in events:
+        if not _validate_raw_event(event, length=float(length)):
+            return None
+        if event["EventID"] in seen_ids:
+            return None
+        seen_ids.add(event["EventID"])
     return float(last_time), events
 
 
@@ -162,9 +272,9 @@ def _save_partial(partial_path, length, last_time, events):
         tmp.write_text(json.dumps(
             {"schema": PARTIAL_SCHEMA, "length": length,
              "last_time": last_time, "events": events},
-            ensure_ascii=False), encoding="utf-8")
+            ensure_ascii=False, allow_nan=False), encoding="utf-8")
         tmp.replace(path)
-    except OSError:
+    except (OSError, ValueError, TypeError):
         pass
 
 
@@ -190,10 +300,21 @@ def scan_kills(
     partial_path=None,
 ) -> ScanResult:
     """progress(pct, cur_time, length, n_events, n_kills) を随時呼ぶ。"""
+    for label, value in (("scan_speed", scan_speed), ("poll", poll),
+                         ("stall_limit", stall_limit)):
+        if not _is_finite_number(value) or value <= 0:
+            raise ReplayApiError(f"{label} が不正です: {value!r}")
     pb = api.playback()
-    length = float(pb.get("length", 0.0))
-    if length <= 0:
+    if not isinstance(pb, dict):
         raise ReplayApiError("リプレイの長さを取得できません。リプレイが再生中か確認してください。")
+    raw_length = pb.get("length")
+    # NaN/inf/string lengths are rejected outright: NaN comparisons
+    # are all False, so a NaN length would slip past `length <= 0`
+    # and make every end-of-replay check silently never fire.
+    if not _is_finite_number(raw_length) \
+            or not 0 < float(raw_length) <= MAX_MATCH_LENGTH:
+        raise ReplayApiError("リプレイの長さを取得できません。リプレイが再生中か確認してください。")
+    length = float(raw_length)
 
     # 終端対策: ポーリング1回で進む試合時間は speed*(poll+API遅延) 程度。
     # 8倍速・poll 0.4秒では3秒以上飛ぶため、終端手前1秒の判定では
@@ -215,6 +336,8 @@ def scan_kills(
             break
         time.sleep(0.25)
         pb = api.playback()
+        if not isinstance(pb, dict):
+            raise ReplayApiError("リプレイの再生状態を取得できません。")
 
     # 途中保存があれば続きから集める (接続切れ・停止で捨てない)。
     # 再開位置の少し前へ戻して境界のイベントを取り直す (EventIDで
@@ -255,7 +378,15 @@ def scan_kills(
         counted as duplicates; a content copy under a new EventID is.
         """
         nonlocal duplicates_removed
-        key = int(e.get("EventID", len(all_events)))
+        if not _validate_raw_event(e, length=length):
+            # Invalid event (NaN/string time, non-string name,
+            # assisters not a string list, ...): drop it.  Coercing
+            # it could invent a kill or crash the whole scan.
+            return False
+        e = dict(e)
+        if e.get("Assisters") is not None:
+            e["Assisters"] = list(e["Assisters"])
+        key = e["EventID"]
         if key in seen:
             if len(e.get("Assisters", []) or []) \
                     > len(seen[key].get("Assisters", []) or []):
@@ -309,7 +440,10 @@ def scan_kills(
     complete = False
 
     def collect() -> None:
-        for e in api.events():
+        events = api.events()
+        if not isinstance(events, list):
+            raise ReplayApiError("イベント一覧を取得できません。")
+        for e in events:
             _register(e)
 
     mode = event_mode if event_mode in ("kill", "assist", "both") else "kill"
@@ -338,7 +472,12 @@ def scan_kills(
             if stop is not None and stop.is_set():
                 break
             pb = api.playback()
-            t = float(pb.get("time", 0.0))
+            raw_t = pb.get("time") if isinstance(pb, dict) else None
+            if not _is_finite_number(raw_t) \
+                    or not -1.0 <= float(raw_t) <= length + 60.0:
+                raise ReplayApiError(
+                    "リプレイの再生時刻が不正です。リプレイを再生し直してください。")
+            t = max(0.0, float(raw_t))
             # API負荷削減: eventdata は全イベントを返す重い取得なので、
             # 毎ポーリングではなく試合時間10秒ごと (8倍速で約1.25秒
             # ごと) に間引く。従来は0.4秒ごとに playback+eventdata の
@@ -448,24 +587,30 @@ def filter_scanned_events(events: list, player: Optional[Player], mode: str = "b
     player=None is a whole-match overview (one record per kill, no double count).
     """
     mode = mode if mode in ("kill", "assist", "both") else "both"
+    if not isinstance(events, (list, tuple)):
+        raise ValueError("events must be a list")
     out = []
     for raw in events:
-        ne = _norm_event(raw) if "EventName" in raw else raw
+        # Both raw (EventName/...) and normalized (event_id/...)
+        # rows are fully type-checked; invalid rows are dropped.
+        if isinstance(raw, dict) and "EventName" in raw:
+            ne = _norm_event(raw)
+        else:
+            ne = _validate_normalized_event(raw)
         if ne is None:
             continue
         if player is None:
             role = "kill"
-        elif is_player_name(ne.get("killer", ""), player):
+        elif is_player_name(ne["killer"], player):
             role = "kill"
-        elif any(is_player_name(name, player) for name in ne.get("assisters", [])):
+        elif any(is_player_name(name, player) for name in ne["assisters"]):
             role = "assist"
         else:
             continue
         if mode != "both" and role != mode:
             continue
-        out.append(Kill(int(ne.get("event_id", -1)), float(ne.get("time", 0.0)),
-                        str(ne.get("killer", "")), str(ne.get("victim", "")),
-                        list(ne.get("assisters", []) or []), role=role))
+        out.append(Kill(ne["event_id"], ne["time"], ne["killer"],
+                        ne["victim"], list(ne["assisters"]), role=role))
     out.sort(key=lambda k:k.time)
     out = _dedupe_kills(out)
     _mark_multikills(out)
@@ -512,8 +657,13 @@ def _mark_multikills(kills: list, window: float = 10.0) -> None:
 
 def group_clips(kills: list, pre: float, post: float, merge: bool = True) -> list:
     """キル → クリップ区間 [(start, end, [kills])]。連続キルは1本にまとめる(merge)。"""
+    if not _is_finite_number(pre) or pre < 0 \
+            or not _is_finite_number(post) or post < 0:
+        raise ValueError(f"pre/post must be finite and >= 0: {pre!r}/{post!r}")
     clips: list = []
     for k in kills:
+        if not _is_finite_number(getattr(k, "time", None)) or k.time < 0:
+            continue
         s, e = max(0.0, k.time - pre), k.time + post
         if merge and clips and s <= clips[-1][1]:
             clips[-1][1] = max(clips[-1][1], e)

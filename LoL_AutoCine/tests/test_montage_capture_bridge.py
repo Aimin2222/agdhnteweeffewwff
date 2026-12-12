@@ -103,7 +103,7 @@ class CaptureBridgeTests(unittest.TestCase):
             with self.subTest(field=field),self.assertRaises(PlanError):self.bind(shot)
         shot=copy.deepcopy(self.plan["shots"][0])
         shot["camera"]["capture_end_match_time"]+=.1
-        with self.assertRaisesRegex(PlanError,"timeline disagree"):self.bind(shot)
+        with self.assertRaisesRegex(PlanError,"カメラ時刻とショット区間が合いません"):self.bind(shot)
 
     def test_revision_invalidates_derived_handoff(self):
         self.plan["capture_handoff"]=draft_handoff(self.plan,SYNC,True)

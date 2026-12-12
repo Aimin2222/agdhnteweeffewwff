@@ -21,8 +21,105 @@ class MediaError(RuntimeError):
     pass
 
 
+def _finite_number(value, label):
+    """Boundary check: a real finite number (bool/nan/inf/'' rejected)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not np.isfinite(value):
+        raise MediaError(f"{label}が不正です（有限の数値が必要です）")
+    return float(value)
+
+
+def prepare_candidate(path):
+    """Delete a stale render candidate before drawing (fix26-8).
+
+    FFmpeg is always called with ``-n`` (never overwrite), so a
+    leftover candidate/segment from an earlier attempt would either
+    block the render or -- worse -- be mistaken for the fresh output.
+    Candidates are private work files (segment tries, candidate.mp4,
+    thumbnails, draft segments), never the user's final output:
+    those stay create-only and are never passed here. A directory at
+    the candidate path is an error, not something to remove.
+    Returns the Path to draw to.
+    """
+    if path is None or (isinstance(path, str) and not path.strip()):
+        raise MediaError("描画先のパスが空です")
+    p = Path(path)
+    if p.is_dir() and not p.is_symlink():
+        raise MediaError(f"描画先がフォルダになっています：{p}")
+    if p.is_symlink() or p.exists():
+        try:
+            p.unlink()
+        except OSError as exc:
+            raise MediaError(
+                f"古い描画候補を削除できませんでした：{p}（{exc}）。"
+                "このファイルを手で削除してから再実行してください") from exc
+    if p.exists() or p.is_symlink():
+        raise MediaError(f"古い描画候補が残っています：{p}")
+    return p
+
+
+def verify_candidate(path, *, min_bytes=1, expected_seconds=None,
+                     ffprobe=None, tolerance=0.15):
+    """Verify a freshly drawn candidate really exists (fix26-8).
+
+    Existence + non-trivial size always; when ``expected_seconds``
+    and ``ffprobe`` are given, the probed duration must also match,
+    so a stale/short file can never pass as the new render.
+    Returns the file size in bytes.
+    """
+    if path is None or (isinstance(path, str) and not path.strip()):
+        raise MediaError("描画結果のパスが空です")
+    p = Path(path)
+    if p.is_symlink() or not p.is_file():
+        raise MediaError(f"描画結果がありません：{p}")
+    size = p.stat().st_size
+    if size < max(1, int(min_bytes)):
+        raise MediaError(
+            f"描画結果が小さすぎます：{p}（{size}バイト）。"
+            "描画に失敗した可能性があります")
+    if expected_seconds is not None:
+        expected = _finite_number(expected_seconds, "描画結果の尺")
+        if expected <= 0:
+            raise MediaError("描画結果の尺が不正です")
+        if ffprobe:
+            actual = duration(probe(p, ffprobe))
+            if abs(actual - expected) > tolerance:
+                raise MediaError(
+                    f"描画結果の尺が合いません：{p}"
+                    f"（実長{actual:.2f}秒／予定{expected:.2f}秒）")
+    return size
+
+
+def escape_filter_path(path):
+    """Escape a filesystem path for embedding in an FFmpeg filtergraph
+    option value, e.g. ``drawtext=fontfile='<result>'`` (fix26-11).
+
+    The value sits inside single quotes in the graph, but FFmpeg
+    still treats ``: ' \\ , ; [ ] =`` specially across its two
+    parsing levels, so each is backslash-escaped (verified against
+    the real FFmpeg with a font whose name contains all of them).
+    Windows drive paths keep forward slashes (``C\\:/Windows/...``),
+    the form drawtext accepts there; a backslash in a POSIX file
+    name is escaped, not turned into a separator. Empty paths and
+    control characters (newline etc.) are rejected outright.
+    """
+    if path is None:
+        raise MediaError("フィルタに埋め込むパスが空です")
+    text = str(path)
+    if not text.strip():
+        raise MediaError("フィルタに埋め込むパスが空です")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in text):
+        raise MediaError("フィルタに埋め込むパスに制御文字が含まれています")
+    if os.name == "nt" or (len(text) >= 3 and text[1] == ":"
+                           and text[2] in "\\/"):
+        text = text.replace("\\", "/")
+    return "".join("\\" + ch if ch in "\\':,;[]=" else ch for ch in text)
+
+
 def local_file(value, suffixes=None):
     # A local regular file only; no URL/protocol or implicit shell expansion.
+    if value is None or (isinstance(value, str) and not value.strip()):
+        raise MediaError("素材ファイルのパスが空です")
     if not isinstance(value,(str,os.PathLike)) or str(value).startswith(("//","\\\\")) or "://" in str(value):
         raise MediaError("only local filesystem paths are supported")
     p=Path(value).expanduser()
@@ -172,7 +269,13 @@ def call(args,timeout=900,stdout=subprocess.PIPE,progress_fraction=None,
     stdout carries the progress stream. Callback errors never fail
     the encode itself.
     """
+    if isinstance(args,(str,bytes)) or not args:
+        raise MediaError("メディア処理のコマンドが空です")
     argv=[str(a) for a in args]
+    if not argv[0].strip() or any("\x00" in a for a in argv):
+        raise MediaError("メディア処理のコマンドが不正です")
+    _finite_number(timeout,"メディア処理の時間上限")
+    if timeout<=0:raise MediaError("メディア処理の時間上限が不正です")
     if progress_fraction is None:
         try:
             p=subprocess.run(argv,stdout=stdout,stderr=subprocess.PIPE,
@@ -315,6 +418,10 @@ def _probe_nvenc_once(ffmpeg):
 
 
 def probe(path, ffprobe, count=False):
+    if path is None or (isinstance(path,str) and not path.strip()):
+        raise MediaError("調べるファイルのパスが空です")
+    if not ffprobe or (isinstance(ffprobe,str) and not ffprobe.strip()):
+        raise MediaError("ffprobe が指定されていません")
     cmd=[ffprobe,"-v","error","-protocol_whitelist","file,pipe","-show_streams","-show_format","-of","json"]
     if count:cmd+=["-count_frames"]
     p=call(cmd+[str(path)],timeout=1200 if count else 60)
@@ -322,13 +429,19 @@ def probe(path, ffprobe, count=False):
 
 
 def stream(data,kind):
-    rows=[s for s in data.get("streams",[]) if s.get("codec_type")==kind and not s.get("disposition",{}).get("attached_pic")]
+    if not isinstance(data,dict) or kind not in ("video","audio"):
+        raise MediaError("素材のストリーム情報が不正です")
+    rows=[s for s in data.get("streams",[]) if isinstance(s,dict) and s.get("codec_type")==kind and not (s.get("disposition") or {}).get("attached_pic")]
     if not rows:raise MediaError(f"{kind} stream missing")
     return rows[0]
 
 
 def duration(data,kind=None):
-    item=stream(data,kind) if kind else data["format"]
+    if not isinstance(data,dict):
+        raise MediaError("素材の長さを特定できません")
+    item=stream(data,kind) if kind else data.get("format")
+    if not isinstance(item,dict):
+        raise MediaError("素材の長さを特定できません")
     try:d=float(item.get("duration") or data["format"]["duration"])
     except (ValueError,TypeError,KeyError) as e:raise MediaError("素材の長さを特定できません") from e
     if not np.isfinite(d) or d<=0:raise MediaError("invalid duration")
@@ -345,6 +458,8 @@ def decode_pcm(path, ffmpeg, seconds, start=0.):
     0.5-900 seconds (at least one energy bin). Decode failure and
     out-of-range requests raise MediaError.
     """
+    seconds=_finite_number(seconds,"PCMデコード秒数")
+    start=_finite_number(start,"PCMデコード開始位置")
     if not 0.5 <= seconds <= 900 or start < 0:
         raise MediaError("PCMデコード範囲は0.5〜900秒です")
     p = call([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-ss", f"{start:.9f}", "-protocol_whitelist", "file,pipe", "-i", path,
@@ -354,6 +469,8 @@ def decode_pcm(path, ffmpeg, seconds, start=0.):
 
 
 def decode_music(path,ffmpeg,seconds,start=0.):
+    seconds=_finite_number(seconds,"楽曲分析秒数")
+    start=_finite_number(start,"楽曲分析開始位置")
     if not 4<=seconds<=900 or start<0:raise MediaError("楽曲分析範囲は4〜900秒です")
     p=call([ffmpeg,"-hide_banner","-v","error","-nostdin","-ss",f"{start:.9f}","-protocol_whitelist","file,pipe","-i",path,
             "-t",f"{seconds:.9f}","-map","0:a:0","-vn","-ac","1","-ar","11025",
@@ -366,34 +483,61 @@ def _sec(n):return f"{n/FPS:.9f}"
 
 
 def _validate_plan(plan,source_frames,music_frames,multi_source=False):
-    if plan.get("schema")!="AC_MONTAGE_PLAN_V1" or plan.get("fps")!=FPS:
+    if not isinstance(plan,dict) or plan.get("schema")!="AC_MONTAGE_PLAN_V1" or plan.get("fps")!=FPS:
         raise MediaError("unsupported plan")
+    for label,value in (("映像フレーム数",source_frames),("楽曲フレーム数",music_frames)):
+        if type(value) is not int or value<0:
+            raise MediaError(f"{label}が不正です")
+    if music_frames<=0:
+        raise MediaError("楽曲フレーム数が不正です")
     shots=plan.get("shots")
     if not isinstance(shots,list) or not 1<=len(shots)<=200:
         raise MediaError("invalid shot count")
-    cursor=0; src_end=0; beats=set(plan["beat_frames"])
+    beat_frames=plan.get("beat_frames")
+    if not isinstance(beat_frames,list) or not beat_frames \
+            or any(type(b) is not int or b<0 for b in beat_frames):
+        raise MediaError("計画のビート情報が不正です")
+    if type(plan.get("duration_frames")) is not int or plan["duration_frames"]<=0:
+        raise MediaError("計画の長さが不正です")
+    cursor=0; src_end=0; beats=set(beat_frames)
     for shot in shots:
-        a,b,c,d,impact=[shot[k] for k in ("source_start","source_end","output_start","output_end","anchor_output")]
+        if not isinstance(shot,dict):
+            raise MediaError("計画のショット形式が不正です")
+        try:
+            a,b,c,d,impact=[shot[k] for k in ("source_start","source_end","output_start","output_end","anchor_output")]
+        except KeyError as exc:
+            raise MediaError("計画のショット形式が不正です") from exc
         # Multi-source (dor clips): source ranges are file-local, so
         # monotonicity across shots does not apply; each shot's range
         # is checked against its own file by the caller.
         src_ok=(0<=a<b) if multi_source else (0<=src_end<=a<b<=source_frames)
         if any(type(x) is not int for x in (a,b,c,d,impact)) or not (src_ok and c==cursor and d>c and b-a==d-c and c<=impact<d and impact in beats):
             raise MediaError("plan interval/beat invariant failed")
-        evs=shot["events"]
-        if not evs or not any(e["id"]==shot["anchor_event"] and e["output_frame"]==impact for e in evs):
+        evs=shot.get("events")
+        if not isinstance(evs,(list,tuple)) or not evs or any(
+                not isinstance(e,dict) or type(e.get("source_frame")) is not int
+                or type(e.get("output_frame")) is not int for e in evs):
+            raise MediaError("計画のイベント形式が不正です")
+        if not any(e.get("id")==shot.get("anchor_event") and e["output_frame"]==impact for e in evs):
             raise MediaError("anchor mismatch")
         if any(not(a<=e["source_frame"]<b and e["output_frame"]==c+e["source_frame"]-a) for e in evs):
             raise MediaError("event timing mismatch")
-        g=shot["grade"]
-        if not isinstance(g,(int,float)) or not 0<=g<=1:raise MediaError("invalid grade")
+        g=shot.get("grade")
+        if isinstance(g,bool) or not isinstance(g,(int,float)) or not np.isfinite(g) or not 0<=g<=1:raise MediaError("invalid grade")
         cursor=d;src_end=b
     if cursor!=plan["duration_frames"] or cursor>music_frames:raise MediaError("invalid duration")
     return shots
 
 
 def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
+    if not isinstance(shot,dict) or type(shot.get("source_start")) is not int \
+            or type(shot.get("source_end")) is not int:
+        raise MediaError("ショットの区間が不正です")
     n=shot["source_end"]-shot["source_start"]; d=_sec(n)
+    if n<1 or shot["source_start"]<0:
+        raise MediaError("ショットの区間が不正です")
+    _finite_number(shot.get("grade"),"ショットの色調整")
+    dst=prepare_candidate(dst)
     grade=shot["grade"]; contrast=1+grade*.12; sat=1+grade*.08
     vf=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
         "pad=1920:1080:(ow-iw)/2:(oh-ih)/2,setsar=1,"
@@ -407,6 +551,7 @@ def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
         "-pix_fmt","yuv420p","-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000",
         "-ac","2",dst],timeout=1200,progress_fraction=progress_fraction,
         total_seconds=float(d) if progress_fraction is not None else None)
+    verify_candidate(dst)
 
 
 def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
@@ -415,6 +560,9 @@ def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
     design section 4.4). Codec (h264), 60fps and AAC checks are
     shared. An unknown aspect fails loudly. The resolution check key
     is "resolution" (the old "1080p" key would be wrong for vertical)."""
+    if type(expected_frames) is not int or expected_frames<=0:
+        raise MediaError("検証する出力のフレーム数が不正です")
+    verify_candidate(path)
     p=probe(path,ffprobe,count=True)
     v,a=stream(p,"video"),stream(p,"audio")
     try:
@@ -455,7 +603,8 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
     out=out.parent.resolve()/out.name
     src=probe(source,ffprobe);mu=probe(music,ffprobe)
     source_video=stream(src,"video");stream(src,"audio");stream(mu,"audio")
-    if (not isinstance(music_start,(int,float)) or not np.isfinite(music_start) or music_start<0):
+    music_start=_finite_number(music_start,"楽曲の開始位置")
+    if music_start<0:
         raise MediaError("invalid music start")
     shots=_validate_plan(plan,int(duration(src,"video")*FPS+1e-6),int((duration(mu,"audio")-music_start)*FPS+1e-6))
     d=_sec(plan["duration_frames"])
@@ -481,8 +630,8 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
             done_frames+=frames
             emit(85*done_frames/total_frames,label)
             entries.append(f"file '{name}'\nduration {_sec(shot['output_end']-shot['output_start'])}\n")
-        lst=root/"segments.ffconcat";lst.write_text("ffconcat version 1.0\n"+"".join(entries),encoding="ascii")
-        candidate=root/"candidate.mp4"
+        lst=prepare_candidate(root/"segments.ffconcat");lst.write_text("ffconcat version 1.0\n"+"".join(entries),encoding="ascii")
+        candidate=prepare_candidate(root/"candidate.mp4")
         # Continuous music track: never cut/restart BGM between clips.
         ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
@@ -495,6 +644,7 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
               "-movflags","+faststart",candidate],timeout=1200,
              progress_fraction=lambda f:emit(85+10*f,"楽曲・ゲーム音を合成中"),
              total_seconds=float(d))
+        verify_candidate(candidate,expected_seconds=float(d),ffprobe=ffprobe)
         emit(96,"出力品質を検証中")
         qa=verify_output(candidate,plan["duration_frames"],ffmpeg,ffprobe)
         try:source_fps=float(Fraction(source_video["avg_frame_rate"]))

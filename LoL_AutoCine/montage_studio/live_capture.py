@@ -847,7 +847,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             if source is not None:source.stop()
         finally:
             try:
-                if saved_hud:restore_hud(api,saved_hud)
+                restore_hud(api,saved_hud)  # unconditional: retries pending
             finally:
                 try:
                     if changed:_leave_paused(api)

@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import tempfile
+import time
 import uuid
 
 from . import media
@@ -21,6 +22,7 @@ from .direction import choose_direction, shot_style, validate_style, revision_ra
 from .live_capture import capture_shots, collect_event_export, validate_capture_options
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
                       Sync, number, truncate_plan)
+from .dor_clips import safe_folder_path, validate_dor_filename
 from .project import output_mode_of, prepare, revise_plan
 from .capture_bridge import draft_handoff
 from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
@@ -195,8 +197,24 @@ def _fingerprints(project,require_events=None):
         else:
             require_events=project.get("input_mode")!="recording_only"
     spec=project.get("dor_clips")
+    if spec is not None and not isinstance(spec,dict):
+        raise PlanError("dor.ggクリップ情報が不正です")
     if isinstance(spec,dict):
-        for clip in spec.get("clips") or []:
+        clips=spec.get("clips") or []
+        if not isinstance(clips,list) or any(
+                not isinstance(c,dict) for c in clips):
+            raise PlanError("dor.ggクリップ情報が不正です")
+        for clip in clips:
+            validate_dor_filename(clip.get("filename"))
+            if spec.get("folder") and clip.get("path"):
+                # fix26-12: a saved spec must not point outside the
+                # dor folder it claims to come from.
+                expected=safe_folder_path(spec["folder"],clip["filename"])
+                if Path(clip["path"]).expanduser().resolve()!=expected:
+                    raise PlanError(
+                        "dor.ggクリップがフォルダの外を指しています"
+                        f"（{clip['filename']}）。"
+                        "フォルダを読み込み直してください")
             if clip.get("file_exists") and clip.get("path"):
                 path=media.local_file(clip["path"])
                 result[f"dor_clip:{clip.get('filename')}"]={
@@ -232,23 +250,215 @@ def _stop(stop):
     if stop is not None and stop.is_set():raise PlanError("CANCELLED_NO_RETRY")
 
 
+def estimate_production_bytes(duration_frames,aspects=1,capture=False):
+    """Rough bytes a production needs on the output filesystem.
+
+    Segments (CRF17/NVENC CQ18 video + PCM audio) plus the joined
+    candidate MP4, per rendered aspect, plus filmed takes when
+    capturing, plus a fixed margin for manifests/retries. This is
+    deliberately an over-estimate: stopping before filming with a
+    clear message beats dying mid-encode on a full disk.
+    """
+    if type(duration_frames) is not int or duration_frames<=0:
+        raise PlanError("制作の長さが不正です")
+    if type(aspects) is not int or not 1<=aspects<=2:
+        raise PlanError("出力の縦横数が不正です")
+    seconds=duration_frames/FPS
+    per_aspect=seconds*(3.5+1.2)*1024*1024
+    takes=seconds*2.0*1024*1024*aspects if capture else 0
+    return int(64*1024*1024+per_aspect*aspects+takes)
+
+
+def ensure_disk_space(directory,required_bytes):
+    """Stop in Japanese before production when the disk is short
+    (fix26-10). Returns the free bytes."""
+    if type(required_bytes) is not int or required_bytes<=0:
+        raise PlanError("必要な空き容量の見積もりが不正です")
+    target=Path(directory)
+    if not target.is_dir():
+        target=target.parent
+    try:
+        free=shutil.disk_usage(target).free
+    except OSError as exc:
+        raise PlanError(f"空き容量を確認できませんでした：{target}") from exc
+    if free<required_bytes:
+        raise PlanError(
+            "ディスクの空き容量が足りないため制作を開始しません"
+            f"（必要 約{required_bytes/1024/1024:.0f}MB／"
+            f"空き 約{free/1024/1024:.0f}MB／保存先 {target}）。"
+            "空き容量を増やすか、別の保存先を選んでください")
+    return free
+
+
+def _process_start_marker(pid):
+    """OS process-start identity for ``pid``, or None.
+
+    Linux: /proc/<pid>/stat starttime (+ boot id). Windows:
+    GetProcessTimes creation time. Used to tell a live holder from
+    a reused PID; when unavailable the wall-clock start recorded
+    in the lock is the fallback evidence.
+    """
+    if os.name=="nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32=ctypes.windll.kernel32
+            handle=kernel32.OpenProcess(0x1000,False,pid)
+            if not handle:
+                return None
+            try:
+                creation=wintypes.FILETIME()
+                exit_t=wintypes.FILETIME()
+                kernel_t=wintypes.FILETIME()
+                user_t=wintypes.FILETIME()
+                if not kernel32.GetProcessTimes(
+                        handle,ctypes.byref(creation),ctypes.byref(exit_t),
+                        ctypes.byref(kernel_t),ctypes.byref(user_t)):
+                    return None
+                value=(creation.dwHighDateTime<<32)|creation.dwLowDateTime
+                return f"win:{value}"
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        stat=Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        # comm may contain spaces/parens: fields after the last ") "
+        # start at field 3 (state); starttime is field 22.
+        starttime=stat.rsplit(") ",1)[1].split()[19]
+    except (OSError,IndexError,ValueError):
+        return None
+    try:
+        boot=Path("/proc/sys/kernel/random/boot_id").read_text(
+            encoding="ascii").strip()
+    except OSError:
+        boot=""
+    return f"proc:{boot}:{starttime}"
+
+
+def _pid_alive(pid):
+    if type(pid) is not int or pid<=0:
+        return False
+    if pid==os.getpid():
+        return True
+    if os.name=="nt":
+        try:
+            import ctypes
+            kernel32=ctypes.windll.kernel32
+            handle=kernel32.OpenProcess(0x1000,False,pid)
+            if not handle:
+                return False
+            try:
+                code=ctypes.c_ulong()
+                if not kernel32.GetExitCodeProcess(handle,ctypes.byref(code)):
+                    return True  # cannot tell: assume alive, never steal
+                return code.value==259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid,0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _lock_holder_state(p):
+    """("dead"|"alive"|"foreign", detail) for an existing lock file.
+
+    "dead": a parseable lock whose holder process is gone (or whose
+    PID was reused by a process with a different start marker) --
+    safe to take over. "alive": holder still running. "foreign":
+    unparseable/legacy marker -- never deleted automatically.
+    """
+    if p.is_symlink():
+        return "foreign","シンボリックリンクです"
+    try:
+        raw=p.read_text(encoding="utf-8")
+    except OSError:
+        return "foreign","読み取れません"
+    try:
+        data=json.loads(raw)
+    except ValueError:
+        return "foreign","形式が不明です"
+    if not isinstance(data,dict) or type(data.get("pid")) is not int \
+            or data["pid"]<=0 or not isinstance(data.get("token"),str) \
+            or not data["token"]:
+        return "foreign","形式が不明です"
+    pid=data["pid"]
+    if not _pid_alive(pid):
+        return "dead",f"PID {pid} は終了しています"
+    recorded=data.get("process_start")
+    current=_process_start_marker(pid)
+    if recorded and current and recorded!=current \
+            and recorded.split(":",1)[0]==current.split(":",1)[0]:
+        return "dead",f"PID {pid} は別のプロセスに再利用されています"
+    return "alive",f"PID {pid} が制作中です"
+
+
 @contextmanager
 def production_lock():
     # Separate from AutoCine's protected Task locks. Same local user's Studio
-    # processes share this marker; stale foreign markers are never deleted.
+    # processes share this marker. The lock records PID + start time
+    # (process-start marker when the OS provides one, wall clock
+    # otherwise). A lock whose holder is dead is taken over
+    # (fix26-9: a crashed production must not block forever); a live
+    # holder or a foreign/legacy marker stops production and the
+    # message names the lock path to delete by hand.
     p=Path(tempfile.gettempdir())/"AutoCine-Montage-Studio-production.lock"
     token=uuid.uuid4().hex
-    try:
-        with p.open("x",encoding="ascii") as f:f.write(token)
-    except FileExistsError as exc:
-        raise PlanError("他のStudio制作中、または未確認の停止マーカーがあります") from exc
+    payload=json.dumps({
+        "schema":"AC_MONTAGE_PRODUCTION_LOCK_V1",
+        "pid":os.getpid(),
+        "process_start":_process_start_marker(os.getpid()),
+        "started_at_wall":time.time(),
+        "token":token},ensure_ascii=False)
+    for _attempt in range(4):
+        try:
+            with p.open("x",encoding="utf-8") as f:f.write(payload)
+            break
+        except FileExistsError:
+            state,detail=_lock_holder_state(p)
+            if state!="dead":
+                raise PlanError(
+                    "他のStudio制作中、または未確認の停止マーカーが"
+                    f"あります（{detail}）。ロックファイル：{p}。"
+                    "制作中でないことが確実なら、このファイルを"
+                    "削除してから再実行してください")
+            # Take over only if the file is still exactly the dead
+            # holder's lock we just inspected (no race stealing).
+            try:
+                before=p.read_text(encoding="utf-8")
+                state2,_=_lock_holder_state(p)
+                if state2!="dead" or p.read_text(encoding="utf-8")!=before:
+                    continue
+                p.unlink()
+            except OSError:
+                continue
+    else:
+        raise PlanError(
+            f"制作ロックを取得できませんでした。ロックファイル：{p}。"
+            "制作中でないことが確実なら、このファイルを削除して"
+            "から再実行してください")
     try:yield
     finally:
-        if not p.is_symlink() and p.is_file() and p.read_text(encoding="ascii")==token:
-            p.unlink()
+        try:
+            if not p.is_symlink() and p.is_file():
+                data=json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data,dict) and data.get("token")==token:
+                    p.unlink()
+        except (OSError,ValueError):
+            pass
 
 
 def _output_paths(output):
+    if output is None or (isinstance(output,str) and not output.strip()):
+        raise PlanError("出力先のMP4が指定されていません")
     if not isinstance(output,(str,os.PathLike)) or str(output).startswith(("//","\\\\")) or "://" in str(output):
         raise PlanError("ローカルの新規MP4を指定してください")
     p=Path(output).expanduser()
@@ -363,6 +573,8 @@ def _snapshot(project):
     # preset the values came from, recorded in the manifest only.
     # produce() never uses it; it is not fingerprinted and does not
     # affect the cache key.
+    if not isinstance(project,dict) or not project:
+        raise PlanError("制作情報が空です")
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
              "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips")
@@ -375,6 +587,11 @@ def _snapshot(project):
 
 
 def _plan_check(plan,source,music,start,ffprobe):
+    if not isinstance(plan,dict) or not plan.get("shots"):
+        raise PlanError("制作計画が不正です")
+    start=media._finite_number(start,"楽曲の開始位置")
+    if start<0:
+        raise PlanError("楽曲の開始位置が不正です")
     music_info=media.probe(music,ffprobe)
     media.stream(music_info,"audio")
     if not source:
@@ -470,8 +687,14 @@ def _verify_capture_entries(root,entries,ids):
 
 def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
                    *,parent=None,parent_root=None,changed=None):
+    if not isinstance(project,dict) or not isinstance(styles,dict) \
+            or not styles or not isinstance(captures,dict):
+        raise PlanError("制作情報が不正です")
     replay_only=project.get("input_mode")=="replay_only"
     shots=_plan_check(plan,project.get("recording") if not replay_only else None,project["music"],start,ffprobe)
+    # fix26-10: segments + candidate must fit before drawing starts.
+    ensure_disk_space(root,estimate_production_bytes(
+        plan["duration_frames"],aspects=1,capture=bool(captures)))
     ids=[s["shot_id"] for s in shots]
     _verify_capture_entries(root,captures,ids)
     if set(styles)!=set(ids):raise PlanError("演出計画の対応不一致")
@@ -621,6 +844,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
 
 def _finish(root,out,candidate,manifest,assets,stop):
     _stop(stop)
+    media.verify_candidate(candidate)
     if not _same(_fingerprints(manifest["project"]),assets):raise PlanError("素材の原本変更を検出")
     manifest["output"]={"path":str(out),**_file_info(candidate)}
     # Write bundle first, publish the validated MP4 last, create-only.
@@ -666,6 +890,18 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     never enter the plan. The scanner export file itself is NOT
     filtered (the filming identity check needs the full match set).
     """
+    if not isinstance(project,dict) or not project:
+        raise PlanError("制作情報が空です")
+    if not isinstance(instruction,str) or not isinstance(preset,str) \
+            or not preset.strip():
+        raise PlanError("制作の指示が不正です")
+    if effects is not None and not isinstance(effects,dict):
+        raise PlanError("エフェクト指定が不正です")
+    if type(callout) is not bool or type(effects_auto) is not bool:
+        raise PlanError("エフェクト指定が不正です")
+    if exclude_event_ids is not None and isinstance(
+            exclude_event_ids,(str,bytes,dict)):
+        raise PlanError("除外イベントID一覧が不正です")
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
     replay_only=project.get("input_mode")=="replay_only"
@@ -763,6 +999,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 if plan["truncation"]["events"][-1].get(
                         "all_kill_scenes_dropped"):
                     progress(ALL_KILL_SCENES_DROPPED_WARNING)
+            # fix26-10: check the disk BEFORE any 3D filming, with
+            # the plan's real length and aspect count.
+            ensure_disk_space(out.parent,estimate_production_bytes(
+                plan["duration_frames"],
+                aspects=len(_aspects_for_mode(mode)),
+                capture=opts is not None))
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
             # explicit "nvenc" policy raises PlanError here when NVENC
@@ -911,6 +1153,16 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
     """Whole intersecting shots only, cached bytes for every unchanged shot.
     Recapture is an explicit new operation, never inherited from history.
     """
+    if manifest_path is None or (isinstance(manifest_path,str)
+                                 and not manifest_path.strip()):
+        raise PlanError("制作履歴が指定されていません")
+    if not isinstance(instruction,str) or not isinstance(preset,str) \
+            or not preset.strip():
+        raise PlanError("修正の指示が不正です")
+    if camera_factor is not None:
+        number(camera_factor,"camera factor")
+    if effects is not None and not isinstance(effects,dict):
+        raise PlanError("エフェクト指定が不正です")
     opts=validate_capture_options(capture)
     if opts is not None and opts["scope"]!="changed":raise PlanError("部分撮影はchangedのみ")
     if camera_factor is not None and opts is None:raise PlanError("カメラ変更には実機再撮影の新規確認が必要")
@@ -996,6 +1248,8 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         # key is persisted).
         aspect=_parent_aspect(old)
         vproject=dict(old["project"]);vproject["_render_aspect"]=aspect
+        ensure_disk_space(out.parent,estimate_production_bytes(
+            plan["duration_frames"],aspects=1,capture=opts is not None))
         root.mkdir()
         try:
             _stop(stop)
@@ -1053,6 +1307,16 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
     of silently misattributing footage. Recording-only productions
     (the current default) are fully supported.
     """
+    if manifest_path is None or (isinstance(manifest_path,str)
+                                 and not manifest_path.strip()):
+        raise PlanError("制作履歴が指定されていません")
+    if manual_events_json is not None and (
+            not isinstance(manual_events_json,(str,os.PathLike))
+            or not str(manual_events_json).strip()):
+        raise PlanError("手動イベントファイルが指定されていません")
+    if not isinstance(instruction,str) or not isinstance(preset,str) \
+            or not preset.strip():
+        raise PlanError("修正の指示が不正です")
     out,root=_output_paths(output)
     with production_lock():
         ffmpeg,ffprobe=media.tools(ffmpeg,ffprobe)
@@ -1119,6 +1383,8 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         # Shorts: a revision keeps the parent's aspect (see revise()).
         aspect=_parent_aspect(old)
         vproject=dict(project);vproject["_render_aspect"]=aspect
+        ensure_disk_space(out.parent,estimate_production_bytes(
+            plan["duration_frames"],aspects=1,capture=False))
         root.mkdir()
         try:
             _stop(stop)

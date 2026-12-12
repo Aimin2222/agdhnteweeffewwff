@@ -215,6 +215,9 @@ def draft_key(plan, styles, assets, output_mode="horizontal"):
     The output_mode is part of the key: a vertical draft (540x960) is
     not the same draft as a horizontal one (960x540).
     """
+    if not isinstance(plan,dict) or not isinstance(styles,dict) or not styles \
+            or not isinstance(assets,dict):
+        raise PlanError("下書きの識別情報が不正です")
     value = {"shots": plan.get("shots"), "styles": styles, "assets": assets,
              "output_mode": output_mode}
     return hashlib.sha256(_canonical(value).encode()).hexdigest()
@@ -240,8 +243,11 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
     film first or use the timeline. A failed render removes its partial
     output and re-raises -- a half-drawn draft must never be played.
     """
-    if not isinstance(project, dict) or not isinstance(plan, dict):
+    if not isinstance(project, dict) or not project \
+            or not isinstance(plan, dict) or not plan.get("shots"):
         raise PlanError("下書きプレビューには制作と計画が必要です")
+    if not isinstance(styles, dict) or not styles:
+        raise PlanError("下書きプレビューには演出計画が必要です")
     if output_mode not in OUTPUT_MODES:
         raise PlanError("出力モードが不正です（horizontal / vertical / both）")
     aspect=ASPECT_VERTICAL if output_mode=="vertical" else ASPECT_HORIZONTAL
@@ -258,7 +264,10 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
     start = 0.
     analysis = plan.get("music_analysis") or {}
     if isinstance(analysis, dict) and analysis.get("start_seconds") is not None:
-        start = float(analysis["start_seconds"])
+        start = media._finite_number(analysis["start_seconds"],
+                                     "楽曲の開始位置")
+        if start < 0:
+            raise PlanError("楽曲の開始位置が不正です")
     shots = _plan_check(plan, recording, music, start, ffprobe)
     ids = [s["shot_id"] for s in shots]
     if not isinstance(styles, dict) or set(styles) != set(ids):
@@ -271,6 +280,14 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
         root = Path(root)
         root.mkdir(parents=True, exist_ok=True)
     try:
+        # fix26-8: a reused draft root may hold stale segments /
+        # candidate / draft from an earlier build; delete the known
+        # candidate names so the -n renders below can never adopt
+        # them (the draft is disposable by design).
+        for stale in list(root.glob("segment-*.mov")) + [
+                root / "segments.ffconcat", root / "candidate.mp4",
+                root / DRAFT_NAME]:
+            media.prepare_candidate(stale)
         names = []
         total_frames = max(1, sum(
             shot["output_end"] - shot["output_start"] for shot in shots))
@@ -316,7 +333,9 @@ def build_draft(project, plan, styles, *, ffmpeg=None, ffprobe=None,
                 85 + 10 * f, "下書きの音声を合成中"))
         emit(99, "下書きの最終確認中")
         draft = root / DRAFT_NAME
+        media.verify_candidate(candidate)
         os.replace(candidate, draft)
+        media.verify_candidate(draft)
         return {"draft_path": str(draft), "qa": qa, "root": str(root)}
     except Exception:
         if own_root:
@@ -354,11 +373,16 @@ def shot_thumbnail(source, shot, dst, ffmpeg):
         raise PlanError("サムネイルのショット形式が不正です") from exc
     if type(at) is not int or at < 0:
         raise PlanError("サムネイルの位置が不正です")
-    dst = Path(dst)
+    if dst is None or (isinstance(dst, str) and not dst.strip()):
+        raise PlanError("サムネイルの保存先が空です")
+    if not ffmpeg or (isinstance(ffmpeg, str) and not ffmpeg.strip()):
+        raise PlanError("FFmpeg が指定されていません")
+    dst = media.prepare_candidate(dst)
     media.call([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-n",
                 "-ss", f"{at / FPS:.9f}", "-protocol_whitelist", "file,pipe",
                 "-i", str(source), "-frames:v", "1",
                 "-vf", "scale=320:-1", str(dst)], timeout=120)
+    media.verify_candidate(dst)
     return dst
 
 
@@ -382,10 +406,7 @@ def play_draft(path, ffplay, start=0.):
     draft = media.local_file(path, {".mp4"})
     if not ffplay:
         raise media.MediaError("ffplay が見つかりません")
-    try:
-        start = float(start)
-    except (TypeError, ValueError) as exc:
-        raise media.MediaError("再生開始位置が不正です") from exc
+    start = media._finite_number(start, "再生開始位置")
     if start < 0:
         raise media.MediaError("再生開始位置が不正です")
     try:

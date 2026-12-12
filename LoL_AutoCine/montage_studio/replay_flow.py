@@ -29,6 +29,7 @@ message queue. Nothing in this module touches tkinter.
 from __future__ import annotations
 
 import json
+import math
 import time
 from pathlib import Path
 
@@ -144,9 +145,19 @@ def fetch_players(api, stop=None):
         raw = []
         for _ in range(FETCH_PLAYERLIST_ATTEMPTS):
             raw = api.playerlist()
+            if not isinstance(raw, list) or not all(
+                    isinstance(p, dict) for p in raw):
+                raise PlanError("プレイヤー一覧を取得できませんでした")
             if len(raw) >= 2:
                 break
             time.sleep(FETCH_PLAYERLIST_INTERVAL)
+        for player in raw:
+            for field in ("riotIdGameName", "riotIdTagLine", "riotId",
+                          "summonerName", "championName",
+                          "rawChampionName", "team"):
+                value = player.get(field)
+                if value is not None and not isinstance(value, str):
+                    raise PlanError("プレイヤー一覧を取得できませんでした")
         players = parse_players(raw)
     except ReplayApiError as e:
         if is_connection_error(e):
@@ -177,8 +188,18 @@ def load_saved_scan(rofl_path, expected_length=None):
     """
     if not rofl_path:
         return None
+    # A NaN/inf expected length must never "match": every NaN
+    # comparison is False, so abs(length - nan) > 0.05 would pass.
+    if expected_length is not None and (
+            not isinstance(expected_length, (int, float))
+            or isinstance(expected_length, bool)
+            or not math.isfinite(expected_length)
+            or expected_length <= 0):
+        return None
     path = scan_events_path(rofl_path)
     try:
+        if path.stat().st_size > 16 * 1024 * 1024:
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
@@ -188,6 +209,7 @@ def load_saved_scan(rofl_path, expected_length=None):
         return None
     length = data.get("length")
     if not isinstance(length, (int, float)) or isinstance(length, bool) \
+            or not math.isfinite(length) \
             or not 0 < float(length) <= 7200:
         return None
     length = float(length)
@@ -210,6 +232,7 @@ def load_saved_scan(rofl_path, expected_length=None):
             return None
         if not isinstance(event_time, (int, float)) \
                 or isinstance(event_time, bool) \
+                or not math.isfinite(event_time) \
                 or not 0 <= float(event_time) <= length + 1.0:
             return None
         if not isinstance(killer, str) or not killer.strip() \
@@ -262,11 +285,20 @@ def scan_match(api, progress=None, stop=None, rofl_path=None,
     """
     if rofl_path:
         try:
-            live_length = float(api.playback().get("length", 0.0))
+            playback = api.playback()
         except ReplayApiError as e:
             if is_connection_error(e):
                 raise PlanError(connection_lost_message(e)) from e
             raise PlanError(str(e)) from e
+        raw_length = playback.get("length") \
+            if isinstance(playback, dict) else None
+        # NaN/inf/string length: not a usable live length.  Fall
+        # through to scan_kills, which rejects it loudly, instead
+        # of comparing a saved scan against NaN (always "matches").
+        live_length = float(raw_length) if (
+            isinstance(raw_length, (int, float))
+            and not isinstance(raw_length, bool)
+            and math.isfinite(raw_length)) else 0.0
         if live_length > 0:
             saved = load_saved_scan(rofl_path, live_length)
             if saved is not None:
@@ -350,10 +382,17 @@ def write_events_json(scan_result, dest):
         raise PlanError("スキャンが完了していません。先にスキャンしてください")
     if not scan_result.events:
         raise PlanError("スキャン結果にイベントがありません")
+    length = getattr(scan_result, "length", None)
+    if not isinstance(length, (int, float)) or isinstance(length, bool) \
+            or not math.isfinite(length) or not 0 < float(length) <= 7200:
+        raise PlanError("スキャン結果の試合長が不正です")
     # Never persist a doubled event set: the saved file is reused
     # across restarts, so a duplicate written here would keep
     # failing same-match verification until manually deleted.
+    # dedupe also drops type-invalid rows (NaN time, ...).
     events, _removed = dedupe_normalized_events(scan_result.events)
+    if not events:
+        raise PlanError("スキャン結果にイベントがありません")
     result = {"schema": EXPORT_SCHEMA, "complete": True,
               "length": float(scan_result.length),
               "events": [dict(e) for e in events],
@@ -514,7 +553,14 @@ def detect_current_replay(api=None, game_id=None, recent=None):
     finally:
         if own_api:
             api.close()
-    running = isinstance(playback, dict) and bool(playback.get("length"))
+    raw_length = playback.get("length") \
+        if isinstance(playback, dict) else None
+    # bool(NaN) is True: a NaN length must not read as "running".
+    live_length = float(raw_length) if (
+        isinstance(raw_length, (int, float))
+        and not isinstance(raw_length, bool)
+        and math.isfinite(raw_length) and raw_length > 0) else None
+    running = live_length is not None
     if recent is None:
         try:
             recent = list_recent_replays()
@@ -533,12 +579,10 @@ def detect_current_replay(api=None, game_id=None, recent=None):
             if path.stem.endswith(str(game_id)):
                 return {"running": True, "rofl_path": str(path),
                         "basis": "lcu_game_id",
-                        "length": float(playback.get("length") or 0)}
+                        "length": live_length}
     if recent:
         return {"running": running, "rofl_path": str(recent[0]),
                 "basis": "latest_rofl",
-                "length": float(playback.get("length") or 0)
-                if running else None}
+                "length": live_length if running else None}
     return {"running": running, "rofl_path": None, "basis": None,
-            "length": float(playback.get("length") or 0)
-            if running else None}
+            "length": live_length if running else None}
