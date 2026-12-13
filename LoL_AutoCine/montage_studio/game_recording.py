@@ -1,4 +1,4 @@
-"""Game-side recording (/replay/recording) -- optional, default OFF.
+"""Game-side recording (/replay/recording) -- primary filming (fix51).
 
 fix41 investigation (lolnam recording schema + LeagueDirector):
 the Replay API can record inside the game engine with
@@ -6,38 +6,36 @@ the Replay API can record inside the game engine with
 from capture load), codec webm/png, start/end times and a
 replay speed.  That is how lolnam/LeagueDirector export.
 
-Why this is NOT wired as a replacement for the existing
-filming yet (切り替え不可の理由, honest blockers):
+fix51 (Aimin 2026-12-13: lolnam方式でやろう): this is now the
+primary filming path, wired into live_capture per take:
 
-* The existing backend (core/jobs.record_one_clip, PC only)
-  returns a take object -- rig, cam_errors, qa_event_times,
-  duration, native game-audio WAV -- and validate_take()
-  refuses anything without that evidence.  Game-side
-  recording returns only a media file (webm/png sequence):
-  no rig evidence, no event-sync observations, and NO audio.
-  The montage needs the native WAV, so a straight swap would
-  lose game audio and every capture QA gate.
-* ``enforceFrameRate`` recording drives playback itself
-  (seek + frame-stepped advance).  Running it in parallel
-  with the conventional screen-capture take would fight over
-  playback timing and break the take's event sync, so it
-  cannot be a sidecar either.
-* Output shape (webm vs PNG sequence, exact path semantics,
-  whether the directory must exist) is unverified on the real
-  machine; the renderer expects h264 MP4 at 60fps.
+* sequence keyframes (identical camera work) are POSTed, then
+  /replay/recording records the shot window frame-stepped;
+* the produced webm must pass probe_game_recording()
+  (resolution / duration / frame count / fps measured with
+  ffprobe) and convert to the renderer's h264 MP4 shape --
+  only a measured pass is accepted, never a guessed one;
+* audio does not exist game-side, so the take WAV is the
+  dor.gg recording audio extracted at the sync position, or
+  silence when that is unavailable (recorded either way);
+* event-sync offsets are planned zeros (frame-stepped from
+  startTime by construction) and marked unverified;
+* ANY failure (start, wait/timeout, probe, convert) falls
+  back to the conventional screen-capture take for that shot
+  only, with the reason in the log and diagnostics;
+* previous recording state and the sequence are always
+  restored/cleared.
 
-So this module is the verified-shape building block only:
-an env gate (default OFF), request validation, and a
-start/stop session that restores the previous recording
-state and never raises into filming.  Wiring it in needs a
-PC-verified take adapter (audio capture alongside, rig/QA
-evidence synthesis or a validate_take variant) -- that is a
-separate, real-machine step, not something to guess here.
+Still unverified on the real machine: webm path semantics,
+the completion signal shape, whether POST blocks, and exact
+event alignment.  MONTAGE_GAME_RECORDING=0 disables the
+primary path and restores conventional-only filming.
 """
 from __future__ import annotations
 
 import math
 import os
+import time
 
 __all__ = [
     "GAME_RECORDING_BLOCKERS_JA",
@@ -48,38 +46,44 @@ __all__ = [
     "probe_game_recording",
     "plan_game_recording_takes",
     "convert_args",
+    "GameRecordingError",
+    "record_game_take",
+    "convert_game_recording",
 ]
 
 _ENV_VAR = "MONTAGE_GAME_RECORDING"
-_ENABLED_VALUES = frozenset({"1", "true", "on", "yes"})
+_DISABLED_VALUES = frozenset({"0", "false", "off", "no"})
 
 #: Why the existing filming cannot simply switch to this yet.
 GAME_RECORDING_BLOCKERS_JA = (
-    "ゲーム側録画（/replay/recording）は既存撮影とそのまま"
-    "切り替えできません：音声（LoL専用WAV）が取れず、"
-    "validate_take が要求する rig／イベント同期の証拠も"
-    "返らないためです。enforceFrameRate 録画は再生自体を"
-    "駆動するので、画面キャプチャ撮影と並行実行もできません。"
-    "実機で出力形式を確認し、音声とQA証拠の受け皿を作って"
-    "から配線してください（既定OFF、環境変数 "
-    "MONTAGE_GAME_RECORDING=1 で部品だけ有効化）。"
+    "ゲーム側録画（/replay/recording、enforceFrameRate）は"
+    "fix51で撮影の本命になりました（lolnam方式）。"
+    "失敗したテイクは従来の画面キャプチャ撮影へ自動で"
+    "フォールバックします。音声はゲーム側録画では取れない"
+    "ため、dor.gg録画の音声を同期位置から切り出して使い、"
+    "取れない場合は無音WAVで補います（記録に明示）。"
+    "出力形式（webmのパス意味論・完了通知の形）は実機未検証"
+    "です。probeで実測できたテイクだけを合格とし、"
+    "推測では合格にしません。無効化は環境変数 "
+    "MONTAGE_GAME_RECORDING=0。"
 )
 
 _CODECS = frozenset({"webm", "png"})
 
 
 def game_recording_enabled(env=None) -> bool:
-    """Whether game-side recording is opted in.  Default OFF.
+    """Whether game-side recording is the primary filming path.
 
-    Only ``MONTAGE_GAME_RECORDING`` = 1/true/on/yes (case and
-    surrounding space ignored) enables it; unset, empty, or
-    anything else is OFF, so production filming is unchanged
-    unless someone deliberately opts in on the PC."""
+    fix51 (Aimin 2026-12-13: lolnam方式でやろう): default ON.
+    Only an explicit ``MONTAGE_GAME_RECORDING`` = 0/false/off/no
+    (case and surrounding space ignored) disables it; unset or
+    anything else keeps the game-side path primary, with the
+    conventional screen-capture take as the per-take fallback."""
     source = os.environ if env is None else env
     value = source.get(_ENV_VAR)
     if value is None:
-        return False
-    return str(value).strip().lower() in _ENABLED_VALUES
+        return True
+    return str(value).strip().lower() not in _DISABLED_VALUES
 
 
 def _finite(value, what):
@@ -135,6 +139,10 @@ def build_recording_request(path, start, end, *, fps=60,
         "enforceFrameRate": bool(enforce_frame_rate),
         "replaySpeed": replay_speed,
     }
+
+
+class GameRecordingError(RuntimeError):
+    """Game-side recording failed; caller falls back per take."""
 
 
 class GameRecordingSession:
@@ -215,6 +223,78 @@ class GameRecordingSession:
         self.diagnostics["status"] = "stopped"
         return True
 
+    def wait_finished(self, path, *, timeout, stop=None,
+                      poll_seconds=0.5, sleep=time.sleep,
+                      clock=time.monotonic):
+        """Wait until the client finishes recording ``path``.
+
+        Completion evidence, strongest first: the client reports
+        ``recording`` True and then False with a non-empty file;
+        or it reports False after a grace period with a stable
+        non-empty file; or (client cannot report state) the file
+        size is stable across several polls.  Anything else --
+        timeout, user stop, file never appearing -- raises
+        GameRecordingError so the caller falls back to the
+        conventional take.  The completion basis is recorded in
+        diagnostics; the real-machine shape of the completion
+        signal is unverified, so no basis is treated as proof
+        beyond the later ffprobe of the file itself."""
+        from pathlib import Path as _Path
+        out = _Path(path)
+        started = clock()
+        seen_recording = False
+        last_size = -1
+        stable = 0
+        polls = 0
+        basis = ""
+        while True:
+            if stop is not None and stop.is_set():
+                raise GameRecordingError("CANCELLED_NO_RETRY")
+            elapsed = clock() - started
+            if elapsed > timeout:
+                self.diagnostics.update(
+                    status="timeout",
+                    reason=(f"ゲーム側録画が{timeout:.0f}秒以内に"
+                            "終わりませんでした"))
+                raise GameRecordingError(
+                    self.diagnostics["reason"])
+            polls += 1
+            recording = None
+            try:
+                state = self.api.get("/replay/recording")
+                if isinstance(state, dict) and \
+                        isinstance(state.get("recording"), bool):
+                    recording = state["recording"]
+            except Exception:
+                recording = None
+            if recording:
+                seen_recording = True
+            try:
+                size = out.stat().st_size
+            except OSError:
+                size = -1
+            if size > 0 and size == last_size:
+                stable += 1
+            else:
+                stable = 0
+            last_size = size
+            if size > 0 and recording is False and seen_recording:
+                basis = "client_reported_finished"
+            elif size > 0 and recording is False and \
+                    elapsed >= 2.0 and stable >= 2:
+                basis = "client_idle_file_stable"
+            elif size > 0 and recording is None and stable >= 4:
+                basis = "file_size_stable_no_state"
+            if basis:
+                self.diagnostics.update(
+                    status="finished",
+                    wait_seconds=round(elapsed, 3),
+                    wait_polls=polls,
+                    output_bytes=size,
+                    completion_basis=basis)
+                return dict(self.diagnostics)
+            sleep(poll_seconds)
+
     def __enter__(self):
         return self
 
@@ -230,8 +310,8 @@ class GameRecordingSession:
 # of the recorded file (duration / frame count / resolution)
 # instead of rig observations.  What remains unverified is
 # only the real-machine output shape (webm path semantics);
-# the env gate stays default OFF until a PC probe confirms
-# probe_game_recording() accepts a real game-recorded file.
+# fix51: wired as primary; probe_game_recording() is the
+# measured gate before a game-recorded take is accepted.
 def probe_game_recording(path, ffprobe, *, expected_seconds,
                          fps=60, width=1920, height=1080):
     """ffprobe evidence for a game-recorded file, or raise.
@@ -319,8 +399,8 @@ def plan_game_recording_takes(requests, root):
     ``requests`` is [(shot_id, start, end), ...] in match
     seconds.  Returns validated /replay/recording request
     bodies plus output paths under ``root``, so the filming
-    session can execute them take by take once a PC probe
-    confirms the output shape.  Pure planning: sends nothing.
+    session executes them take by take (fix51).  Pure
+    planning here: sends nothing.
     """
     from pathlib import Path as _Path
     root = _Path(root)
@@ -349,3 +429,57 @@ def convert_args(ffmpeg, src, dst):
             "-r", "60", "-fps_mode", "cfr",
             "-c:v", "libx264", "-crf", "16",
             "-pix_fmt", "yuv420p", str(dst)]
+
+
+def record_game_take(api, output, start, end, *, stop=None,
+                     progress=lambda _s: None, timeout=None,
+                     env=None, **request_kwargs):
+    """Record one take game-side; raise GameRecordingError.
+
+    Starts /replay/recording for [start, end] match seconds,
+    waits for completion evidence, and always restores the
+    previous recording state (even on failure/cancel).  The
+    returned diagnostics dict is meant for the take QA /
+    diagnostics JSON.  Success here only means a file was
+    produced; the caller must still probe/convert it before
+    accepting the take -- never a guessed pass."""
+    session = GameRecordingSession(api, env=env)
+    if not session.enabled:
+        raise GameRecordingError(
+            "ゲーム側録画は無効化されています"
+            "（MONTAGE_GAME_RECORDING=0）")
+    duration = float(end) - float(start)
+    if timeout is None:
+        # enforceFrameRate rendering can run slower than real
+        # time on a busy PC; allow generous headroom, bounded.
+        timeout = max(180.0, duration * 8.0 + 60.0)
+    progress("ゲーム側録画（lolnam方式）で撮影します"
+             f"（{duration:.1f}秒、実機未検証・失敗時は従来撮影）")
+    try:
+        if not session.start(output, start, end, **request_kwargs):
+            raise GameRecordingError(
+                session.diagnostics.get("reason")
+                or "ゲーム側録画を開始できませんでした")
+        session.wait_finished(output, timeout=timeout, stop=stop)
+    finally:
+        session.stop()
+    diag = dict(session.diagnostics)
+    diag["output"] = str(output)
+    diag["expected_seconds"] = duration
+    return diag
+
+
+def convert_game_recording(ffmpeg, src, dst, *, runner=None):
+    """Convert a game-recorded webm to renderer MP4, or raise."""
+    import subprocess as _sp
+    from pathlib import Path as _Path
+    run = runner or _sp.run
+    proc = run(convert_args(ffmpeg, src, dst),
+               capture_output=True, text=True, timeout=1200)
+    dst_path = _Path(dst)
+    if proc.returncode or not dst_path.is_file() or \
+            dst_path.stat().st_size <= 0:
+        raise GameRecordingError(
+            "ゲーム側録画のMP4変換に失敗しました: "
+            + ((getattr(proc, "stderr", "") or "")[-300:]))
+    return str(dst)

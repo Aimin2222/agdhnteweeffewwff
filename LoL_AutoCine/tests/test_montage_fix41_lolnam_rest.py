@@ -319,11 +319,16 @@ class FakeRecordingApi:
 
 
 class GameRecordingTests(unittest.TestCase):
-    def test_env_default_off(self):
-        self.assertFalse(game_recording.game_recording_enabled({}))
+    def test_env_default_on(self):
+        # fix51: game-side recording is the primary filming
+        # path (lolnam方式); only explicit 0/false/off/no
+        # disables it.
+        self.assertTrue(game_recording.game_recording_enabled({}))
         self.assertFalse(game_recording.game_recording_enabled(
             {"MONTAGE_GAME_RECORDING": "0"}))
         self.assertFalse(game_recording.game_recording_enabled(
+            {"MONTAGE_GAME_RECORDING": " OFF "}))
+        self.assertTrue(game_recording.game_recording_enabled(
             {"MONTAGE_GAME_RECORDING": "maybe"}))
         self.assertTrue(game_recording.game_recording_enabled(
             {"MONTAGE_GAME_RECORDING": " 1 "}))
@@ -332,13 +337,14 @@ class GameRecordingTests(unittest.TestCase):
 
     def test_disabled_session_sends_nothing(self):
         api = FakeRecordingApi()
-        session = game_recording.GameRecordingSession(api, env={})
+        session = game_recording.GameRecordingSession(
+            api, env={"MONTAGE_GAME_RECORDING": "0"})
         self.assertFalse(session.start("out.webm", 10.0, 20.0))
         self.assertTrue(session.stop())
         self.assertEqual(api.posts, [])
         self.assertEqual(session.diagnostics["status"],
                          "disabled_by_env")
-        self.assertIn("切り替えできません",
+        self.assertIn("本命",
                       session.diagnostics["blockers_ja"])
 
     def test_request_validation(self):

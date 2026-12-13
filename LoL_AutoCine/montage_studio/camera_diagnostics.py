@@ -393,6 +393,18 @@ def _suspected_causes(shot):
             f"（反転率{key_smooth['reversal_ratio']:.0%}、"
             f"速度変化p95 {key_smooth.get('velocity_change_p95')}）。"
             "対象軌道の平滑化不足が疑われます。")
+    game_rec = shot.get("game_recording") or {}
+    if game_rec.get("status") == "used":
+        causes.append(
+            "ゲーム側録画（lolnam方式、enforceFrameRate）で"
+            "撮影しました。probe合格済みですが、出力形式と"
+            "イベント同期は実機未検証です。画角・同期がずれて"
+            "いたらこの方式が原因の可能性があります"
+            "（MONTAGE_GAME_RECORDING=0で従来撮影）。")
+    elif game_rec.get("status") == "fallback_to_conventional":
+        causes.append(
+            "ゲーム側録画が使えず従来撮影にフォールバック"
+            f"しました（理由：{game_rec.get('reason')}）。")
     dup_qa = shot.get("duplicate_qa") or {}
     if dup_qa.get("duplicate_ratio", 0) > TAKE_DUPLICATE_RATIO_MAX:
         causes.append(
@@ -505,6 +517,10 @@ def build_report(plan, captures, motion=None):
             # manifest but never reached diagnostics, so the
             # 1714 retake could not even be confirmed.
             "duplicate_qa": qa.get("duplicate_qa"),
+            # fix51: game-side recording outcome per take
+            # (used / fallback reason / probe), so the PC test
+            # can prove which path filmed each shot.
+            "game_recording": qa.get("game_recording"),
             "video_motion": (motion or {}).get(sid),
         }
         entry["suspected_causes_ja"] = _suspected_causes(entry) \

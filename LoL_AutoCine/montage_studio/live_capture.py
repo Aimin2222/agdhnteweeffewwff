@@ -701,40 +701,140 @@ def _victim_player(players,victim_name):
     return matches[0] if len(matches)==1 else None
 
 
+def _build_take_sequence(api,player,tpl,req,stop,progress,
+                         trajectory_cache=None,finale=False,
+                         players=None):
+    """Sample trajectory and build sequence keyframes (fix51).
+
+    Shared by the conventional sequence filming and the
+    game-side recording path, so both use identical camera
+    work.  Raises on failure; callers decide the fallback.
+    Returns (sequence, info_partial)."""
+    from .sequence_capture import (
+        CAMERA_CURVE_PRESETS,
+        SEQUENCE_UNVERIFIED_NOTE_JA,
+        build_sequence_keyframes, choose_camera_curve_preset,
+        keyframe_smoothness, make_camera_plan,
+        sample_target_trajectory,
+        victim_framing_stats, MIN_ELEVATION_DEG)
+    cache_key=(req.shot_id,round(req.start,6),round(req.end,6))
+    cached=(trajectory_cache or {}).get(cache_key)
+    trajectory_shared=cached is not None
+    if cached is not None:
+        samples,initial_offset,victim_tracks=cached
+        progress(f"{req.shot_id}：対象の軌道は撮影済みテイクと"
+                 "共有します（再サンプリングしません）")
+        # Hand the backend the manual top camera its
+        # baseline acquisition expects, as after sampling.
+        _restore_manual_camera(api,player,progress)
+        plan=make_camera_plan(tpl,player,list(req.kills),req.start,
+                              req.end,initial_offset=initial_offset)
+    else:
+        progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
+                 "事前に読み取ります（2パス撮影）")
+        try:
+            initial_offset=_attach_for_sampling(api,player)
+            plan=make_camera_plan(tpl,player,list(req.kills),
+                                  req.start,req.end,
+                                  initial_offset=initial_offset)
+            samples=sample_target_trajectory(
+                api,req.start,req.end,stop=stop,progress=progress)
+            # fix48: sample each victim around their kill so
+            # the camera can ease to the midpoint.  Failure
+            # only loses victim framing, never filming.
+            victim_tracks=[]
+            seen_victims=set()
+            for kill in req.kills:
+                victim_name=getattr(kill,"victim","")
+                if getattr(kill,"role",None)=="death":
+                    continue
+                if norm(victim_name) in seen_victims:
+                    continue
+                seen_victims.add(norm(victim_name))
+                vplayer=_victim_player(players,victim_name)
+                if vplayer is None:
+                    progress(f"{req.shot_id}：被害者"
+                             f"（{victim_name}）の位置を読めないため"
+                             "対象中心カメラで撮影します")
+                    continue
+                try:
+                    _attach_for_sampling(api,vplayer)
+                    lo=max(req.start,float(kill.time)-2.0)
+                    hi=min(req.end,float(kill.time)+2.5)
+                    track=sample_target_trajectory(
+                        api,lo,hi,stop=stop,
+                        progress=lambda *_:None)
+                    victim_tracks.append((float(kill.time),track))
+                    progress(f"{req.shot_id}：被害者"
+                             f"（{victim_name}）の位置を読みました。"
+                             "キル前後は2人の中点を映します")
+                except Exception as exc:
+                    if str(exc)=="CANCELLED_NO_RETRY" or (
+                            stop is not None and stop.is_set()):
+                        raise
+                    progress(f"{req.shot_id}：被害者位置の読み取りに"
+                             f"失敗（{exc}）。対象中心で撮影します")
+        finally:
+            # Whatever happened, hand the backend the manual top
+            # camera its baseline acquisition expects.
+            _restore_manual_camera(api,player,progress)
+        if trajectory_cache is not None:
+            trajectory_cache[cache_key]=(samples,initial_offset,
+                                         victim_tracks)
+    # fix41: camera curve preset auto-judged per shot
+    # (finale=linger/余韻長め, multi-kill=push_in/寄り強め,
+    # otherwise standard=従来パラメータ).  Tier/energy are
+    # not carried on the capture request, so the live path
+    # judges from finale + kill count only.
+    curve_preset=choose_camera_curve_preset(
+        finale=finale,kill_count=len(req.kills))
+    framing=victim_framing_stats(samples,victim_tracks)
+    # Foreground floor only for normal-height takes; an
+    # explicit low-angle take keeps its low elevation.
+    min_elev=(MIN_ELEVATION_DEG
+              if float(getattr(tpl,"third_elev",38.) or 38.)>=30.
+              else None)
+    sequence=build_sequence_keyframes(
+        samples,plan,req.start,req.end,preset=curve_preset,
+        victim_tracks=victim_tracks or None,
+        min_elevation_deg=min_elev)
+    progress(f"{req.shot_id}：キーフレームを準備しました"
+             f"（位置{len(sequence.get('cameraPosition') or [])}点、"
+             f"カメラ曲線："
+             f"{CAMERA_CURVE_PRESETS[curve_preset]['label_ja']}、"
+             "撮影開始時に送信します）。"
+             f"{SEQUENCE_UNVERIFIED_NOTE_JA}")
+    info={"unverified":True,
+          "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
+          "trajectory_samples":len(samples),
+          "position_keyframes":
+              len(sequence.get("cameraPosition") or []),
+          "rotation_keyframes":
+              len(sequence.get("cameraRotation") or []),
+          "keyframe_smoothness":keyframe_smoothness(sequence),
+          "camera_curve_preset":curve_preset,
+          "trajectory_shared":trajectory_shared,
+          "victim_framing":framing,
+          "min_elevation_deg":min_elev}
+    return sequence,info
+
+
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                           progress,trajectory_cache=None,finale=False,
                           players=None):
     """Film one shot, preferring keyframe (sequence) camera.
 
-    Two passes: sample the target trajectory while fps-attached,
-    restore the manual top camera, build absolute-coordinate
-    keyframes from the camera plan, then film through a proxy
-    that POSTs the sequence only when the director's first pose
-    write arrives while playing (posting earlier pins the camera
-    the backend's baseline acquisition reads back -- PC
-    2026-12-12) and drops later pose writes -- interpolation
-    happens game-side, so HTTP jitter cannot jerk the camera
-    (League Director方式).  Any failure before or during
-    sequence filming falls back to the conventional per-frame
-    filming; production never stops for this.  The sequence path
-    is not yet verified on the real machine, which the log and
-    diagnostics say plainly.  Returns (take, sequence_info).
-
-    ``trajectory_cache`` (one dict per filming session) shares
-    the sampled trajectory between every take of the same shot
-    window -- normal take and all direction takes sample once
-    (Aimin 2026-12-12: one scan, every camera).  The cache key
-    is the shot window; the initial offset is shared too, since
-    it only fixes the plan's base heading for that window.
-    """
+    Sampling/keyframe building is shared with the game-side
+    recording path (_build_take_sequence).  Filming goes
+    through a proxy that POSTs the sequence only when the
+    director's first pose write arrives while playing and
+    drops later pose writes -- interpolation happens
+    game-side.  Any failure falls back to conventional
+    per-frame filming; production never stops for this.
+    Returns (take, sequence_info)."""
     from .sequence_capture import (
-        CAMERA_CURVE_PRESETS,
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
-        build_sequence_keyframes, choose_camera_curve_preset,
-        clear_sequence, keyframe_smoothness,
-        make_camera_plan,
-        sample_target_trajectory, sequence_enabled,
-        victim_framing_stats, MIN_ELEVATION_DEG)
+        clear_sequence, sequence_enabled)
     if not sequence_enabled():
         # Conventional camera cannot aim at the midpoint; widen
         # so killer+victim are likelier both in frame (fix48).
@@ -746,94 +846,12 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                             backend.audio_factory)
         return take,{"mode":"conventional","reason":"disabled_by_env",
                      "unverified":False}
+    sequence_info={}
     try:
-        cache_key=(req.shot_id,round(req.start,6),round(req.end,6))
-        cached=(trajectory_cache or {}).get(cache_key)
-        trajectory_shared=cached is not None
-        if cached is not None:
-            samples,initial_offset,victim_tracks=cached
-            progress(f"{req.shot_id}：対象の軌道は撮影済みテイクと"
-                     "共有します（再サンプリングしません）")
-            # Hand the backend the manual top camera its
-            # baseline acquisition expects, as after sampling.
-            _restore_manual_camera(api,player,progress)
-            plan=make_camera_plan(tpl,player,list(req.kills),req.start,
-                                  req.end,initial_offset=initial_offset)
-        else:
-            progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
-                     "事前に読み取ります（2パス撮影）")
-            try:
-                initial_offset=_attach_for_sampling(api,player)
-                plan=make_camera_plan(tpl,player,list(req.kills),
-                                      req.start,req.end,
-                                      initial_offset=initial_offset)
-                samples=sample_target_trajectory(
-                    api,req.start,req.end,stop=stop,progress=progress)
-                # fix48: sample each victim around their kill so
-                # the camera can ease to the midpoint.  Failure
-                # only loses victim framing, never filming.
-                victim_tracks=[]
-                seen_victims=set()
-                for kill in req.kills:
-                    victim_name=getattr(kill,"victim","")
-                    if getattr(kill,"role",None)=="death":
-                        continue
-                    if norm(victim_name) in seen_victims:
-                        continue
-                    seen_victims.add(norm(victim_name))
-                    vplayer=_victim_player(players,victim_name)
-                    if vplayer is None:
-                        progress(f"{req.shot_id}：被害者"
-                                 f"（{victim_name}）の位置を読めないため"
-                                 "対象中心カメラで撮影します")
-                        continue
-                    try:
-                        _attach_for_sampling(api,vplayer)
-                        lo=max(req.start,float(kill.time)-2.0)
-                        hi=min(req.end,float(kill.time)+2.5)
-                        track=sample_target_trajectory(
-                            api,lo,hi,stop=stop,
-                            progress=lambda *_:None)
-                        victim_tracks.append((float(kill.time),track))
-                        progress(f"{req.shot_id}：被害者"
-                                 f"（{victim_name}）の位置を読みました。"
-                                 "キル前後は2人の中点を映します")
-                    except Exception as exc:
-                        if str(exc)=="CANCELLED_NO_RETRY" or (
-                                stop is not None and stop.is_set()):
-                            raise
-                        progress(f"{req.shot_id}：被害者位置の読み取りに"
-                                 f"失敗（{exc}）。対象中心で撮影します")
-            finally:
-                # Whatever happened, hand the backend the manual top
-                # camera its baseline acquisition expects.
-                _restore_manual_camera(api,player,progress)
-            if trajectory_cache is not None:
-                trajectory_cache[cache_key]=(samples,initial_offset,
-                                             victim_tracks)
-        # fix41: camera curve preset auto-judged per shot
-        # (finale=linger/余韻長め, multi-kill=push_in/寄り強め,
-        # otherwise standard=従来パラメータ).  Tier/energy are
-        # not carried on the capture request, so the live path
-        # judges from finale + kill count only.
-        curve_preset=choose_camera_curve_preset(
-            finale=finale,kill_count=len(req.kills))
-        framing=victim_framing_stats(samples,victim_tracks)
-        # Foreground floor only for normal-height takes; an
-        # explicit low-angle take keeps its low elevation.
-        min_elev=(MIN_ELEVATION_DEG
-                  if float(getattr(tpl,"third_elev",38.) or 38.)>=30.
-                  else None)
-        sequence=build_sequence_keyframes(
-            samples,plan,req.start,req.end,preset=curve_preset,
-            victim_tracks=victim_tracks or None,
-            min_elevation_deg=min_elev)
-        progress(f"{req.shot_id}：キーフレームを準備しました"
-                 f"（位置{len(sequence.get('cameraPosition') or [])}点、"
-                 f"カメラ曲線："
-                 f"{CAMERA_CURVE_PRESETS[curve_preset]['label_ja']}、"
-                 "撮影開始時に送信します）。"
-                 f"{SEQUENCE_UNVERIFIED_NOTE_JA}")
+        sequence,info=_build_take_sequence(
+            api,player,tpl,req,stop,progress,
+            trajectory_cache=trajectory_cache,finale=finale,
+            players=players)
         proxy=SequenceApiProxy(api,sequence)
         try:
             take=backend.record(proxy,source,player,tpl,req.start,
@@ -844,20 +862,10 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                 clear_sequence(api)
             except Exception:
                 pass
-        return take,{"mode":"sequence","unverified":True,
-                     "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
-                     "trajectory_samples":len(samples),
-                     "position_keyframes":
-                         len(sequence.get("cameraPosition") or []),
-                     "rotation_keyframes":
-                         len(sequence.get("cameraRotation") or []),
-                     "suppressed_pose_writes":proxy.suppressed_writes,
-                     "sequence_posts":proxy.sequence_posts,
-                     "keyframe_smoothness":keyframe_smoothness(sequence),
-                     "camera_curve_preset":curve_preset,
-                     "trajectory_shared":trajectory_shared,
-                     "victim_framing":framing,
-                     "min_elevation_deg":min_elev}
+        sequence_info={"mode":"sequence",**info,
+                       "suppressed_pose_writes":proxy.suppressed_writes,
+                       "sequence_posts":proxy.sequence_posts}
+        return take,sequence_info
     except Exception as exc:
         if str(exc)=="CANCELLED_NO_RETRY" or (
                 stop is not None and stop.is_set()):
@@ -883,6 +891,174 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         return take,{"mode":"conventional_fallback","unverified":True,
                      "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
                      "reason":str(exc)}
+
+
+def _write_game_take_wav(wav,seconds,ffmpeg,recording,sync,
+                         match_start,progress):
+    """Audio WAV for a game-recorded take (fix51).
+
+    Game-side recording has no audio.  First choice: extract
+    the dor.gg recording audio at the sync-mapped position, so
+    the replay-only version keeps game sound (gated later).
+    Any failure writes silence instead and says so in the
+    returned record -- never a silent substitution."""
+    seconds=max(0.1,float(seconds))
+    if recording and sync is not None:
+        try:
+            video_start=sync.to_video(match_start)
+            media.call([ffmpeg,"-hide_banner","-v","error","-nostdin",
+                        "-protocol_whitelist","file,pipe",
+                        "-ss",f"{video_start:.6f}","-i",str(recording),
+                        "-t",f"{seconds:.6f}","-vn","-ac","2",
+                        "-ar","48000","-c:a","pcm_s16le",str(wav)],
+                       timeout=300)
+            with wave.open(str(wav),"rb") as reader:
+                got=reader.getnframes()/reader.getframerate()
+            if got>=seconds-0.10:
+                return {"source":"recording_extract",
+                        "seconds":round(got,6),
+                        "video_start_seconds":round(video_start,6)}
+            raise PlanError(f"録画音声が短すぎます（{got:.2f}秒）")
+        except Exception as exc:
+            progress(f"ゲーム側録画の音声：録画音声を切り出せなかった"
+                     f"ため無音で補います（理由：{exc}）")
+            reason=str(exc)
+        else:
+            reason=""
+    else:
+        reason="録画素材または同期情報がありません"
+    rate=48000
+    frames=int(round(seconds*rate))
+    with wave.open(str(wav),"wb") as writer:
+        writer.setnchannels(2);writer.setsampwidth(2)
+        writer.setframerate(rate)
+        writer.writeframes(b"\x00\x00\x00\x00"*frames)
+    return {"source":"silence","seconds":round(frames/rate,6),
+            "reason":reason}
+
+
+def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
+                        audio_info,progress):
+    """QA info for a converted game-recorded take (fix51).
+
+    Mirrors validate_take's info shape so the renderer and
+    diagnostics treat both paths alike.  Event offsets are
+    planned zeros: enforceFrameRate output is frame-stepped
+    from startTime by construction, but that is unverified on
+    the real machine and recorded as such -- the probe of the
+    actual file (frames/fps/duration) is the measured gate."""
+    n=req.expected_frames
+    d=n/FPS
+    prob=media.probe(raw,ffprobe,count=True);v=media.stream(prob,"video")
+    try:frames=int(v["nb_read_frames"]);fps=float(Fraction(v["avg_frame_rate"]))
+    except (KeyError,ValueError,ZeroDivisionError) as exc:
+        raise PlanError("ゲーム側録画のフレーム計測なし") from exc
+    if not (n-12<=frames<=n+take_frame_allowance(n)
+            and abs(fps-60)<.03 and v.get("codec_name")=="h264"):
+        raise PlanError(
+            f"ゲーム側録画フレーム数/速度HOLD：実測{frames}フレーム／"
+            f"期待{n}フレーム前後、{fps:.3f}fps（期待60fps）、"
+            f"コーデック{v.get('codec_name')}（期待h264）")
+    from .camera_diagnostics import measure_duplicate_ratio
+    duplicate_qa=measure_duplicate_ratio(
+        raw,ffmpeg,start_frame=0,frame_count=min(n,frames))
+    media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin",
+                "-protocol_whitelist","file,pipe",
+                "-i",raw,"-map","0:v:0","-an","-f","null","-"],
+               timeout=1200)
+    wav=raw.with_suffix(".wav")
+    with wave.open(str(wav),"rb") as reader:
+        audio_seconds=reader.getnframes()/reader.getframerate()
+        rate=reader.getframerate()
+    return {"status":"PASS_GAME_RECORDING_MEASUREMENT_ONLY",
+            "frames":frames,"fps":fps,"expected_frames":n,
+            "event_offset_seconds":[0.0]*len(req.kills),
+            "event_sync_correction_seconds":0.0,
+            "event_sync_residual_max_seconds":0.0,
+            "event_sync_corrected":False,
+            "event_sync_basis":"planned_frame_stepped_unverified",
+            "take_duration_seconds":round(frames/FPS,6),
+            "expected_duration_seconds":round(d,6),
+            "duration_overhead_seconds":round(frames/FPS-d,6),
+            "native_audio_seconds":audio_seconds,
+            "native_audio_rate":rate,"native_audio_offset":0.0,
+            "native_audio":"GAME_RECORDING_NO_AUDIO_FALLBACK",
+            "audio_fallback":audio_info,
+            "visual_subject_qa":"NOT_RUN",
+            "camera_diagnostics":None,
+            "duplicate_qa":duplicate_qa,
+            "game_recording_probe":probe_evidence}
+
+
+def _record_game_side(api,player,tpl,req,raw,stop,progress,
+                      ffmpeg,ffprobe,trajectory_cache=None,
+                      finale=False,players=None,recording=None,
+                      sync=None):
+    """Film one take game-side (lolnam方式, fix51 primary).
+
+    Sequence keyframes (same camera work as conventional
+    sequence filming) are POSTed, then /replay/recording
+    records frame-stepped at 1920x1080/60.  The webm is
+    probed and converted to the renderer's MP4 shape; audio
+    WAV comes from the dor recording extract or silence.
+    Raises on any failure -- the caller falls back to the
+    conventional take and records the reason.  State
+    (sequence, recording, manual camera) is always restored.
+    Returns the validate info dict."""
+    from .game_recording import (convert_game_recording,
+                                 probe_game_recording,
+                                 record_game_take)
+    from .sequence_capture import (clear_sequence, post_sequence,
+                                   sequence_enabled)
+    if not sequence_enabled():
+        raise PlanError(
+            "キーフレーム撮影が無効なためゲーム側録画の"
+            "カメラが成立しません")
+    sequence,seq_info=_build_take_sequence(
+        api,player,tpl,req,stop,progress,
+        trajectory_cache=trajectory_cache,finale=finale,
+        players=players)
+    webm=raw.with_name(raw.stem+"-game.webm")
+    for partial in (webm,raw,raw.with_suffix(".wav")):
+        try:partial.unlink()
+        except FileNotFoundError:pass
+    diag=None
+    try:
+        post_sequence(api,sequence)
+        diag=record_game_take(api,webm,req.start,req.end,
+                              stop=stop,progress=progress)
+    finally:
+        try:
+            clear_sequence(api)
+        except Exception:
+            pass
+        _restore_manual_camera(api,player,progress)
+    _cancel(stop)
+    expected=req.expected_frames/FPS
+    evidence=probe_game_recording(
+        webm,ffprobe,expected_seconds=expected)
+    convert_game_recording(ffmpeg,webm,raw)
+    audio_info=_write_game_take_wav(
+        raw.with_suffix(".wav"),expected,ffmpeg,recording,sync,
+        req.start,progress)
+    info=_validate_game_take(raw,req,ffmpeg,ffprobe,evidence,
+                             audio_info,progress)
+    info["sequence_camera"]={"mode":"game_recording",**seq_info}
+    diag=dict(diag or {})
+    diag.update(status="used",probe=evidence,
+                audio_fallback=audio_info.get("source"))
+    info["game_recording"]=diag
+    try:
+        webm.unlink()
+    except OSError:
+        pass
+    dup=(info.get("duplicate_qa") or {}).get("duplicate_ratio")
+    progress(f"{req.shot_id}：ゲーム側録画で撮影しました"
+             f"（{evidence['frames']}フレーム、"
+             f"重複フレーム{dup:.0%}）" if dup is not None else
+             f"{req.shot_id}：ゲーム側録画で撮影しました")
+    return info
+
 
 def capture_selection(plan,scope,shot_ids=None,handoff=None):
     """Per-shot filming decision shared by production and preview.
@@ -1079,22 +1255,20 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         if not shot_ids:raise PlanError("部分撮影範囲なし")
     elif shot_ids is not None:raise PlanError("部分撮影にはscope=changedが必要")
     selection=capture_selection(plan,opts["scope"],shot_ids,handoff)
-    # fix50: game-side recording plan recorded for the session
-    # (env-gated, default OFF; execution waits for PC probe).
-    try:
-        from .game_recording import (game_recording_enabled,
-                                     plan_game_recording_takes)
-        if game_recording_enabled():
-            progress("警告：ゲーム側録画が有効ですが実機未検証のため"
-                     "撮影切替はまだ行いません（計画のみ記録）")
-            if session_info is not None:
-                session_info["game_recording"] = \
-                    plan_game_recording_takes(
-                        [(r["shot_id"], 0.0, 1.0)
-                         for r in selection if r["selected"]],
-                        root)
-    except Exception:
-        pass
+    # fix51: game-side recording is the primary filming path
+    # (lolnam方式, Aimin 2026-12-13).  Per-take failure falls
+    # back to conventional capture; outcomes are recorded in
+    # each take QA and in session_info for diagnostics.
+    from .game_recording import game_recording_enabled
+    game_primary=game_recording_enabled()
+    if session_info is not None:
+        session_info["game_recording"]={
+            "enabled":game_primary,"primary":game_primary,
+            "unverified_on_real_machine":True,"takes":{}}
+    if game_primary:
+        progress("撮影：ゲーム側録画（lolnam方式）を本命にします。"
+                 "失敗したテイクは従来撮影へ自動で切り替えます"
+                 "（実機未検証、probe合格テイクだけ使います）")
     by_id={s["shot_id"]:s for s in shots}
     select=[by_id[row["shot_id"]] for row in selection if row["selected"]]
     if opts["scope"]=="changed" and set(shot_ids)!={s["shot_id"] for s in select}:
@@ -1411,7 +1585,49 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 force_conventional=False
                 sequence_fallback_reason=None
                 sequence_info={}
-                while True:
+                info=None
+                game_fallback=None
+                if game_primary:
+                    try:
+                        info=_record_game_side(
+                            api,player,tpl,req,raw,stop,progress,
+                            ffmpeg,ffprobe,
+                            trajectory_cache=trajectory_cache,
+                            finale=(req.shot_id==last_shot_id),
+                            players=roster_players,
+                            recording=project.get("recording"),
+                            sync=sync)
+                        _cancel(stop)
+                        dup=(info.get("duplicate_qa") or {}).get(
+                            "duplicate_ratio")
+                        if dup is not None and dup>0.05:
+                            eff=(info.get("duplicate_qa") or {}).get(
+                                "effective_fps")
+                            progress(
+                                f"警告：{req.shot_id}のゲーム側録画でも"
+                                f"重複フレームが{dup:.0%}あります"
+                                f"（実効約{eff}fps）。このまま使います")
+                            info["duplicate_qa"][
+                                "accepted_over_limit"]=True
+                    except Exception as exc:
+                        if str(exc)=="CANCELLED_NO_RETRY" or (
+                                stop is not None and stop.is_set()):
+                            raise
+                        info=None
+                        game_fallback={
+                            "status":"fallback_to_conventional",
+                            "reason":str(exc),
+                            "unverified_on_real_machine":True}
+                        progress(
+                            f"{req.shot_id}：ゲーム側録画が使えなかった"
+                            f"ため従来方式で撮影します（理由：{exc}）")
+                        for failed in (
+                                raw,raw.with_suffix(".wav"),
+                                raw.with_name(raw.stem+"-game.webm")):
+                            try:failed.unlink()
+                            except OSError:pass
+                        _restore_manual_camera(api,player,progress)
+                while info is None:
                     try:
                         if force_conventional:
                             take=backend.record(
@@ -1448,6 +1664,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                                raw.with_suffix(".wav")):
                                     try:failed.unlink()
                                     except FileNotFoundError:pass
+                                info=None  # fix51: retake loop guard
                                 continue
                             eff=(info.get("duplicate_qa") or {}).get(
                                 "effective_fps")
@@ -1551,6 +1768,15 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         "all_kill_scenes_dropped"):
                     progress(ALL_KILL_SCENES_DROPPED_WARNING)
                 break
+            if game_fallback is not None and \
+                    "game_recording" not in info:
+                info["game_recording"]=game_fallback
+            if session_info is not None:
+                session_info.setdefault("game_recording",{
+                    "enabled":game_primary,"takes":{}})
+                session_info["game_recording"].setdefault(
+                    "takes",{})[req.shot_id+suffix]=\
+                    info.get("game_recording")
             info["camera_style"]=req.style
             info["camera_reason"]=req.camera_reason
             if entry.get("label"):
