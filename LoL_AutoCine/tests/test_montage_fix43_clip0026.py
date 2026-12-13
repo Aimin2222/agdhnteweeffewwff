@@ -72,15 +72,15 @@ class CloserCameraCalloutTests(unittest.TestCase):
 class WeakerHazeTests(unittest.TestCase):
     def test_glow_haze_grade_weaker(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["haze"], 0.0)
+        self.assertEqual(pres["glow"]["haze"], 0.08)
         self.assertEqual(pres["glow"]["base"], 0.08)
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.10, 0.015, -0.12))
+                         (0.13, 0.02, -0.16))
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("colorbalance=rs=0.08:gs=0.015:bs=-0.10"
-                      ":rm=0.10:gm=0.015:bm=-0.12", vf)
+        self.assertIn("colorbalance=rs=0.10:gs=0.02:bs=-0.13"
+                      ":rm=0.13:gm=0.02:bm=-0.16", vf)
         self.assertIn("brightness=-0.025", vf)
 
     def test_replayonly_haze_cut_fix46(self):

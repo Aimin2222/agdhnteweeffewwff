@@ -517,7 +517,7 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    # (52 degrees, 1.5x distance) and the +8
                    # degree fixed-auto FOV keeps the target
                    # near centre with the fight around it.
-                   third_dist=params.get("third_dist", 820.0),  # fix46: subject 20-25% frame height (was 1080, ~15%)
+                   third_dist=params.get("third_dist", 1080.0),  # fix49: back to pre-fix46 distance (Aimin: 820 was far too close, victim/foreground suffered)
                    third_elev=params.get("third_elev", 38.0),
                    # Azimuth offset (opposite side / side view):
                    # Template.third_yaw is honoured by the core

@@ -108,6 +108,20 @@ class EncodeProgress:
         self.emit(99,f"{self.tag}最終確認中")
 
 
+def _capture_duplicate_ratio(capture):
+    """Take duplicate-frame ratio from capture QA (fix49).
+
+    Over 5% the segment render repairs freeze-jump takes with
+    mpdecimate + blend interpolation; missing QA (old captures)
+    means no repair, the previous behaviour."""
+    qa=(capture or {}).get("qa") or {}
+    dup=qa.get("duplicate_qa") or {}
+    try:
+        return float(dup.get("duplicate_ratio"))
+    except (TypeError,ValueError):
+        return None
+
+
 def _capture_head_offset(capture):
     """Recorder head overhead of a filmed take, in seconds.
 
@@ -1054,6 +1068,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                                # the picture by the correction.
                                capture_audio_offset=min(3.,offset+head),
                                capture_offset=head,
+                               capture_duplicate_ratio=_capture_duplicate_ratio(capture),
                                encoder_policy=encoder_policy,aspect=aspect,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
             except media.MediaError as exc:
@@ -1103,6 +1118,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             row=render_checked(shot_source,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"] if capture else None,
                                capture_offset=_capture_head_offset(capture) if capture else 0.,
+                               capture_duplicate_ratio=_capture_duplicate_ratio(capture),
                                encoder_policy=encoder_policy,aspect=aspect,
                                source_has_audio=has_audio,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))

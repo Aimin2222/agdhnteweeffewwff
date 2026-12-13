@@ -739,7 +739,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         # Conventional camera cannot aim at the midpoint; widen
         # so killer+victim are likelier both in frame (fix48).
         if any(getattr(k,"role",None)=="kill" for k in req.kills):
-            tpl.third_dist=max(float(getattr(tpl,"third_dist",820.)),1250.)
+            tpl.third_dist=max(float(getattr(tpl,"third_dist",1080.)),1250.)
             tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         take=backend.record(api,source,player,tpl,req.start,req.end,
                             list(req.kills),raw,stop,progress,
@@ -873,7 +873,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
             except FileNotFoundError:
                 pass
         if any(getattr(k,"role",None)=="kill" for k in req.kills):
-            tpl.third_dist=max(float(getattr(tpl,"third_dist",820.)),1250.)
+            tpl.third_dist=max(float(getattr(tpl,"third_dist",1080.)),1250.)
             tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         progress(f"{req.shot_id}：キーフレーム撮影が使えなかったため"
                  f"従来方式で撮影します（理由：{exc}）")
@@ -1225,9 +1225,9 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         # unchanged, so start ~1316 / end ~878
                         # units).  Target ~15-25% of frame
                         # height around the kill.
-                        "third_dist":750.0,  # fix46: subject 20-25% frame height
+                        "third_dist":900.0,  # fix49: back to pre-fix46 distance (750 filled ~48% frame height, hair cut off)
                         "elev_start":52.0,"elev_end":34.0,
-                        "dist_start":1.15,"dist_end":0.78}
+                        "dist_start":1.25,"dist_end":0.82}
                     entry={"shot_id":sid,"suffix":"-replayonly",
                            "tolerant":True,"key":"replayonly",
                            "label":"リプレイのみ","style":None,
@@ -1392,6 +1392,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # output path (no overwrite of a kept take).
                 retaken=False
                 duplicate_retaken=False
+                duplicate_first_ratio=None
                 force_conventional=False
                 sequence_fallback_reason=None
                 sequence_info={}
@@ -1423,6 +1424,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                     stop is not None
                                     and stop.is_set()):
                                 duplicate_retaken=True
+                                duplicate_first_ratio=dup
                                 progress(
                                     f"{req.shot_id}の重複フレームが"
                                     f"{dup:.0%}（目安5%未満）のため、"
@@ -1437,6 +1439,12 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                 f"{dup:.0%}のままです（撮り直し後も"
                                 "改善せず、このまま使います）")
                             info["duplicate_qa"]["accepted_over_limit"]=True
+                        if duplicate_retaken and isinstance(
+                                info.get("duplicate_qa"),dict):
+                            info["duplicate_qa"]["retaken"]=True
+                            info["duplicate_qa"][
+                                "first_duplicate_ratio"]=(
+                                duplicate_first_ratio)
                         break
                     except CaptureSyncOffsetError as exc:
                         if retaken or (stop is not None and stop.is_set()):

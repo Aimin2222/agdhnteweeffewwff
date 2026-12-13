@@ -657,7 +657,37 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         # heuristic analysis and never stops production.
         beat_result, beat_report = analyze_beat_this(
             music, ffmpeg, sec, start, tool_config)
+        if beat_result is None and beat_report.get("status") in (
+                "NOT_INSTALLED", "FAILED"):
+            # fix49: 1714 silently fell back to heuristic
+            # estimation (downbeat_count=0, no record why).
+            # The free download was approved 2026-12-13, so
+            # when the launch-time setup did not complete,
+            # finish it here once and retry -- production
+            # must actually use Beat This!, not just have it
+            # installed on paper.  Opt-outs are honoured.
+            from . import beat_this_env
+            if not beat_this_env.beat_this_disabled() and not \
+                    beat_this_env.auto_setup_disabled():
+                progress("音ハメ：Beat This!が未導入／未完了のため、"
+                         "ここで導入してから解析します"
+                         "（無料ダウンロード・初回のみ）")
+                try:
+                    beat_this_env.run_setup(progress)
+                    beat_result, beat_report = analyze_beat_this(
+                        music, ffmpeg, sec, start, tool_config)
+                except Exception as exc:
+                    progress(f"音ハメ：Beat This!の導入に失敗したため"
+                             f"従来推定で制作します（{exc}）")
         tool_reports.append(beat_report)
+        if beat_result is not None:
+            progress("音ハメ：Beat This!でビートを解析しました")
+        else:
+            progress("音ハメ：従来推定でビートを解析します"
+                     f"（Beat This!：{beat_report.get('status')}"
+                     + (f"／{beat_report.get('reason')}"
+                        if beat_report.get("reason") else "")
+                     + "）")
         if beat_result is not None:
             try:
                 energy=energy_curve(media.decode_pcm(music,ffmpeg,sec,start))

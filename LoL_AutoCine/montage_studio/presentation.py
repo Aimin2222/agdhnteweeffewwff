@@ -166,7 +166,7 @@ TRANSITION_SECONDS = {"hot": 0.25, "medium": 0.20, "quiet": 0.15}
 # in R/B on synthetic frames, landing near the reference
 # 1.10-1.22.  production_render's colorbalance mirrors it.
 UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.85,
-                 "contrast": 1.03, "balance": (0.10, 0.015, -0.12)}
+                 "contrast": 1.03, "balance": (0.13, 0.02, -0.16)}  # fix49: 1714 R/B 1.050 still blue vs reference 1.10-1.22
 # Kept as a one-entry tuple for callers that iterate palettes.
 GRADE_PALETTES = (UNIFIED_GRADE,)
 
@@ -824,7 +824,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             # fix43: 0.23 -> 0.17 (0026 white-washed, luminance 0.36-0.39;
             # fix38 raised 0.14 -> 0.23 for 19:00 corners/centre
             # 0.80-0.99 vs reference 1.18-1.40 bright haze).
-            "haze": 0.0,  # fix46: haze layer cut (fog+glow remain)
+            "haze": 0.08,  # fix49: weak haze back (1714 corners/centre 0.705 vs reference 1.18-1.40; fix46 cut was too far)
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).

@@ -81,6 +81,19 @@ def _stats(values):
     }
 
 
+def _longest_duplicate_run(diffs, threshold=0.5):
+    """Longest run of near-identical consecutive frames.
+
+    fix49: 1714 shot-001 froze 21-28 frames (0.35-0.47s) --
+    the ratio alone hides whether duplicates are scattered
+    (slow glide) or one long freeze (capture starvation)."""
+    longest = run = 0
+    for diff in diffs:
+        run = run + 1 if diff < threshold else 0
+        longest = max(longest, run)
+    return longest
+
+
 def _phase_shift(prev, cur):
     """Subpixel (dx, dy) content shift prev -> cur.
 
@@ -193,6 +206,10 @@ def measure_motion_frames(frames, source_width=1920, cut_frames=()):
         "duplicate_frames": duplicates,
         "duplicate_ratio": round(
             duplicates / max(1, len(kept_diffs)), 4),
+        "duplicate_longest_run": _longest_duplicate_run(
+            kept_diffs.tolist()),
+        "effective_fps": round(
+            FPS * (1.0 - duplicates / max(1, len(kept_diffs))), 1),
         "jump_frames": int((accel > MOTION_ACCEL_MAX_WARN).sum()),
     }
 
@@ -255,6 +272,10 @@ def measure_video_motion(path, ffmpeg, ranges=None, cut_frames=None):
         total = max(1, merged["frames_measured"] - len(parts))
         merged["duplicate_ratio"] = round(
             merged["duplicate_frames"] / total, 4)
+        merged["duplicate_longest_run"] = max(
+            m.get("duplicate_longest_run", 0) for m in parts)
+        merged["effective_fps"] = round(
+            FPS * (1.0 - merged["duplicate_ratio"]), 1)
         merged["reversal_ratio"] = max(
             m["reversal_ratio"] for m in parts)
         for key in ("frame_diff_mean", "velocity_px_per_frame",
@@ -372,6 +393,18 @@ def _suspected_causes(shot):
             f"（反転率{key_smooth['reversal_ratio']:.0%}、"
             f"速度変化p95 {key_smooth.get('velocity_change_p95')}）。"
             "対象軌道の平滑化不足が疑われます。")
+    dup_qa = shot.get("duplicate_qa") or {}
+    if dup_qa.get("duplicate_ratio", 0) > TAKE_DUPLICATE_RATIO_MAX:
+        causes.append(
+            "撮影テイク自体の重複フレームが多い"
+            f"（{dup_qa['duplicate_ratio']:.0%}、最長"
+            f"{dup_qa.get('duplicate_longest_run')}フレーム静止、"
+            f"実効約{dup_qa.get('effective_fps')}fps"
+            + ("、撮り直し後も改善せず受け入れ"
+               if dup_qa.get("accepted_over_limit") else "")
+            + "）。撮影側（ゲーム描画／キャプチャ）の"
+            "フレーム供給不足が疑われます。描画時に"
+            "重複除去＋ブレンド補間で滑らかにしています。")
     motion = shot.get("video_motion") or {}
     accel = motion.get("acceleration_px_per_frame2") or {}
     if accel.get("mean", 0) > MOTION_ACCEL_MEAN_WARN or \
@@ -464,6 +497,10 @@ def build_report(plan, captures, motion=None):
             "frames": frame_info,
             "director": _director_summary(qa.get("camera_diagnostics")),
             "sequence_camera": qa.get("sequence_camera"),
+            # fix49: take duplicate QA was recorded in the
+            # manifest but never reached diagnostics, so the
+            # 1714 retake could not even be confirmed.
+            "duplicate_qa": qa.get("duplicate_qa"),
             "video_motion": (motion or {}).get(sid),
         }
         entry["suspected_causes_ja"] = _suspected_causes(entry) \
@@ -506,6 +543,10 @@ def build_report(plan, captures, motion=None):
         "replayonly": replayonly,
         # fix48 sync precision: kill anchor vs measured hit.
         "beat_alignment": plan.get("beat_alignment"),
+        # fix49: which beat engine actually ran (1714 could
+        # not prove Beat This! was used from diagnostics).
+        "optional_tools": plan.get("optional_tools"),
+        "music_analysis": plan.get("music_analysis"),
     }
 
 
@@ -592,9 +633,12 @@ def measure_duplicate_ratio(path, ffmpeg, start_frame=0,
         diffs = np.abs(np.diff(
             frames.astype(np.float64), axis=0)).mean(axis=(1, 2))
         duplicates = int((diffs < 0.5).sum())
+        ratio = duplicates / max(1, len(diffs))
         return {"duplicate_frames": duplicates,
                 "frames_measured": int(hi - lo),
-                "duplicate_ratio": round(
-                    duplicates / max(1, len(diffs)), 4)}
+                "duplicate_ratio": round(ratio, 4),
+                "duplicate_longest_run": _longest_duplicate_run(
+                    diffs.tolist()),
+                "effective_fps": round(FPS * (1.0 - ratio), 1)}
     except Exception:
         return None

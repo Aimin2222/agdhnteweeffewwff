@@ -826,6 +826,28 @@ def truncate_plan(plan, keep_count, event):
         plan["beat_frames"] = [b for b in plan["beat_frames"]
                                if isinstance(b, int)
                                and b < plan["duration_frames"]]
+    # fix49: beat_alignment must shrink with the shot list
+    # (1714 diagnostics listed shot-004 / kill_count=4 for a
+    # 3-shot output after truncation).
+    alignment = plan.get("beat_alignment")
+    if isinstance(alignment, dict):
+        for key in ("aligned_shots", "extended_pre_shots",
+                    "unaligned_shots"):
+            if isinstance(alignment.get(key), list):
+                alignment[key] = [sid for sid in alignment[key]
+                                  if sid in kept_ids]
+        if isinstance(alignment.get("kill_hit_diff_ms"), list):
+            alignment["kill_hit_diff_ms"] = [
+                row for row in alignment["kill_hit_diff_ms"]
+                if not isinstance(row, dict)
+                or row.get("shot_id") in kept_ids]
+        kept_kills = sum(
+            1 for s in kept for e in (s.get("events") or [])
+            if isinstance(e, dict) and e.get("role") == "kill")
+        if alignment.get("kill_count") != kept_kills:
+            alignment["truncated_from_kill_count"] = alignment.get(
+                "kill_count")
+        alignment["kill_count"] = kept_kills
     for key in ("capture_handoff", "capture_selection", "auto_judgment"):
         section = plan.get(key)
         if isinstance(section, dict) and isinstance(section.get("shots"), list):

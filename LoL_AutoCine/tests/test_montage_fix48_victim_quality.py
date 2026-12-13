@@ -33,7 +33,7 @@ class VictimFramingTests(unittest.TestCase):
         self.assertEqual(victim_focus_weight(12.5, 10.0), 0.0)
 
     def test_distance_factor_grows_with_separation(self):
-        self.assertEqual(victim_distance_factor(400, 0.5), 1.0)
+        self.assertEqual(victim_distance_factor(300, 0.5), 1.0)
         self.assertGreater(victim_distance_factor(1400, 0.5), 1.8)
         self.assertEqual(victim_distance_factor(1400, 0.0), 1.0)
 

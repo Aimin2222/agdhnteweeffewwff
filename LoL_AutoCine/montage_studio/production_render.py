@@ -892,7 +892,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.03+.04*grade:.6f}:saturation=0.85"
             ":brightness=-0.025"
             ",curves=all='0/0.02 0.25/0.255 0.75/0.74 1/0.97'"
-            ",colorbalance=rs=0.08:gs=0.015:bs=-0.10:rm=0.10:gm=0.015:bm=-0.12:rh=0.045:bh=-0.06")
+            ",colorbalance=rs=0.10:gs=0.02:bs=-0.13:rm=0.13:gm=0.02:bm=-0.16:rh=0.06:bh=-0.08")  # fix49 mirror of UNIFIED_GRADE balance
         # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
         # synthetic R/B multiplier ~1.3x vs the old balance).
     if name!="clean" and accent>0:
@@ -1072,6 +1072,34 @@ def _speed_points(style, n):
     if not points or points[0] != [0, 0] or points[-1] != [n, n]:
         return None
     return points
+
+
+#: fix49 duplicate-frame repair threshold (same 5% as take QA).
+DUPLICATE_REPAIR_RATIO = 0.05
+
+
+def _dedupe_blend_chain(duplicate_ratio, n, interpolate=True):
+    """Filter chain repairing a freeze-jump filmed take, or "".
+
+    1714: takes measured 27-75% duplicate frames with 21-28
+    frame freezes then jumps (capture frame starvation; frame
+    COUNT was fine).  A retake did not fix it.  mpdecimate drops
+    the near-identical frames keeping their timestamps, then
+    minterpolate blend fills the gaps at 60fps, turning
+    freeze-jump into a glide.  Only applied when the take QA
+    measured over DUPLICATE_REPAIR_RATIO, so clean takes keep
+    the exact previous graph (no blend ghosting)."""
+    try:
+        ratio = float(duplicate_ratio)
+    except (TypeError, ValueError):
+        return ""
+    if not interpolate or ratio <= DUPLICATE_REPAIR_RATIO:
+        return ""
+    return (",mpdecimate,setpts=PTS-STARTPTS,"
+            "minterpolate=fps=60:mi_mode=blend:scd=none,"
+            "setpts=N/(60*TB),"
+            "tpad=stop_mode=clone:stop_duration=1,"
+            f"trim=end_frame={int(n)},setpts=PTS-STARTPTS")
 
 
 def _warp_video(label, points, tag, interpolate=True):
@@ -1283,7 +1311,7 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
         trf.unlink(missing_ok=True)
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None,capture_duplicate_ratio=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -1401,7 +1429,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                     source_has_audio=source_has_audio,
                     ass_path=str(ass_candidate),
                     stabilize_report=stabilize_report,
-                decode_report=decode_report)
+                decode_report=decode_report,
+                capture_duplicate_ratio=capture_duplicate_ratio)
             finally:
                 ass_candidate.unlink(missing_ok=True)
         except media.MediaError:
@@ -1417,7 +1446,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                 progress_fraction=progress_fraction,
                 source_has_audio=source_has_audio,ass_path="",
                 stabilize_report=stabilize_report,
-                    decode_report=decode_report)
+                    decode_report=decode_report,
+                    capture_duplicate_ratio=capture_duplicate_ratio)
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     stabilized=None
@@ -1441,7 +1471,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
             capture_offset=capture_offset,draft=draft,encoder=encoder,
             font=font,normalize=normalize,encode=encode,size=size,
             aspect=aspect,progress_fraction=progress_fraction,
-            source_has_audio=source_has_audio,ass_path=ass_path,n=n,d=d)
+            source_has_audio=source_has_audio,ass_path=ass_path,n=n,d=d,
+            capture_duplicate_ratio=capture_duplicate_ratio)
         if decode_report is not None:
             decode_report.update({
                 "encoder":rendered,
@@ -1458,7 +1489,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
                           capture_audio,capture_audio_offset,
                           capture_offset,draft,encoder,font,normalize,
                           encode,size,aspect,progress_fraction,
-                          source_has_audio,ass_path,n,d):
+                          source_has_audio,ass_path,n,d,
+                          capture_duplicate_ratio=None):
     # fix35-A: GPU decode on video inputs only (never the WAV);
     # _call_with_gpu_decode retries CPU decode on failure.
     gpu=_gpu_decode_args(encoder,draft)
@@ -1481,7 +1513,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
               "-protocol_whitelist","file,pipe","-i",capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
         points=_speed_points(style,n)
-        graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawv];"
+        dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
+        graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawv];"
         graph+=_warp_video("rawv",points,"v",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawv]null[v];"
         graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
         graph+=(f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
@@ -1511,7 +1544,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         capture=media.local_file(capture)
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
                "-protocol_whitelist","file,pipe","-i",capture]
-        graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawcam];"
+        dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
+        graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawcam];"
         graph+=_warp_video("rawcam",points,"cam",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawcam]null[cam];"
         # fix46 harsh review: filmed shot is 3D for its WHOLE
         # length (kill moment included) -- switching back to
@@ -1627,7 +1661,7 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,capture_duplicate_ratio=None):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -1703,6 +1737,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                                         capture_offset=capture_offset,
                                         draft=draft,encoder=enc,aspect=aspect,
                                         source_has_audio=source_has_audio,
+                                        capture_duplicate_ratio=capture_duplicate_ratio,
                                         **segment_kwargs)
                 break
             except media.MediaError as exc:
@@ -1747,7 +1782,9 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                 "aspect":aspect,
                 "bars_disabled_vertical":aspect==ASPECT_VERTICAL and (actual.get("effects") or {}).get("bars",0)>0.001,
                 "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None,
-                "stabilization":stabilize_report or None}
+                "stabilization":stabilize_report or None,
+                "duplicate_repair":bool(_dedupe_blend_chain(capture_duplicate_ratio,n)),
+                "capture_duplicate_ratio":capture_duplicate_ratio}
     raise media.MediaError("segment HOLD")
 
 

@@ -132,7 +132,7 @@ class PresentationBuildTests(unittest.TestCase):
         # Glow base + bright haze on every shot (constant base
         # look); the kill boost is an accent and is pruned when
         # slow/duck win the budget (fix44), so it reads 0 here.
-        self.assertEqual(hot["glow"]["haze"], 0.0)  # fix46 layer cut
+        self.assertEqual(hot["glow"]["haze"], 0.08)  # fix49 weak haze back
         self.assertGreater(hot["glow"]["base"], 0)
         self.assertIn("glow_boost", hot["selection"]["dropped"])
         self.assertEqual(hot["glow"]["kill_boost"], 0.0)

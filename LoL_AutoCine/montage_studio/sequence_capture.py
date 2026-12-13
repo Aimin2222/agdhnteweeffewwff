@@ -508,12 +508,12 @@ VICTIM_FOCUS_RAMP_IN = (-1.6, -0.4)   # seconds rel. kill
 VICTIM_FOCUS_HOLD_END = 0.8
 VICTIM_FOCUS_RAMP_OUT_END = 2.0
 VICTIM_MAX_FOCUS_WEIGHT = 0.5         # midpoint
-VICTIM_DISTANCE_FREE_SEPARATION = 500.0
+VICTIM_DISTANCE_FREE_SEPARATION = 350.0  # fix49: pull back earlier (1714 shot-001 sep 497 got factor 1.0 at closest framing)
 VICTIM_DISTANCE_PER_UNIT = 1.0 / 900.0
 VICTIM_DISTANCE_MAX_FACTOR = 1.9
 # Foreground occlusion (1610: trees/grass ate 30-50% of frame at
 # low elevation): normal/replay-only takes never go below this.
-MIN_ELEVATION_DEG = 40.0
+MIN_ELEVATION_DEG = 44.0  # fix49: 40 still let a tower hide the victim (1714 shot-003)
 
 
 def _ease01(u):

@@ -152,8 +152,8 @@ class EffectFilterTests(unittest.TestCase):
             self.assertIn(f"eq=contrast={contrast}:saturation=0.85"
                           ":brightness=-0.025", vf)
             self.assertIn("curves=all='0/0.02 0.25/0.255 0.75/0.74 1/0.97'", vf)
-            self.assertIn("colorbalance=rs=0.08:gs=0.015:bs=-0.10:rm=0.10:gm=0.015"
-                          ":bm=-0.12:rh=0.045:bh=-0.06", vf)
+            self.assertIn("colorbalance=rs=0.10:gs=0.02:bs=-0.13:rm=0.13:gm=0.02"
+                          ":bm=-0.16:rh=0.06:bh=-0.08", vf)
             self.assertNotIn("hue=", vf)
         # Cinematic keeps its unsharp + soft anchor pulse; clean has
         # neither; impact keeps the two-frame trailing blend.
