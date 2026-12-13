@@ -1,4 +1,4 @@
-"""fix31: unified grade, one punctuation, glow, small callout,
+"""fix31: unified grade, one punctuation, glow, 6% callout,
 fade-only transitions, smooth speed hill (lolnam/janetto rebuild).
 Synthetic data only."""
 import unittest
@@ -37,8 +37,8 @@ class UnifiedGradeTests(unittest.TestCase):
             {"style": "cinematic", "grade": 0.28, "accent": 0.0},
             SHOT, size=(640, 360))
         self.assertIn("saturation=0.85", vf)
-        self.assertIn("curves=all='0/0.03", vf)
-        self.assertIn("colorbalance=rs=0.11:gs=0.02:bs=-0.13:rm=0.13", vf)
+        self.assertIn("curves=all='0/0.02", vf)
+        self.assertIn("colorbalance=rs=0.08:gs=0.015:bs=-0.10:rm=0.10", vf)
         self.assertNotIn("hue=", vf)
         self.assertNotIn("vignette=angle=0.30", vf)
 
@@ -89,18 +89,18 @@ class OnePunctuationTests(unittest.TestCase):
 class GlowCalloutTransitionTests(unittest.TestCase):
     def test_glow_and_haze_rendered(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["base"], 0.2)
+        self.assertEqual(pres["glow"]["base"], 0.16)
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("blend=all_mode=screen:all_opacity=0.2000", vf)
+        self.assertIn("blend=all_mode=screen:all_opacity=0.1600", vf)
         self.assertIn("curves=all='0/0 0.6/0 1/1'", vf)
-        self.assertIn("vignette=angle=0.526:mode=backward", vf)
+        self.assertIn("vignette=angle=0.389:mode=backward", vf)
         self.assertIn("format=gbrp", vf)
 
-    def test_callout_small_bottom_left_no_pop(self):
+    def test_callout_six_percent_bottom_left_no_pop(self):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080), scale=1.0)
-        self.assertIn(",43,", doc)               # ~4% of 1080
+        self.assertIn(",64,", doc)               # 6% of 1080
         self.assertIn("\\an1\\pos(48,1032)", doc)
         self.assertIn("\\fad(250,300)", doc)
         self.assertNotIn("fscx", doc)

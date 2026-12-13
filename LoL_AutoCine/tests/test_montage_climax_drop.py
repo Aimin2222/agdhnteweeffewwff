@@ -167,12 +167,14 @@ class MakePlanClimaxTestCase(unittest.TestCase):
 
     def test_final_kill_aligns_to_drop(self):
         base = self._plan()
+        # fix43 shot lengths: first shot shorter, finale anchor
+        # earlier than the old uniform timing.
         self.assertEqual([s["anchor_output"] for s in base["shots"]],
-                         [240, 420])  # finale tail extends the last shot
+                         [180, 360])
         aligned = self._plan(climax_frame=420)
         anchors = [s["anchor_output"] for s in aligned["shots"]]
         # Only the final shot moves, onto the drop (7.0s = frame 420).
-        self.assertEqual(anchors[0], 240)
+        self.assertEqual(anchors[0], 180)
         self.assertEqual(anchors[1], 420)
         self.assertEqual(aligned["climax_frame"], 420)
         self.assertTrue(aligned["climax_finale"]["used"])

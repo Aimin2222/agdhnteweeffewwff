@@ -91,10 +91,15 @@ class TestBeatFallback(unittest.TestCase):
         align = plan["beat_alignment"]
         self.assertEqual(len(align["unaligned_shots"]), 3)
         self.assertEqual(align["unaligned_event_ids"], ["1", "2", "3"])
-        # Plain timing: normal 4.0s pre-roll for single kills.
-        for shot in plan["shots"]:
-            self.assertAlmostEqual(
-                (shot["anchor_output"] - shot["output_start"]) / FPS, 4.0)
+        # Plain timing (fix43): pre-roll follows the importance
+        # target length (3.5-6.5s shots), so it varies by shot
+        # instead of a uniform 4.0s, within sane bounds.
+        pre_rolls = [(shot["anchor_output"]
+                      - shot["output_start"]) / FPS
+                     for shot in plan["shots"]]
+        for pre in pre_rolls:
+            self.assertTrue(1.5 <= pre <= 4.2, pre)
+        self.assertGreater(len(set(pre_rolls)), 1)
         warning = " ".join(plan["warnings"])
         self.assertIn("ビートに合わせられなかったキルが3件", warning)
         self.assertIn("最初のビート20.0秒", warning)

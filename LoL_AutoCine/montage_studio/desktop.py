@@ -293,7 +293,7 @@ def project_from_fields(values):
     project["replayonly"]=replayonly
     # HP bars (fix42): the Replay API has no per-champion bar flag,
     # so this is all champions or none.  Default ON (all).
-    hp_bars=values.get("hp_bars",True)
+    hp_bars=values.get("hp_bars",False)
     if type(hp_bars) is not bool:
         raise ValueError("体力バーの指定が不正です")
     project["hp_bars"]=hp_bars
@@ -457,7 +457,7 @@ class Studio:
         self.output_mode=tk.StringVar(value="horizontal")
         self.multiangle=tk.BooleanVar(value=True)
         self.replayonly=tk.BooleanVar(value=True)
-        self.hp_bars=tk.BooleanVar(value=True)
+        self.hp_bars=tk.BooleanVar(value=False)
         # Destination folder only; the production folder/file name
         # is decided by the app at start (Aimin 2026-12-11).
         self.output_dir=tk.StringVar(value="")
@@ -3410,7 +3410,7 @@ class Studio:
         self.output_mode.set(values["output_mode"])
         self.multiangle.set(values.get("multiangle",True))
         self.replayonly.set(values.get("replayonly",True))
-        self.hp_bars.set(values.get("hp_bars",True))
+        self.hp_bars.set(values.get("hp_bars",False))
         self.preset.set(values["preset"])
         self.instruction.set(values["instruction"])
         self.model.set(values["model"])

@@ -200,7 +200,7 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("hue=h=", vf)
         self.assertIn("saturation=0.85", vf)
         self.assertIn("colorbalance=", vf)
-        self.assertIn("curves=all='0/0.03", vf)
+        self.assertIn("curves=all='0/0.02", vf)
         # Highlight glow (screen blend) + bright haze edges.
         self.assertIn("blend=all_mode=screen", vf)
         self.assertIn("vignette=angle=", vf)
@@ -211,20 +211,20 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("between(t,2.100,2.450)", vf)
         self.assertNotIn("rgbashift", vf)
         self.assertIn("mod(t-", vf)              # beat zoom pulse
-        # Small name-plate callout: ~4% of frame height (47px at
-        # 1080p with the finale scale), bottom-left, 1.2s window.
-        self.assertIn("fontsize=47", vf)
+        # Name-plate callout: 6% of frame height (64px at 1080p,
+        # fix43), bottom-left, 1.2s window.
+        self.assertIn("fontsize=64", vf)
         self.assertIn("x=48:y=h-th-48", vf)
         self.assertIn("between(t,2.000,3.200)", vf)
         self.assertIn("DOUBLE KILL", vf)
-        # Finale tail: 72-frame fog fade (brightness -0.45 max,
+        # Finale tail: 72-frame fog fade (brightness -0.28 max, fix43,
         # never true black) at the shot end.
         finale = dict(shot, finale_tail=True)
         vf_finale = effect_filter(styles[shot["shot_id"]], finale,
                                   fontfile="/usr/share/fonts/truetype/"
                                            "dejavu/DejaVuSans-Bold.ttf",
                                   size=(1920, 1080))
-        self.assertIn("-0.45*clip((t-2.4000)/1.2000,0,1)", vf_finale)
+        self.assertIn("-0.28*clip((t-2.4000)/1.2000,0,1)", vf_finale)
         self.assertNotIn("fade=t=out:s=144:n=72", vf_finale)
 
 

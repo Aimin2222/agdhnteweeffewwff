@@ -513,11 +513,11 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    # angle of view was unusable): 950 units /
                    # 28 degrees at FOV ~58 put the champion at
                    # the frame edge with terrain filling the
-                   # shot.  1300 / 38 with the descent start
+                   # shot.  1080 / 38 with the descent start (fix43 closer: 0026 target too small)
                    # (52 degrees, 1.5x distance) and the +8
                    # degree fixed-auto FOV keeps the target
                    # near centre with the fight around it.
-                   third_dist=params.get("third_dist", 1300.0),
+                   third_dist=params.get("third_dist", 1080.0),
                    third_elev=params.get("third_elev", 38.0),
                    # Azimuth offset (opposite side / side view):
                    # Template.third_yaw is honoured by the core

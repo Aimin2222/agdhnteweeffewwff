@@ -29,8 +29,8 @@ from montage_studio.desktop import project_from_fields
 from test_montage_studio_preview import EVENTS, BEATS, plan, pulses
 
 
-NVENC_HEAD=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr","-cq","21","-b:v","0"]
-LIBX264_HEAD=["-c:v","libx264","-preset","fast","-crf","20"]
+NVENC_HEAD=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr","-cq","24","-b:v","0","-maxrate","22M","-bufsize","44M"]
+LIBX264_HEAD=["-c:v","libx264","-preset","fast","-crf","23"]
 
 
 def swap_nvenc_to_libx264(args):
@@ -130,15 +130,15 @@ class ResolveEncoderTests(unittest.TestCase):
 
 class EncodeArgsTests(unittest.TestCase):
     def test_encode_nvenc_head(self):
-        self.assertEqual(ENCODE_NVENC[:12],NVENC_HEAD)
+        self.assertEqual(ENCODE_NVENC[:16],NVENC_HEAD)
 
     def test_encode_nvenc_tail_matches_libx264(self):
         # Only the codec head differs; the tail (threads / pix_fmt /
         # GOP / audio) is identical to ENCODE.
-        self.assertEqual(ENCODE_NVENC[12:],ENCODE[6:])
+        self.assertEqual(ENCODE_NVENC[16:],ENCODE[6:])
 
     def test_encode_libx264_unchanged(self):
-        self.assertEqual(ENCODE[:6],["-c:v","libx264","-preset","fast","-crf","20"])
+        self.assertEqual(ENCODE[:6],["-c:v","libx264","-preset","fast","-crf","23"])
 
 
 class RenderCheckedTests(unittest.TestCase):

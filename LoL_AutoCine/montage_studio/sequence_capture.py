@@ -150,7 +150,7 @@ def _validate_samples(samples) -> list:
 TARGET_SMOOTH_SIGMA_SECONDS = 0.11
 #: fix38: finale trajectory smoothing is stronger (19:00
 #: finale reversal/jump was the worst of every shot).
-FINALE_SMOOTH_SIGMA_SECONDS = 0.17
+FINALE_SMOOTH_SIGMA_SECONDS = 0.22
 #: キーフレーム間隔の既定。0.1 秒だとゲーム側の線形補間で速度が
 #: 0.1 秒ごとに段差になる。1/30 秒に密化し、滑らかな曲線上の点を
 #: 渡すことで速度の段差を約 1/3 にする（fix36）。
@@ -209,10 +209,10 @@ CAMERA_CURVE_PRESETS = {
     "linger": {
         "label_ja": "余韻長め",
         "target_sigma": FINALE_SMOOTH_SIGMA_SECONDS,
-        "position_sigma": 0.06,
-        "rotation_sigma": 0.07,
-        "fov_sigma": 0.14,
-        "dist_end": 1.06,
+        "position_sigma": 0.09,
+        "rotation_sigma": 0.10,
+        "fov_sigma": 0.18,
+        "dist_end": 1.03,
         "fov_gain": 0.85,
     },
 }

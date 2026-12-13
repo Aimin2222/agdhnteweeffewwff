@@ -3,7 +3,7 @@
 No per-champion/ally/enemy flag exists (LeagueDirector field names
 and the Lolnam Editor render schema agree: healthBarChampions /
 Structures / Wards / Pets / Minions only), so the app offers all
-champions or none, default all, restored after filming.
+champions or none, default none (fix43), restored after filming.
 """
 import unittest
 
@@ -52,9 +52,9 @@ class HpBarModeTests(unittest.TestCase):
                 "input_mode": "recording_only",
                 "recording": "r.mp4", "music": "m.mp3",
                 "aliases": "Target"}
-        self.assertTrue(project_from_fields(dict(base))["hp_bars"])
-        self.assertFalse(
-            project_from_fields(dict(base, hp_bars=False))["hp_bars"])
+        self.assertFalse(project_from_fields(dict(base))["hp_bars"])
+        self.assertTrue(
+            project_from_fields(dict(base, hp_bars=True))["hp_bars"])
         with self.assertRaises(ValueError):
             project_from_fields(dict(base, hp_bars="yes"))
 

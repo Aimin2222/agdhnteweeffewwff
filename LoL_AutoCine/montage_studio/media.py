@@ -640,17 +640,17 @@ _DRIVER_VERSION_CACHE={"known":False,"value":None}
 #   (e) minimal fixed bitrate -- almost any NVENC accepts this.
 # Order matters: quality first, compatibility last.  Each entry
 # is (profile name for QA/logs, codec-head args after -c:v).
-# fix38: CQ18 -> CQ21 (19:00: ~40Mbps/110MB per 22s clip;
-# CQ21 targets 15-20Mbps).  Fallback rungs move +3 likewise.
+# fix43: CQ21 -> CQ24 + 22M cap (0026 still 34Mbps at CQ21;
+# target ~20Mbps).  Fallback rungs move +3 likewise.
 NVENC_PROFILES=(
-    ("p5_hq_vbr_cq21",
-     ("-preset","p5","-tune","hq","-rc","vbr","-cq","21","-b:v","0")),
-    ("p4_vbr_cq22_bf0",
-     ("-preset","p4","-rc","vbr","-cq","22","-b:v","0","-bf","0")),
-    ("medium_vbr_hq_cq22",
-     ("-preset","medium","-rc","vbr_hq","-cq","22","-b:v","0")),
-    ("medium_constqp_qp21",
-     ("-preset","medium","-rc","constqp","-qp","21")),
+    ("p5_hq_vbr_cq24",
+     ("-preset","p5","-tune","hq","-rc","vbr","-cq","24","-b:v","0","-maxrate","22M","-bufsize","44M")),
+    ("p4_vbr_cq25_bf0",
+     ("-preset","p4","-rc","vbr","-cq","25","-b:v","0","-maxrate","22M","-bufsize","44M","-bf","0")),
+    ("medium_vbr_hq_cq25",
+     ("-preset","medium","-rc","vbr_hq","-cq","25","-b:v","0","-maxrate","22M","-bufsize","44M")),
+    ("medium_constqp_qp24",
+     ("-preset","medium","-rc","constqp","-qp","24")),
     ("minimal_b12m",
      ("-b:v","12M")),
 )
@@ -736,26 +736,26 @@ NVENC_PROBE_CANDIDATES=(
       for name,head in NVENC_PROFILES),
     # Production-form variants: nv12 / explicit GPU / old and new
     # presets / constqp, vbr and cbr / explicit profile+level.
-    ("p5_hq_vbr_cq21_nv12_mp4",
+    ("p5_hq_vbr_cq24_nv12_mp4",
      _P5_HEAD,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_vbr_hq_cq22_nv12_gpu0_mp4",
+    ("medium_vbr_hq_cq25_nv12_gpu0_mp4",
      _MEDIUM_VBR_HQ_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_constqp_qp21_nv12_gpu0_high42_mp4",
+    ("medium_constqp_qp24_nv12_gpu0_high42_mp4",
      _MEDIUM_CONSTQP_HEAD+_GPU0+("-profile:v","high",
                                  "-level:v","4.2"),
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("fast_vbr_cq22_nv12_gpu0_mp4",
-     ("-preset","fast","-rc","vbr","-cq","22","-b:v","0","-bf","0")
+    ("fast_vbr_cq25_nv12_gpu0_mp4",
+     ("-preset","fast","-rc","vbr","-cq","25","-b:v","0","-bf","0")
      +_GPU0,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("slow_constqp_qp21_nv12_gpu0_mp4",
-     ("-preset","slow","-rc","constqp","-qp","21")+_GPU0,
+    ("slow_constqp_qp24_nv12_gpu0_mp4",
+     ("-preset","slow","-rc","constqp","-qp","24")+_GPU0,
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
     ("medium_cbr_b12m_nv12_gpu0_mp4",
      ("-preset","medium","-rc","cbr","-b:v","12M",
       "-maxrate","12M","-bufsize","24M")+_GPU0,
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_constqp_qp21_delay0_nv12_gpu0_mp4",
+    ("medium_constqp_qp24_delay0_nv12_gpu0_mp4",
      _MEDIUM_CONSTQP_HEAD+_GPU0+("-delay","0"),
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
     ("minimal_b12m_nv12_gpu0_mp4",
@@ -786,10 +786,10 @@ NVENC_PROBE_CANDIDATES=(
     ("trial_color_p5_1frame",
      _P5_HEAD,_NVENC_VIDEO_TAIL,"color=s=1920x1080:r=60:d=0.1",
      ("-frames:v","1","-an"),"null",True),
-    ("vf_nv12_medium_constqp_qp21_gpu0",
+    ("vf_nv12_medium_constqp_qp24_gpu0",
      _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,("-vf","format=nv12","-an"),"mp4",True),
-    ("color720p30_medium_constqp_qp21_nv12_gpu0",
+    ("color720p30_medium_constqp_qp24_nv12_gpu0",
      _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
      "color=s=1280x720:r=30:d=0.5",("-an",),"mp4",True),
     ("testsrc720p30_minimal_b12m_nv12_gpu0",
@@ -1417,7 +1417,7 @@ def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
     # One shot per process, normalized H264 + lossless PCM, bounded threads.
     call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",_sec(shot["source_start"]),
         "-protocol_whitelist","file,pipe","-i",source,"-t",d,"-map","0:v:0","-map","0:a:0","-vf",vf,"-af",af,
-        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","20",
+        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","23",
         "-pix_fmt","yuv420p","-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000",
         "-ac","2",dst],timeout=1200,progress_fraction=progress_fraction,
         total_seconds=float(d) if progress_fraction is not None else None)
@@ -1462,6 +1462,72 @@ def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
     return {"status":"PASS_OBJECTIVE_MEDIA_QA","checks":checks,"frames":frames,
             "fps":fps,"video_seconds":vd,"audio_seconds":ad,"audio_peak_db":peak_db,
             "audio_mean_db":mean_db,"aspect":aspect,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
+
+# fix43 loudness second pass (0026 measured -12.7 LUFS against
+# the -14 single-pass loudnorm target; 2301 -12.5): single-pass
+# loudnorm is dynamic and lands ~1.3dB hot on this mix.  The
+# finished candidate is measured and, when off by >0.3dB, a
+# linear gain correction (video stream copy, limiter after)
+# shifts integrated loudness exactly without pumping.  Any
+# failure keeps the original candidate -- loudness polish must
+# never stop a production.
+AUDIO_TARGET_LUFS=-14.0
+
+def measure_loudness_lufs(path,ffmpeg):
+    """Integrated loudness (LUFS) via loudnorm analysis, or None."""
+    try:
+        q=call([ffmpeg,"-hide_banner","-v","info","-nostdin",
+                "-protocol_whitelist","file,pipe","-i",str(path),
+                "-map","0:a:0","-af",
+                "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json",
+                "-f","null","-"],timeout=600)
+        log=q.stderr.decode("utf-8","replace")
+        found=re.findall(r'"input_i"\s*:\s*"(-?[0-9]+(?:\.[0-9]+)?)"',log)
+        if not found:
+            return None
+        value=float(found[-1])
+        return value if np.isfinite(value) and -70.0<value<0.0 else None
+    except Exception:
+        return None
+
+def correct_loudness(path,ffmpeg,target=AUDIO_TARGET_LUFS):
+    """Measure + linear-gain correct candidate in place.
+
+    Returns a QA dict; never raises.  Correction is clamped to
+    +-6dB and skipped within 0.3dB of target."""
+    measured=measure_loudness_lufs(path,ffmpeg)
+    if measured is None:
+        return {"loudness_lufs":None,"loudness_correction_db":0.0,
+                "loudness_status":"measure_failed"}
+    delta=round(max(-6.0,min(6.0,target-measured)),2)
+    if abs(delta)<=0.3:
+        return {"loudness_lufs":measured,
+                "loudness_correction_db":0.0,
+                "loudness_status":"within_tolerance"}
+    path=Path(path)
+    corrected=prepare_candidate(path.with_name(path.stem+"-loud.mp4"))
+    try:
+        call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+              "-protocol_whitelist","file,pipe","-i",str(path),
+              "-map","0:v:0","-map","0:a:0","-c:v","copy",
+              "-af",f"volume={delta:.2f}dB,alimiter=limit=0.94:latency=1",
+              "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
+              "-movflags","+faststart",str(corrected)],timeout=1200)
+        verify_candidate(corrected)
+        os.replace(corrected,path)
+    except Exception:
+        try:
+            corrected.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"loudness_lufs":measured,
+                "loudness_correction_db":0.0,
+                "loudness_status":"correction_failed"}
+    return {"loudness_lufs":round(measured+delta,2),
+            "loudness_measured_before_lufs":measured,
+            "loudness_correction_db":delta,
+            "loudness_status":"corrected"}
+
 
 def _music_fade_filter(total_seconds):
     """(filter fragment, fade seconds) for the legacy render mix.
@@ -1535,6 +1601,7 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
              progress_fraction=lambda f:emit(85+10*f,"楽曲・ゲーム音を合成中"),
              total_seconds=float(d))
         verify_candidate(candidate,expected_seconds=float(d),ffprobe=ffprobe)
+        loudness=correct_loudness(candidate,ffmpeg)
         emit(96,"出力品質を検証中")
         qa=verify_output(candidate,plan["duration_frames"],ffmpeg,ffprobe)
         try:source_fps=float(Fraction(source_video["avg_frame_rate"]))
@@ -1544,6 +1611,7 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
                             "fps_normalized":source_fps is None or abs(source_fps-60)>.03}
         qa["music_and_game_mix"]="source_audio_plus_continuous_music"
         qa["audio_fade_out_seconds"]=fade_seconds
+        qa.update(loudness)
         selection=tool_selection_detail()
         if selection:qa["ffmpeg_selection"]=selection
         # Same-directory file link is create-only, even if a competing file appears.

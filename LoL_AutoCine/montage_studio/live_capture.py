@@ -920,7 +920,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         angle_entries=None,tolerant=False,failures=None,
                         unified_multiangle=False,unified_replayonly=False,
                         replayonly_failures=None,session_info=None,
-                        hp_bars=True):
+                        hp_bars=False):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
 
@@ -1143,9 +1143,9 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         # unchanged, so start ~1316 / end ~878
                         # units).  Target ~15-25% of frame
                         # height around the kill.
-                        "third_dist":975.0,
+                        "third_dist":900.0,  # fix43: closer (was 975)
                         "elev_start":52.0,"elev_end":34.0,
-                        "dist_start":1.35,"dist_end":0.9}
+                        "dist_start":1.25,"dist_end":0.82}
                     entry={"shot_id":sid,"suffix":"-replayonly",
                            "tolerant":True,"key":"replayonly",
                            "label":"リプレイのみ","style":None,
@@ -1494,7 +1494,7 @@ def _convert_replay_error(fn):
         raise PlanError(str(e)) from e
 
 
-def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None,hp_bars=True):
+def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None,hp_bars=False):
     return _convert_replay_error(lambda: _capture_shots_impl(
         project,plan,options,root,ffmpeg,ffprobe,shot_ids=shot_ids,
         stop=stop,progress=progress,backend=backend,hp_bars=hp_bars))
@@ -1586,7 +1586,7 @@ def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
 def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
                                   stop=None,progress=lambda s:None,
                                   backend=None,multiangle=True,
-                                  replayonly=False,hp_bars=True):
+                                  replayonly=False,hp_bars=False):
     """Normal + direction takes in ONE filming session.
 
     Aimin 2026-12-12: do not scan twice -- one same-match scan,

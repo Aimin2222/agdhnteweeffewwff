@@ -107,11 +107,11 @@ class SunAndKeyframeTests(unittest.TestCase):
         normal = render_fx.fx_keyframes(10.0, 20.0)
         self.assertEqual(
             [k["value"] for k in normal["depthFogIntensity"]],
-            [0.18, 0.18])
+            [0.14, 0.14])
         finale = render_fx.fx_keyframes(10.0, 20.0, finale=True)
         fog = finale["depthFogIntensity"]
         self.assertEqual([k["time"] for k in fog], [10.0, 16.0, 20.0])
-        self.assertEqual(fog[-1]["value"], 0.30)
+        self.assertEqual(fog[-1]["value"], 0.22)
         self.assertTrue(all(k["blend"] == "smoothStep"
                             for ch in finale.values() for k in ch))
         with self.assertRaises(ValueError):
@@ -121,12 +121,12 @@ class SunAndKeyframeTests(unittest.TestCase):
         api = FakeApi()
         session = render_fx.RenderFxSession(api).apply()
         self.assertTrue(session.apply_take(finale=True))
-        self.assertEqual(api.state["depthFogIntensity"], 0.30)
+        self.assertEqual(api.state["depthFogIntensity"], 0.22)
         writes = len(api.writes)
         self.assertTrue(session.apply_take(finale=True))
         self.assertEqual(len(api.writes), writes)  # no redundant write
         self.assertTrue(session.apply_take(finale=False))
-        self.assertEqual(api.state["depthFogIntensity"], 0.18)
+        self.assertEqual(api.state["depthFogIntensity"], 0.14)
         session.restore()
         self.assertEqual(api.state["depthFogIntensity"], 0.0)
 

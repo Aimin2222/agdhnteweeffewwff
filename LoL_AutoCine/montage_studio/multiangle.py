@@ -52,8 +52,8 @@ ANGLE_DEFS = (
      "params": {"third_yaw": 180.0, "motion_arc": 4.0}},
     # 低角度寄り: raised in priority (biggest visual difference).
     {"key": "low", "label": "低角度寄り", "style": "third",
-     "params": {"third_dist": 850.0, "third_elev": 18.0,
-                "elev_start": 20.0, "elev_end": 18.0,
+     "params": {"third_dist": 800.0, "third_elev": 24.0,
+                "elev_start": 26.0, "elev_end": 24.0,
                 "motion_arc": 4.0}},
     # 俯瞰: manual top view.  third_dist/elev describe the
     # measured top camera (~2260 units / 56deg) so the sequence
@@ -69,25 +69,25 @@ ANGLE_DEFS = (
     # 左→右: side tracking, azimuth sweeps across the side view.
     {"key": "side_lr", "label": "左から右へ", "style": "third",
      "params": {"third_yaw": 90.0, "yaw_sweep": 40.0,
-                "third_dist": 1200.0, "third_elev": 30.0,
+                "third_dist": 1050.0, "third_elev": 30.0,
                 "elev_start": 30.0, "elev_end": 30.0,
                 "motion_arc": 0.0}},
     # 下→上: rising from low angle to overhead while pulling out.
     {"key": "rise", "label": "下から上へ", "style": "lolnam_cinema",
-     "params": {"elev_start": 15.0, "elev_end": 50.0,
-                "dist_start": 0.85, "dist_end": 1.35,
+     "params": {"elev_start": 24.0, "elev_end": 50.0,
+                "dist_start": 0.80, "dist_end": 1.25,
                 "motion_arc": 4.0}},
     # 上→下: explicit falling shot, overhead down to low third
     # person while dollying in (the normal take descends too,
     # but shallower and from the normal side).
     {"key": "fall", "label": "上から下へ", "style": "lolnam_cinema",
-     "params": {"elev_start": 54.0, "elev_end": 20.0,
+     "params": {"elev_start": 54.0, "elev_end": 24.0,
                 "dist_start": 1.5, "dist_end": 0.9,
                 "motion_arc": 4.0}},
     # 右→左: side tracking from the other side.
     {"key": "side_rl", "label": "右から左へ", "style": "third",
      "params": {"third_yaw": -90.0, "yaw_sweep": -40.0,
-                "third_dist": 1200.0, "third_elev": 30.0,
+                "third_dist": 1050.0, "third_elev": 30.0,
                 "elev_start": 30.0, "elev_end": 30.0,
                 "motion_arc": 0.0}},
     # 斜め反対: diagonal opposite, less extreme than 180.
@@ -114,7 +114,7 @@ ANGLE_DEFS = (
 # closing shot's first extra angle.
 FINALE_ANGLE_DEF = {
     "key": "spiral", "label": "螺旋上昇", "style": "lolnam_cinema",
-    "params": {"elev_start": 18.0, "elev_end": 52.0,
+    "params": {"elev_start": 26.0, "elev_end": 52.0,
                "dist_start": 0.9, "dist_end": 1.5,
                "yaw_sweep": 30.0, "motion_arc": 6.0}}
 
@@ -193,7 +193,7 @@ def slice_windows(duration, kill_offsets, angle_count, finale=False):
     kills.sort()
     protected = []
     for t in kills:
-        a = max(0.0, t - KILL_WINDOW_SECONDS)
+        a = max(0.0, t - (1.2 if finale else KILL_WINDOW_SECONDS))
         # fix38: finale linger stays on ONE take (the normal
         # take) -- direction switches only before the kill.
         # The 19:00 finale multi-angle shot was the roughest

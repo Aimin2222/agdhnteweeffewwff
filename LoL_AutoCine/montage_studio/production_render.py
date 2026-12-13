@@ -45,7 +45,7 @@ ASPECT_HORIZONTAL="16:9"
 ASPECT_VERTICAL="9:16"
 ASPECTS=(ASPECT_HORIZONTAL,ASPECT_VERTICAL)
 # fix38: CRF17 -> 20 (CQ21 twin, lighter files).
-ENCODE=["-c:v","libx264","-preset","fast","-crf","20","-threads","4",
+ENCODE=["-c:v","libx264","-preset","fast","-crf","23","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # NVENC (Trial encoder_args, ported): same tail as ENCODE so only the
@@ -60,7 +60,7 @@ ENCODE=["-c:v","libx264","-preset","fast","-crf","20","-threads","4",
 # adopted on this GPU (the p5/-tune head is rejected by the user's
 # Pascal GTX 1070 Ti), via _nvenc_segment_encode() below.
 ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
-              "-cq","21","-b:v","0","-threads","4",  # fix38: CQ18->21
+              "-cq","24","-b:v","0","-maxrate","22M","-bufsize","44M","-threads","4",  # fix38: CQ18->21
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # Draft stays libx264 on purpose (fix35-A): a draft is a fast
@@ -609,7 +609,7 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
     anchor=shot.get("anchor_output")
     start=(anchor-shot["output_start"])/FPS if anchor is not None else 0.0
     width,height=size
-    fontsize=max(16,int(height*0.04*max(0.5,min(1.4,float(scale)))))
+    fontsize=max(16,int(height*0.06*max(0.5,min(1.4,float(scale)))))
     if width<height:
         # Vertical safe zone: above the bottom 24%.
         x=int(width*0.06); y=int(height*0.74)
@@ -735,19 +735,19 @@ GRADE_LUT_PRESETS=("warm","greencut","sun")
 def _lut_preset_rgb(rgb, preset):
     """One RGB triple through a preset direction (0..1 in/out)."""
     # curves lift/roll-off shared by all presets
-    rgb=[0.03+0.94*(v**1.04) for v in rgb]
+    rgb=[0.02+0.94*(v**1.04) for v in rgb]
     if preset=="greencut":
         excess=max(0.0,rgb[1]-max(rgb[0],rgb[2]))
-        rgb=[rgb[0]*1.06+0.01,rgb[1]-0.22*excess,rgb[2]*0.92-0.005]
+        rgb=[rgb[0]*1.04+0.005,rgb[1]-0.22*excess,rgb[2]*0.94-0.003]
         saturation=0.88
     elif preset=="sun":
         luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
         glow=max(0.0,luma-0.45)
-        rgb=[rgb[0]*1.08+0.10*glow,rgb[1]*1.03+0.05*glow,
-             rgb[2]*0.86-0.08*glow]
+        rgb=[rgb[0]*1.06+0.07*glow,rgb[1]*1.02+0.035*glow,
+             rgb[2]*0.89-0.05*glow]
         saturation=0.90
     else:  # warm: fix38 unified grade approximation
-        rgb=[rgb[0]*1.10+0.015,rgb[1]*1.01,rgb[2]*0.88-0.01]
+        rgb=[rgb[0]*1.07+0.008,rgb[1]*1.005,rgb[2]*0.91-0.006]
         saturation=0.85
     luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
     return [luma+(v-luma)*saturation for v in rgb]
@@ -834,10 +834,10 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.0+.04*grade:.6f},"
             +_lut3d_filter(lut))
     else:
-        vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.85"
-            ":brightness=-0.01"
-            ",curves=all='0/0.03 0.25/0.27 0.75/0.74 1/0.97'"
-            ",colorbalance=rs=0.11:gs=0.02:bs=-0.13:rm=0.13:gm=0.02:bm=-0.15:rh=0.06:bh=-0.08")
+        vf=(f"eq=contrast={1.03+.04*grade:.6f}:saturation=0.85"
+            ":brightness=-0.025"
+            ",curves=all='0/0.02 0.25/0.255 0.75/0.74 1/0.97'"
+            ",colorbalance=rs=0.08:gs=0.015:bs=-0.10:rm=0.10:gm=0.015:bm=-0.12:rh=0.045:bh=-0.06")
         # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
         # synthetic R/B multiplier ~1.3x vs the old balance).
     if name!="clean" and accent>0:
@@ -924,7 +924,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                f"[finbg]scale={size[0]}:{size[1]},setsar=1,format=yuv420p,"
                f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black:eval=frame,"
                f"setsar=1,format=yuv420p,"
-               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x201914:t=fill[finblack];"  # fix38 fog, not black
+               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x3a2f26:t=fill[finblack];"  # fix38 fog, not black
                f"[finfg]scale=w='trunc({size[0]}*(1-0.14*{smooth})/2)*2'"
                f":h='trunc({size[1]}*(1-0.14*{smooth})/2)*2':eval=frame,"
                f"setsar=1,format=yuv420p[finshrunk];"
@@ -940,7 +940,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             # frame).  Brightness eases down by at most 0.45
             # over the same 1.2s the music fades; the picture
             # never reaches a true-black frame.
-            vf += (f",eq=brightness='-0.45*clip((t-"
+            vf += (f",eq=brightness='-0.28*clip((t-"
                    f"{(n_frames-fade_frames)/FPS:.4f})/"
                    f"{fade_frames/FPS:.4f},0,1)':eval=frame")
         else:
@@ -955,8 +955,8 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             # fix38: partial fog dips (brightness -0.22 max),
             # never fade to black -- stacked with the xfade
             # these made the near-black frame at ~9s (19:00).
-            dip_in = "-0.22*max(0,1-t/0.3)"
-            dip_out = (f"-0.22*max(0,(t-{(n_frames-18)/FPS:.4f})"
+            dip_in = "-0.16*max(0,1-t/0.3)"
+            dip_out = (f"-0.16*max(0,(t-{(n_frames-18)/FPS:.4f})"
                        f"/0.3)")
             if cycle == 1 and n_frames > 36:
                 vf += (f",eq=brightness='min({dip_in},{dip_out})'"
@@ -977,7 +977,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             t=(anchor-shot["output_start"])/FPS
             anim=(settings.get("presentation") or {}).get("callout") or {}
             scale=max(0.5,min(1.4,float(anim.get("scale",1.0))))
-            fontsize=max(16,int(size[1]*0.04*scale))
+            fontsize=max(16,int(size[1]*0.06*scale))
             if size[0]<size[1]:
                 pos=f"x={int(size[0]*0.06)}:y={int(size[1]*0.74)}-th"
             else:
@@ -1048,15 +1048,29 @@ def _warp_video(label, points, tag, interpolate=True):
                 if interpolate else "fps=60")
     labels = "".join(f"[{tag}s{i}]" for i in range(pieces))
     parts = [f"[{label}]split={pieces}{labels}"]
+    total_src = points[-1][1]
     for i in range(pieces):
         out_len = points[i + 1][0] - points[i][0]
         src_len = points[i + 1][1] - points[i][1]
+        # fix43 duplicate frames (0026: near-duplicate pairs every
+        # 12 frames around the kill, every 48 on plateaus -- the
+        # breakpoint spacing): each piece was retimed in isolation,
+        # so minterpolate clamped to the piece's last source frame
+        # for its final output frames.  Overlap neighbouring
+        # pieces by 3 source frames and trim the retimed overlap
+        # away, so boundary frames interpolate real neighbours.
+        src_lo = max(0, points[i][1] - 3)
+        src_hi = min(total_src, points[i + 1][1] + 3)
+        lead_out = round((points[i][1] - src_lo)
+                         * out_len / src_len)
         parts.append(
-            f"[{tag}s{i}]trim=start_frame={points[i][1]}"
-            f":end_frame={points[i + 1][1]},setpts=PTS-STARTPTS,"
+            f"[{tag}s{i}]trim=start_frame={src_lo}"
+            f":end_frame={src_hi},setpts=PTS-STARTPTS,"
             f"setpts=PTS*{out_len / src_len:.6f},{resample},"
             f"tpad=stop_mode=clone:stop_duration=1,"
-            f"trim=end_frame={out_len},setpts=PTS-STARTPTS[{tag}p{i}]")
+            f"trim=start_frame={lead_out}"
+            f":end_frame={lead_out + out_len},"
+            f"setpts=PTS-STARTPTS[{tag}p{i}]")
     concat_in = "".join(f"[{tag}p{i}]" for i in range(pieces))
     parts.append(f"{concat_in}concat=n={pieces}:v=1:a=0[{tag}]")
     return ";".join(parts) + ";"
@@ -2035,7 +2049,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     else:
         encode=["-c:v","libx264","-preset",
                 "ultrafast" if draft else "fast",
-                "-crf","28" if draft else "20",  # fix38
+                "-crf","28" if draft else "23",  # fix43
                 "-pix_fmt","yuv420p","-r",str(FPS)]
     inputs=[]
     for name in segments:
@@ -2115,6 +2129,8 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
     # fix36-E QA: which FFmpeg pair tools() chose (candidates,
     # NVENC probe outcomes, generation mismatch) and whether a
     # LUT graded the segments.  Reading the selection never probes.
+    if not draft:
+        qa.update(media.correct_loudness(candidate,ffmpeg))
     selection=media.tool_selection_detail()
     if selection:
         qa["ffmpeg_selection"]=selection

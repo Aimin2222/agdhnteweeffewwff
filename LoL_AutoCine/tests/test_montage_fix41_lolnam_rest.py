@@ -129,7 +129,7 @@ class SkyboxClipTests(unittest.TestCase):
             "nearClip": 10.0, "farClip": 1000.0,
             "skyboxRadius": 0.0, "skyboxRotation": 30.0,
             "skyboxOffset": 5.0, "skyboxPath": ""})
-        self.assertEqual(values["nearClip"], 60.0)
+        self.assertEqual(values["nearClip"], 90.0)
         self.assertEqual(values["farClip"], 6000.0)
         self.assertEqual(values["skyboxRadius"], 100.0)
         # Rotation/offset/path untouched by default.
@@ -139,7 +139,7 @@ class SkyboxClipTests(unittest.TestCase):
 
     def test_healthy_values_untouched(self):
         values = render_fx.modest_fx_values({
-            "nearClip": 80.0, "farClip": 100000.0,
+            "nearClip": 100.0, "farClip": 100000.0,
             "skyboxRadius": 100.0})
         self.assertEqual(values, {})
 
@@ -181,7 +181,7 @@ class SkyboxClipTests(unittest.TestCase):
         api = FakeApi(before={"nearClip": 10.0,
                               "skyboxRadius": 0.0})
         session = render_fx.RenderFxSession(api).apply()
-        self.assertEqual(api.state["nearClip"], 60.0)
+        self.assertEqual(api.state["nearClip"], 90.0)
         self.assertEqual(api.state["skyboxRadius"], 100.0)
         session.restore()
         self.assertEqual(api.state["nearClip"], 10.0)
@@ -268,11 +268,11 @@ class CameraPresetTests(unittest.TestCase):
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="linger")
         distances = _distances(seq)
-        self.assertGreater(distances[-1], distances[0] * 1.03)
+        self.assertGreater(distances[-1], distances[0] * 1.02)
         fovs = [k["value"] for k in seq["fieldOfView"]]
         self.assertLess(fovs[-1] - fovs[0], 10.0)
         self.assertEqual(
-            CAMERA_CURVE_PRESETS["linger"]["target_sigma"], 0.17)
+            CAMERA_CURVE_PRESETS["linger"]["target_sigma"], 0.22)
 
     def test_smooth_keeps_distance(self):
         seq = build_sequence_keyframes(

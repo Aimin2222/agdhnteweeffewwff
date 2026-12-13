@@ -1,12 +1,12 @@
 """fix38: 19:00 clip-analysis improvements.  Synthetic data only.
 
 1. No fade through black/white (fog dips, dissolve only).
-2. Warmer grade (R/B toward 1.10) + stronger corner haze.
+2. Warmer grade + corner haze (fix43: one step weaker).
 3. Replay-only closer take preferred, haze floored.
 4. Finale linger on one take, switches pre-kill only.
 5. Slow floor raised + minterpolate never duplicates.
 6. -14 LUFS loudnorm on the final mix.
-7. NVENC CQ21 / libx264 CRF20 (lighter files).
+7. NVENC CQ24 / libx264 CRF23 (fix43, lighter files).
 """
 import shutil
 import subprocess
@@ -65,33 +65,33 @@ class TransitionFogTests(unittest.TestCase):
         vf = effect_filter(style, SHOT, size=(640, 360))
         self.assertNotIn("fade=t=in", vf)
         self.assertNotIn("fade=t=out", vf)
-        self.assertIn("eq=brightness='min(-0.22*", vf)
+        self.assertIn("eq=brightness='min(-0.16*", vf)
         finale = dict(SHOT, finale_tail=True)
         vf = effect_filter(style, finale, size=(640, 360))
         self.assertNotIn("fade=t=out", vf)
-        self.assertIn("eq=brightness='-0.45*clip(", vf)
-        self.assertIn("color=0x201914", vf)
+        self.assertIn("eq=brightness='-0.28*clip(", vf)
+        self.assertIn("color=0x3a2f26", vf)
         self.assertNotIn("color=black:t=fill[finblack]", vf)
 
 
 class WarmGradeHazeTests(unittest.TestCase):
     def test_warm_balance_recorded_and_rendered(self):
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.13, 0.02, -0.15))
+                         (0.10, 0.015, -0.12))
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": _pres()}, SHOT, size=(640, 360))
-        self.assertIn("colorbalance=rs=0.11:gs=0.02:bs=-0.13"
-                      ":rm=0.13:gm=0.02:bm=-0.15", vf)
+        self.assertIn("colorbalance=rs=0.08:gs=0.015:bs=-0.10"
+                      ":rm=0.10:gm=0.015:bm=-0.12", vf)
 
-    def test_haze_stronger(self):
+    def test_haze_present_one_step_weaker(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["haze"], 0.23)
+        self.assertEqual(pres["glow"]["haze"], 0.17)
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        # angle 0.32 * 0.23 / 0.14 = 0.526 (was 0.320).
-        self.assertIn("vignette=angle=0.526:mode=backward", vf)
+        # angle 0.32 * 0.17 / 0.14 = 0.389 (fix43, was 0.526).
+        self.assertIn("vignette=angle=0.389:mode=backward", vf)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg needed")
     def test_synthetic_frame_warm_and_corners_bright(self):
@@ -127,17 +127,17 @@ class ReplayOnlyCloserTests(unittest.TestCase):
             {"shot-001": {"style": "cinematic", "grade": 0.28,
                           "accent": 0.0, "presentation": {}}})
         glow = styles["shot-001"]["presentation"]["glow"]
-        self.assertGreaterEqual(glow["haze"], 0.23)
+        self.assertGreaterEqual(glow["haze"], 0.17)
 
 
 class FinaleLingerTests(unittest.TestCase):
     def test_finale_linger_one_take(self):
         windows = slice_windows(9.0, [4.5], 6, finale=True)
-        # Switches only before kill-0.6; from there one window
+        # Switches only before kill-1.2; from there one window
         # on the normal take to the end.
         self.assertEqual(windows[-1],
-                         {"start": 3.9, "end": 9.0, "angle": 0})
-        self.assertTrue(all(w["end"] <= 3.9 or w["angle"] == 0
+                         {"start": 3.3, "end": 9.0, "angle": 0})
+        self.assertTrue(all(w["end"] <= 3.3 or w["angle"] == 0
                             for w in windows))
         self.assertTrue(any(w["angle"] > 0 for w in windows))
         # Tiling exact, no repeated instant.
@@ -171,15 +171,17 @@ class LoudnessTests(unittest.TestCase):
 
 
 class LighterEncodeTests(unittest.TestCase):
-    def test_cq21_and_crf20(self):
-        self.assertIn("21", ENCODE_NVENC)
+    def test_cq24_and_crf23(self):
+        self.assertIn("24", ENCODE_NVENC)
+        self.assertIn("22M", ENCODE_NVENC)
         self.assertNotIn("18", ENCODE_NVENC)
-        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "20")
+        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "23")
         names = [name for name, _head in media.NVENC_PROFILES]
-        self.assertEqual(names[0], "p5_hq_vbr_cq21")
+        self.assertEqual(names[0], "p5_hq_vbr_cq24")
         for name, head in media.NVENC_PROFILES:
             self.assertNotIn("18", head, name)
             self.assertNotIn("19", head, name)
+            self.assertNotIn("21", head, name)
 
 
 if __name__ == "__main__":

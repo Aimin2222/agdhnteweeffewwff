@@ -1,0 +1,225 @@
+"""fix43: 0026 clip-analysis improvements.  Synthetic data only.
+
+1. Closer camera (normal 1080 / replay-only 900) + KILL 6%.
+2. Haze/glow/fog one step weaker, grade less warm/bright.
+3. Shot length 3.5-6.5s by importance/energy (not uniform 4.7s).
+4. Warp-piece overlap: no near-duplicate pairs at breakpoints.
+5. Finale stronger smoothing, mist fade capped (-0.28).
+6. Low angles raised (>=24deg), nearClip repair 90.
+7. Loudness measured + linear correction to -14 LUFS.
+8. NVENC CQ24 + 22M cap / libx264 CRF23.
+9. HP bars default OFF.
+"""
+import inspect
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from montage_studio import media
+from montage_studio.live_capture import capture_shots
+from montage_studio.multiangle import extra_angles, slice_windows
+from montage_studio.planner import (
+    Preferences, importance_lengths, target_shot_seconds)
+from montage_studio.presentation import (
+    UNIFIED_GRADE, build_presentation, speed_breakpoints)
+from montage_studio.production import _replayonly_styles
+from montage_studio.production_render import (
+    ENCODE, ENCODE_NVENC, _warp_video, ass_callout_document,
+    effect_filter)
+from montage_studio.render_fx import (
+    FINALE_FX, MODEST_FX, NEAR_CLIP_MODEST, modest_fx_values)
+from montage_studio.sequence_capture import (
+    CAMERA_CURVE_PRESETS, FINALE_SMOOTH_SIGMA_SECONDS)
+
+SHOT = {"output_start": 0, "output_end": 360, "anchor_output": 240,
+        "shot_id": "shot-002",
+        "events": [{"role": "kill", "output_frame": 240}]}
+
+
+def _pres():
+    return build_presentation(
+        SHOT, {"tier": "hot", "energy": 0.9, "index": 0,
+               "is_final": False, "climax_aligned": False,
+               "bpm": 128}, ())
+
+
+class CloserCameraCalloutTests(unittest.TestCase):
+    def test_callout_six_percent(self):
+        doc = ass_callout_document("KILL", SHOT, (1920, 1080))
+        self.assertIn(",64,", doc)  # 1080 * 0.06 = 64.8 -> 64
+        style = {"style": "cinematic", "grade": 0.28, "accent": 0.0,
+                 "callout": True, "presentation": _pres()}
+        vf = effect_filter(style, SHOT, fontfile="/tmp/font.ttf",
+                           size=(1920, 1080), ass_path="")
+        self.assertIn("fontsize=64", vf)
+
+    def test_low_angles_raised(self):
+        angles = {a["key"]: a for a in extra_angles(
+            "lolnam_cinema", limit=12, is_finale=True)}
+        for key in ("low", "rise", "fall", "spiral"):
+            params = angles[key]["params"]
+            for field in ("elev_start", "elev_end", "third_elev"):
+                if field in params:
+                    self.assertGreaterEqual(params[field], 24.0,
+                                            (key, field))
+        self.assertEqual(angles["low"]["params"]["third_dist"], 800.0)
+        self.assertEqual(angles["side_lr"]["params"]["third_dist"],
+                         1050.0)
+
+
+class WeakerHazeTests(unittest.TestCase):
+    def test_glow_haze_grade_weaker(self):
+        pres = _pres()
+        self.assertEqual(pres["glow"]["haze"], 0.17)
+        self.assertEqual(pres["glow"]["base"], 0.16)
+        self.assertEqual(UNIFIED_GRADE["balance"],
+                         (0.10, 0.015, -0.12))
+        vf = effect_filter(
+            {"style": "cinematic", "grade": 0.28, "accent": 0.0,
+             "presentation": pres}, SHOT, size=(640, 360))
+        self.assertIn("colorbalance=rs=0.08:gs=0.015:bs=-0.10"
+                      ":rm=0.10:gm=0.015:bm=-0.12", vf)
+        self.assertIn("brightness=-0.025", vf)
+
+    def test_replayonly_haze_floor_lower(self):
+        styles = _replayonly_styles({"shot-001": {}})
+        glow = styles["shot-001"]["presentation"]["glow"]
+        self.assertEqual(glow["haze"], 0.18)
+        self.assertEqual(glow["base"], 0.16)
+
+    def test_fog_weaker_and_near_clip(self):
+        self.assertEqual(MODEST_FX["depthFogIntensity"], 0.14)
+        self.assertEqual(MODEST_FX["heightFogIntensity"], 0.08)
+        self.assertEqual(FINALE_FX["depthFogIntensity"], 0.22)
+        self.assertEqual(NEAR_CLIP_MODEST, 90.0)
+        values = modest_fx_values({"nearClip": 10.0})
+        self.assertEqual(values["nearClip"], 90.0)
+
+
+class ShotLengthTests(unittest.TestCase):
+    def test_target_range_by_importance(self):
+        self.assertLessEqual(target_shot_seconds(["assist"], 0.5, 0),
+                             3.65)
+        single_low = target_shot_seconds(["kill"], 0.0, 1)
+        single_high = target_shot_seconds(["kill"], 1.0, 1)
+        self.assertLess(single_low, single_high)
+        self.assertGreaterEqual(
+            target_shot_seconds(["kill", "kill"], 0.5, 1), 5.9)
+        self.assertGreaterEqual(
+            target_shot_seconds(["kill"] * 3, 0.5, 1), 6.25)
+        for roles in (["kill"], ["kill", "kill"], ["assist"]):
+            for index in range(8):
+                value = target_shot_seconds(roles, 0.5, index)
+                self.assertTrue(3.5 <= value <= 6.5, value)
+
+    def test_importance_caps_span_range(self):
+        pref = Preferences()
+        self.assertEqual(importance_lengths(["assist"], pref),
+                         (2.7, 0.8))
+        pre, post = importance_lengths(["kill"] * 3, pref)
+        self.assertAlmostEqual(pre + post, 6.5)
+
+
+class WarpOverlapTests(unittest.TestCase):
+    def test_warp_graph_overlaps_pieces(self):
+        graph = _warp_video(
+            "raw", [[0, 0], [12, 10], [24, 21], [36, 36]], "v")
+        # Interior piece borrows 3 source frames each side and
+        # trims the retimed lead-in away.
+        self.assertIn("trim=start_frame=7:end_frame=24", graph)
+        self.assertIn("trim=start_frame=3:end_frame=15", graph)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_no_duplicate_pairs_at_breakpoints(self):
+        import numpy as np
+        points = speed_breakpoints(288, 240, 1.0, min_speed=0.45)
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src.mp4")
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                 "testsrc2=size=320x180:rate=60:duration=4.8",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", src],
+                check=True)
+            graph = ("[0:v]trim=end_frame=288,"
+                     "setpts=PTS-STARTPTS[raw];"
+                     + _warp_video("raw", points, "v")
+                     + "[v]scale=160:90,format=gray[out]")
+            proc = subprocess.run(
+                ["ffmpeg", "-v", "error", "-i", src,
+                 "-filter_complex", graph, "-map", "[out]",
+                 "-f", "rawvideo", "-"], stdout=subprocess.PIPE)
+        frames = np.frombuffer(proc.stdout, dtype=np.uint8)
+        count = len(frames) // (160 * 90)
+        frames = frames[:count * 160 * 90].reshape(count, -1)
+        diffs = np.abs(np.diff(frames.astype(np.int16), axis=0)
+                       ).mean(axis=1)
+        self.assertEqual(count, 288)
+        self.assertLess(float((diffs < 0.5).mean()), 0.02)
+
+
+class FinaleTests(unittest.TestCase):
+    def test_finale_smoothing_stronger(self):
+        self.assertEqual(FINALE_SMOOTH_SIGMA_SECONDS, 0.22)
+        linger = CAMERA_CURVE_PRESETS["linger"]
+        self.assertEqual(linger["position_sigma"], 0.09)
+        self.assertEqual(linger["dist_end"], 1.03)
+
+    def test_finale_window_protected_from_kill_minus_1_2(self):
+        windows = slice_windows(8.0, [4.0], 3, finale=True)
+        protected = [w for w in windows if w["angle"] == 0]
+        self.assertTrue(any(w["start"] <= 2.8 and w["end"] == 8.0
+                            for w in protected))
+
+    def test_mist_fade_capped(self):
+        style = {"style": "cinematic", "grade": 0.28, "accent": 0.0,
+                 "effects": {"glint": 0.2}, "presentation": _pres()}
+        finale = dict(SHOT, finale_tail=True)
+        vf = effect_filter(style, finale, size=(640, 360))
+        self.assertIn("eq=brightness='-0.28*clip(", vf)
+        self.assertIn("color=0x3a2f26", vf)
+        vf = effect_filter(style, dict(SHOT, shot_id="shot-002"),
+                           size=(640, 360))
+        self.assertIn("-0.16*", vf)
+
+
+class LoudnessTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_measure_and_correct_to_minus14(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "candidate.mp4")
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+                 "color=s=320x180:r=30:d=6", "-f", "lavfi", "-i",
+                 "sine=frequency=440:sample_rate=48000:duration=6",
+                 "-map", "0:v", "-map", "1:a", "-c:v", "libx264",
+                 "-pix_fmt", "yuv420p", "-af", "volume=12dB",
+                 "-c:a", "aac", "-shortest", path], check=True)
+            before = media.measure_loudness_lufs(path, "ffmpeg")
+            self.assertIsNotNone(before)
+            qa = media.correct_loudness(path, "ffmpeg")
+            after = media.measure_loudness_lufs(path, "ffmpeg")
+            self.assertIsNotNone(after)
+            self.assertLessEqual(abs(after - (-14.0)), 0.6,
+                                 (before, qa, after))
+
+
+class EncodeAndHpTests(unittest.TestCase):
+    def test_cq24_crf23(self):
+        self.assertIn("24", ENCODE_NVENC)
+        self.assertIn("22M", ENCODE_NVENC)
+        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "23")
+        names = [name for name, _head in media.NVENC_PROFILES]
+        self.assertIn("p5_hq_vbr_cq24", names)
+        self.assertFalse(any("cq21" in n or "qp21" in n
+                             for n in names))
+
+    def test_hp_bars_default_off(self):
+        default = inspect.signature(
+            capture_shots).parameters["hp_bars"].default
+        self.assertIs(default, False)
+
+
+if __name__ == "__main__":
+    unittest.main()

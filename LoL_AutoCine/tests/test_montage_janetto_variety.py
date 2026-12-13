@@ -166,13 +166,18 @@ class VarietyTests(unittest.TestCase):
         plain = effect_filter(style, _shot("shot-001"))
         dip = effect_filter(style, _shot("shot-002"))
         out = effect_filter(style, _shot("shot-003"))
+        # Mist dips (fix38/fix43), never fade through black:
+        # plain has no dip, dip eases in and out, out only out.
         self.assertNotIn("fade=", plain)
-        self.assertIn("fade=t=in", dip)
-        self.assertIn("fade=t=out", out)
+        self.assertNotIn("-0.16*", plain)
+        self.assertIn("eq=brightness='min(-0.16*", dip)
+        self.assertIn("-0.16*max(0,(t-3.3000)/0.3)", out)
+        self.assertNotIn("min(-0.16*", out)
         finale = effect_filter(
             style, _shot("shot-004", end=420, finale_tail=True))
-        # Finale ease-out fade is 72 frames (420 - 72 = 348).
-        self.assertIn("fade=t=out:s=348:n=72", finale)
+        # Finale mist ease-out over the last 1.2s, capped -0.28.
+        self.assertNotIn("fade=", finale)
+        self.assertIn("-0.28*clip((t-5.8000)/1.2000,0,1)", finale)
 
     def test_clean_path_has_no_fade(self):
         style = {"style": "clean", "grade": 0.18, "accent": 0.0}

@@ -660,12 +660,12 @@ def _replayonly_styles(styles):
                        "balance":list(UNIFIED_GRADE["balance"])}
         glow=pres.get("glow")
         if not isinstance(glow,dict):
-            pres["glow"]={"base":0.20,"kill_boost":0.06,
-                          "decay_seconds":1.2,"haze":0.25}
+            pres["glow"]={"base":0.16,"kill_boost":0.05,
+                          "decay_seconds":1.2,"haze":0.18}
         else:
-            glow["base"]=max(float(glow.get("base") or 0),0.18)
+            glow["base"]=max(float(glow.get("base") or 0),0.14)
             # fix38: haze floor 0.16 -> 0.23 (corners/centre).
-            glow["haze"]=max(float(glow.get("haze") or 0),0.23)
+            glow["haze"]=max(float(glow.get("haze") or 0),0.17)
     return out
 
 
@@ -1396,12 +1396,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     multiangle=bool(multi_enabled
                                     and multi_root is not None),
                     replayonly=replay_root is not None,
-                    hp_bars=project.get("hp_bars",True))
+                    hp_bars=project.get("hp_bars",False))
                 raw=unified["normal"]
                 extra=unified.get("multiangle")
                 replay_extra=unified.get("replayonly")
             elif opts:
-                raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress,hp_bars=project.get("hp_bars",True))
+                raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress,hp_bars=project.get("hp_bars",False))
             else:
                 raw={}
             captures=_capture_record(root,raw)
@@ -1847,7 +1847,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
                 captures[sid]=copy.deepcopy(record)
             if opts:
                 raw=capture_shots(old["project"],plan,opts,root,ffmpeg,ffprobe,shot_ids=changed,
-                                  stop=stop,progress=progress,hp_bars=old["project"].get("hp_bars",True))
+                                  stop=stop,progress=progress,hp_bars=old["project"].get("hp_bars",False))
                 captures.update(_capture_record(root,raw))
             plan["scope"]="REPLAY_ONLY_CAPTURE" if old["project"].get("input_mode")=="replay_only" else ("HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION")
             rows,candidate,qa=_render_bundle(root,vproject,plan,styles,captures,old["assets"],old["engine"],

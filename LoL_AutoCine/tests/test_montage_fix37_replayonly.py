@@ -357,7 +357,7 @@ class ProduceReplayonlyTests(unittest.TestCase):
         for style in manifest["styles"].values():
             pres = style["presentation"]
             self.assertEqual(pres["grade"]["name"], "unified")
-            self.assertGreaterEqual(pres["glow"]["base"], 0.18)
+            self.assertGreaterEqual(pres["glow"]["base"], 0.16)
             self.assertGreaterEqual(pres["glow"]["haze"], 0.16)
         self.assertTrue(
             all(result["replayonly_qa"]["checks"].values()))

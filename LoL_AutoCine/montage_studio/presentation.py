@@ -161,7 +161,7 @@ TRANSITION_SECONDS = {"hot": 0.65, "medium": 0.58, "quiet": 0.50}
 # in R/B on synthetic frames, landing near the reference
 # 1.10-1.22.  production_render's colorbalance mirrors it.
 UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.85,
-                 "contrast": 1.04, "balance": (0.13, 0.02, -0.15)}
+                 "contrast": 1.03, "balance": (0.10, 0.015, -0.12)}
 # Kept as a one-entry tuple for callers that iterate palettes.
 GRADE_PALETTES = (UNIFIED_GRADE,)
 
@@ -724,15 +724,16 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         if highlight:
             boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
-            "base": round(0.20 * glow_factor, 4),
-            "kill_boost": round(0.10 * glow_factor * boost_factor, 4),
+            "base": round(0.16 * glow_factor, 4),
+            "kill_boost": round(0.08 * glow_factor * boost_factor, 4),
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
                              1.2 if tier == "hot" else 0.8,
-            # fix38: 0.14 -> 0.23 (19:00 corners/centre
+            # fix43: 0.23 -> 0.17 (0026 white-washed, luminance 0.36-0.39;
+            # fix38 raised 0.14 -> 0.23 for 19:00 corners/centre
             # 0.80-0.99 vs reference 1.18-1.40 bright haze).
-            "haze": round(0.23 * glow_factor, 4),
+            "haze": round(0.17 * glow_factor, 4),
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).
@@ -771,7 +772,9 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # about 4% of frame height, bottom-left, fade only, no pop.
     # scale is relative to that base size.
     if PRESENTATION_INTENSITY["callout"] > 0.01 and kill_frames:
-        scale = (0.9 + 0.2 * _clamp(factor, 0.0, 1.0)) \
+        # fix43: base size is 6% of frame height now, so the
+        # scale centres on 1.0 instead of pushing past it.
+        scale = (0.82 + 0.18 * _clamp(factor, 0.0, 1.0)) \
             * PRESENTATION_INTENSITY["callout"]
         if callout_scale is not None:
             scale *= _clamp(callout_scale, 0.7, 1.4)

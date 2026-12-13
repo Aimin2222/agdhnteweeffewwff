@@ -76,13 +76,13 @@ MODEST_FX = {
     "depthFogEnabled": True,
     "depthFogStart": 2800.0,
     "depthFogEnd": 6500.0,
-    "depthFogIntensity": 0.18,
-    "depthFogColor": {"r": 0.62, "g": 0.72, "b": 0.78, "a": 1.0},
+    "depthFogIntensity": 0.14,
+    "depthFogColor": {"r": 0.58, "g": 0.66, "b": 0.70, "a": 1.0},
     "heightFogEnabled": True,
     "heightFogStart": 100.0,
     "heightFogEnd": 1400.0,
-    "heightFogIntensity": 0.10,
-    "heightFogColor": {"r": 0.60, "g": 0.70, "b": 0.74, "a": 1.0},
+    "heightFogIntensity": 0.08,
+    "heightFogColor": {"r": 0.56, "g": 0.63, "b": 0.67, "a": 1.0},
     "depthOfFieldEnabled": True,
     "depthOfFieldDebug": False,
     "depthOfFieldCircle": 6.0,
@@ -103,8 +103,8 @@ SUN_BLEND_FRACTION = 0.25
 # Finale take state (fix40): fog a little denser and DOF a
 # little wider for the lingering last shot; still modest.
 FINALE_FX = {
-    "depthFogIntensity": 0.30,
-    "heightFogIntensity": 0.16,
+    "depthFogIntensity": 0.22,
+    "heightFogIntensity": 0.12,
     "depthOfFieldCircle": 8.0,
 }
 
@@ -123,7 +123,7 @@ VISIBILITY_BOOL_FIELDS = PARTICLE_BOOL_FIELDS + (
 # Filming distance is ~950-1600 units, so a nearClip of 60
 # only removes geometry essentially at the camera, and a
 # farClip under 6000 would clip the subject's own backdrop.
-NEAR_CLIP_MODEST = 60.0
+NEAR_CLIP_MODEST = 90.0
 FAR_CLIP_MINIMUM = 6000.0
 SKYBOX_RADIUS_MODEST = 100.0
 SKYBOX_RADIUS_MINIMUM = 20.0

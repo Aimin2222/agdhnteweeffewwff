@@ -51,16 +51,52 @@ def importance_lengths(roles, preferences, is_finale=False):
     if not isinstance(preferences, Preferences):
         raise PlanError("制作設定（Preferences）が不正です")
     kills = roles.count("kill")
-    if kills >= 2:
+    # fix43 (0026 analysis): caps now span the 3.5-6.5s target
+    # range; target_shot_seconds picks the actual length inside
+    # them, so uniform ~4.7s shots no longer happen.
+    if kills >= 3:
         pre_scale, post_scale = 1.25, 1.5
+    elif kills == 2:
+        pre_scale, post_scale = 1.15, 1.4
     elif kills == 1:
-        pre_scale, post_scale = 1.0, 1.0
+        pre_scale, post_scale = 1.05, 1.3
     else:
-        pre_scale, post_scale = 0.8, 0.8
+        pre_scale, post_scale = 0.675, 0.8
     pre = preferences.pre * pre_scale
     post = (FINALE_POST_SECONDS if is_finale
             else min(3.0, preferences.post * post_scale))
     return pre, post
+
+
+def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
+    """Desired shot length 3.5-6.5s by importance (fix43).
+
+    0026 measured 17/18 shots at 4.57-4.78s: beat scoring
+    preferred the maximum pre/post every time.  Strong kills
+    run long, ordinary kills follow music energy, assist/death
+    scenes run shortest; a small deterministic cycle keeps even
+    same-tier shots from landing identical.  The finale target
+    is the top of the range (its linger tail may exceed it when
+    material/music allow)."""
+    roles = list(roles or ())
+    kills = roles.count("kill")
+    try:
+        energy = float(energy)
+    except (TypeError, ValueError):
+        energy = 0.5
+    if not isfinite(energy):
+        energy = 0.5
+    energy = max(0.0, min(1.0, energy))
+    if is_finale or kills >= 3:
+        target = 6.5
+    elif kills == 2:
+        target = 5.9
+    elif kills == 1:
+        target = 3.9 + 1.2 * energy
+    else:
+        target = 3.5
+    target += (-0.45, 0.25, -0.20, 0.45)[int(index or 0) % 4]
+    return round(max(3.5, min(6.5, target)), 3)
 
 
 class PlanError(ValueError):
@@ -475,6 +511,21 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             for rest in groups[i:]:
                 music_omitted.extend(e.event_id for e in rest)
             break
+        # fix43: desired length for this scene (importance +
+        # music energy at the approximate anchor + cycle).
+        if energy_at is not None and not callable(energy_at):
+            raise PlanError("楽曲エネルギー関数が不正です")
+        _hint = number(energy_at((cursor+frame(3.0))/FPS),
+                       "music energy") if energy_at else .5
+        _hint = max(0., min(1., _hint))
+        _roles = [e.role for e in group]
+        _target = frame(target_shot_seconds(
+            _roles, _hint, i, is_finale=is_last_group))
+        _kills = _roles.count("kill")
+        _post_want = frame(FINALE_POST_SECONDS if is_last_group
+                           else 1.4 if _kills >= 2
+                           else 1.0 if _kills == 1 else 0.8)
+        _before_want = max(min_before, _target - _post_want)
         opts=[]
         if len(beats)>=3:
             for b in beats:
@@ -488,7 +539,9 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                 for end in ends:
                     if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
                     if end-cursor>MAX_SHOT_FRAMES:continue
-                    score=abs(before-max_before)+abs((end-b)-max_after)
+                    score=(2.0*abs((end-cursor)-_target)
+                           + abs(before-_before_want)
+                           + 0.5*abs((end-b)-_post_want))
                     if downbeat_set:
                         # Bar-head anchors read as musical phrases.
                         # The finale gets the strongest pull (drop on
@@ -518,8 +571,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             # Tier C: plain timing at the normal pre/post lengths.
             # The kill is shown even though it cannot land on a beat;
             # the warning below says so with the numbers.
-            before=min(max_before,max(min_before,frame(pre_seconds)))
-            after=min(max_after,max(min_after,frame(post_cap)))
+            before=min(max_before,max(min_before,_before_want))
+            after=min(max_after,max(min_after,_post_want))
             # Cap by both the shot maximum and the remaining music
             # (fix26-14): shrink the tail first (a shorter finale
             # linger still beats none), then the pre-roll, down to
