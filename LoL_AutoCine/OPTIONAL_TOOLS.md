@@ -11,10 +11,21 @@
 | PySceneDetect | 映像の動き量を演出判断の入力に | 従来のルール判断 |
 | Ollama | 演出（強さ・色・遷移・文字サイズ）を構造化JSONで選択、検証して棄却可能 | ルール判断 |
 
-- インストールは手動のみ：`pip install -r requirements-optional.txt`
-  （Beat This! は別途 PyTorch 2.0+ が必要。初回にチェックポイントを
-  ダウンロードする場合がある）
-- 無効化：環境変数 `MONTAGE_BEAT_THIS=0` / `MONTAGE_PYSCENEDETECT=0`
+- Beat This! はワンクリック導入（fix47、無料200MB超を承認済み）：
+  `START_MONTAGE_STUDIO.bat` 起動時に自動セットアップし、GUIの
+  「Beat This!を導入」ボタンでも再試行できる。コマンド入力は不要。
+  隔離venv（`tools/bin/beat_this/venv`）にCPU版PyTorch＋torchaudio
+  （PyTorch CPUインデックス）と beat-this 一式を入れ、final0モデル
+  （約78MB）をダウンロードして動作確認まで行う。推論は別プロセス
+  workerで実行し、アプリ本体はtorchを読み込まない。失敗しても
+  従来推定で起動・制作できる。GUI上部に「音ハメ：Beat This!／
+  従来推定」を常時表示する。アンインストールは
+  `tools/bin/beat_this` フォルダの削除のみ。
+- その他の任意ツールは手動のみ：
+  `pip install -r requirements-optional.txt`
+- 無効化：環境変数 `MONTAGE_BEAT_THIS=0`（導入も使用もしない）/
+  `MONTAGE_BEAT_THIS_SETUP=0`（起動時の自動導入だけ止める。
+  GUIボタンは使える）/ `MONTAGE_PYSCENEDETECT=0`
 - Ollama演出選択は既定OFF。有効化は `MONTAGE_OLLAMA_PRESENTATION=1`
   （モデルは `MONTAGE_OLLAMA_MODEL`、既定 qwen3:4b）。制作画面で
   モデルを選んだ場合も、そのモデルで演出選択を試みる。

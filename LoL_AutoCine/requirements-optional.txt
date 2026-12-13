@@ -1,10 +1,15 @@
-# Optional editing tools (fix27).  The app runs without these:
-# every tool falls back to the built-in rule/heuristic path and
-# production never stops because an optional package is missing.
-# Install manually into the app's Python environment, e.g.
+# Optional editing tools.  The app runs without these: every tool
+# falls back to the built-in rule/heuristic path and production
+# never stops because an optional package is missing.
+#
+# Beat This! (fix47): no manual install needed.  The launcher /
+# GUI button set up an isolated venv with CPU PyTorch + beat-this
+# + the final0 checkpoint automatically (free download, ~200MB+).
+# See OPTIONAL_TOOLS.md.
+#
+# This file remains only for manual installs into the app's own
+# Python environment, e.g. PySceneDetect:
 #   pip install -r requirements-optional.txt
-# Beat This! additionally needs PyTorch 2.0+ (install the build for
-# your machine from pytorch.org first; it is large).  Its checkpoint
-# may download on first use.  Nothing is installed automatically.
+# A manual beat-this install additionally needs PyTorch 2.0+.
 beat-this
 scenedetect

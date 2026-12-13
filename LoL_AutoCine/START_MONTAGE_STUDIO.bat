@@ -12,6 +12,13 @@ if errorlevel 1 (
   exit /b 20
 )
 
+echo [Beat This!] Checking beat tracking setup...
+python -m montage_studio.beat_this_env --setup
+if errorlevel 1 (
+  echo [Beat This!] Setup did not complete. Starting with the built-in beat estimation.
+  echo [Beat This!] You can retry from the button in the app.
+)
+
 echo [App] Starting Montage Studio...
 python -m montage_studio --gui
 if errorlevel 1 (

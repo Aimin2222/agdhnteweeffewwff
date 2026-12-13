@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from tkinter import filedialog, ttk, messagebox, simpledialog
 
+from . import beat_this_env
 from .auto_judgment import AUTO_EFFECTS_NAME, styles_for_plan
 from .climax import (ClimaxState, MusicSectionState, beat_summary_text,
                      detect_file, music_auto_summary_text)
@@ -445,6 +446,13 @@ class Studio:
         self.climax_status=tk.StringVar(value="盛り上がり：未検出")
         self.beat_status=tk.StringVar(
             value="BPM・ビート：楽曲を選ぶと自動で検出します")
+        # fix47: which engine 音ハメ uses is always visible, never
+        # a silent fallback.  Setup is one click (free download,
+        # approved); failure keeps heuristic estimation.
+        self.beat_engine_status=tk.StringVar(
+            value=beat_this_env.display_text())
+        self._beat_setup_running=False
+        self._beat_last_used=None
         # Main-screen music summary (step 4): filled automatically
         # when a song is selected.
         self.music_auto_status=tk.StringVar(
@@ -498,6 +506,13 @@ class Studio:
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
         ttk.Label(p,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(anchor="w")
         ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
+        beat_row=ttk.Frame(p);beat_row.pack(anchor="w",fill="x",pady=(0,8))
+        ttk.Label(beat_row,textvariable=self.beat_engine_status).pack(side="left",padx=(0,8))
+        self.beat_setup_btn=ttk.Button(
+            beat_row,text="Beat This!を導入（無料・約200MB超）",
+            command=self.start_beat_this_setup)
+        self.beat_setup_btn.pack(side="left")
+        self._refresh_beat_engine()
         ttk.Label(p,text="制作候補版：録画編集・任意の3D撮影・区間修正。実機未検証の撮影は本人の事前確認が必要です。",
                   wraplength=740).pack(anchor="w",pady=(0,8))
         # One-screen layout (combined design 6.1): no simple/detailed
@@ -2327,6 +2342,56 @@ class Studio:
             music, ffmpeg, ffprobe, return_analysis=True)
         return result, energy, analysis, total
 
+    def _refresh_beat_engine(self):
+        """Update the always-visible 音ハメ engine line + button."""
+        state=beat_this_env.status()
+        self.beat_engine_status.set(beat_this_env.display_text(
+            state,last_used=self._beat_last_used))
+        if getattr(self,"beat_setup_btn",None) is None:
+            return
+        if self._beat_setup_running:
+            self.beat_setup_btn.configure(
+                text="Beat This!導入中…",state="disabled")
+        elif beat_this_env.beat_this_disabled():
+            self.beat_setup_btn.configure(
+                text="Beat This!は無効化されています",state="disabled")
+        elif state["state"]=="ready":
+            self.beat_setup_btn.configure(
+                text="Beat This!導入済み",state="disabled")
+        else:
+            self.beat_setup_btn.configure(
+                text="Beat This!を導入（無料・約200MB超）",
+                state="normal")
+
+    def start_beat_this_setup(self):
+        """One-click Beat This! setup in a worker thread.
+
+        Downloads are free (approved 2026-12-13); any failure is
+        shown in the status line/log and production keeps using
+        heuristic estimation.  No command input is ever needed.
+        """
+        if self._beat_setup_running:
+            return False
+        self._beat_setup_running=True
+        self._refresh_beat_engine()
+        self.append("Beat This!の導入を開始します"
+                    "（無料ダウンロード・初回のみ）")
+
+        def progress(line):
+            # pip is chatty; the log keeps stage/download lines.
+            if line.startswith(("Beat This","音ハメ","Downloading",
+                                "Installing","Successfully","ERROR")):
+                self.messages.put(("beat_setup_progress",line))
+
+        def worker():
+            try:
+                beat_this_env.run_setup(progress)
+                self.messages.put(("beat_setup_done",(True,"")))
+            except Exception as e:
+                self.messages.put(("beat_setup_done",(False,str(e))))
+        threading.Thread(target=worker,daemon=True).start()
+        return True
+
     def _music_section_fields(self):
         try:
             start = float(self.fields["music_start"].get() or 0)
@@ -2374,6 +2439,18 @@ class Studio:
         """
         if not isinstance(plan, dict):
             return
+        # fix47: the engine line reflects what the last plan
+        # actually used, not just what is installed.
+        tools=(plan.get("optional_tools") or {}).get("tools") or []
+        for row in tools:
+            if isinstance(row,dict) and row.get("tool")=="beat_this":
+                if row.get("status")=="USED":
+                    self._beat_last_used=True
+                elif row.get("status") not in (
+                        "SKIPPED_SUPPLIED_BEATS",):
+                    self._beat_last_used=False
+                self._refresh_beat_engine()
+                break
         info = plan.get("music_analysis") or {}
         if not isinstance(info, dict) or info.get("bpm") is None:
             return
@@ -4479,6 +4556,20 @@ class Studio:
         if tag=="progress":
             if not self._handle_progress_message(data):
                 self.status.set(data);self.append(data)
+        elif tag=="beat_setup_progress":
+            self.append(data)
+        elif tag=="beat_setup_done":
+            ok,error=data
+            self._beat_setup_running=False
+            if ok:
+                self._beat_last_used=None
+                self.append("Beat This!の導入が完了しました。"
+                            "次の制作から音ハメに使います")
+            else:
+                self.append(f"Beat This!の導入に失敗しました：{error}")
+                self.append("従来推定で制作できます。"
+                            "ボタンでもう一度試せます")
+            self._refresh_beat_engine()
         elif tag=="sync_detected":
             self._detecting=False
             pass

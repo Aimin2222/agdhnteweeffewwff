@@ -16,11 +16,15 @@ Configuration (project ``optional_tools`` dict, environment wins):
   default off; ``ollama_model`` / ``MONTAGE_OLLAMA_MODEL`` selects
   the already-installed local model (default ``qwen3:4b``).
 
-No package or model is downloaded by this module.  Beat This! is
-called through its documented ``File2Beats`` Python API; if the
-installed package itself tries to fetch a checkpoint, that remains
-the package/user's explicit optional-install choice, and any failure
-falls back.  Demucs is intentionally not integrated in this batch:
+This module never downloads anything.  Since fix47 the normal
+Beat This! path is the isolated venv installed by
+``beat_this_env`` (one-click setup at launch / from the GUI,
+approved free download): inference runs in that venv as a separate
+process, so the app never imports torch.  A manually installed
+in-process ``beat_this`` package remains supported as a fallback
+through its documented ``File2Beats`` Python API.  Any failure
+falls back to heuristic estimation.  Demucs is intentionally not
+integrated in this batch:
 it adds a second heavy PyTorch dependency and its pretrained-weight
 licence is unclear, while Beat This! already covers beat/downbeat
 detection for this app.
@@ -176,9 +180,16 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
     config = config or optional_config()
     if not config.get("beat_this", True):
         return None, _report("beat_this", "DISABLED")
+    # fix47: prefer the isolated venv worker.  An explicitly
+    # injected importer/runner (tests, manual installs) skips it so
+    # the seam keeps its exact previous meaning.
+    use_worker = False
+    if runner is None and importer is None:
+        from . import beat_this_env
+        use_worker = beat_this_env.status()["state"] == "ready"
     importer = importer or importlib.import_module
     file2beats = None
-    if runner is None:
+    if runner is None and not use_worker:
         try:
             module = importer("beat_this.inference")
             file2beats = getattr(module, "File2Beats")
@@ -210,6 +221,12 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
             audio_path = str(music)
         if runner is not None:
             beats, downbeats = runner(audio_path, config)
+        elif use_worker:
+            from . import beat_this_env
+            timeout = int(max(300, min(1800, float(seconds) * 2)))
+            beats, downbeats, _payload = \
+                beat_this_env.analyze_via_worker(
+                    audio_path, config, timeout=timeout)
         else:
             device = config.get("beat_this_device", "cpu")
             if device == "auto":
@@ -230,7 +247,9 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
         if result is None:
             return None, _report("beat_this", "INVALID_OUTPUT")
         result["method"] = "BEAT_THIS"
-        return result, _report("beat_this", "USED")
+        return result, _report(
+            "beat_this", "USED",
+            "isolated venv worker" if use_worker else "in-process")
     except Exception as exc:
         return None, _report("beat_this", "FAILED", type(exc).__name__)
     finally:
