@@ -75,8 +75,12 @@ class FakeApi:
 
 class HudTests(unittest.TestCase):
     def test_hide_values_keep_champion_bars_only(self):
+        # fix48: HP bars default OFF; only explicit opt-in keeps
+        # champion bars (1610 showed every name+HP bar).
         vals = hide_values()
-        self.assertTrue(vals["healthBarChampions"])
+        self.assertFalse(vals["healthBarChampions"])
+        self.assertTrue(
+            hide_values(True)["healthBarChampions"])
         self.assertFalse(vals["interfaceAll"])
         self.assertFalse(vals["interfaceMinimap"])
         self.assertFalse(vals["healthBarMinions"])
@@ -86,8 +90,10 @@ class HudTests(unittest.TestCase):
         api = FakeApi()
         saved = hide_hud(api)
         self.assertFalse(api.state["interfaceAll"])
-        self.assertTrue(api.state["healthBarChampions"])
+        # fix48 default OFF: champion bars hidden too.
+        self.assertFalse(api.state["healthBarChampions"])
         restore_hud(api, saved)
+        self.assertTrue(api.state["healthBarChampions"])
         self.assertTrue(api.state["interfaceAll"])
         self.assertTrue(api.state["interfaceMinimap"])
 

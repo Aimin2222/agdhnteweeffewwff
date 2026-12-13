@@ -229,9 +229,10 @@ class ZoomSyncTests(unittest.TestCase):
         # fix44: on the finale the slow dip + music stop are the
         # two main accents; the beat zoom (whose peak was phased
         # onto the slow minimum) is pruned, not stacked.
+        # fix48: callout marker always kept outside the budget.
         pres = _pres(is_final=True, shot=_shot(510, (240,)))
         self.assertEqual(pres["selection"]["chosen"],
-                         ["slow", "duck"])
+                         ["slow", "duck", "callout"])
         self.assertIn("zoom", pres["selection"]["dropped"])
         self.assertNotIn("beat_motion", pres)
         # The validator still caps any hand-written beat motion:

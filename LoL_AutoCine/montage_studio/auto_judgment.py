@@ -22,6 +22,9 @@ from .presentation import build_presentation
 AUTO_EFFECTS_NAME = "おまかせ"
 SCHEMA = "AC_MONTAGE_AUTO_JUDGMENT_V1"
 MAX_EFFECTS_PER_SHOT = 2  # fix44: accents total <=2
+# fix48 rationing (other-games research): slow/zoom/freeze
+# accents total at most 3 places in the whole video.
+MAX_RATIONED_ACCENTS = 3
 TIERS = ("quiet", "medium", "hot")
 TIER_LABELS = {"quiet": "静か", "medium": "中程度", "hot": "強い"}
 
@@ -150,6 +153,59 @@ def _attach_slow_judgment(row):
     row["reasons"] = reasons
 
 
+def _apply_rationing(judged):
+    """Keep slow/zoom accents to 3 places per video (fix48).
+
+    Candidates ranked by scene score with opening/finale bonus
+    (wave composition: opening second-best, closing best).
+    Removed accents are recorded in presentation selection.
+    """
+    candidates = []
+    for row in judged:
+        pres = row.get("presentation") or {}
+        bonus = (0.25 if row.get("is_final") else 0.0) + \
+            (0.15 if row.get("position") == "opening" else 0.0)
+        if "speed" in pres:
+            candidates.append((row["score"] + bonus + 0.05,
+                               row, "slow"))
+        if "beat_motion" in pres:
+            candidates.append((row["score"] + bonus,
+                               row, "zoom"))
+    candidates.sort(key=lambda c: -c[0])
+    kept = {(id(row), name)
+            for _score, row, name in candidates[:MAX_RATIONED_ACCENTS]}
+    removed = 0
+    for _score, row, name in candidates[MAX_RATIONED_ACCENTS:]:
+        pres = row["presentation"]
+        if name == "slow" and "speed" in pres:
+            pres.pop("speed", None)
+            if pres.get("slow_judgment"):
+                from .presentation import _slow_not_applied
+                pres["slow_judgment"] = _slow_not_applied(
+                    pres["slow_judgment"], "rationing")
+            removed += 1
+        elif name == "zoom" and "beat_motion" in pres:
+            pres.pop("beat_motion", None)
+            removed += 1
+        selection = pres.get("selection") or {}
+        chosen = [c for c in selection.get("chosen") or []
+                  if c != name]
+        dropped = list(selection.get("dropped") or [])
+        if name not in dropped:
+            dropped.append(name)
+        selection["chosen"] = chosen
+        selection["dropped"] = dropped
+        selection["reason"] = (
+            (selection.get("reason") or "")
+            + "／緩急配給制で除外（動画合計3か所まで）")[:240]
+        pres["selection"] = selection
+        _attach_slow_judgment(row)
+    return {"budget": MAX_RATIONED_ACCENTS,
+            "candidates": len(candidates),
+            "kept": min(len(candidates), MAX_RATIONED_ACCENTS),
+            "removed": removed}
+
+
 def build_auto_judgment(plan):
     """Structured per-shot automatic judgment for a prepared plan.
 
@@ -267,6 +323,7 @@ def build_auto_judgment(plan):
             shot, judged[-1], plan.get("beat_frames") or (),
             downbeat_frames=plan.get("downbeat_frames") or ())
         _attach_slow_judgment(judged[-1])
+    rationing = _apply_rationing(judged)
     slow_count = sum(1 for row in judged
                      if (row.get("slow_judgment") or {}).get("applied"))
     summary_text = (
@@ -301,6 +358,7 @@ def build_auto_judgment(plan):
             "slow_shot_count": slow_count,
             "tier_counts": tier_counts,
             "max_effects_per_shot": MAX_EFFECTS_PER_SHOT,
+            "rationing": rationing,
             "text": summary_text,
         },
         "shots": judged,

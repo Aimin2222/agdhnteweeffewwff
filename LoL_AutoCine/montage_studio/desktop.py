@@ -3518,7 +3518,14 @@ class Studio:
         self.output_mode.set(values["output_mode"])
         self.multiangle.set(values.get("multiangle",False))
         self.replayonly.set(values.get("replayonly",True))
-        self.hp_bars.set(values.get("hp_bars",False))
+        # fix48: HP bars never restored from a preset (1610 showed
+        # all names+HP; default OFF must be thorough).  Explicit
+        # checkbox ON on the main screen is the only way.
+        if values.get("hp_bars",False) and hasattr(self,"log"):
+            self.append(
+                "プリセットは体力バー表示でしたが、既定の非表示に"
+                "戻しました。表示する場合はチェックを入れてください")
+        self.hp_bars.set(False)
         self.preset.set(values["preset"])
         self.instruction.set(values["instruction"])
         self.model.set(values["model"])

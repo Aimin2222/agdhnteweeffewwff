@@ -385,6 +385,51 @@ def _detect_tempo_map(onset, hz, hop, win, duration):
     return segments, round(min_grid, 4)
 
 
+def refine_beat_attacks(pcm, rate, times, window_seconds=0.06):
+    """Snap beat times to measured waveform attacks (fix48).
+
+    CS/Valorant sync practice: the hit is the measured onset
+    rise in the waveform, not the inferred grid.  For each beat,
+    search +-60ms for the steepest short-window RMS rise and
+    place the beat at that rise.  Beats with no clear rise keep
+    their grid time.  Pure/synthetic-testable.
+    """
+    y = np.asarray(pcm, dtype=np.float64)
+    if y.ndim != 1 or len(y) < rate or not times:
+        return list(times)
+    hop = max(1, int(rate * 0.005))          # 5ms
+    win = max(hop, int(rate * 0.010))        # 10ms RMS
+    count = 1 + max(0, (len(y) - win) // hop)
+    if count < 3:
+        return list(times)
+    sq = np.concatenate(([0.0], np.cumsum(y * y)))
+    starts = np.arange(count) * hop
+    rms = np.sqrt(np.maximum(
+        0.0, (sq[starts + win] - sq[starts]) / win))
+    rise = np.zeros(count)
+    rise[1:] = rms[1:] - rms[:-1]
+    radius = max(1, int(window_seconds * rate / hop))
+    out = []
+    for t in times:
+        centre = int(round(float(t) * rate / hop))
+        lo = max(1, centre - radius)
+        hi = min(count, centre + radius + 1)
+        if hi <= lo:
+            out.append(float(t)); continue
+        k = lo + int(np.argmax(rise[lo:hi]))
+        # Require a real rise relative to local level.
+        if rise[k] < 0.15 * max(rms[k], 1e-9):
+            out.append(float(t)); continue
+        out.append((k * hop) / rate)
+    # Keep strictly ascending with sane spacing.
+    cleaned = []
+    for t in out:
+        if cleaned and t - cleaned[-1] < 0.12:
+            continue
+        cleaned.append(t)
+    return cleaned if len(cleaned) >= 4 else list(times)
+
+
 def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
     """Spectral flux and periodicity, with explicit low-confidence refusal.
 
@@ -404,7 +449,7 @@ def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
     _,confidence,lag=_best_lag(onset,hz)
     if confidence<.22:
         raise PlanError(f"beat confidence too low ({confidence:.3f}); supply beat times")
-    times=_steady_beats(onset,rate,hop,win,lag)
+    times=refine_beat_attacks(y,rate,_steady_beats(onset,rate,hop,win,lag))
     if len(times)<4:
         raise PlanError("fewer than four inferred beats")
     e=[]
@@ -442,6 +487,7 @@ def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
                             break
                 if ok:
                     longest=max(segments,key=lambda s:(s[1]-s[0],-s[0]))
+                    merged=refine_beat_attacks(y,rate,merged)
                     return MusicAnalysis(
                         tuple(merged),round(longest[2],3),min_grid,e,
                         tempo_map=tuple((round(s0,3),round(bpm,3))

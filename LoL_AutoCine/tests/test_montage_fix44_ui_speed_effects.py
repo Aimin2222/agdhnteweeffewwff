@@ -42,13 +42,18 @@ class AccentSelectionTests(unittest.TestCase):
         pres = build_presentation(shot(2), row,
                                   beat_frames=(0, 60, 120, 180, 240))
         sel = pres["selection"]
-        self.assertLessEqual(len(sel["chosen"]), 2)  # finale
-        self.assertEqual(sel["budget"], 2)
+        # fix48: callout name-plate always kept outside the
+        # accent budget; finale accents still at most two.
+        self.assertIn("callout", sel["chosen"])
+        self.assertLessEqual(
+            len([c for c in sel["chosen"] if c != "callout"]), 2)
+        self.assertEqual(sel["budget"], 3)
         # Dropped accents are really gone from the render dict.
         if "zoom" in sel["dropped"]:
             self.assertNotIn("beat_motion", pres)
-        if "callout" in sel["dropped"]:
-            self.assertNotIn("callout", pres)
+        # Callout is the kill marker: never dropped (fix48).
+        self.assertNotIn("callout", sel["dropped"])
+        self.assertIn("callout", pres)
         if "duck" in sel["dropped"]:
             self.assertTrue(all(
                 e["depth"] == 0 and not e["stop"]
@@ -60,8 +65,12 @@ class AccentSelectionTests(unittest.TestCase):
                "climax_aligned": True, "bpm": 160.0}
         pres = build_presentation(shot(2), row,
                                   beat_frames=(0, 60, 120, 180))
-        self.assertEqual(len(pres["selection"]["chosen"]), 1)
-        self.assertEqual(pres["selection"]["budget"], 1)
+        # One main accent + always-kept callout marker (fix48).
+        chosen = pres["selection"]["chosen"]
+        self.assertIn("callout", chosen)
+        self.assertEqual(
+            len([c for c in chosen if c != "callout"]), 1)
+        self.assertEqual(pres["selection"]["budget"], 2)
 
     def test_quiet_keeps_one_accent(self):
         row = {"tier": "quiet", "energy": 0.1, "index": 0,

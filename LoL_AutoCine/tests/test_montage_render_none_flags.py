@@ -27,6 +27,11 @@ class FakeAPI(ReplayAPI):
 
     def post(self, path, body):
         self.posts.append((path, dict(body)))
+        # Stateful like the real client: render() read-back
+        # (fix48 HUD verification) reflects the write.
+        render = self.payloads.get("/replay/render")
+        if isinstance(render, dict):
+            render.update(body)
         return {}
 
 

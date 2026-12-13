@@ -487,6 +487,13 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
         rate=reader.getframerate()
         if reader.getnchannels()<1 or reader.getsampwidth()<1:raise PlanError("ネイティブWAV不正")
         if not 0<=off<=3 or audio_seconds<off+d-.10:raise PlanError("LoL専用音声の収録時間不足")
+    # fix48: duplicate-frame content QA (frame count alone passed
+    # 1610's 35-46% duplicates).  Measured over the planned window
+    # after head-seek correction; caller retakes once over 5%.
+    from .camera_diagnostics import measure_duplicate_ratio
+    duplicate_qa=measure_duplicate_ratio(
+        raw,ffmpeg,start_frame=int(round(correction*FPS)),
+        frame_count=n)
     # Decode raw picture before accepting it as an input to the renderer.
     media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin","-protocol_whitelist","file,pipe",
                 "-i",raw,"-map","0:v:0","-an","-f","null","-"],timeout=1200)
@@ -505,7 +512,8 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
             # Camera smoothness diagnostics (Aimin 2026-12-12):
             # whatever the filming backend measured, carried into
             # the manifest QA and the diagnostics JSON.
-            "camera_diagnostics":_take_camera_diagnostics(take)}
+            "camera_diagnostics":_take_camera_diagnostics(take),
+            "duplicate_qa":duplicate_qa}
 
 
 @dataclass(frozen=True)
@@ -608,6 +616,7 @@ def _vec3_or_none(value):
 
 
 def _attach_for_sampling(api,player,attempts=3,interval=.25):
+    # fix48: player may be the victim; same fps-attach read.
     """Attach fps camera to the target for trajectory sampling.
 
     With cameraMode=fps, cameraAttached and selectionOffset=0 the
@@ -683,8 +692,18 @@ def _restore_manual_camera(api,player,progress=lambda s:None):
                  "撮影本体の基準取得に任せます")
 
 
+def _victim_player(players,victim_name):
+    """Roster player for a kill victim name, or None (fix48)."""
+    want=norm(victim_name or "")
+    if not want or not players:
+        return None
+    matches=[p for p in players if want in _player_aliases(p)]
+    return matches[0] if len(matches)==1 else None
+
+
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
-                          progress,trajectory_cache=None,finale=False):
+                          progress,trajectory_cache=None,finale=False,
+                          players=None):
     """Film one shot, preferring keyframe (sequence) camera.
 
     Two passes: sample the target trajectory while fps-attached,
@@ -714,8 +733,14 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         build_sequence_keyframes, choose_camera_curve_preset,
         clear_sequence, keyframe_smoothness,
         make_camera_plan,
-        sample_target_trajectory, sequence_enabled)
+        sample_target_trajectory, sequence_enabled,
+        victim_framing_stats, MIN_ELEVATION_DEG)
     if not sequence_enabled():
+        # Conventional camera cannot aim at the midpoint; widen
+        # so killer+victim are likelier both in frame (fix48).
+        if any(getattr(k,"role",None)=="kill" for k in req.kills):
+            tpl.third_dist=max(float(getattr(tpl,"third_dist",820.)),1250.)
+            tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         take=backend.record(api,source,player,tpl,req.start,req.end,
                             list(req.kills),raw,stop,progress,
                             backend.audio_factory)
@@ -726,7 +751,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         cached=(trajectory_cache or {}).get(cache_key)
         trajectory_shared=cached is not None
         if cached is not None:
-            samples,initial_offset=cached
+            samples,initial_offset,victim_tracks=cached
             progress(f"{req.shot_id}：対象の軌道は撮影済みテイクと"
                      "共有します（再サンプリングしません）")
             # Hand the backend the manual top camera its
@@ -744,12 +769,48 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                                       initial_offset=initial_offset)
                 samples=sample_target_trajectory(
                     api,req.start,req.end,stop=stop,progress=progress)
+                # fix48: sample each victim around their kill so
+                # the camera can ease to the midpoint.  Failure
+                # only loses victim framing, never filming.
+                victim_tracks=[]
+                seen_victims=set()
+                for kill in req.kills:
+                    victim_name=getattr(kill,"victim","")
+                    if getattr(kill,"role",None)=="death":
+                        continue
+                    if norm(victim_name) in seen_victims:
+                        continue
+                    seen_victims.add(norm(victim_name))
+                    vplayer=_victim_player(players,victim_name)
+                    if vplayer is None:
+                        progress(f"{req.shot_id}：被害者"
+                                 f"（{victim_name}）の位置を読めないため"
+                                 "対象中心カメラで撮影します")
+                        continue
+                    try:
+                        _attach_for_sampling(api,vplayer)
+                        lo=max(req.start,float(kill.time)-2.0)
+                        hi=min(req.end,float(kill.time)+2.5)
+                        track=sample_target_trajectory(
+                            api,lo,hi,stop=stop,
+                            progress=lambda *_:None)
+                        victim_tracks.append((float(kill.time),track))
+                        progress(f"{req.shot_id}：被害者"
+                                 f"（{victim_name}）の位置を読みました。"
+                                 "キル前後は2人の中点を映します")
+                    except Exception as exc:
+                        if str(exc)=="CANCELLED_NO_RETRY" or (
+                                stop is not None and stop.is_set()):
+                            raise
+                        progress(f"{req.shot_id}：被害者位置の読み取りに"
+                                 f"失敗（{exc}）。対象中心で撮影します")
             finally:
                 # Whatever happened, hand the backend the manual top
                 # camera its baseline acquisition expects.
                 _restore_manual_camera(api,player,progress)
             if trajectory_cache is not None:
-                trajectory_cache[cache_key]=(samples,initial_offset)
+                trajectory_cache[cache_key]=(samples,initial_offset,
+                                             victim_tracks)
         # fix41: camera curve preset auto-judged per shot
         # (finale=linger/余韻長め, multi-kill=push_in/寄り強め,
         # otherwise standard=従来パラメータ).  Tier/energy are
@@ -757,8 +818,16 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         # judges from finale + kill count only.
         curve_preset=choose_camera_curve_preset(
             finale=finale,kill_count=len(req.kills))
+        framing=victim_framing_stats(samples,victim_tracks)
+        # Foreground floor only for normal-height takes; an
+        # explicit low-angle take keeps its low elevation.
+        min_elev=(MIN_ELEVATION_DEG
+                  if float(getattr(tpl,"third_elev",38.) or 38.)>=30.
+                  else None)
         sequence=build_sequence_keyframes(
-            samples,plan,req.start,req.end,preset=curve_preset)
+            samples,plan,req.start,req.end,preset=curve_preset,
+            victim_tracks=victim_tracks or None,
+            min_elevation_deg=min_elev)
         progress(f"{req.shot_id}：キーフレームを準備しました"
                  f"（位置{len(sequence.get('cameraPosition') or [])}点、"
                  f"カメラ曲線："
@@ -786,7 +855,9 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                      "sequence_posts":proxy.sequence_posts,
                      "keyframe_smoothness":keyframe_smoothness(sequence),
                      "camera_curve_preset":curve_preset,
-                     "trajectory_shared":trajectory_shared}
+                     "trajectory_shared":trajectory_shared,
+                     "victim_framing":framing,
+                     "min_elevation_deg":min_elev}
     except Exception as exc:
         if str(exc)=="CANCELLED_NO_RETRY" or (
                 stop is not None and stop.is_set()):
@@ -801,6 +872,9 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                 partial.unlink()
             except FileNotFoundError:
                 pass
+        if any(getattr(k,"role",None)=="kill" for k in req.kills):
+            tpl.third_dist=max(float(getattr(tpl,"third_dist",820.)),1250.)
+            tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         progress(f"{req.shot_id}：キーフレーム撮影が使えなかったため"
                  f"従来方式で撮影します（理由：{exc}）")
         take=backend.record(api,source,player,tpl,req.start,req.end,
@@ -1061,8 +1135,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     fx_session=None
     try:
         aliases=project["player_aliases"]
+        roster_players=[]
         def target_player(roster):
             players=backend.players(roster)
+            roster_players[:]=players
             matches=[p for p in players if all(norm(a) in p.aliases() for a in aliases)]
             if len(matches)!=1 or not aliases or len(players)!=10:
                 raise PlanError("10人のリプレイから対象1名を一意に確認できません")
@@ -1315,6 +1391,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # files are removed so the retake writes the same
                 # output path (no overwrite of a kept take).
                 retaken=False
+                duplicate_retaken=False
                 force_conventional=False
                 sequence_fallback_reason=None
                 sequence_info={}
@@ -1334,10 +1411,32 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                 api,backend,source,player,tpl,req,raw,
                                 stop,progress,
                                 trajectory_cache=trajectory_cache,
-                                finale=(req.shot_id==last_shot_id))
+                                finale=(req.shot_id==last_shot_id),
+                                players=roster_players)
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
                         info["sequence_camera"]=sequence_info
+                        dup=(info.get("duplicate_qa") or {}).get(
+                            "duplicate_ratio")
+                        if dup is not None and dup>0.05:
+                            if not duplicate_retaken and not (
+                                    stop is not None
+                                    and stop.is_set()):
+                                duplicate_retaken=True
+                                progress(
+                                    f"{req.shot_id}の重複フレームが"
+                                    f"{dup:.0%}（目安5%未満）のため、"
+                                    "このショットだけ1回撮り直します")
+                                for failed in (raw,
+                                               raw.with_suffix(".wav")):
+                                    try:failed.unlink()
+                                    except FileNotFoundError:pass
+                                continue
+                            progress(
+                                f"{req.shot_id}の重複フレームは"
+                                f"{dup:.0%}のままです（撮り直し後も"
+                                "改善せず、このまま使います）")
+                            info["duplicate_qa"]["accepted_over_limit"]=True
                         break
                     except CaptureSyncOffsetError as exc:
                         if retaken or (stop is not None and stop.is_set()):

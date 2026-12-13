@@ -151,13 +151,13 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         # Kills 5.0-6.0s, one group (1.0s apart <= group_gap 2.2s).
         want = estimate_want_seconds(
             self._impacts([5.0, 6.0]), Preferences(), 120.0)
-        self.assertAlmostEqual(want, 1.0 + 1 * (4.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(want, 1.0 + 1 * (5.0 + 1.0) + 2.0)
 
     def test_two_groups_formula(self):
         # Kills 5.0s and 8.0s: 3.0s apart > group_gap, so two groups.
         want = estimate_want_seconds(
             self._impacts([5.0, 8.0]), Preferences(), 120.0)
-        self.assertAlmostEqual(want, 3.0 + 2 * (4.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(want, 3.0 + 2 * (5.0 + 1.0) + 2.0)
 
     def test_deaths_excluded(self):
         # Only a death with include_deaths=False: no candidates.
@@ -168,14 +168,14 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         want = estimate_want_seconds(
             self._impacts([5.0, 20.0], ["death", "kill"]),
             Preferences(), 120.0)
-        self.assertAlmostEqual(want, 0.0 + 1 * (4.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(want, 0.0 + 1 * (5.0 + 1.0) + 2.0)
 
     def test_deaths_included(self):
         prefs = Preferences(include_deaths=True)
         want = estimate_want_seconds(
             self._impacts([5.0, 20.0], ["death", "kill"]),
             prefs, 120.0)
-        self.assertAlmostEqual(want, 15.0 + 2 * (4.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(want, 15.0 + 2 * (5.0 + 1.0) + 2.0)
 
     def test_clamp_to_900(self):
         want = estimate_want_seconds(
@@ -188,7 +188,7 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         self.assertAlmostEqual(want, 8.0)
 
     def test_clamp_to_minimum_4(self):
-        # A single kill: (0) + 1 group * (4.0 + 1.0) + 2.0 = 7.0, >= 4.
+        # A single kill: (0) + 1 group * (5.0 + 1.0) + 2.0 = 8.0, >= 4.
         # A zero-range estimate cannot go below 4 either.
         want = estimate_want_seconds(
             self._impacts([5.0]), Preferences(), 120.0)
@@ -305,7 +305,7 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
         self.assertEqual(section["mode"], "AUTO")
         self.assertFalse(section["fallback"])
         self.assertAlmostEqual(section["climax"]["drop_time"], 30.0, delta=2.0)
-        self.assertAlmostEqual(section["want_seconds"], 8.0)
+        self.assertAlmostEqual(section["want_seconds"], 9.0)  # pre 5.0
         # The drop sits inside the chosen section, at ~75% of it
         # (measured against the DETECTED drop: the section is built
         # around what the detector found).

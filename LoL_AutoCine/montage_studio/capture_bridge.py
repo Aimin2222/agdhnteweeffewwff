@@ -527,7 +527,7 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    dist_scale=params.get("dist_scale", 1.0),
                    smart_highlight_enabled=False,
                    highlight_pulse=0., encoder_policy="auto",
-                   hide_hud=True, keep_champion_bars=True)
+                   hide_hud=True, keep_champion_bars=False)  # fix48 default OFF; live_capture sets from hp_bars
     # Time-varying direction (rise/fall, dolly, side sweep) has
     # no Template field in core; carry the validated values on
     # the template for sequence_capture.make_camera_plan, which

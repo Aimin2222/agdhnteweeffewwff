@@ -56,12 +56,16 @@ class TestBeatFallback(unittest.TestCase):
         # Every kill still lands on a beat (tier B for the first).
         for shot in plan["shots"]:
             self.assertIn(shot["anchor_output"], plan["beat_frames"])
-        self.assertEqual(plan["shots"][0]["anchor_output"], int(5.5 * FPS))
+        # fix48: picture leads the hit by 1 frame.
+        self.assertEqual(plan["shots"][0]["anchor_output"],
+                         int(5.5 * FPS) - 1)
         align = plan["beat_alignment"]
         self.assertEqual(align["extended_pre_shots"], ["shot-001"])
         self.assertEqual(align["unaligned_shots"], [])
         self.assertEqual(align["kill_count"], 3)
-        self.assertEqual(align["first_beat_seconds"], 5.5)
+        # 1 frame before the measured 5.5s hit (fix48).
+        self.assertEqual(align["first_beat_seconds"],
+                         round((int(5.5 * FPS) - 1) / FPS, 3))
         self.assertTrue(any("キル前の映像を長め" in w
                             for w in plan["warnings"]))
 

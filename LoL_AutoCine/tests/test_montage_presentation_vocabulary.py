@@ -113,7 +113,14 @@ class PresentationBuildTests(unittest.TestCase):
             # selection is recorded and dropped accents are gone.
             sel = pres["selection"]
             self.assertLessEqual(len(sel["chosen"]), sel["budget"])
-            self.assertLessEqual(sel["budget"], 2)
+            # fix48: callout name-plate is always kept outside
+            # the accent budget, so budget may reach 3
+            # (finale two accents + callout marker).
+            self.assertLessEqual(sel["budget"], 3)
+            if "callout" in sel["chosen"]:
+                self.assertLessEqual(
+                    len([c for c in sel["chosen"]
+                         if c != "callout"]), 2)
         quiet, _medium, hot = (r["presentation"] for r in rows)
         # Music structure: quiet section weaker than the climax.
         self.assertLess(quiet["factor"], hot["factor"])
@@ -140,11 +147,12 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("beat_motion", quiet)
         self.assertNotIn("beat_motion", hot)
         self.assertIn("zoom", hot["selection"]["dropped"])
-        # Finale main accents: speed ramp + music duck/stop.
+        # Finale main accents: speed ramp + music duck/stop,
+        # plus the always-kept callout marker (fix48).
         self.assertEqual(hot["selection"]["chosen"],
-                         ["slow", "duck"])
+                         ["slow", "duck", "callout"])
         self.assertIn("speed", hot)
-        self.assertNotIn("callout", hot)
+        self.assertIn("callout", hot)
         # The quiet shot's one accent is the small callout.
         self.assertEqual(quiet["selection"]["chosen"], ["callout"])
         self.assertLessEqual(quiet["callout"]["scale"], 1.4)
@@ -225,14 +233,16 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("vignette=angle=", vf)
         self.assertIn("mode=backward", vf)
         # fix44 accent budget: the finale's main accents are
-        # slow + music stop, so flash / beat zoom / callout /
-        # glow boost are pruned instead of stacked -- none of
-        # their fragments may appear in the render chain.
+        # slow + music stop, so flash / beat zoom / glow boost
+        # are pruned instead of stacked -- none of their
+        # fragments may appear in the render chain.  fix48:
+        # the callout name-plate is the kill marker and is
+        # always kept outside the budget.
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
         self.assertNotIn("mod(t-", vf)            # no beat zoom
-        self.assertNotIn("fontsize=64", vf)       # no callout
-        self.assertNotIn("DOUBLE KILL", vf)
+        self.assertIn("fontsize=64", vf)          # callout kept
+        self.assertIn("DOUBLE KILL", vf)
         self.assertIn("0.0000*exp(-(t-2.100000000)", vf)
         # Finale tail: 72-frame fog fade (brightness -0.16 max, fix45,
         # never true black) at the shot end.

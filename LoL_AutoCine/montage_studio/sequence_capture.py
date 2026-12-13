@@ -499,10 +499,99 @@ def keyframe_smoothness(sequence) -> dict:
     }
 
 
+# fix48 victim framing: around a kill the look-at point eases from
+# the target to the killer/victim midpoint and the camera pulls
+# back with their separation, so the person who dies stays in
+# frame (1610 harsh review: close target-only framing pushed the
+# victim to the edge/corner/behind terrain).
+VICTIM_FOCUS_RAMP_IN = (-1.6, -0.4)   # seconds rel. kill
+VICTIM_FOCUS_HOLD_END = 0.8
+VICTIM_FOCUS_RAMP_OUT_END = 2.0
+VICTIM_MAX_FOCUS_WEIGHT = 0.5         # midpoint
+VICTIM_DISTANCE_FREE_SEPARATION = 500.0
+VICTIM_DISTANCE_PER_UNIT = 1.0 / 900.0
+VICTIM_DISTANCE_MAX_FACTOR = 1.9
+# Foreground occlusion (1610: trees/grass ate 30-50% of frame at
+# low elevation): normal/replay-only takes never go below this.
+MIN_ELEVATION_DEG = 40.0
+
+
+def _ease01(u):
+    u = max(0.0, min(1.0, u))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def victim_focus_weight(t, kill_time):
+    """0 away from the kill, 0.5 (midpoint) across the kill."""
+    rel = float(t) - float(kill_time)
+    a, b = VICTIM_FOCUS_RAMP_IN
+    if rel <= a or rel >= VICTIM_FOCUS_RAMP_OUT_END:
+        return 0.0
+    if rel < b:
+        return VICTIM_MAX_FOCUS_WEIGHT * _ease01((rel - a) / (b - a))
+    if rel <= VICTIM_FOCUS_HOLD_END:
+        return VICTIM_MAX_FOCUS_WEIGHT
+    return VICTIM_MAX_FOCUS_WEIGHT * (
+        1.0 - _ease01((rel - VICTIM_FOCUS_HOLD_END)
+                       / (VICTIM_FOCUS_RAMP_OUT_END
+                          - VICTIM_FOCUS_HOLD_END)))
+
+
+def victim_distance_factor(separation, weight):
+    """Pull-back factor so both champions fit at the kill."""
+    extra = max(0.0, float(separation)
+                - VICTIM_DISTANCE_FREE_SEPARATION)
+    full = min(VICTIM_DISTANCE_MAX_FACTOR,
+               1.0 + extra * VICTIM_DISTANCE_PER_UNIT)
+    share = max(0.0, min(1.0, weight / VICTIM_MAX_FOCUS_WEIGHT))
+    return 1.0 + (full - 1.0) * share
+
+
+def _raise_elevation(offset, min_deg):
+    """Raise offset elevation to min_deg, preserving magnitude."""
+    if not min_deg:
+        return offset
+    x, y, z = offset
+    magnitude = math.sqrt(x * x + y * y + z * z)
+    horizontal = math.hypot(x, z)
+    if magnitude <= 0 or horizontal <= 1e-9:
+        return offset
+    elev = math.degrees(math.atan2(y, horizontal))
+    if elev >= min_deg:
+        return offset
+    rad = math.radians(min_deg)
+    new_horizontal = magnitude * math.cos(rad)
+    return (x * new_horizontal / horizontal,
+            magnitude * math.sin(rad),
+            z * new_horizontal / horizontal)
+
+
+def victim_framing_stats(samples, victim_tracks):
+    """Separation at each kill for diagnostics/log (pure)."""
+    if not victim_tracks:
+        return {"victim_tracks": 0}
+    target = _TargetCurve(samples)
+    rows = []
+    for kill_time, track in victim_tracks:
+        victim = _TargetCurve(track)
+        a, b = target.at(kill_time), victim.at(kill_time)
+        sep = math.sqrt(sum((a[i] - b[i]) ** 2 for i in range(3)))
+        rows.append({
+            "kill_time": round(float(kill_time), 3),
+            "separation": round(sep, 1),
+            "distance_factor": round(
+                victim_distance_factor(sep, VICTIM_MAX_FOCUS_WEIGHT), 3),
+        })
+    return {"victim_tracks": len(rows), "kills": rows}
+
+
+
 def build_sequence_keyframes(samples, plan, start, end,
                              step=KEY_STEP_SECONDS,
                              smooth_sigma=None,
-                             preset=None) -> dict:
+                             preset=None,
+                             victim_tracks=None,
+                             min_elevation_deg=None) -> dict:
     """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
 
     ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
@@ -550,6 +639,15 @@ def build_sequence_keyframes(samples, plan, start, end,
         samples,
         sigma=(curve_preset["target_sigma"] if smooth_sigma is None
                else smooth_sigma))
+    # fix48: [(kill_time, victim_samples), ...] optional.
+    victim_curves = []
+    for kill_time, track in (victim_tracks or ()):
+        victim_curves.append((
+            _finite_float(kill_time, "kill_time"),
+            _TargetCurve(
+                track,
+                sigma=(curve_preset["target_sigma"]
+                       if smooth_sigma is None else smooth_sigma))))
 
     count = int(math.floor((end - start) / step + 1e-9))
     key_times = [start + i * step for i in range(count + 1)]
@@ -577,9 +675,38 @@ def build_sequence_keyframes(samples, plan, start, end,
             u = (t - start) / (end - start)
             factor = 1.0 + (dist_end - 1.0) * _ease5(u)
             offset = tuple(v * factor for v in offset)
-        raw_positions.append(tuple(target[a] + offset[a]
+        # fix48 victim framing + foreground-occlusion floor.
+        focus = target
+        dist_factor = 1.0
+        for kill_time, victim_curve in victim_curves:
+            weight = victim_focus_weight(t, kill_time)
+            if weight <= 0:
+                continue
+            victim = victim_curve.at(t)
+            separation = math.sqrt(sum(
+                (target[a] - victim[a]) ** 2 for a in range(3)))
+            focus = tuple(focus[a] + weight * (victim[a] - target[a])
+                          for a in range(3))
+            dist_factor = max(
+                dist_factor,
+                victim_distance_factor(separation, weight))
+        if dist_factor != 1.0:
+            offset = tuple(v * dist_factor for v in offset)
+        offset = _raise_elevation(offset, min_elevation_deg)
+        raw_positions.append(tuple(focus[a] + offset[a]
                                    for a in range(3)))
         rotation = plan.rotation_at(t)
+        if rotation is not None and (victim_curves
+                                     or min_elevation_deg):
+            # Aim at the (possibly midpoint) focus from the
+            # final offset, not the original target offset.
+            try:
+                from core.camera_tuning import target_center_rotation
+                rot = target_center_rotation(offset)
+                rotation = (rot["x"], rot["y"], rot["z"]) \
+                    if isinstance(rot, dict) else rot
+            except Exception:
+                pass
         if rotation is not None:
             raw_rotations.append(
                 (index, _finite_vec3(rotation, f"rotation_at({t})")))

@@ -353,10 +353,10 @@ class CalloutTests(unittest.TestCase):
         vf = effect_filter(style, s, fontfile="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
         self.assertIn("drawtext=fontfile=", vf)
         self.assertIn("text='DOUBLE KILL'", vf)
-        # Anchor 2.0s, shown 1.2s, small name-plate (~4% of the
-        # 1080px frame height = 43px) at the bottom-left.
+        # Anchor 2.0s, shown 1.2s, name-plate (~6% of the
+        # 1080px frame height = 64px, fix43) at the bottom-left.
         self.assertIn("enable='between(t,2.000,3.200)'", vf)
-        self.assertIn("fontsize=43", vf)
+        self.assertIn("fontsize=64", vf)
         self.assertIn("x=48:y=h-th-48", vf)
 
     def test_callout_off_by_default(self):
@@ -459,7 +459,8 @@ class CacheKeyTests(unittest.TestCase):
         self.assertNotEqual(key_old, key_new)
 
     def test_all_adopted_effects_are_known(self):
-        self.assertEqual(len(ADOPTED_EFFECTS), 12)
+        # 12 + spin/wiggle/film_burn (fix44 vocabulary).
+        self.assertEqual(len(ADOPTED_EFFECTS), 15)
         self.assertEqual(set(ADOPTED_EFFECTS), set(EFFECT_DEFAULTS))
 
 

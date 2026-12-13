@@ -111,6 +111,7 @@ SLOW_REASON_LABELS = {
     "insufficient_margin": "キル前後の余白不足",
     "profile_unavailable": "速度プロファイルを作れない短さ",
     "intensity_off": "スロー演出が無効設定",
+    "rationing": "緩急配給制（動画合計3か所まで）",
     "tier_hot": "強い場面",
     "tier_medium": "中程度の場面",
     "finale": "フィナーレ",
@@ -665,8 +666,13 @@ def _select_accents(pres, row, *, tier, energy, highlight,
             + (0.3 if highlight else 0.0)
     budget = 2 if row.get("is_final") else ACCENT_BUDGET.get(tier, 1)
     ranked = sorted(scores, key=lambda name: (-scores[name], name))
+    # fix48: the victim name-plate is the kill marker, not an
+    # accent competing for the budget (1610 had no marker at
+    # all).  It is always kept; other accents share the budget.
     chosen = ranked[:budget]
-    dropped = ranked[budget:]
+    if "callout" in scores and "callout" not in chosen:
+        chosen.append("callout")
+    dropped = [name for name in ranked if name not in chosen]
     for name in dropped:
         if name == "slow":
             pres.pop("speed", None)
@@ -685,7 +691,8 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     reason = "／".join(ACCENT_LABELS[name] for name in chosen) \
         or "アクセントなし"
     pres["selection"] = {
-        "budget": budget,
+        # Callout marker sits outside the accent budget.
+        "budget": max(budget, len(chosen)),
         "chosen": chosen,
         "dropped": dropped,
         "reason": (f"音楽と場面から主役は{reason}を選択"
@@ -1158,7 +1165,7 @@ def validate_presentation(value):
         if not isinstance(sel, dict) or set(sel) != {
                 "budget", "chosen", "dropped", "reason"} \
                 or type(sel["budget"]) is not int \
-                or not 0 <= sel["budget"] <= 2 \
+                or not 0 <= sel["budget"] <= 3 \
                 or not isinstance(sel["chosen"], list) \
                 or not isinstance(sel["dropped"], list) \
                 or any(name not in ACCENT_LABELS

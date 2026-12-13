@@ -158,6 +158,8 @@ class Impact:
     match_time: float
     video_frame: int
     role: str
+    victim: str = ""
+    killer: str = ""
 
 
 def _beat_period(beat_frames) -> float | None:
@@ -239,7 +241,9 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
         f = frame(sync.to_video(t))
         if not 0 <= f < total_frames:
             raise PlanError("mapped event outside recording")
-        result.append(Impact(event_id,t,f,role))
+        result.append(Impact(event_id,t,f,role,
+                             victim=str(raw.get("victim") or ""),
+                             killer=str(raw.get("killer") or "")))
     return result
 
 
@@ -402,7 +406,11 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         raise PlanError("キルの位置が録画の範囲外です")
     for e in events:
         number(e.match_time, "event time")
-    beats = sorted(set(frame(x) for x in beat_times))
+    # fix48 sync precision: picture leads the hit by 1 frame
+    # (CS practice; kill frame placed 1 frame before the
+    # measured attack reads as synchronous).
+    raw_beat_frames = sorted(set(frame(x) for x in beat_times))
+    beats = sorted({max(0, b - 1) for b in raw_beat_frames})
     beats = [b for b in beats if 0 <= b < music_frames]
     # Optional Beat This! downbeats (bar heads).  Absent/invalid input
     # is exactly the old behaviour; valid downbeats only bias the
@@ -460,7 +468,35 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                 chunk.append(e)
         split_groups.append(chunk)
     groups = split_groups
+    # fix48 wave composition (Valorant/CS): open with the
+    # second-best scene, close with the best.  Strength = kills
+    # weighted over assists/deaths.  Only with >=3 scenes.
+    # Central decision: reordering conflicts with the standing
+    # policy that match time only moves forward, so the reorder
+    # itself is DISABLED -- groups stay in match-time order and
+    # only the would-be wave order is recorded for diagnostics.
+    wave_order = None
+    if len(groups) >= 3:
+        def _strength(group):
+            return (2.0 * sum(1 for e in group if e.role == "kill")
+                    + 0.5 * sum(1 for e in group if e.role == "assist")
+                    - 1.0 * sum(1 for e in group if e.role == "death")
+                    + 0.01 * len(group))
+        ranked = sorted(range(len(groups)),
+                        key=lambda i: (_strength(groups[i]), i))
+        best, second = ranked[-1], ranked[-2]
+        order = [second] + [i for i in range(len(groups))
+                            if i not in (best, second)] + [best]
+        wave_order = {"opening_group": second,
+                      "closing_group": best,
+                      "order": order,
+                      "applied": False,
+                      "reason": "match time moves forward only; "
+                                "wave reorder recorded, not applied",
+                      "strengths": [round(_strength(g), 3)
+                                    for g in groups]}
     shots=[]; omitted=[]; cursor=0; prev_source_end=0
+    used_source_intervals=[]
     music_omitted = []
     aligned_shots=[]; extended_shots=[]; unaligned_shots=[]
     unaligned_event_ids=[]; max_extended_pre=0.0
@@ -474,7 +510,11 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         pre_seconds, post_cap = importance_lengths(
             [e.role for e in group], preferences,
             is_finale=is_last_group)
-        lo=max(0,prev_source_end,first-frame(pre_seconds))
+        # Wave order may revisit earlier match time; never let
+        # source ranges overlap (same moment twice).
+        _prev_end=max([b for a,b in used_source_intervals
+                       if b<=first] or [0])
+        lo=max(0,_prev_end,first-frame(pre_seconds))
         # Finale long tail (janetto analysis: ~6s linger after the
         # climax): the final group may run up to FINALE_POST_SECONDS
         # past its last kill when the recording and the music section
@@ -484,7 +524,10 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # Never plan past the verified sync anchors: filming
         # validation rejects shots outside them, and a finale tail
         # must not turn the last shot unfilmable.
-        hi=min(video_frames,frame(sync.video1),last+frame(post_cap))
+        _next_start=min([a for a,b in used_source_intervals
+                         if a>=last] or [video_frames])
+        hi=min(video_frames,frame(sync.video1),last+frame(post_cap),
+               _next_start)
         if i in split_hi_caps:
             hi=min(hi,split_hi_caps[i])
         if first<lo or hi<=last:
@@ -501,7 +544,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # Tier B reach: pre-roll extended up to EXTENDED_PRE_SECONDS
         # before the group's first event, never overlapping the
         # previous shot's source range.
-        lo_ext=max(0,prev_source_end,first-frame(EXTENDED_PRE_SECONDS))
+        lo_ext=max(0,_prev_end,first-frame(EXTENDED_PRE_SECONDS))
         max_before_ext=max(max_before,anchor.video_frame-lo_ext)
         # Music cap (fix26-14): never plan past the music section.
         # Hard minimums keep every event of the group inside the
@@ -612,7 +655,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         shot=Shot(shot_id,start,source_end,cursor,end,
                   anchor.event_id,b,tuple({"id":e.event_id,"role":e.role,
                     "match_time":e.match_time,"source_frame":e.video_frame,
-                    "output_frame":cursor+e.video_frame-start} for e in group),
+                    "output_frame":cursor+e.video_frame-start,
+                    "victim":e.victim,"killer":e.killer} for e in group),
                   _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i,
                           is_finale=is_last_group),
                   round(preferences.grade*(.7+.3*strength),4),
@@ -620,6 +664,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                   finale_tail=bool(is_last_group
                                    and (end-b) >= frame(3.0)))
         shots.append(shot);cursor=end;prev_source_end=source_end
+        used_source_intervals.append((start,source_end))
         if not opts:
             unaligned_shots.append(shot_id)
             unaligned_event_ids.extend(e.event_id for e in group)
@@ -685,7 +730,17 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                 "aligned_shots":aligned_shots,
                 "extended_pre_shots":extended_shots,
                 "unaligned_shots":unaligned_shots,
-                "unaligned_event_ids":unaligned_event_ids},
+                "unaligned_event_ids":unaligned_event_ids,
+                # fix48: kill-anchor minus nearest measured hit.
+                "kill_hit_diff_ms":[
+                    {"shot_id":sh.shot_id,
+                     "diff_ms":round(
+                         (sh.anchor_output
+                          - min(raw_beat_frames,
+                                key=lambda b:abs(b-sh.anchor_output)))
+                         *1000.0/FPS,1)}
+                    for sh in shots] if raw_beat_frames else [],
+                "wave_order":wave_order},
             # Climax alignment of the finale (design sec. 4). The frame
             # is recorded only when the drop was inside the selected
             # music section; "used" is True only when the final shot's

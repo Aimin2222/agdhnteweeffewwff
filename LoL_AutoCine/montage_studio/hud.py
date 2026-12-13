@@ -54,7 +54,7 @@ _pending_lock = threading.Lock()
 _pending_restore: dict = {}
 
 
-def hide_values(keep_champion_bars: bool = True) -> dict:
+def hide_values(keep_champion_bars: bool = False) -> dict:
     """Render values that hide the HUD but keep champion HP bars."""
     vals = {k: False for k in ALL_FLAGS}
     if keep_champion_bars:
@@ -130,7 +130,7 @@ class HudSession:
     restoration, for the caller / next session to carry over.
     """
 
-    def __init__(self, api, keep_champion_bars: bool = True):
+    def __init__(self, api, keep_champion_bars: bool = False):
         self.api = api
         self.keep_champion_bars = keep_champion_bars
         self.saved: dict = {}
@@ -158,14 +158,44 @@ class HudSession:
             # whether or not the retry above just succeeded.
             self.saved.update(_full_saved(carried))
         self.hide_attempted = True
-        try:
-            self.api.set_render(**hide_values(self.keep_champion_bars))
-        except Exception:
-            # Unknown whether it applied; restoration is still owed.
-            self.hide_confirmed = False
-            _remember_pending(self.saved)
-        else:
-            self.hide_confirmed = True
+        # fix48: verify by read-back.  1610 showed every name+HP
+        # bar although the default is OFF; a silently ignored
+        # write must be detected and retried once, and the
+        # confirmed state recorded, instead of logging success.
+        self.readback = {}
+        for _attempt in range(2):
+            try:
+                self.api.set_render(
+                    **hide_values(self.keep_champion_bars))
+            except Exception:
+                self.hide_confirmed = False
+                _remember_pending(self.saved)
+                return self
+            try:
+                state = self.api.render()
+            except Exception:
+                state = None
+            if isinstance(state, dict):
+                self.readback = {
+                    k: state.get(k) for k in
+                    ("healthBarChampions", "interfaceAll",
+                     "interfaceMinimap")}
+            expected = bool(self.keep_champion_bars)
+            actual = self.readback.get("healthBarChampions")
+            if actual is expected:
+                self.hide_confirmed = True
+                return self
+            if not isinstance(actual, bool):
+                # Read-back unavailable (render failed / flag
+                # absent or None): the write itself succeeded, so
+                # keep the fix26 contract -- saved values cover
+                # every flag and restoration still happens.  Only
+                # a read-back that positively shows the wrong
+                # value proves the write was ignored.
+                self.hide_confirmed = True
+                return self
+        self.hide_confirmed = False
+        _remember_pending(self.saved)
         return self
 
     def restore(self) -> bool:
@@ -204,7 +234,7 @@ class HudSession:
 
 
 @contextmanager
-def hidden_hud(api, keep_champion_bars: bool = True):
+def hidden_hud(api, keep_champion_bars: bool = False):
     """Hide the HUD for the block; always attempt restoration after.
 
     Yields the HudSession so callers can inspect hide_confirmed /
@@ -218,7 +248,7 @@ def hidden_hud(api, keep_champion_bars: bool = True):
         session.restore()
 
 
-def hide_hud(api, keep_champion_bars: bool = True) -> dict:
+def hide_hud(api, keep_champion_bars: bool = False) -> dict:
     """Hide the HUD; return the previous values for restoration.
 
     Sent once per filming session, not per frame, to keep Replay API

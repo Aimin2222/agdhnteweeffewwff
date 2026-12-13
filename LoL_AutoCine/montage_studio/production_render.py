@@ -422,8 +422,21 @@ def callout_text(shot):
     roles = [e.get("role") for e in shot.get("events", ())]
     kills = sum(1 for r in roles if r == "kill")
     if kills:
-        return {1: "KILL", 2: "DOUBLE KILL", 3: "TRIPLE KILL",
-                4: "QUADRA KILL"}.get(kills, "PENTA KILL")
+        label = {1: "KILL", 2: "DOUBLE KILL", 3: "TRIPLE KILL",
+                 4: "QUADRA KILL"}.get(kills, "PENTA KILL")
+        # fix48 name-plate: who died, so the kill has a marker
+        # even when the victim is small in frame (1610).
+        victims = []
+        for e in shot.get("events", ()):
+            if e.get("role") == "kill":
+                name = str(e.get("victim") or "").strip()
+                name = "".join(ch for ch in name
+                               if ch not in "{}<>\\'\"")[:24]
+                if name and name not in victims:
+                    victims.append(name)
+        if victims:
+            label += "  " + " / ".join(victims)
+        return label
     assists = sum(1 for r in roles if r == "assist")
     if assists:
         return "ASSIST" if assists == 1 else f"{assists} ASSISTS"
@@ -1883,12 +1896,14 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
     # picture fade (both mix branches, concat path).
     audio_fade=_audio_fade_filter(plan)
     if music_expr is None:
-        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
+        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+            f"volume='{media.game_audio_volume_expr(plan['shots'])}':eval=frame[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
             f"{_loudness_filter()}alimiter=limit=0.94:latency=1{audio_fade}[a]")
     else:
-        parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g]",
+        parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+               f"volume='{media.game_audio_volume_expr(plan['shots'])}':eval=frame[g]",
                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
                f"asetpts=PTS-STARTPTS,volume='{music_expr}':eval=frame[m]"]
         labels=["[g]","[m]"]
@@ -2098,7 +2113,9 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     # mosaic-like ghosting as the cutaway switch).
     music_expr,_=_music_presentation(plan)
     music_index=len(segments)
-    parts.append(f"[{current_a}]volume=0.64[g]")
+    parts.append(f"[{current_a}]volume="
+                 f"'{media.game_audio_volume_expr(plan['shots'])}'"
+                 ":eval=frame[g]")
     if music_expr is None:
         parts.append(f"[{music_index}:a]aresample=48000,"
                      f"aformat=channel_layouts=stereo,"

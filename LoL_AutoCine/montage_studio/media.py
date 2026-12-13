@@ -29,6 +29,40 @@ def _finite_number(value, label):
     return float(value)
 
 
+# fix48 game audio: was 0.64 (louder than music 0.32; pings/UI
+# included).  Now 0.25 around kills (+-0.8s), 0.12 elsewhere.
+GAME_AUDIO_KILL_VOLUME = 0.25
+GAME_AUDIO_BASE_VOLUME = 0.12
+GAME_AUDIO_GATE_SECONDS = 0.8
+
+
+def game_audio_volume_expr(shots):
+    """FFmpeg volume expression for game audio (eval=frame).
+
+    Kill windows come from shot events' output_frame (60fps).
+    No events -> constant base volume.
+    """
+    windows = []
+    for shot in shots or ():
+        if not isinstance(shot, dict):
+            continue
+        for ev in shot.get("events") or ():
+            if not isinstance(ev, dict):
+                continue
+            frame = ev.get("output_frame")
+            if isinstance(frame, int) and frame >= 0:
+                t = frame / FPS
+                windows.append(
+                    f"between(t,{max(0.0, t - GAME_AUDIO_GATE_SECONDS):.3f},"
+                    f"{t + GAME_AUDIO_GATE_SECONDS:.3f})")
+    if not windows:
+        return f"{GAME_AUDIO_BASE_VOLUME:.2f}"
+    gate = "+".join(windows)
+    lift = GAME_AUDIO_KILL_VOLUME - GAME_AUDIO_BASE_VOLUME
+    return (f"{GAME_AUDIO_BASE_VOLUME:.2f}"
+            f"+{lift:.2f}*min(1,{gate})")
+
+
 def prepare_candidate(path):
     """Delete a stale render candidate before drawing (fix26-8).
 
@@ -1598,7 +1632,8 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
         candidate=prepare_candidate(root/"candidate.mp4")
         # Continuous music track: never cut/restart BGM between clips.
         fade_filter,fade_seconds=_music_fade_filter(float(d))
-        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.64[g];"
+        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+            f"volume='{game_audio_volume_expr(shots)}':eval=frame[g];"
             f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
             "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
             f"loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,alimiter=limit=0.94:latency=1{fade_filter}[a]")  # fix38 -14 LUFS

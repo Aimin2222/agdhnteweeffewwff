@@ -51,6 +51,9 @@ MOTION_ACCEL_MAX_WARN = 6.0   # px/frame^2 (jump frame count)
 MOTION_REVERSAL_RATIO_WARN = 0.20
 MOTION_ACCEL_P95_WARN = 6.0   # px/frame^2 sustained tail
 MOTION_DUPLICATE_RATIO_WARN = 0.10
+# fix48 take-QA acceptance: duplicate ratio under 5% (1610 was
+# 35-46% while frame COUNT looked fine).
+TAKE_DUPLICATE_RATIO_MAX = 0.05
 
 
 def _num(value):
@@ -501,6 +504,8 @@ def build_report(plan, captures, motion=None):
         "shots": shots,
         "multiangle": multiangle,
         "replayonly": replayonly,
+        # fix48 sync precision: kill anchor vs measured hit.
+        "beat_alignment": plan.get("beat_alignment"),
     }
 
 
@@ -550,3 +555,46 @@ def write_report(path, plan, captures, ffmpeg=None, root=None,
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8")
     return report
+
+
+def measure_duplicate_ratio(path, ffmpeg, start_frame=0,
+                            frame_count=None):
+    """Duplicate-frame ratio of a take window (fix48 take QA).
+
+    Small grayscale frames, mean abs diff < 0.5/255 counts as a
+    duplicate (same threshold as measure_motion_frames).  Returns
+    {duplicate_frames, frames_measured, duplicate_ratio} or None
+    on failure -- QA measurement must never crash filming, but a
+    measured ratio over TAKE_DUPLICATE_RATIO_MAX retakes once.
+    """
+    import numpy as np
+    try:
+        width, height = 320, 180
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+             "-protocol_whitelist", "file,pipe", "-i", str(path),
+             "-vf", f"fps=60,scale={width}:{height},format=gray",
+             "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=300, check=False)
+        if proc.returncode:
+            return None
+        frame_bytes = width * height
+        count = len(proc.stdout) // frame_bytes
+        lo = max(0, int(start_frame or 0))
+        hi = count if frame_count is None else min(
+            count, lo + int(frame_count))
+        if hi - lo < 3:
+            return None
+        frames = np.frombuffer(
+            proc.stdout[lo * frame_bytes:hi * frame_bytes],
+            dtype=np.uint8).reshape(hi - lo, height, width)
+        diffs = np.abs(np.diff(
+            frames.astype(np.float64), axis=0)).mean(axis=(1, 2))
+        duplicates = int((diffs < 0.5).sum())
+        return {"duplicate_frames": duplicates,
+                "frames_measured": int(hi - lo),
+                "duplicate_ratio": round(
+                    duplicates / max(1, len(diffs)), 4)}
+    except Exception:
+        return None
