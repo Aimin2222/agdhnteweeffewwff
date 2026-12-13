@@ -17,16 +17,16 @@ def shot(sid, start, kills=1, finale=False):
 class ColorTests(unittest.TestCase):
     def test_grade_back_from_orange(self):
         g = presentation.UNIFIED_GRADE
-        self.assertEqual(g["balance"], (0.11, 0.015, -0.13))
-        self.assertLessEqual(g["saturation"], 0.78)
+        self.assertEqual(g["balance"], (0.05, 0.005, -0.06))
+        self.assertEqual(g["saturation"], 0.80)  # fix53
 
     def test_render_chain_mirror(self):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.38, "accent": 0.34},
             shot("s", 0))
-        self.assertIn("saturation=0.75", vf)
-        self.assertIn("rm=0.11", vf)
-        self.assertIn("bm=-0.13", vf)
+        self.assertIn("saturation=0.80", vf)
+        self.assertIn("rm=0.05", vf)
+        self.assertIn("bm=-0.06", vf)
 
 
 class MixedTests(unittest.TestCase):
@@ -50,7 +50,7 @@ class SkillEmphasisTests(unittest.TestCase):
             shot("s", 0, kills=2, finale=True), row,
             beat_frames=[0, 24, 48])
         self.assertGreaterEqual(pres["glow"]["kill_boost"], 0.08)
-        self.assertEqual(pres["glow"]["haze"], 0.12)
+        self.assertEqual(pres["glow"]["haze"], 0.15)
         if "beat_motion" in pres:
             self.assertGreater(pres["beat_motion"]["zoom"], 0.02)
 

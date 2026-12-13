@@ -48,6 +48,7 @@ __all__ = [
     "convert_args",
     "GameRecordingError",
     "record_game_take",
+    "normalize_recording_path",
     "convert_game_recording",
 ]
 
@@ -97,10 +98,35 @@ def _finite(value, what):
     return number
 
 
+def normalize_recording_path(path) -> str:
+    """Recording output path as the client expects a string.
+
+    fix53: live_capture passes a pathlib.Path (WindowsPath on
+    the PC); the old isinstance(path, str) check rejected every
+    take before anything was sent, so game-side recording
+    never ran and all takes fell back to screen capture
+    (duplicate frames 35-88%).  Accept str / os.PathLike,
+    reject bytes/None/empty, and send native separators for
+    drive-letter paths (E:/... -> E:\\...)."""
+    if isinstance(path, (bytes, bytearray)) or path is None:
+        raise ValueError(f"録画先パスが不正です: {path!r}")
+    try:
+        text = os.fspath(path)
+    except TypeError:
+        raise ValueError(f"録画先パスが不正です: {path!r}") from None
+    if isinstance(text, bytes) or not str(text).strip():
+        raise ValueError(f"録画先パスが不正です: {path!r}")
+    text = str(text).strip()
+    if len(text) >= 3 and text[1] == ":" and text[2] in "/\\" \
+            and text[0].isalpha():
+        text = text.replace("/", "\\")
+    return text
+
+
 def build_recording_request(path, start, end, *, fps=60,
                             width=1920, height=1080,
                             codec="webm", enforce_frame_rate=True,
-                            replay_speed=1.0) -> dict:
+                            replay_speed=1.0, lossless=True) -> dict:
     """Validated /replay/recording POST body (recording=True).
 
     Field names follow the recording schema (path, codec,
@@ -108,8 +134,7 @@ def build_recording_request(path, start, end, *, fps=60,
     enforceFrameRate, replaySpeed).  Raises ValueError on any
     out-of-range value instead of sending a guess to the
     client."""
-    if not isinstance(path, str) or not path.strip():
-        raise ValueError(f"録画先パスが不正です: {path!r}")
+    path = normalize_recording_path(path)
     start = _finite(start, "startTime")
     end = _finite(end, "endTime")
     if start < 0 or end <= start:
@@ -138,6 +163,9 @@ def build_recording_request(path, start, end, *, fps=60,
         "framesPerSecond": fps,
         "enforceFrameRate": bool(enforce_frame_rate),
         "replaySpeed": replay_speed,
+        # fix53: schema field (LeagueDirector/lolnam); 1080p
+        # clean output is the point of game-side recording.
+        "lossless": bool(lossless),
     }
 
 
@@ -427,7 +455,11 @@ def convert_args(ffmpeg, src, dst):
             "-nostdin", "-n", "-protocol_whitelist",
             "file,pipe", "-i", str(src), "-an",
             "-r", "60", "-fps_mode", "cfr",
-            "-c:v", "libx264", "-crf", "16",
+            # fix53: near-lossless intermediate (was CRF16);
+            # segments re-encode after this, so do not spend
+            # quality here.  Temporary file, size is fine.
+            "-c:v", "libx264", "-preset", "veryfast",
+            "-crf", "12",
             "-pix_fmt", "yuv420p", str(dst)]
 
 
@@ -443,6 +475,15 @@ def record_game_take(api, output, start, end, *, stop=None,
     diagnostics JSON.  Success here only means a file was
     produced; the caller must still probe/convert it before
     accepting the take -- never a guessed pass."""
+    output = normalize_recording_path(output)
+    # The client may not create parent folders; make sure the
+    # .autocine folder exists before asking it to write there.
+    from pathlib import Path as _Path
+    try:
+        _Path(output).parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise GameRecordingError(
+            f"録画先フォルダを作れません: {output}（{exc}）")
     session = GameRecordingSession(api, env=env)
     if not session.enabled:
         raise GameRecordingError(

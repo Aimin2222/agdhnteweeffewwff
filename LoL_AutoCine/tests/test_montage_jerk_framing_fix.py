@@ -182,7 +182,7 @@ class VignetteTests(unittest.TestCase):
         # increasing across the whole strength range.
         self.assertTrue(all(a <= b for a, b in zip(angles, angles[1:])))
         self.assertLess(angles[0], angles[1])
-        self.assertLessEqual(max(angles), 0.18 + 1e-9)
+        self.assertLessEqual(max(angles), 0.10 + 1e-9)
         # Auto strengths stay in the faint measured range.
         self.assertLess(angles[1], 0.40)
 

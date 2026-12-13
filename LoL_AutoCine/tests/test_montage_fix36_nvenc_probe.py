@@ -125,7 +125,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(reason, "")
             self.assertEqual(media.nvenc_profile_name(FF),
-                             "p5_hq_vbr_cq20_nv12_mp4")
+                             "p5_hq_vbr_cq18_nv12_mp4")
             args = media.nvenc_encode_args(FF)
         self.assertEqual(len(calls), 1 + 6)
         probe_call = calls[-1]
@@ -144,7 +144,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(
                 media.nvenc_profile_name(FF),
-                "medium_vbr_hq_cq21_nv12_gpu0_mp4")
+                "medium_vbr_hq_cq19_nv12_gpu0_mp4")
 
     def test_diagnostic_pass_needs_production_confirmation(self):
         # Trial-style color/1-frame passes, then the confirmation
@@ -187,7 +187,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(
                 media.nvenc_profile_name(FF),
-                "testsrc720p30_minimal_b20m_nv12_gpu0")
+                "testsrc720p30_minimal_b35m_nv12_gpu0")
             args = media.nvenc_encode_args(FF)
         self.assertNotIn("-vf", args)
         self.assertEqual(args[args.index("-pix_fmt") + 1], "nv12")

@@ -27,7 +27,7 @@ class UnifiedGradeTests(unittest.TestCase):
     def test_grade_identical_every_scene(self):
         grades = [_pres(index=i)["grade"] for i in range(4)]
         self.assertTrue(all(g == grades[0] for g in grades))
-        self.assertEqual(grades[0]["saturation"], 0.75)
+        self.assertEqual(grades[0]["saturation"], 0.80)
         self.assertEqual(grades[0]["hue"], 0.0)
         self.assertGreater(grades[0]["balance"][0], 0)   # warm
         self.assertLess(grades[0]["balance"][2], 0)
@@ -36,9 +36,9 @@ class UnifiedGradeTests(unittest.TestCase):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0},
             SHOT, size=(640, 360))
-        self.assertIn("saturation=0.75", vf)
-        self.assertIn("curves=all='0/0.03", vf)
-        self.assertIn("colorbalance=rs=0.08:gs=0.01:bs=-0.09:rm=0.11", vf)
+        self.assertIn("saturation=0.80", vf)
+        self.assertIn("curves=all='0/0.015", vf)
+        self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05", vf)
         self.assertNotIn("hue=", vf)
         self.assertNotIn("vignette=angle=0.30", vf)
 
@@ -89,14 +89,14 @@ class OnePunctuationTests(unittest.TestCase):
 class GlowCalloutTransitionTests(unittest.TestCase):
     def test_glow_rendered_haze_cut_fix46(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["base"], 0.08)
-        self.assertEqual(pres["glow"]["haze"], 0.12)
+        self.assertEqual(pres["glow"]["base"], 0.05)
+        self.assertEqual(pres["glow"]["haze"], 0.15)
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("blend=all_mode=screen:all_opacity=0.0800", vf)
+        self.assertIn("blend=all_mode=screen:all_opacity=0.0500", vf)
         self.assertIn("curves=all='0/0 0.6/0 1/1'", vf)
-        self.assertIn("vignette=angle=0.274:mode=backward", vf)  # haze cut
+        self.assertIn("vignette=angle=0.343:mode=backward", vf)  # fix53b corner lift
         self.assertIn("format=gbrp", vf)
 
     def test_callout_six_percent_bottom_left_no_pop(self):

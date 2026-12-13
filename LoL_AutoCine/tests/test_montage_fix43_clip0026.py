@@ -7,7 +7,7 @@
 5. Finale stronger smoothing, mist fade capped (-0.28 in fix43, -0.16 since fix45).
 6. Low angles raised (>=24deg), nearClip repair 90.
 7. Loudness measured + linear correction to -14 LUFS.
-8. NVENC CQ20 + 35M cap / libx264 CRF18.
+8. NVENC CQ18 + 50M cap / libx264 CRF16.
 9. HP bars default OFF.
 """
 import inspect
@@ -72,22 +72,22 @@ class CloserCameraCalloutTests(unittest.TestCase):
 class WeakerHazeTests(unittest.TestCase):
     def test_glow_haze_grade_weaker(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["haze"], 0.12)
-        self.assertEqual(pres["glow"]["base"], 0.08)
+        self.assertEqual(pres["glow"]["haze"], 0.15)
+        self.assertEqual(pres["glow"]["base"], 0.05)
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.11, 0.015, -0.13))
+                         (0.05, 0.005, -0.06))
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("colorbalance=rs=0.08:gs=0.01:bs=-0.09"
-                      ":rm=0.11:gm=0.015:bm=-0.13", vf)
-        self.assertIn("brightness=-0.01", vf)
+        self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04"
+                      ":rm=0.05:gm=0.005:bm=-0.06", vf)
+        self.assertIn("brightness=0", vf)
 
     def test_replayonly_haze_cut_fix46(self):
         styles = _replayonly_styles({"shot-001": {}})
         glow = styles["shot-001"]["presentation"]["glow"]
-        self.assertEqual(glow["haze"], 0.0)
-        self.assertEqual(glow["base"], 0.08)
+        self.assertEqual(glow["haze"], 0.15)
+        self.assertEqual(glow["base"], 0.05)  # fix53b replayonly floor
 
     def test_fog_weaker_and_near_clip(self):
         self.assertEqual(MODEST_FX["depthFogIntensity"], 0.08)
@@ -179,7 +179,7 @@ class FinaleTests(unittest.TestCase):
         finale = dict(SHOT, finale_tail=True)
         vf = effect_filter(style, finale, size=(640, 360))
         self.assertIn("eq=brightness='-0.16*clip(", vf)
-        self.assertIn("color=0x4a3b2e", vf)
+        self.assertIn("color=0x2e2e33", vf)
         vf = effect_filter(style, dict(SHOT, shot_id="shot-002"),
                            size=(640, 360))
         self.assertIn("-0.16*", vf)
@@ -207,13 +207,13 @@ class LoudnessTests(unittest.TestCase):
 
 
 class EncodeAndHpTests(unittest.TestCase):
-    def test_cq20_crf18(self):
-        self.assertIn("20", ENCODE_NVENC)
-        self.assertIn("35M", ENCODE_NVENC)
-        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "18")
+    def test_cq18_crf16(self):
+        self.assertIn("18", ENCODE_NVENC)
+        self.assertIn("50M", ENCODE_NVENC)
+        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "16")
         names = [name for name, _head in media.NVENC_PROFILES]
-        self.assertIn("p5_hq_vbr_cq20", names)
-        self.assertTrue(any("cq21" in n for n in names))  # fallback rung
+        self.assertIn("p5_hq_vbr_cq18", names)
+        self.assertTrue(any("cq19" in n for n in names))  # fallback rung
 
     def test_hp_bars_default_off(self):
         default = inspect.signature(

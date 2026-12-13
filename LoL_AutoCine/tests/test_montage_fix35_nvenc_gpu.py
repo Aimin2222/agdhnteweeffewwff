@@ -62,25 +62,25 @@ class LadderDefinitionTests(unittest.TestCase):
     def test_ladder_order_and_heads(self):
         self.assertEqual(
             [name for name, _ in media.NVENC_PROFILES],
-            ["p5_hq_vbr_cq20", "p4_vbr_cq21_bf0",
-             "medium_vbr_hq_cq21", "medium_constqp_qp20",
-             "minimal_b20m"])
+            ["p5_hq_vbr_cq18", "p4_vbr_cq19_bf0",
+             "medium_vbr_hq_cq19", "medium_constqp_qp18",
+             "minimal_b35m"])
         heads = [list(head) for _, head in media.NVENC_PROFILES]
         self.assertEqual(heads[0], ["-preset", "p5", "-tune", "hq",
-                                    "-rc", "vbr", "-cq", "20",
-                                    "-b:v", "0", "-maxrate", "35M",
-                                    "-bufsize", "70M"])
+                                    "-rc", "vbr", "-cq", "18",
+                                    "-b:v", "0", "-maxrate", "50M",
+                                    "-bufsize", "100M"])
         self.assertEqual(heads[1], ["-preset", "p4", "-rc", "vbr",
-                                    "-cq", "21", "-b:v", "0",
-                                    "-maxrate", "35M", "-bufsize",
-                                    "70M", "-bf", "0"])
+                                    "-cq", "19", "-b:v", "0",
+                                    "-maxrate", "50M", "-bufsize",
+                                    "100M", "-bf", "0"])
         self.assertEqual(heads[2], ["-preset", "medium", "-rc",
-                                    "vbr_hq", "-cq", "21", "-b:v", "0",
-                                    "-maxrate", "35M", "-bufsize",
-                                    "70M"])
+                                    "vbr_hq", "-cq", "19", "-b:v", "0",
+                                    "-maxrate", "50M", "-bufsize",
+                                    "100M"])
         self.assertEqual(heads[3], ["-preset", "medium", "-rc",
-                                    "constqp", "-qp", "20"])
-        self.assertEqual(heads[4], ["-b:v", "20M"])
+                                    "constqp", "-qp", "18"])
+        self.assertEqual(heads[4], ["-b:v", "35M"])
 
 
 class LadderProbeTests(unittest.TestCase):
@@ -100,7 +100,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(reason, "")
             self.assertEqual(media.nvenc_profile_name(FF),
-                             "medium_vbr_hq_cq21")
+                             "medium_vbr_hq_cq19")
             args = media.nvenc_encode_args(FF)
         # Encoder list + exactly 3 candidate encodes, in order,
         # each at the production size/rate (not 1280x720).
@@ -161,7 +161,7 @@ class LadderProbeTests(unittest.TestCase):
             args = media.nvenc_encode_args(FF)
         self.assertIn("p4", args)
         self.assertEqual(media.cached_nvenc_profile_name(FF),
-                         "p4_vbr_cq21_bf0")
+                         "p4_vbr_cq19_bf0")
         # Returned list is a copy: mutating it must not poison
         # the next caller.
         args.append("bogus")
@@ -226,7 +226,7 @@ class SegmentGpuTests(unittest.TestCase):
         return used, report
 
     def test_nvenc_segment_uses_adopted_profile_and_gpu_decode(self):
-        _seed_profile(2)  # medium_vbr_hq_cq21 (Pascal form)
+        _seed_profile(2)  # medium_vbr_hq_cq19 (Pascal form)
         capture = _CaptureCall()
         used, report = self._render(capture, encoder="h264_nvenc")
         self.assertEqual(used, "h264_nvenc")
@@ -238,11 +238,11 @@ class SegmentGpuTests(unittest.TestCase):
         self.assertIn("vbr_hq", args)
         self.assertNotIn("p5", args)
         self.assertEqual(report, {"encoder": "h264_nvenc",
-                                  "encoder_profile": "medium_vbr_hq_cq21",
+                                  "encoder_profile": "medium_vbr_hq_cq19",
                                   "gpu_decode": True})
 
     def test_gpu_decode_failure_retries_cpu_decode_same_encoder(self):
-        _seed_profile(3)  # medium_constqp_qp20
+        _seed_profile(3)  # medium_constqp_qp18
         capture = _CaptureCall(fail_first=1)
         used, report = self._render(capture, encoder="h264_nvenc")
         self.assertEqual(used, "h264_nvenc")
@@ -254,7 +254,7 @@ class SegmentGpuTests(unittest.TestCase):
         self.assertIn("constqp", retry)
         self.assertFalse(report["gpu_decode"])
         self.assertEqual(report["encoder_profile"],
-                         "medium_constqp_qp20")
+                         "medium_constqp_qp18")
 
     def test_libx264_segment_has_no_gpu_decode(self):
         capture = _CaptureCall()
@@ -300,7 +300,7 @@ class SegmentGpuTests(unittest.TestCase):
         self.assertIn("constqp", retry)
         self.assertEqual(report["encoder"], "h264_nvenc")
         self.assertEqual(report["encoder_profile"],
-                         "medium_constqp_qp20")
+                         "medium_constqp_qp18")
         self.assertFalse(report["gpu_decode"])
 
 
@@ -319,7 +319,7 @@ class AssembleGpuTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_xfade_uses_adopted_nvenc_and_gpu_decode(self):
-        _seed_profile(4)  # minimal_b20m
+        _seed_profile(4)  # minimal_b35m
         capture = _CaptureCall()
         plan = {"duration_frames": 120,
                 "shots": [{"output_start": 0, "output_end": 60},
@@ -336,9 +336,9 @@ class AssembleGpuTests(unittest.TestCase):
         # GPU decode on both segment inputs, not on the music.
         self.assertEqual(args.count("-hwaccel"), 2)
         self.assertIn("h264_nvenc", args)
-        self.assertIn("20M", args)
+        self.assertIn("35M", args)
         self.assertEqual(qa["assemble_encoder"], "h264_nvenc")
-        self.assertEqual(qa["assemble_encoder_profile"], "minimal_b20m")
+        self.assertEqual(qa["assemble_encoder_profile"], "minimal_b35m")
         self.assertTrue(qa["assemble_gpu_decode"])
         self.assertEqual(qa["video_encoder"], "h264_nvenc")
 
@@ -400,7 +400,7 @@ class RenderCheckedRecordTests(unittest.TestCase):
             Path(candidate).write_bytes(b"x" * 128)
             kw["decode_report"].update(
                 {"encoder": "h264_nvenc",
-                 "encoder_profile": "medium_vbr_hq_cq21",
+                 "encoder_profile": "medium_vbr_hq_cq19",
                  "gpu_decode": True})
             return "h264_nvenc"
 
@@ -416,7 +416,7 @@ class RenderCheckedRecordTests(unittest.TestCase):
                                  encoder_policy="auto")
         self.assertEqual(row["encoder"], "h264_nvenc")
         self.assertFalse(row["encoder_fallback"])
-        self.assertEqual(row["encoder_profile"], "medium_vbr_hq_cq21")
+        self.assertEqual(row["encoder_profile"], "medium_vbr_hq_cq19")
         self.assertTrue(row["gpu_decode"])
 
 

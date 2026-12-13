@@ -146,14 +146,14 @@ class EffectFilterTests(unittest.TestCase):
         # contrast.  Fragment checks (not byte-identical) so the
         # grade can be retuned without rewriting this test.
         s = shot()
-        for style, contrast in ((BASE, "1.035200"), (CLEAN, "1.027200"),
-                                (IMPACT, "1.039200")):
+        for style, contrast in ((BASE, "1.015200"), (CLEAN, "1.007200"),
+                                (IMPACT, "1.019200")):
             vf = effect_filter(style, s)
-            self.assertIn(f"eq=contrast={contrast}:saturation=0.75"
-                          ":brightness=-0.01", vf)
-            self.assertIn("curves=all='0/0.03 0.25/0.26 0.75/0.75 1/0.97'", vf)
-            self.assertIn("colorbalance=rs=0.08:gs=0.01:bs=-0.09:rm=0.11:gm=0.015"
-                          ":bm=-0.13:rh=0.04:bh=-0.05", vf)
+            self.assertIn(f"eq=contrast={contrast}:saturation=0.80"
+                          ":brightness=0", vf)
+            self.assertIn("curves=all='0/0.015 0.25/0.255 0.75/0.75 1/0.98'", vf)
+            self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05:gm=0.005"
+                          ":bm=-0.06:rh=0.02:bh=-0.02", vf)
             self.assertNotIn("hue=", vf)
         # Cinematic keeps its unsharp + soft anchor pulse; clean has
         # neither; impact keeps the two-frame trailing blend.
@@ -179,7 +179,7 @@ class EffectFilterTests(unittest.TestCase):
             "chroma_leak": "rgbashift=rh=3:bh=-3",
             "flash": "0.120*exp(-25*",
             "focus_blur": "gblur=sigma=2.60",
-            "vignette_fx": "vignette=angle=0.180",
+            "vignette_fx": "vignette=angle=0.100",
             "glint": "unsharp=lx=5:ly=5:la=0.350",
             "vr_light_leak": "colorize=hue=28:saturation=0.85"
                              ":lightness=0.62:mix=0.048",
@@ -305,13 +305,13 @@ class EffectFilterTests(unittest.TestCase):
         style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15,
                                      "vignette_fx": 0.2})
         vf = effect_filter(style, s)
-        self.assertIn("eq=contrast=1.027200:saturation=0.75", vf)
+        self.assertIn("eq=contrast=1.007200:saturation=0.80", vf)
         self.assertNotIn("noise=", vf)
         self.assertIn("vignette=angle=", vf)
         self.assertNotIn("exp(-25*", vf)
         # No effects at all must also never touch the events.
         vf = effect_filter(CLEAN, s)
-        self.assertIn("eq=contrast=1.027200:saturation=0.75", vf)
+        self.assertIn("eq=contrast=1.007200:saturation=0.80", vf)
         self.assertNotIn("noise=", vf)
 
     def test_mixed_events_gate_only_on_placed_ones(self):

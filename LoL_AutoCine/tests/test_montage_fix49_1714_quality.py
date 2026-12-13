@@ -140,7 +140,7 @@ class TruncateAlignmentTests(unittest.TestCase):
 class ColourTests(unittest.TestCase):
     def test_warmer_balance(self):
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.11, 0.015, -0.13))
+                         (0.05, 0.005, -0.06))
 
     def test_weak_haze_back(self):
         shot = {"shot_id": "shot-001", "output_start": 0,
@@ -149,7 +149,7 @@ class ColourTests(unittest.TestCase):
         row = {"tier": "medium", "energy": 0.5, "bpm": 120}
         pres = build_presentation(shot, row, beat_frames=())
         if "glow" in pres:
-            self.assertEqual(pres["glow"]["haze"], 0.12)
+            self.assertEqual(pres["glow"]["haze"], 0.15)
 
 
 if __name__ == "__main__":

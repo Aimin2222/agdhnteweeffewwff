@@ -679,12 +679,15 @@ def _replayonly_styles(styles):
                        "balance":list(UNIFIED_GRADE["balance"])}
         glow=pres.get("glow")
         if not isinstance(glow,dict):
-            pres["glow"]={"base":0.08,"kill_boost":0.05,
-                          "decay_seconds":1.2,"haze":0.0}
+            pres["glow"]={"base":0.05,"kill_boost":0.05,
+                          "decay_seconds":1.2,"haze":0.15}
         else:
-            glow["base"]=max(float(glow.get("base") or 0),0.08)
-            # fix46: no haze floor (layer cut, harsh review).
-            glow["haze"]=0.0
+            glow["base"]=max(float(glow.get("base") or 0),0.05)
+            # fix53b: haze is the neutral corner lift; forcing
+            # it to 0 (fix46) is why replay-only corners measured
+            # 0.69 vs centre in 2113.  Floor it like the normal
+            # version instead of cutting it.
+            glow["haze"]=max(float(glow.get("haze") or 0),0.15)
     return out
 
 
@@ -1292,7 +1295,7 @@ def _music_only_parent(out, project, effects, callout,
         # fix45: keys added after the parent was produced (hp_bars
         # joined the snapshot in fix45) compare by their default,
         # so an old bundle without the key still matches.
-        defaults = {"hp_bars": False, "multiangle": False,
+        defaults = {"hp_bars": False, "multiangle": True,
                     "replayonly": True}
         if any(old_project.get(k, defaults.get(k))
                != project.get(k, defaults.get(k)) for k in keys):
@@ -1438,13 +1441,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     shorts_out=shorts_root=None
     if mode=="both":
         shorts_out,shorts_root=_shorts_paths(out)
-    # Multi-angle: fix46 default OFF (Aimin 2026-12-13), so
-    # no direction takes are filmed unless explicitly enabled
-    # (faster production).  A name clash
+    # Multi-angle: fix53 default ON again (Aimin 2026-12-13:
+    # 3 versions), direction takes filmed unless explicitly
+    # disabled.  A name clash
     # on <stem>_multiangle.mp4 disables only the multi-angle
     # version -- a failed extra viewpoint never stops the
     # normal montage.
-    multi_enabled=project.get("multiangle",False)
+    multi_enabled=project.get("multiangle",True)
     multi_out=multi_root=None;multi_path_error=None
     if multi_enabled and opts is not None and opts["scope"]!="scan":
         try:

@@ -1,9 +1,9 @@
-"""fix46: multi-angle default OFF + quality-first encode.
+"""fix46/fix53: multi-angle default ON again + quality encode.
 
-Aimin 2026-12-13: multi-angle version probably not needed, and
-replay picture looks coarse.  Defaults must be OFF everywhere
-(explicit opt-in still works), and the encode ladder must be
-quality-first (CQ20/35M NVENC, CRF18 libx264, lanczos scaling).
+Aimin 2026-12-13: make 3 versions (normal mixed +
+multiangle + replayonly), so defaults are ON everywhere
+(explicit opt-out still works), and the encode ladder must be
+quality-first (CQ18/50M NVENC, CRF16 libx264, lanczos scaling).
 Synthetic data only.
 """
 import inspect
@@ -24,18 +24,18 @@ def _values(**over):
     return values
 
 
-class MultiangleDefaultOffTests(unittest.TestCase):
-    def test_project_from_fields_default_off(self):
-        self.assertFalse(project_from_fields(_values())["multiangle"])
+class MultiangleDefaultOnTests(unittest.TestCase):
+    def test_project_from_fields_default_on(self):
+        self.assertTrue(project_from_fields(_values())["multiangle"])
 
-    def test_project_from_fields_explicit_on_kept(self):
-        self.assertTrue(
-            project_from_fields(_values(multiangle=True))["multiangle"])
+    def test_project_from_fields_explicit_off_kept(self):
+        self.assertFalse(
+            project_from_fields(_values(multiangle=False))["multiangle"])
 
-    def test_preset_default_off_explicit_kept(self):
-        self.assertFalse(validate_preset_values({})["multiangle"])
-        self.assertTrue(
-            validate_preset_values({"multiangle": True})["multiangle"])
+    def test_preset_default_on_explicit_kept(self):
+        self.assertTrue(validate_preset_values({})["multiangle"])
+        self.assertFalse(
+            validate_preset_values({"multiangle": False})["multiangle"])
 
     def test_capture_default_off(self):
         sig = inspect.signature(capture_shots_with_multiangle)
@@ -45,9 +45,9 @@ class MultiangleDefaultOffTests(unittest.TestCase):
 class QualityFirstTests(unittest.TestCase):
     def test_nvenc_ladder_quality_first(self):
         name, head = media.NVENC_PROFILES[0]
-        self.assertEqual(name, "p5_hq_vbr_cq20")
-        self.assertIn("20", head)
-        self.assertIn("35M", head)
+        self.assertEqual(name, "p5_hq_vbr_cq18")
+        self.assertIn("18", head)
+        self.assertIn("50M", head)
         for _name, head in media.NVENC_PROFILES:
             self.assertNotIn("24", head)
             self.assertNotIn("25", head)
@@ -58,18 +58,18 @@ class QualityFirstTests(unittest.TestCase):
         self.assertFalse(any("cq24" in n or "cq25" in n or "qp24" in n
                              or "b12m" in n for n in names))
 
-    def test_libx264_segment_crf18(self):
+    def test_libx264_segment_crf16(self):
         self.assertEqual(
             production_render.ENCODE[production_render.ENCODE.index("-crf") + 1],
-            "18")
+            "16")
         self.assertEqual(
             production_render.ENCODE[
                 production_render.ENCODE.index("-preset") + 1],
             "fast")
 
     def test_nvenc_reference_encode_matches_ladder(self):
-        self.assertIn("20", production_render.ENCODE_NVENC)
-        self.assertIn("35M", production_render.ENCODE_NVENC)
+        self.assertIn("18", production_render.ENCODE_NVENC)
+        self.assertIn("50M", production_render.ENCODE_NVENC)
 
     def test_normalize_uses_lanczos(self):
         self.assertIn("flags=lanczos", production_render.NORMALIZE)

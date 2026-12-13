@@ -165,8 +165,12 @@ TRANSITION_SECONDS = {"hot": 0.25, "medium": 0.20, "quiet": 0.15}
 # the old balance; the midtone balance below is ~1.3x warmer
 # in R/B on synthetic frames, landing near the reference
 # 1.10-1.22.  production_render's colorbalance mirrors it.
-UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.75,
-                 "contrast": 1.02, "balance": (0.11, 0.015, -0.13)}
+UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.80,
+                 "contrast": 1.00, "balance": (0.05, 0.005, -0.06)}
+# fix53: 2113 still "色味がまじで酷い" at the fix50 values.
+# Halve the warm balance toward neutral, restore a little
+# saturation/contrast so skill colours are not washed out,
+# and cut haze/glow (brown fog).  Target R/B ~1.06-1.12.
 # fix50: 1816 overshot orange (R/B 1.31, saturation 0.375,
 # luminance down) after fix49 strengthened the balance from
 # the 1714 value (R/B 1.05).  Back toward 1714, slightly
@@ -826,7 +830,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         if highlight:
             boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
-            "base": round(0.08 * glow_factor, 4),  # fix46 halved
+            "base": round(0.05 * glow_factor, 4),  # fix53: less fog
             "kill_boost": round((0.09 if highlight else 0.05) * glow_factor * boost_factor, 4),  # fix50 skill emphasis
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
@@ -835,7 +839,18 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             # fix43: 0.23 -> 0.17 (0026 white-washed, luminance 0.36-0.39;
             # fix38 raised 0.14 -> 0.23 for 19:00 corners/centre
             # 0.80-0.99 vs reference 1.18-1.40 bright haze).
-            "haze": 0.12,  # fix50: corners still 0.70 at haze 0.08 (1816); stronger backward-vignette lift, not more fog
+            # fix53b (2113 harsh review): corners/centre measured
+            # 0.69-0.77 -- the SOURCE frame is corner-dark (replay-
+            # only had haze forced to 0 and measured 0.69; normal
+            # at haze 0.12 measured 0.77).  The backward vignette
+            # is a neutral multiplicative corner lift, not the
+            # brown fog (that was glow screen-blend + warm grade,
+            # both already cut).  Weakening it darkens corners
+            # further, so raise it: 0.15 -> angle 0.343, which on
+            # 2113 replay-only frames lifts mean corners/centre
+            # 0.75 -> ~0.90 (reference 1.18-1.40) with only
+            # ~+0.02 mean luminance.
+            "haze": 0.15,
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).

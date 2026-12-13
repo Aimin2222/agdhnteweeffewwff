@@ -129,11 +129,11 @@ class PresentationBuildTests(unittest.TestCase):
         # rotates, saturation pulled down (no per-scene cycling).
         self.assertEqual(quiet["grade"], hot["grade"])
         self.assertEqual(hot["grade"]["hue"], 0.0)
-        self.assertAlmostEqual(hot["grade"]["saturation"], 0.75)
+        self.assertAlmostEqual(hot["grade"]["saturation"], 0.80)
         # Glow base + bright haze on every shot (constant base
         # look); fix50: on the highlight/finale the skill glow
         # boost is kept outside the budget (skill emphasis).
-        self.assertEqual(hot["glow"]["haze"], 0.12)  # fix50 corner lift
+        self.assertEqual(hot["glow"]["haze"], 0.15)  # fix53 halved
         self.assertGreater(hot["glow"]["base"], 0)
         self.assertIn("glow_boost", hot["selection"]["chosen"])
         self.assertGreater(hot["glow"]["kill_boost"], 0.0)
@@ -227,9 +227,9 @@ class PresentationBuildTests(unittest.TestCase):
         # Unified grade fragments: saturation down, warm balance,
         # lifted blacks -- and no hue rotation anywhere.
         self.assertNotIn("hue=h=", vf)
-        self.assertIn("saturation=0.75", vf)
+        self.assertIn("saturation=0.80", vf)
         self.assertIn("colorbalance=", vf)
-        self.assertIn("curves=all='0/0.03", vf)
+        self.assertIn("curves=all='0/0.015", vf)
         # Highlight glow (screen blend) + bright haze edges.
         self.assertIn("blend=all_mode=screen", vf)
         self.assertIn("vignette=angle=", vf)

@@ -27,6 +27,7 @@ from core.replay_api import (
 )
 from . import media
 from .capture_bridge import SCENE_STYLES, bind_capture_arguments, draft_handoff
+from .cursor_park import CursorPark
 from .hud import hide_hud, restore_hud
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
                       Sync, norm, number, truncate_plan)
@@ -1025,7 +1026,7 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     diag=None
     try:
         post_sequence(api,sequence)
-        diag=record_game_take(api,webm,req.start,req.end,
+        diag=record_game_take(api,str(webm),req.start,req.end,  # fix53: Path rejected every take
                               stop=stop,progress=progress)
     finally:
         try:
@@ -1321,7 +1322,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     _cancel(stop)
     backend=backend or windows_backend();api=backend.api
     state=None;source=None;changed=False; results={}; saved_hud=None
-    fx_session=None
+    fx_session=None;cursor_park=None
     try:
         aliases=project["player_aliases"]
         roster_players=[]
@@ -1543,6 +1544,13 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         else:
             progress("撮影FX：適用しませんでした。そのまま撮影します"
                      f"（{fx_session.diagnostics['reason']}）")
+        # fix53b: park the cursor in the screen corner + hide it
+        # for the whole filming session (2113/Gemini: cursor left
+        # in frame).  Restored in finally; never stops filming.
+        cursor_park=CursorPark().__enter__()
+        if cursor_park.parked:
+            progress("カーソル：撮影中は画面の隅へ退避して隠します"
+                     "（撮影後に元の位置へ戻します）")
         source=backend.source_factory()
         source.start()
         # One trajectory sampling per shot window, shared by the
@@ -1790,17 +1798,21 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             results[req.shot_id+suffix]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
     finally:
         try:
-            if source is not None:source.stop()
+            if cursor_park is not None:
+                cursor_park.__exit__(None,None,None)
         finally:
             try:
-                if fx_session is not None:fx_session.restore()
+                if source is not None:source.stop()
             finally:
                 try:
-                    restore_hud(api,saved_hud)  # unconditional: retries pending
+                    if fx_session is not None:fx_session.restore()
                 finally:
                     try:
-                        if changed:_leave_paused(api)
-                    finally:api.close()
+                        restore_hud(api,saved_hud)  # unconditional: retries pending
+                    finally:
+                        try:
+                            if changed:_leave_paused(api)
+                        finally:api.close()
     return results
 
 

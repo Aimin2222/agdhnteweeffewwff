@@ -587,8 +587,8 @@ class ProduceMultiangleTests(unittest.TestCase):
 
 
 class DesktopFlagTests(unittest.TestCase):
-    def test_project_from_fields_default_off_fix46(self):
-        self.assertFalse(project_from_fields(_values())["multiangle"])
+    def test_project_from_fields_default_on_fix53(self):
+        self.assertTrue(project_from_fields(_values())["multiangle"])
         self.assertTrue(project_from_fields(
             _values(multiangle=True))["multiangle"])
         self.assertFalse(project_from_fields(
@@ -597,7 +597,7 @@ class DesktopFlagTests(unittest.TestCase):
             project_from_fields(_values(multiangle="yes"))
 
     def test_preset_default_and_roundtrip(self):
-        self.assertFalse(validate_preset_values({})["multiangle"])  # fix46 default OFF
+        self.assertTrue(validate_preset_values({})["multiangle"])  # fix53 default ON (3 versions)
         self.assertTrue(validate_preset_values(
             {"multiangle": True})["multiangle"])  # explicit saved ON kept
         self.assertFalse(validate_preset_values(
@@ -621,7 +621,7 @@ HAS_DISPLAY = _has_display()
 
 @unittest.skipUnless(HAS_DISPLAY, "no display (run under xvfb-run)")
 class GuiCheckboxTests(unittest.TestCase):
-    def test_checkbox_default_off_and_preset_restore(self):
+    def test_checkbox_default_on_and_preset_restore(self):
         import tkinter as tk
         from montage_studio.desktop import Studio
         root = tk.Tk()
@@ -629,7 +629,7 @@ class GuiCheckboxTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 studio = Studio(root, projects_dir=td)
                 root.update_idletasks()
-                self.assertFalse(studio.multiangle.get())  # fix46 default OFF
+                self.assertTrue(studio.multiangle.get())  # fix53 default ON
                 texts = []
 
                 def walk(widget):

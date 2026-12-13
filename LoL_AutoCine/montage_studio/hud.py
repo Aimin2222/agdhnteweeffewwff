@@ -138,6 +138,8 @@ class HudSession:
         self.hide_confirmed = False
         self.restored = False
         self.pending: dict = {}
+        self.readback: dict = {}
+        self.readback_wrong: list = []
 
     def hide(self) -> "HudSession":
         # Carry-over first: if a previous session could not restore,
@@ -176,16 +178,25 @@ class HudSession:
             except Exception:
                 state = None
             if isinstance(state, dict):
-                self.readback = {
-                    k: state.get(k) for k in
-                    ("healthBarChampions", "interfaceAll",
-                     "interfaceMinimap")}
-            expected = bool(self.keep_champion_bars)
-            actual = self.readback.get("healthBarChampions")
-            if actual is expected:
+                self.readback = {k: state.get(k)
+                                 for k in ALL_FLAGS}
+            # fix53b (Gemini harsh review: HUD/cursor left in
+            # frame): verify every reported flag, not only the
+            # HP bars.  Any flag positively still visible
+            # (interface/minimap/...) means the write was partly
+            # ignored -> retry once, then report unconfirmed
+            # instead of logging success.
+            want = hide_values(self.keep_champion_bars)
+            wrong = [k for k in ALL_FLAGS
+                     if isinstance(self.readback.get(k), bool)
+                     and self.readback[k] is not want[k]]
+            self.readback_wrong = wrong
+            if not wrong and any(
+                    isinstance(self.readback.get(k), bool)
+                    for k in ALL_FLAGS):
                 self.hide_confirmed = True
                 return self
-            if not isinstance(actual, bool):
+            if not wrong:
                 # Read-back unavailable (render failed / flag
                 # absent or None): the write itself succeeded, so
                 # keep the fix26 contract -- saved values cover

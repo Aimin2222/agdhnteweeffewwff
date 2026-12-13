@@ -52,7 +52,7 @@ ASPECTS=(ASPECT_HORIZONTAL,ASPECT_VERTICAL)
 # renders crawl on synthetic tests; CRF is the quality lever).
 # Segments are re-encoded at assemble, so
 # they must start near-lossless.  File size grows ~1.5x.
-ENCODE=["-c:v","libx264","-preset","fast","-crf","18","-threads","4",
+ENCODE=["-c:v","libx264","-preset","fast","-crf","16","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # NVENC (Trial encoder_args, ported): same tail as ENCODE so only the
@@ -67,7 +67,7 @@ ENCODE=["-c:v","libx264","-preset","fast","-crf","18","-threads","4",
 # adopted on this GPU (the p5/-tune head is rejected by the user's
 # Pascal GTX 1070 Ti), via _nvenc_segment_encode() below.
 ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
-              "-cq","20","-b:v","0","-maxrate","35M","-bufsize","70M","-threads","4",  # fix46: CQ20 quality-first
+              "-cq","18","-b:v","0","-maxrate","50M","-bufsize","100M","-threads","4",  # fix53: 1080p clean, quality over size
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # Draft stays libx264 on purpose (fix35-A): a draft is a fast
@@ -603,9 +603,11 @@ def _effect_filters(effects, shot, size):
         # (k~0.1-0.2) at angle ~0.96-1.0, i.e. near-black
         # corners (Aimin 2026-12-11: too dark).  0.30+0.25k is
         # monotonic in k and stays a faint edge darkening.
-        # Manual-only now; capped faint (angle <= 0.18).  The
-        # auto look brightens edges with haze instead.
-        f.append(f"vignette=angle={min(0.18, 0.9 * k):.3f}")
+        # Manual-only now; capped faint.  fix53b: cap halved
+        # 0.18 -> 0.10 (2113 corners/centre 0.69-0.77; even a
+        # manual vignette must not sink the corners).  The auto
+        # look brightens edges with haze instead.
+        f.append(f"vignette=angle={min(0.10, 0.5 * k):.3f}")
     k = e.get("glint")
     if k:
         # Sharpening only; the old contrast/brightness boost
@@ -802,8 +804,8 @@ def _lut_preset_rgb(rgb, preset):
              rgb[2]*0.89-0.05*glow]
         saturation=0.90
     else:  # warm: fix38 unified grade approximation
-        rgb=[rgb[0]*1.04+0.004,rgb[1]*1.002,rgb[2]*0.95-0.003]
-        saturation=0.75  # fix50 orange overshoot
+        rgb=[rgb[0]*1.02+0.002,rgb[1]*1.001,rgb[2]*0.97-0.002]
+        saturation=0.80  # fix53 neutral-leaning
     luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
     return [luma+(v-luma)*saturation for v in rgb]
 
@@ -889,10 +891,10 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.0+.04*grade:.6f},"
             +_lut3d_filter(lut))
     else:
-        vf=(f"eq=contrast={1.02+.04*grade:.6f}:saturation=0.75"
-            ":brightness=-0.01"
-            ",curves=all='0/0.03 0.25/0.26 0.75/0.75 1/0.97'"
-            ",colorbalance=rs=0.08:gs=0.01:bs=-0.09:rm=0.11:gm=0.015:bm=-0.13:rh=0.04:bh=-0.05")  # fix50 mirror of UNIFIED_GRADE (1816 orange overshoot R/B 1.31 -> target 1.12-1.16)
+        vf=(f"eq=contrast={1.00+.04*grade:.6f}:saturation=0.80"
+            ":brightness=0"
+            ",curves=all='0/0.015 0.25/0.255 0.75/0.75 1/0.98'"
+            ",colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05:gm=0.005:bm=-0.06:rh=0.02:bh=-0.02")  # fix53 mirror of UNIFIED_GRADE (2113 colour still bad; neutral-leaning)
         # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
         # synthetic R/B multiplier ~1.3x vs the old balance).
     if name!="clean" and accent>0:
@@ -938,7 +940,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 for t in _event_times(shot)]
         pulse=(pulses[0] if len(pulses)==1 else
                "max("+",".join(pulses)+")") if pulses else "0"
-        vf+=(f",vignette=angle={min(0.56,0.32*glow['haze']/0.14):.3f}:mode=backward"  # fix50 haze 0.12 -> angle 0.274 corner lift
+        vf+=(f",vignette=angle={min(0.56,0.32*glow['haze']/0.14):.3f}:mode=backward"  # fix53b haze 0.15 -> angle 0.343 neutral corner lift
              ",format=gbrp,split[glowbase][glowsrc];"
              "[glowsrc]curves=all='0/0 0.6/0 1/1'"
              f",gblur=sigma={sigma:.1f}"
@@ -979,7 +981,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                f"[finbg]scale={size[0]}:{size[1]},setsar=1,format=yuv420p,"
                f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black:eval=frame,"
                f"setsar=1,format=yuv420p,"
-               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x4a3b2e:t=fill[finblack];"  # fix38 fog, not black; fix45 lighter (1403 tail lum 0.010)
+               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x2e2e33:t=fill[finblack];"  # fix38 fog, not black; fix45 lighter (1403 tail lum 0.010)
                f"[finfg]scale=w='trunc({size[0]}*(1-0.08*{smooth})/2)*2'"
                f":h='trunc({size[1]}*(1-0.08*{smooth})/2)*2':eval=frame,"
                f"setsar=1,format=yuv420p[finshrunk];"
@@ -2192,14 +2194,14 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             # (block noise at the switch).  fix46: assemble is
             # the second encode, so it gets 40M headroom over
             # the 35M segment cap.
-            encode=_raise_maxrate(encode,"40M","80M")
+            encode=_raise_maxrate(encode,"60M","120M")
     else:
         encode=["-c:v","libx264","-preset",
                 "ultrafast" if draft else "fast",
                 # fix44: assemble CRF 23 -> 21; fix46 -> 18
                 # (second encode of already-encoded segments;
                 # blends and fine detail block first).
-                "-crf","28" if draft else "18",
+                "-crf","28" if draft else "16",
                 "-pix_fmt","yuv420p","-r",str(FPS)]
     if blend_windows and not draft:
         # Force an I-frame at each blend start so the dissolve
