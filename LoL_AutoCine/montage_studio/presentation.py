@@ -135,6 +135,7 @@ SLOW_REASON_LABELS = {
     "placement_anchor_on_beat": "最低点がビートに一致",
     "placement_anchor_on_downbeat": "最低点がダウンビートに一致",
     "score_below_threshold": "合う要素が足りない",
+    "accent_budget": "演出を絞るため他のアクセントを優先",
 }
 
 # Transitions: fade / dissolve only (fix38, 19:00 clip
@@ -149,7 +150,10 @@ TRANSITION_CYCLE = ("fade", "dissolve")
 # assemble floors/caps them to [0.40, 0.65]s and never lets a
 # blend reach the next kill (production_render._plan_transitions).
 # fix42 (Aimin: smooth scene/camera switches): lengthened again.
-TRANSITION_SECONDS = {"hot": 0.65, "medium": 0.58, "quiet": 0.50}
+# fix44 (clips-1142-1231 analysis): long dissolves double-expose
+# two very different compositions and read as mosaic/noise;
+# references are cut-centred.  Short fade only.
+TRANSITION_SECONDS = {"hot": 0.25, "medium": 0.20, "quiet": 0.15}
 
 # One unified grade for the whole montage (measured references:
 # HSV saturation median 0.23-0.34 vs our old 0.48, R/B 1.10-1.22
@@ -610,6 +614,86 @@ def _slow_not_applied(judgment, code):
     return out
 
 
+# Accent selection (fix44, Aimin 2026-12-13: do not stack every
+# effect; pick the best ones for the music).  The unified grade,
+# base glow/haze and the scene transition are the constant base
+# look and do not count.  The accents -- slow, beat zoom, kill
+# callout, music duck, glow kill-boost -- compete for a small
+# budget scored from BPM / energy / tier / scene importance:
+# quiet shots keep one accent, medium/hot keep at most two.
+# The choice (and what was dropped) is recorded in
+# presentation["selection"] so the plan shows why.
+# One main accent per shot (finale may carry two).
+ACCENT_BUDGET = {"quiet": 1, "medium": 1, "hot": 1}
+ACCENT_LABELS = {"slow": "スロー", "zoom": "ビートズーム",
+                 "callout": "キル表示", "duck": "音楽ダック",
+                 "glow_boost": "グロー強調"}
+
+
+def _select_accents(pres, row, *, tier, energy, highlight,
+                    kill_count):
+    """Prune pres accents to the budget; record the selection."""
+    bpm = row.get("bpm")
+    try:
+        bpm = float(bpm) if bpm is not None else None
+    except (TypeError, ValueError):
+        bpm = None
+    scores = {}
+    if "speed" in pres:
+        judgment = pres.get("slow_judgment") or {}
+        scores["slow"] = 2.0 + 0.3 * float(judgment.get("score") or 0)
+    if "beat_motion" in pres:
+        # Zoom punch fits fast, high-energy section boundaries;
+        # on slow music the slow dip already carries the moment.
+        scores["zoom"] = (1.2 + energy
+                          + (0.6 if bpm and bpm >= 140 else 0.0)
+                          + (0.4 if row.get("climax_aligned") else 0.0))
+    if "callout" in pres:
+        scores["callout"] = (1.5 + (0.5 if kill_count >= 2 else 0.0)
+                             + (0.3 if row.get("is_final") else 0.0))
+    events = pres.get("audio_events") or []
+    if any(e.get("depth", 0) > 0.01 or e.get("stop") for e in events):
+        # A finale/drop stop is the musical punctuation itself;
+        # it outranks zoom/glow so it is never pruned away.
+        depth = max(e.get("depth", 0) for e in events)
+        scores["duck"] = (0.4 + 2.0 * depth + 0.5 * energy
+                          + (1.6 if any(e.get("stop") for e in events)
+                             else 0.0))
+    glow = pres.get("glow") or {}
+    if glow.get("kill_boost", 0) > 0.01:
+        scores["glow_boost"] = 0.7 + 0.5 * energy \
+            + (0.3 if highlight else 0.0)
+    budget = 2 if row.get("is_final") else ACCENT_BUDGET.get(tier, 1)
+    ranked = sorted(scores, key=lambda name: (-scores[name], name))
+    chosen = ranked[:budget]
+    dropped = ranked[budget:]
+    for name in dropped:
+        if name == "slow":
+            pres.pop("speed", None)
+            pres["slow_judgment"] = _slow_not_applied(
+                pres["slow_judgment"], "accent_budget")
+        elif name == "zoom":
+            pres.pop("beat_motion", None)
+        elif name == "callout":
+            pres.pop("callout", None)
+        elif name == "duck":
+            for event in pres.get("audio_events") or []:
+                event["depth"] = 0.0
+                event["stop"] = False
+        elif name == "glow_boost" and "glow" in pres:
+            pres["glow"]["kill_boost"] = 0.0
+    reason = "／".join(ACCENT_LABELS[name] for name in chosen) \
+        or "アクセントなし"
+    pres["selection"] = {
+        "budget": budget,
+        "chosen": chosen,
+        "dropped": dropped,
+        "reason": (f"音楽と場面から主役は{reason}を選択"
+                   f"（最大{budget}個、詰め込みなし）")[:240],
+    }
+    return pres
+
+
 def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                        transition=None, callout_scale=None,
                        downbeat_frames=()):
@@ -784,10 +868,17 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # assemble() over the next shot's pre-roll (never over a kill,
     # which sits >=~1s into its shot) while preserving total
     # duration, so beat/kill timing does not move.
-    chosen_transition = transition or (
-        "fade" if row.get("is_final") else
-        TRANSITION_CYCLE[index % len(TRANSITION_CYCLE)])
-    if chosen_transition in TRANSITION_CYCLE:
+    # Cut-centred (analysis): fade/dissolve only, short.  Wipe
+    # shapes stay renderable for old/manual plans but are never
+    # auto-chosen (references use no shape transitions).
+    if transition:
+        chosen_transition = transition
+    elif row.get("is_final"):
+        chosen_transition = "fade"
+    else:
+        chosen_transition = TRANSITION_CYCLE[
+            index % len(TRANSITION_CYCLE)]
+    if chosen_transition in _TRANSITION_NAMES:
         pres["transition"] = {
             "name": chosen_transition,
             "duration": TRANSITION_SECONDS.get(
@@ -823,13 +914,16 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         })
     if audio_events:
         pres["audio_events"] = audio_events
-    return pres
+    # fix44: keep only the best 1-2 accents for this music/scene.
+    return _select_accents(pres, row, tier=tier, energy=energy,
+                           highlight=highlight,
+                           kill_count=len(unique_kills))
 
 
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
                       "glow", "beat_motion", "callout", "audio_events",
-                      "transition", "slow_judgment"}
-_TRANSITION_NAMES = set(TRANSITION_CYCLE)
+                      "transition", "slow_judgment", "selection"}
+_TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"smoothleft", "squeezeh"}
 
 
 _SLOW_JUDGMENT_KEYS = {"applied", "placement",
@@ -1059,4 +1153,21 @@ def validate_presentation(value):
             checked.append({"time": t, "stop": event["stop"],
                             "depth": depth, "sfx_volume": vol})
         out["audio_events"] = checked
+    if "selection" in value:
+        sel = value["selection"]
+        if not isinstance(sel, dict) or set(sel) != {
+                "budget", "chosen", "dropped", "reason"} \
+                or type(sel["budget"]) is not int \
+                or not 0 <= sel["budget"] <= 2 \
+                or not isinstance(sel["chosen"], list) \
+                or not isinstance(sel["dropped"], list) \
+                or any(name not in ACCENT_LABELS
+                       for name in sel["chosen"] + sel["dropped"]) \
+                or len(sel["chosen"]) > sel["budget"]:
+            raise PlanError("演出選択の形式が不正です")
+        out["selection"] = {
+            "budget": sel["budget"],
+            "chosen": list(sel["chosen"]),
+            "dropped": list(sel["dropped"]),
+            "reason": str(sel["reason"])[:240]}
     return out

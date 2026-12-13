@@ -5,6 +5,7 @@ is explicit; default is the recording path. Each output is create-only.
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 import copy
@@ -13,6 +14,7 @@ import json
 import os
 import shutil
 import tempfile
+import threading
 import time
 import uuid
 
@@ -55,17 +57,19 @@ class EncodeProgress:
         self.total_frames=max(1,sum(
             shot["output_end"]-shot["output_start"] for shot in shots))
         self.done_frames=0
+        self._lock=threading.Lock()  # fix44: parallel segments
         self._last=-1
         self._last_label=None
 
     def emit(self,percent,label):
         message=media.encode_progress_message(percent,label)
         value=int(message.split("%",1)[0].rsplit(" ",1)[1])
-        if value<self._last or (value==self._last and label==self._last_label):
-            return
-        self._last=value
-        self._last_label=label
-        self.progress(message)
+        with self._lock:
+            if value<self._last or (value==self._last and label==self._last_label):
+                return
+            self._last=value
+            self._last_label=label
+            self.progress(message)
 
     def segment_label(self,index,count):
         return f"{self.tag}エンコード中（区間 {index+1}/{count}）"
@@ -82,7 +86,8 @@ class EncodeProgress:
             label)
 
     def segment_done(self,index,count,frames):
-        self.done_frames+=frames
+        with self._lock:
+            self.done_frames+=frames
         self.emit(85*self.done_frames/self.total_frames,
                   self.segment_label(index,count))
 
@@ -944,6 +949,16 @@ def _verify_capture_entries(root,entries,ids):
             raise PlanError("撮影履歴のreadback不一致")
 
 
+
+def _segment_workers(count):
+    """Parallel segment renders (fix44). Default 2, cap 4."""
+    try:
+        workers=int(os.environ.get("MONTAGE_SEGMENT_WORKERS","2"))
+    except ValueError:
+        workers=2
+    return max(1,min(workers,4,count))
+
+
 def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
                    *,parent=None,parent_root=None,changed=None):
     if not isinstance(project,dict) or not isinstance(styles,dict) \
@@ -988,8 +1003,12 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     tag="縦版 " if aspect==ASPECT_VERTICAL else ""
     encode_progress=EncodeProgress(progress,shots,tag)
     audio_probe={}
-    rows=[]
-    for i,shot in enumerate(shots):
+    # fix44 speed: segments render in parallel (FFmpeg subprocess
+    # work; NVENC on Pascal handles 2 sessions, CPU x264 is
+    # thread-capped per segment).  MONTAGE_SEGMENT_WORKERS=1
+    # restores the old sequential path.
+    def render_one(index_shot):
+        i,shot=index_shot
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
         style=validate_style(styles[sid]);capture=captures.get(sid)
         key=_key(shot,style,capture,assets,engine)
@@ -1068,7 +1087,13 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         row["cutaway_ranges"]=([] if replay_bundle and capture
                                else cutaway_ranges(shot) if capture
                                else [])
-        rows.append(row)
+        return row
+    workers=_segment_workers(len(shots))
+    if workers>1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            rows=list(pool.map(render_one,enumerate(shots)))
+    else:
+        rows=[render_one(pair) for pair in enumerate(shots)]
     _stop(stop)
     candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,
                           encode_progress.assemble_message,aspect=aspect,
@@ -1174,6 +1199,104 @@ def _inherited_effects(old):
             direction.get("effects_mode") == "auto")
 
 
+# --- fix44: music-only remake -------------------------------------
+# Changing only the music used to re-scan and re-film everything.
+# When a finished bundle beside the new output matches the new
+# project in everything except the music, produce() reuses its
+# plan, filmed takes and rendered segments and only re-assembles
+# with the new track (no scan, no filming, no segment encode).
+_MUSIC_ONLY_IGNORE = {"music", "music_start", "music_duration",
+                      "project_preset", "events_json", "beats"}
+
+
+def _music_only_parent(out, project, effects, callout,
+                       effects_auto, exclude_event_ids):
+    """Newest sibling bundle reusable for a music-only change."""
+    if exclude_event_ids:
+        return None
+    candidates = []
+    for root in out.parent.glob("*.autocine"):
+        manifest = root / "manifest.json"
+        if root.is_dir() and manifest.is_file() \
+                and not (root / "hold.json").exists() \
+                and "_multiangle" not in root.name \
+                and "_replayonly" not in root.name \
+                and "_shorts" not in root.name:
+            candidates.append((manifest.stat().st_mtime, manifest))
+    for _mtime, manifest in sorted(candidates, reverse=True):
+        try:
+            old = _json_read(manifest)
+        except Exception:
+            continue
+        old_project = old.get("project") or {}
+        if old_project.get("music") == project.get("music"):
+            continue  # same music: a normal fresh production
+        keys = (set(old_project) | set(project)) - _MUSIC_ONLY_IGNORE
+        if any(old_project.get(k) != project.get(k) for k in keys):
+            continue
+        direction = old.get("direction") or {}
+        requested = direction.get("requested") or {}
+        if (direction.get("effects_mode") == "auto") != bool(effects_auto):
+            continue
+        if not effects_auto and requested.get("effects") != effects:
+            continue
+        if bool(requested.get("callout")) != bool(callout):
+            continue
+        return manifest
+    return None
+
+
+def _remake_bundle(parent_manifest, out, root, project, ffmpeg,
+                   ffprobe, stop, progress, *, replay_bundle=False):
+    """Re-assemble one finished bundle with the new music only."""
+    _p, old_root, old = _load_parent(parent_manifest, ffmpeg, ffprobe)
+    plan = copy.deepcopy(old["plan"])
+    duration = plan["duration_frames"] / FPS
+    music_duration = media.duration(
+        media.probe(project["music"], ffprobe), "audio")
+    if music_duration < duration:
+        raise PlanError(
+            f"新しい楽曲が動画より短いため再利用できません"
+            f"（楽曲{music_duration:.1f}秒／動画{duration:.1f}秒）")
+    start = min(float(old.get("music_start") or 0.0),
+                max(0.0, music_duration - duration))
+    root.mkdir()
+    captures = {}
+    for sid, record in old["captures"].items():
+        _copy_verified(old_root / record["video"],
+                       root / record["video"], record["video_info"])
+        _copy_verified(old_root / record["audio"],
+                       root / record["audio"], record["audio_info"])
+        captures[sid] = copy.deepcopy(record)
+    aspect = _parent_aspect(old)
+    vproject = dict(project)
+    vproject["_render_aspect"] = aspect
+    if replay_bundle:
+        vproject["_replayonly_bundle"] = True
+    rows, candidate, qa = _render_bundle(
+        root, vproject, plan, old["styles"], captures,
+        old["assets"], old["engine"], ffmpeg, ffprobe, start,
+        stop, progress, parent=old, parent_root=old_root,
+        changed=set())
+    qa = dict(qa)
+    qa["music_only_remake"] = True
+    assets = _fingerprints(project)
+    manifest = {"schema": SCHEMA,
+                "status": "PASS_LOCAL_MEDIA_CANDIDATE",
+                "project": project, "assets": assets,
+                "engine": old["engine"], "plan": plan,
+                "styles": old["styles"], "segments": rows,
+                "captures": captures, "music_start": start,
+                "direction": old["direction"], "qa": qa,
+                "parent": {"manifest_sha256": _sha(parent_manifest),
+                           "music_only_remake": True},
+                "windows_replay_capture":
+                    old.get("windows_replay_capture", "NOT_RUN"),
+                "formal_montage_acceptance": False}
+    return _finish(root, out, candidate, manifest, assets, stop,
+                   ffmpeg=ffmpeg)
+
+
 def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="auto",model=None,capture=None,
             effects=None,callout=False,effects_auto=False,stop=None,progress=lambda s:None,exclude_event_ids=None):
     """Produce one montage MP4 (and its manifest) from a project.
@@ -1266,6 +1389,61 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             progress("リプレイのみ版の出力先が使えないため、"
                      f"リプレイのみ版なしで制作します（{exc}）")
     with production_lock():
+        # fix44: music-only change -> reuse the previous bundle
+        # (plan, takes, segments); no scan, no filming.  Any
+        # mismatch falls through to the normal production below.
+        parent_manifest=_music_only_parent(
+            out,project,effects,callout,effects_auto,
+            exclude_event_ids)
+        if parent_manifest is not None and mode!="both":
+            try:
+                rffmpeg,rffprobe=media.tools(
+                    ffmpeg,ffprobe,
+                    prefer_nvenc=project.get(
+                        "encoder_policy","auto")!="cpu")
+                progress("音楽だけの変更として、前回の映像を"
+                         "再利用します（再スキャン・再撮影なし）")
+                base=_remake_bundle(parent_manifest,out,root,project,
+                                    rffmpeg,rffprobe,stop,progress)
+                result={**base,"multiangle_output":None,
+                        "multiangle_manifest":None,
+                        "multiangle_qa":None,"multiangle_error":None,
+                        "replayonly_output":None,
+                        "replayonly_manifest":None,
+                        "replayonly_qa":None,"replayonly_error":None,
+                        "music_only_remake":True}
+                stem=parent_manifest.parent.name[:-len(".autocine")]
+                for suffix,extra_out,extra_root,key in (
+                        ("_multiangle",multi_out,multi_root,
+                         "multiangle"),
+                        ("_replayonly",replay_out,replay_root,
+                         "replayonly")):
+                    sibling=(out.parent/(stem+suffix+".autocine")
+                             /"manifest.json")
+                    if extra_out is None or not sibling.is_file():
+                        continue
+                    try:
+                        extra=_remake_bundle(
+                            sibling,extra_out,extra_root,project,
+                            rffmpeg,rffprobe,stop,progress,
+                            replay_bundle=(key=="replayonly"))
+                        result[key+"_output"]=extra["output"]
+                        result[key+"_manifest"]=extra["manifest"]
+                        result[key+"_qa"]=extra["qa"]
+                    except Exception as exc:
+                        result[key+"_error"]=str(exc)
+                        if extra_root is not None \
+                                and extra_root.exists():
+                            _hold(extra_root,exc)
+                return result
+            except Exception as exc:
+                if str(exc)=="CANCELLED_NO_RETRY":
+                    raise
+                progress("前回の映像を再利用できなかったため、"
+                         f"通常制作に切り替えます（{exc}）")
+                for r in (root,multi_root,replay_root):
+                    if r is not None and r.exists():
+                        shutil.rmtree(r,ignore_errors=True)
         root.mkdir()
         if shorts_root is not None:
             shorts_root.mkdir()

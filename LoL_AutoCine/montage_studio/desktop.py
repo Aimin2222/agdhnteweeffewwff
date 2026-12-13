@@ -95,6 +95,8 @@ EFFECT_LABELS = {
     "chroma_leak": "色収差", "flash": "フラッシュ",
     "focus_blur": "フォーカスブラー", "vignette_fx": "ビネット",
     "glint": "グリント", "vr_light_leak": "光漏れ",
+    "spin_motion": "スピン", "wiggle": "ウィグル",
+    "film_burn": "フィルムバーン",
     "bars": "シネマバー",
 }
 
@@ -1016,6 +1018,33 @@ class Studio:
             return
         canvas.yview_scroll(units,"units")
 
+    def _toggle_rofl_manual(self):
+        """Show/hide the manual .rofl picker (fix44, collapsed)."""
+        self._rofl_manual_open=not self._rofl_manual_open
+        if self._rofl_manual_open:
+            self._rofl_manual_row.pack(fill="x",pady=(2,0),
+                                       before=self._simple_status_label)
+            self._rofl_manual_btn.configure(text="手動選択を閉じる")
+        else:
+            self._rofl_manual_row.pack_forget()
+            self._rofl_manual_btn.configure(
+                text="手動で選ぶ（通常は不要）")
+
+    def _build_scene_row(self, parent):
+        """場面の選び方 row (fix44: directly under 対象を選ぶ)."""
+        row=ttk.Frame(parent)
+        row.pack(fill="x",pady=(4,0))
+        ttk.Label(row,text="場面の選び方").pack(side="left")
+        for value,label in (("kill","キルだけ（おすすめ）"),
+                            ("kill_assist","キル＋アシスト")):
+            ttk.Radiobutton(row,text=label,
+                            variable=self.simple_scene_scope,value=value,
+                            command=self._on_simple_scene_scope).pack(
+                                side="left",padx=(0,10))
+        ttk.Label(row,textvariable=self.simple_scene_status).pack(
+            side="left")
+        return row
+
     def _build_simple_frame(self, p):
         """Simple (かんたん) production frame: steps 1-5, click-only.
 
@@ -1060,17 +1089,34 @@ class Studio:
         row=ttk.Frame(group);row.pack(fill="x")
         ttk.Button(row,text="起動中を自動で読み取る",
                    command=self._auto_load_replay).pack(side="left",padx=(0,6))
-        ttk.Button(row,text="選択",command=self._load_rofl_dialog).pack(side="left",padx=(0,6))
-        self._simple_recent=ttk.Combobox(row,state="readonly",width=40)
+        # fix44 (Aimin): auto-load is the normal path, so the
+        # .rofl file picker is folded away; it only appears when
+        # the user explicitly opens it (auto-load failure etc).
+        self._rofl_manual_open=False
+        self._rofl_manual_btn=ttk.Button(
+            row,text="手動で選ぶ（通常は不要）",
+            command=self._toggle_rofl_manual)
+        self._rofl_manual_btn.pack(side="left",padx=(0,6))
+        manual_row=ttk.Frame(group)
+        self._rofl_manual_row=manual_row
+        ttk.Button(manual_row,text="選択",
+                   command=self._load_rofl_dialog).pack(
+                       side="left",padx=(0,6))
+        self._simple_recent=ttk.Combobox(manual_row,state="readonly",
+                                         width=40)
         self._simple_recent.pack(side="left",fill="x",expand=True)
         self._simple_recent.bind("<<ComboboxSelected>>",self._on_simple_recent)
-        ttk.Label(group,textvariable=self.simple_status,wraplength=740).pack(anchor="w")
+        # manual_row stays unpacked (collapsed) until toggled.
+        self._simple_status_label=ttk.Label(
+            group,textvariable=self.simple_status,wraplength=740)
+        self._simple_status_label.pack(anchor="w")
         ttk.Label(group,text="② 対象を選ぶ").pack(anchor="w",pady=(6,0))
         self._simple_player_list=tk.Listbox(group,height=10,selectmode="browse",exportselection=False)
         self._simple_player_list.pack(fill="x")
         self._simple_player_list.bind("<<ListboxSelect>>",self._on_simple_player_selected)
         self._simple_player_note=ttk.Label(group,text="対象を1人クリックして選んでください",wraplength=740)
         self._simple_player_note.pack(anchor="w")
+        self._simple_scene_row=self._build_scene_row(group)
         ttk.Label(group,text="③ キルをスキャン").pack(anchor="w",pady=(6,0))
         row=ttk.Frame(group);row.pack(fill="x")
         self._simple_scan_btn=ttk.Button(row,text="スキャン",command=self.start_scan)
@@ -1115,6 +1161,7 @@ class Studio:
             dor_group,text="録画とJSONを読み込むと、対象が自動で選ばれます",
             wraplength=740)
         self._dor_player_note.pack(anchor="w")
+        self._dor_scene_row=self._build_scene_row(dor_group)
         ttk.Label(dor_group,text="③ キル一覧（チェックを外すと除外）").pack(
             anchor="w",pady=(6,0))
         row=ttk.Frame(dor_group);row.pack(fill="x")
@@ -1129,23 +1176,6 @@ class Studio:
         self._dor_kill_list.pack(fill="x")
         self._dor_kill_list.bind("<Button-1>",self._on_dor_kill_click,add="+")
         dor_group.grid_remove()
-        # Scene scope: kill scenes only (default) or kill+assist.
-        # Always visible regardless of material/mode so the choice
-        # is never hidden inside a collapsed group (Aimin
-        # 2026-12-11: make kill-only vs assist-included selectable).
-        scene_row=ttk.Frame(frame)
-        scene_row.grid(row=3,column=0,sticky="ew",pady=(8,0))
-        self._simple_scene_row=scene_row
-        ttk.Label(scene_row,text="場面の選び方").pack(side="left")
-        for value,label in (("kill","キルだけ（おすすめ）"),
-                            ("kill_assist","キル＋アシスト")):
-            ttk.Radiobutton(scene_row,text=label,
-                            variable=self.simple_scene_scope,value=value,
-                            command=self._on_simple_scene_scope).pack(
-                                side="left",padx=(0,10))
-        ttk.Label(scene_row,
-                  textvariable=self.simple_scene_status).pack(
-                      side="left")
         # Same-match verification (combined path, design 3.3): shown
         # only while both sides are stacked. The button runs roster
         # comparison, then the replay scan if needed, then the full

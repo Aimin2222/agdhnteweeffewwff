@@ -16,21 +16,29 @@ MODELS = ("qwen3:1.7b", "qwen3:4b")
 # EFFECT_ORDER (gpu_full.py). Grain and bars are Trial Template-level
 # effects; they run last, after the ordered effects (same order as
 # Trial build_graph: effects, then grain, then bars).
+# fix44 additions (Aimin's effect list, FFmpeg-feasible subset):
+# spin_motion / wiggle / film_burn.  Kaleidoscope, mirror, slice,
+# block-motion, VHS/glitch stay out: they read as mosaic/noise,
+# which Aimin rejected.  Panel/stretch wipes live in the scene
+# transition choice (presentation), not as per-shot effects.
 ADOPTED_EFFECTS = ("motion_camera", "zoom_blur", "radial_blur", "glitch",
                    "chroma_leak", "flash", "focus_blur", "vignette_fx",
-                   "glint", "vr_light_leak", "grain", "bars")
+                   "glint", "vr_light_leak", "spin_motion", "wiggle",
+                   "film_burn", "grain", "bars")
 EFFECT_ORDER = ("motion_camera", "zoom_blur", "radial_blur", "glitch",
-                "chroma_leak", "flash", "focus_blur", "vignette_fx",
-                "glint", "vr_light_leak")
+                "chroma_leak", "flash", "spin_motion", "film_burn",
+                "focus_blur", "vignette_fx", "glint", "vr_light_leak",
+                "wiggle")
 EFFECT_TAIL = ("grain", "bars")
 # Kill-moment effects: gated by enable around the anchor (anchor
 # -0.3s to +0.6s, design section 3.3). The rest apply to the whole shot.
-KILL_MOMENT_EFFECTS = ("flash", "chroma_leak", "glitch", "zoom_blur", "radial_blur")
+KILL_MOMENT_EFFECTS = ("flash", "chroma_leak", "glitch", "zoom_blur", "radial_blur", "spin_motion", "film_burn")
 # Trial VIDEO_EFFECT_DEFAULTS for the adopted effects.
 EFFECT_DEFAULTS = {"motion_camera": 0.35, "radial_blur": 0.25, "zoom_blur": 0.25,
                    "glitch": 0.0, "chroma_leak": 0.35, "flash": 0.55,
                    "focus_blur": 0.20, "vignette_fx": 0.20, "glint": 0.25,
-                   "vr_light_leak": 0.25, "grain": 0.0, "bars": 0.06}
+                   "vr_light_leak": 0.25, "spin_motion": 0.20, "wiggle": 0.15,
+                   "film_burn": 0.20, "grain": 0.0, "bars": 0.06}
 DIRECTION_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"style": {"type": "string", "enum": list(STYLES)},

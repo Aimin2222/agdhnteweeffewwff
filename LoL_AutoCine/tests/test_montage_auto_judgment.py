@@ -170,14 +170,25 @@ class StylesForPlanTestCase(unittest.TestCase):
         styles, judgment = styles_for_plan(
             plan, BASE_STYLE, callout=True, effects_auto=True)
         self.assertIs(judgment, plan["auto_judgment"])
+        # Per-shot variation (fix44): the effect menu and the
+        # chosen main accent differ across shots instead of
+        # stacking the same set everywhere.
         self.assertNotEqual(styles["shot-001"]["effects"],
-                            styles["shot-003"]["effects"])
-        # Finale: still exactly one small punctuation (flash);
-        # the linger is camera pull-back + fade + glow, so no
+                            styles["shot-002"]["effects"])
+        chosen = [tuple(s["presentation"]["selection"]["chosen"])
+                  for s in styles.values()]
+        self.assertGreater(len(set(chosen)), 1)
+        for style in styles.values():
+            sel = style["presentation"]["selection"]
+            self.assertLessEqual(len(sel["chosen"]), sel["budget"])
+            self.assertLessEqual(len(style["effects"]), 1)
+        # Finale: at most one small punctuation effect; the
+        # linger is camera pull-back + fade + glow, so no
         # focus blur / glitch / stacked effects on the finale.
         finale_effects = styles["shot-003"]["effects"]
-        self.assertEqual(set(finale_effects), {"flash"})
-        self.assertLessEqual(finale_effects["flash"], 0.20)
+        self.assertLessEqual(len(finale_effects), 1)
+        if "flash" in finale_effects:
+            self.assertLessEqual(finale_effects["flash"], 0.20)
         # Unified grade + glow ride in every auto presentation.
         for style in styles.values():
             pres = style["presentation"]
@@ -185,7 +196,7 @@ class StylesForPlanTestCase(unittest.TestCase):
             self.assertEqual(pres["grade"]["hue"], 0.0)
             self.assertIn("glow", pres)
             self.assertIn(pres["transition"]["name"],
-                          ("fade", "dissolve", "fadewhite"))
+                          ("fade", "dissolve"))
         self.assertTrue(all(s["callout"] for s in styles.values()))
 
     def test_preview_and_production_share_calculation(self):

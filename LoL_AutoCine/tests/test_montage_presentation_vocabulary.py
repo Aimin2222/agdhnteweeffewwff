@@ -3,8 +3,9 @@
 Covers the lolnam/janetto-style vocabulary:
 - speed ramp breakpoints (kill/endpoints fixed, one smooth hill)
 - one unified grade (no hue cycling) + haze/glow, section-boundary
-  beat zoom (no shake), small bottom-left callout, fade/dissolve/
-  fadewhite transitions only, music duck/stop (no kill SFX),
+  beat zoom (no shake), small bottom-left callout, short
+  fade/dissolve transitions only, music duck/stop (no kill SFX),
+  fix44 one-main-accent selection (finale two, rest pruned),
   energy structure
 - real synthetic render: segment with speed warp + grade + beat
   motion + callout, and assemble() with ducking mix
@@ -103,10 +104,16 @@ class PresentationBuildTests(unittest.TestCase):
             self.assertIn("glow", pres)
             self.assertIn("audio_events", pres)
             validate_presentation(pres)
-            # Transitions are fade/dissolve/fadewhite only; the
-            # geometric xfade shapes never appear.
+            # Transitions are fade/dissolve only (fix44: short,
+            # cut-centred); geometric shapes never auto-appear.
             self.assertIn(pres["transition"]["name"],
-                          ("fade", "dissolve", "fadewhite"))
+                          ("fade", "dissolve"))
+            self.assertLessEqual(pres["transition"]["duration"], 0.25)
+            # fix44: one main accent per shot (finale two); the
+            # selection is recorded and dropped accents are gone.
+            sel = pres["selection"]
+            self.assertLessEqual(len(sel["chosen"]), sel["budget"])
+            self.assertLessEqual(sel["budget"], 2)
         quiet, _medium, hot = (r["presentation"] for r in rows)
         # Music structure: quiet section weaker than the climax.
         self.assertLess(quiet["factor"], hot["factor"])
@@ -115,29 +122,35 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertEqual(quiet["grade"], hot["grade"])
         self.assertEqual(hot["grade"]["hue"], 0.0)
         self.assertAlmostEqual(hot["grade"]["saturation"], 0.85)
-        # Glow + bright haze on every shot; kill boost scales.
+        # Glow base + bright haze on every shot (constant base
+        # look); the kill boost is an accent and is pruned when
+        # slow/duck win the budget (fix44), so it reads 0 here.
         self.assertGreater(hot["glow"]["haze"], 0)
-        self.assertGreater(hot["glow"]["kill_boost"],
-                           quiet["glow"]["kill_boost"])
+        self.assertGreater(hot["glow"]["base"], 0)
+        self.assertIn("glow_boost", hot["selection"]["dropped"])
+        self.assertEqual(hot["glow"]["kill_boost"], 0.0)
         # Finale multi-kill: music stop, no kill SFX (removed).
         finale_event = hot["audio_events"][0]
         self.assertTrue(finale_event["stop"])
         self.assertLessEqual(finale_event["depth"], 0.35)
         self.assertEqual(finale_event["sfx_volume"], 0.0)
-        # Beat motion only at the section boundary (finale/climax),
-        # a small zoom punch with no shake at all.
+        # Beat zoom only at a section boundary, and only when it
+        # wins an accent slot: on the finale slow + music stop
+        # outrank it (fix44), so it is dropped, not stacked.
         self.assertNotIn("beat_motion", quiet)
-        self.assertIn("beat_motion", hot)
-        self.assertAlmostEqual(hot["beat_motion"]["period"],
-                               60 / 140, places=3)
-        self.assertEqual(hot["beat_motion"]["shake_px"], 0.0)
-        self.assertLessEqual(hot["beat_motion"]["zoom"], 0.02)
-        # Speed ramp + small callout on kill shots.
+        self.assertNotIn("beat_motion", hot)
+        self.assertIn("zoom", hot["selection"]["dropped"])
+        # Finale main accents: speed ramp + music duck/stop.
+        self.assertEqual(hot["selection"]["chosen"],
+                         ["slow", "duck"])
         self.assertIn("speed", hot)
-        self.assertIn("callout", hot)
-        self.assertLessEqual(hot["callout"]["scale"], 1.4)
-        # Recording <-> 3D cutaway crossfade is 0.70s.
-        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.70)
+        self.assertNotIn("callout", hot)
+        # The quiet shot's one accent is the small callout.
+        self.assertEqual(quiet["selection"]["chosen"], ["callout"])
+        self.assertLessEqual(quiet["callout"]["scale"], 1.4)
+        # Recording <-> 3D cutaway crossfade is 0.30s (fix44:
+        # long dissolves read as mosaic double-exposure).
+        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.30)
 
     def test_grade_is_unified_not_cycled_per_scene(self):
         judgment = build_auto_judgment(_plan())
@@ -153,8 +166,14 @@ class PresentationBuildTests(unittest.TestCase):
         styles, _ = styles_for_plan(plan, BASE_STYLE, effects_auto=True)
         for style in styles.values():
             self.assertIn("presentation", style)
-            self.assertTrue(style.get("callout"))
+            # Callout rides only where it won the accent budget
+            # (fix44); it is no longer stacked on every shot.
+            chosen = style["presentation"]["selection"]["chosen"]
+            self.assertEqual(bool(style.get("callout")),
+                             "callout" in chosen)
             validate_style(style)
+        self.assertTrue(any(s.get("callout")
+                            for s in styles.values()))
         # Manual mode unchanged: no presentation injected.
         manual, _ = styles_for_plan(plan, BASE_STYLE)
         for style in manual.values():
@@ -205,18 +224,16 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("blend=all_mode=screen", vf)
         self.assertIn("vignette=angle=", vf)
         self.assertIn("mode=backward", vf)
-        # One kill punctuation only: the capped flash (<=0.12)
-        # inside the short kill+0.10..+0.45s window; no chroma.
-        self.assertIn("0.120*exp(-25*", vf)
-        self.assertIn("between(t,2.100,2.450)", vf)
-        self.assertNotIn("rgbashift", vf)
-        self.assertIn("mod(t-", vf)              # beat zoom pulse
-        # Name-plate callout: 6% of frame height (64px at 1080p,
-        # fix43), bottom-left, 1.2s window.
-        self.assertIn("fontsize=64", vf)
-        self.assertIn("x=48:y=h-th-48", vf)
-        self.assertIn("between(t,2.000,3.200)", vf)
-        self.assertIn("DOUBLE KILL", vf)
+        # fix44 accent budget: the finale's main accents are
+        # slow + music stop, so flash / beat zoom / callout /
+        # glow boost are pruned instead of stacked -- none of
+        # their fragments may appear in the render chain.
+        self.assertNotIn("0.120*exp(-25*", vf)   # no flash
+        self.assertNotIn("rgbashift", vf)         # no chroma
+        self.assertNotIn("mod(t-", vf)            # no beat zoom
+        self.assertNotIn("fontsize=64", vf)       # no callout
+        self.assertNotIn("DOUBLE KILL", vf)
+        self.assertIn("0.0000*exp(-(t-2.100000000)", vf)
         # Finale tail: 72-frame fog fade (brightness -0.28 max, fix43,
         # never true black) at the shot end.
         finale = dict(shot, finale_tail=True)

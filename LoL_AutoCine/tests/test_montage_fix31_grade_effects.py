@@ -118,9 +118,12 @@ class GlowCalloutTransitionTests(unittest.TestCase):
 
     def test_beat_motion_section_only_no_shake(self):
         self.assertNotIn("beat_motion", _pres())
+        # fix44: at a climax the slow dip wins the one accent
+        # slot, so the beat zoom is dropped, not stacked.
         pres = _pres(climax_aligned=True)
-        self.assertEqual(pres["beat_motion"]["shake_px"], 0.0)
-        self.assertLessEqual(pres["beat_motion"]["zoom"], 0.02)
+        self.assertNotIn("beat_motion", pres)
+        self.assertIn("zoom", pres["selection"]["dropped"])
+        self.assertEqual(pres["selection"]["chosen"], ["slow"])
         out = validate_presentation({"beat_motion": {
             "period": 0.5, "phase": 0.1, "zoom": 0.035,
             "shake_px": 5.0}})

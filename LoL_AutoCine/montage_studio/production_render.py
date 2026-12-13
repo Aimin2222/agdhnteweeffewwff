@@ -254,7 +254,7 @@ MIN_CUTAWAY_FRAMES=18
 # longer dissolve reads as one continuous camera move instead
 # of a cut.  Short ranges get a proportionally shorter fade
 # (see _cutaway_fade_seconds) so they still reach full 3D.
-CUTAWAY_CROSSFADE_SECONDS=0.70
+CUTAWAY_CROSSFADE_SECONDS=0.30  # fix44: long dissolve = double exposure
 # Weak temporal blend applied ONLY inside a transition window
 # (cutaway crossfade / scene xfade), fix36-B: 1/8 of the
 # previous frame softens the velocity discontinuity at the
@@ -338,10 +338,9 @@ def _cutaway_graph(ranges,n):
     angles (the jerk Aimin reported).  A range touching the
     shot start/end does not fade at that edge: the descent
     start already matches the recording angle, and the finale
-    tail should linger, not dissolve away.  fix36-B: a weak
-    tmix (TRANSITION_TMIX_WEIGHTS) runs only inside the fade
-    windows, softening the remaining velocity jump at the
-    switch; the kill sits >=0.85s outside every window."""
+    tail should linger, not dissolve away.  fix44: no tmix
+    ghosting inside the fade (mosaic-like switch); the kill
+    sits >=0.85s outside every window."""
     parts=[]
     if len(ranges)==1:
         parts.append("[cam]split=1[cam0]")
@@ -367,14 +366,11 @@ def _cutaway_graph(ranges,n):
         parts.append(f"[{current}][camf{i}]overlay=shortest=1:eof_action=endall:"
                      f"enable='gte(t,{lo:.6f})*lt(t,{hi:.6f})'[{out_label}]")
         current=out_label
-    if windows:
-        gate="+".join(f"between(t,{lo:.6f},{hi:.6f})"
-                      for lo,hi in windows)
-        parts.append(f"[vmix]tmix=frames=2:"
-                     f"weights='{TRANSITION_TMIX_WEIGHTS}':"
-                     f"enable='{gate}'[v]")
-    else:
-        parts.append("[vmix]null[v]")
+    # fix44 (Aimin: mosaic-like scene switches): the weak tmix
+    # ghosted the previous frame into the dissolve; stacked on
+    # the alpha crossfade it read as blocky noise.  The long
+    # crossfade alone connects the scenes now.
+    parts.append("[vmix]null[v]")
     return ";".join(parts)+";"
 
 
@@ -482,10 +478,12 @@ def _effect_filters(effects, shot, size):
     # the strongest single one (flash wins ties); the rest are
     # dropped even for old plans / manual presets.
     punctuation = ("flash", "chroma_leak", "zoom_blur",
-                   "radial_blur", "motion_camera")
+                   "radial_blur", "motion_camera", "spin_motion",
+                   "film_burn")
     reference = {"flash": 0.15, "chroma_leak": 0.08,
                  "zoom_blur": 0.1, "radial_blur": 0.1,
-                 "motion_camera": 0.1}
+                 "motion_camera": 0.1, "spin_motion": 0.1,
+                 "film_burn": 0.1}
     present = [name for name in punctuation if name in e]
     if len(present) > 1:
         keep = max(present, key=lambda name: (
@@ -514,7 +512,8 @@ def _effect_filters(effects, shot, size):
         f.append(f"scale=w='{w}*(1+{z:.4f}*{pulse})':h='{h}*(1+{z:.4f}*{pulse})':eval=frame,setsar=1,format=yuv420p,crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2'")
     k = e.get("radial_blur")
     if k and gate:
-        f.append(f"tmix=frames=2:weights='1 2':enable={gate}")
+        # fix44: gated blur instead of tmix ghosting (mosaic feel).
+        f.append(f"gblur=sigma={1.5 + 4.0 * k:.2f}:steps=1:enable={gate}")
     k = e.get("chroma_leak")
     if k and gate:
         px = max(1, min(3, round(12 * k * w / 1920)))
@@ -528,6 +527,42 @@ def _effect_filters(effects, shot, size):
                   for t in _event_times(shot)]
         expr = pulses[0] if len(pulses) == 1 else "max(" + ",".join(pulses) + ")"
         f.append(f"eq=brightness='{expr}':eval=frame:enable={gate}")
+    k = e.get("spin_motion")
+    if k and gate:
+        # fix44 spin: tiny rotation pulse after the kill
+        # (<=~1.7deg), pre-scaled so corners never show black.
+        amp = min(0.03, 0.12 * k)
+        pulses = [f"if(between(t,{t + 0.10:.9f},{t + 0.55:.9f}),"
+                  f"sin(PI*(t-{t + 0.10:.9f})/0.45),0)"
+                  for t in _event_times(shot)]
+        pulse = pulses[0] if len(pulses) == 1 else \
+            "max(" + ",".join(pulses) + ")"
+        f.append(f"scale=w='{w}*1.08':h='{h}*1.08':flags=lanczos,"
+                 f"rotate=a='{amp:.4f}*{pulse}':ow=iw:oh=ih,"
+                 f"crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2',"
+                 "setsar=1,format=yuv420p")
+    k = e.get("film_burn")
+    if k and gate:
+        # fix44 film burn / light leak pulse: warm lift decaying
+        # after the kill, capped like flash (never orange wash).
+        amp = min(0.10, 0.03 + 0.35 * k)
+        pulses = [f"if(gte(t,{t + 0.10:.9f}),"
+                  f"{amp:.3f}*exp(-6*(t-{t + 0.10:.9f})),0)"
+                  for t in _event_times(shot)]
+        expr = pulses[0] if len(pulses) == 1 else \
+            "max(" + ",".join(pulses) + ")"
+        # colorbalance expressions have no `t`; eq does.
+        f.append(f"eq=brightness='{expr}*0.6'"
+                 f":saturation='1+{expr}*1.5':eval=frame:enable={gate}")
+    k = e.get("wiggle")
+    if k:
+        # fix44 wiggle: gentle handheld sway, whole shot, small
+        # amplitude so it never fights camera smoothness.
+        amp = 1.0 + 3.0 * k
+        f.append(f"crop=w=iw*0.99:h=ih*0.99:"
+                 f"x='(iw-ow)/2+sin(2*PI*t*1.7)*{amp:.2f}':"
+                 f"y='(ih-oh)/2+cos(2*PI*t*1.3)*{amp * 0.6:.2f}',"
+                 f"scale={w}:{h}:flags=lanczos,setsar=1,format=yuv420p")
     k = e.get("focus_blur")
     if k:
         # DOF-style softening only in the aftermath (from 1.0s after
@@ -1866,8 +1901,8 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
 # 0.18-0.30s dissolve to a connected 0.40s; the cap keeps the
 # blend inside the incoming pre-roll approach.  The per-plan
 # defaults live in presentation.build_presentation.
-TRANSITION_MIN_SECONDS=0.40
-TRANSITION_MAX_SECONDS=0.65
+TRANSITION_MIN_SECONDS=0.12
+TRANSITION_MAX_SECONDS=0.30
 # Slow drift zoom applied to the freeze-padded outgoing tail
 # during a scene xfade (fix36-B): the cloned last frame keeps
 # easing in by this fraction (smoothstep) instead of sitting
@@ -1905,7 +1940,7 @@ def _plan_transitions(plan):
             return None
         # fix38: old plans may carry fadewhite/fadeblack;
         # render them as a dissolve, never through white/black.
-        if name not in ("fade","dissolve"):
+        if name not in ("fade","dissolve","smoothleft","squeezeh"):
             name = "dissolve"
         duration = min(max(float(duration), TRANSITION_MIN_SECONDS),
                        TRANSITION_MAX_SECONDS)
@@ -1918,6 +1953,19 @@ def _plan_transitions(plan):
         else:
             transitions.append((name, round(duration, 3)))
     return transitions
+
+
+
+def _raise_maxrate(args, maxrate, bufsize):
+    """Copy of encode args with -maxrate/-bufsize raised (or added)."""
+    out=[]; skip=False
+    for i,arg in enumerate(args):
+        if skip:
+            skip=False; continue
+        if arg in ("-maxrate","-bufsize"):
+            skip=True; continue
+        out.append(arg)
+    return out+["-maxrate",maxrate,"-bufsize",bufsize]
 
 
 def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
@@ -1984,7 +2032,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                 f"[ptfg{i}]scale=w='trunc(iw*(1+"
                 f"{TRANSITION_TAIL_DRIFT}*{smooth})/2)*2'"
                 f":h='trunc(ih*(1+{TRANSITION_TAIL_DRIFT}"
-                f"*{smooth})/2)*2':eval=frame,setsar=1,"
+                f"*{smooth})/2)*2':eval=frame:flags=lanczos,setsar=1,"
                 f"format=yuv420p[ptbig{i}]")
             parts.append(
                 f"[ptblack{i}][ptbig{i}]overlay=x='(W-w)/2'"
@@ -2002,13 +2050,8 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             blend_windows.append((cumulative,cumulative+duration))
         current_v, current_a = f"xv{i}", f"xa{i}"
         cumulative += durations[i]
-    if blend_windows:
-        gate="+".join(f"between(t,{lo:.3f},{hi:.3f})"
-                      for lo,hi in blend_windows)
-        parts.append(f"[{current_v}]tmix=frames=2:"
-                     f"weights='{TRANSITION_TMIX_WEIGHTS}':"
-                     f"enable='{gate}'[vfinal]")
-        current_v="vfinal"
+    # fix44: no tmix inside the scene blend either (same
+    # mosaic-like ghosting as the cutaway switch).
     music_expr,_=_music_presentation(plan)
     music_index=len(segments)
     parts.append(f"[{current_a}]volume=0.64[g]")
@@ -2046,11 +2089,26 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                          draft=draft)
     if nvenc_args:
         encode=[*nvenc_args,"-r",str(FPS)]
+        if not draft:
+            # fix44 mosaic対策: a dissolve carries two scenes at
+            # once, so the 22M cap starved exactly the blend
+            # frames (block noise at the switch).  Assemble gets
+            # headroom; segments keep the lighter profile.
+            encode=_raise_maxrate(encode,"30M","60M")
     else:
         encode=["-c:v","libx264","-preset",
                 "ultrafast" if draft else "fast",
-                "-crf","28" if draft else "23",  # fix43
+                # fix44: assemble CRF 23 -> 21 (second encode of
+                # already-encoded segments; blends block first).
+                "-crf","28" if draft else "21",
                 "-pix_fmt","yuv420p","-r",str(FPS)]
+    if blend_windows and not draft:
+        # Force an I-frame at each blend start so the dissolve
+        # never has to predict a new scene from the old one
+        # across a 60-frame GOP (the other half of the mosaic).
+        frames="+".join(f"eq(n,{round(lo*FPS)})"
+                        for lo,_hi in blend_windows)
+        encode+=["-force_key_frames",f"expr:{frames}"]
     inputs=[]
     for name in segments:
         inputs += [*gpu,"-protocol_whitelist","file,pipe","-i",root/name]

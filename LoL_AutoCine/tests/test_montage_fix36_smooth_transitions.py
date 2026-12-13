@@ -1,12 +1,13 @@
 """fix36-B: smoother switches + music fade-out (synthetic only).
 
-- recording <-> 3D cutaway crossfade 0.40 -> 0.70s, shortened
-  per range so a kept cutaway still reaches full 3D, weak tmix
-  only inside the fade windows, kill moment untouched
-- scene xfade defaults lengthened, floor/cap at assemble time,
-  freeze-padded outgoing tail drifts instead of sitting frozen,
-  weak tmix only inside blend windows, total duration and
-  kill/beat positions unchanged
+- recording <-> 3D cutaway crossfade shortened to 0.30s in
+  fix44 (long dissolves double-expose two compositions and
+  read as mosaic), shortened per range so a kept cutaway
+  still reaches full 3D, no tmix ghosting, kill untouched
+- scene xfade defaults short (fix44: hot 0.25 / medium 0.20 /
+  quiet 0.15), floor/cap at assemble time, freeze-padded
+  outgoing tail drifts instead of sitting frozen, total
+  duration and kill/beat positions unchanged
 - finale picture fade-out (72 frames) matched by a music +
   game-audio afade on BOTH the xfade and concat assemble paths
 """
@@ -60,25 +61,27 @@ def _plan(shots, durations=None):
 
 class CutawayCrossfadeTests(unittest.TestCase):
     def test_crossfade_lengthened_and_min_consistent(self):
-        self.assertEqual(CUTAWAY_CROSSFADE_SECONDS, 0.70)
+        # fix44: 0.30s (was 0.70s; long dissolve = mosaic).
+        self.assertEqual(CUTAWAY_CROSSFADE_SECONDS, 0.30)
         self.assertEqual(MIN_CUTAWAY_FRAMES, 18)
-        # Half-width 0.35s ends >=0.85s before a kill whose
+        # Half-width 0.15s ends well before a kill whose
         # protected window starts 1.2s ahead of it.
         self.assertLessEqual(CUTAWAY_CROSSFADE_SECONDS / 2,
                              1.2 - 0.85 + 1e-9)
 
     def test_fade_seconds_full_where_room(self):
         # Typical head cutaway (0,48) and long finale tail.
-        self.assertEqual(_cutaway_fade_seconds(0, 48, 216), 0.70)
-        self.assertEqual(_cutaway_fade_seconds(300, 600, 600), 0.70)
-        self.assertEqual(_cutaway_fade_seconds(100, 300, 600), 0.70)
+        self.assertEqual(_cutaway_fade_seconds(0, 48, 216), 0.30)
+        self.assertEqual(_cutaway_fade_seconds(300, 600, 600), 0.30)
+        self.assertEqual(_cutaway_fade_seconds(100, 300, 600), 0.30)
 
     def test_fade_seconds_shortened_for_short_ranges(self):
-        # Edge range at the minimum: one fade, 0.40s, plateau kept.
-        self.assertEqual(_cutaway_fade_seconds(0, 18, 216), 0.40)
+        # Edge range at the minimum: one fade; the full 0.30s
+        # (fix44) still keeps the plateau.
+        self.assertEqual(_cutaway_fade_seconds(0, 18, 216), 0.30)
         # Interior range at the minimum: two fades, 0.20s each.
         self.assertEqual(_cutaway_fade_seconds(100, 118, 600), 0.20)
-        self.assertEqual(_cutaway_fade_seconds(100, 130, 600), 0.40)
+        self.assertEqual(_cutaway_fade_seconds(100, 130, 600), 0.30)
 
     def test_every_kept_range_reaches_full_3d_plateau(self):
         for length in range(MIN_CUTAWAY_FRAMES, 240):
@@ -97,24 +100,25 @@ class CutawayCrossfadeTests(unittest.TestCase):
 
     def test_graph_long_centred_fade_and_weak_tmix_window(self):
         graph = _cutaway_graph([(0, 48), (300, 600)], 600)
-        # Fade-out centred on frame 48 (0.8s): starts 0.45s.
-        self.assertIn("fade=t=out:st=0.450000:d=0.700:alpha=1", graph)
-        # Fade-in centred on frame 300 (5.0s): starts 4.65s.
-        self.assertIn("fade=t=in:st=4.650000:d=0.700:alpha=1", graph)
-        # Weak tmix only inside the two fade windows.
-        self.assertIn(f"tmix=frames=2:weights='{TRANSITION_TMIX_WEIGHTS}'",
-                      graph)
-        self.assertIn("between(t,0.450000,1.150000)", graph)
-        self.assertIn("between(t,4.650000,5.350000)", graph)
+        # fix44: short 0.30s fades centred on the boundaries.
+        # Fade-out centred on frame 48 (0.8s): starts 0.65s.
+        self.assertIn("fade=t=out:st=0.650000:d=0.300:alpha=1", graph)
+        # Fade-in centred on frame 300 (5.0s): starts 4.85s.
+        self.assertIn("fade=t=in:st=4.850000:d=0.300:alpha=1", graph)
+        # tmix ghosting abolished (fix44): plain alpha overlay.
+        self.assertNotIn("tmix", graph)
+        self.assertIn("overlay", graph)
+        self.assertIn("lt(t,0.950000)", graph)
+        self.assertIn("gte(t,4.850000)", graph)
         self.assertTrue(graph.endswith("[v];"))
 
 
 class SceneTransitionTests(unittest.TestCase):
     def test_presentation_defaults_lengthened(self):
-        # fix42: lengthened again for smoother scene/camera
-        # switches (was hot 0.55 / medium 0.48 / quiet 0.40).
+        # fix44: short cut-centred fades (was hot 0.65 / medium
+        # 0.58 / quiet 0.50; long dissolves read as mosaic).
         self.assertEqual(TRANSITION_SECONDS,
-                         {"hot": 0.65, "medium": 0.58, "quiet": 0.50})
+                         {"hot": 0.25, "medium": 0.20, "quiet": 0.15})
         shot = _shot(0, 0)
         for tier, expected in TRANSITION_SECONDS.items():
             pres = build_presentation(
@@ -124,8 +128,9 @@ class SceneTransitionTests(unittest.TestCase):
 
     def test_validation_bounds(self):
         base = {"tier": "hot", "energy": 0.5, "factor": 1.0}
-        # Old plans stay valid; fix42 raises the cap to 0.80.
-        for ok in (0.18, 0.45, 0.55, 0.65, 0.70, 0.80):
+        # Old plans stay valid up to the 0.80 validator cap,
+        # even though auto defaults are now <= 0.25 (fix44).
+        for ok in (0.15, 0.18, 0.25, 0.45, 0.65, 0.70, 0.80):
             out = validate_presentation(dict(
                 base, transition={"name": "fade", "duration": ok}))
             self.assertEqual(out["transition"]["duration"], ok)
@@ -135,8 +140,12 @@ class SceneTransitionTests(unittest.TestCase):
 
     def test_plan_transitions_floor_and_cap(self):
         shots = [_shot(0, 0), _shot(1, 240), _shot(2, 480)]
-        # Old-plan 0.18s is floored; 0.70s is capped.
-        plan = _plan(shots, [0.18, 0.70, 0.55])
+        # fix44 assemble floor/cap: 0.12s / 0.30s.  A too-short
+        # 0.05s is floored; an old-plan 0.70s is capped.
+        self.assertEqual(
+            (TRANSITION_MIN_SECONDS, TRANSITION_MAX_SECONDS),
+            (0.12, 0.30))
+        plan = _plan(shots, [0.05, 0.70, 0.55])
         self.assertEqual(
             _plan_transitions(plan),
             [("fade", TRANSITION_MIN_SECONDS),
@@ -161,18 +170,19 @@ class SceneTransitionTests(unittest.TestCase):
         style = {"style": "clean", "grade": 0., "accent": 0.,
                  "effects": {"glint": 0.25}}
         dip = effect_filter(style, _shot(1, 0, length=216))
-        # fix38: partial fog dips (brightness -0.22 max over
-        # 0.3s at both edges), never fade to black.
-        self.assertIn("-0.22*max(0,1-t/0.3)", dip)
-        self.assertIn("-0.22*max(0,(t-3.3000)/0.3)", dip)
+        # fix38/fix43: partial fog dips (brightness -0.16 max
+        # over 0.3s at both edges), never fade to black.
+        self.assertIn("-0.16*max(0,1-t/0.3)", dip)
+        self.assertIn("-0.16*max(0,(t-3.3000)/0.3)", dip)
         self.assertNotIn("fade=t=in:s=0:n=18", dip)
         finale = effect_filter(
             {"style": "clean", "grade": 0., "accent": 0.},
             _shot(3, 0, length=420, finale=True))
-        # Finale fog fade: brightness eases to -0.45 over the
-        # shared FINALE_FADE_FRAMES window, never true black.
+        # Finale fog fade: brightness eases to -0.28 (fix43
+        # dark cap) over the FINALE_FADE_FRAMES window, never
+        # true black.
         start = (420 - FINALE_FADE_FRAMES) / 60
-        self.assertIn(f"-0.45*clip((t-{start:.4f})/"
+        self.assertIn(f"-0.28*clip((t-{start:.4f})/"
                       f"{FINALE_FADE_FRAMES / 60:.4f},0,1)", finale)
         self.assertNotIn("fade=t=out", finale)
 
@@ -240,7 +250,7 @@ class SyntheticAssembleTests(unittest.TestCase):
                      _shot(1, 120, length=120, anchor_at=60),
                      _shot(2, 240, length=120, anchor_at=60,
                            finale=True)]
-            # Old short durations: floored at assemble time.
+            # Short durations inside the fix44 floor/cap.
             plan = _plan(shots, [0.18, 0.24, 0.30])
             candidate, qa = assemble(
                 root, names, music, plan, 0.0, FFMPEG, FFPROBE,

@@ -21,7 +21,7 @@ from .presentation import build_presentation
 
 AUTO_EFFECTS_NAME = "おまかせ"
 SCHEMA = "AC_MONTAGE_AUTO_JUDGMENT_V1"
-MAX_EFFECTS_PER_SHOT = 4
+MAX_EFFECTS_PER_SHOT = 2  # fix44: accents total <=2
 TIERS = ("quiet", "medium", "hot")
 TIER_LABELS = {"quiet": "静か", "medium": "中程度", "hot": "強い"}
 
@@ -87,44 +87,47 @@ def _energy_at(climax_analysis, seconds):
         return None
 
 
-def _shot_effects(tier, energy, index, multi_kill, is_final):
-    """Tier recipe: at most one punctuation after the kill.
+def _shot_effects(tier, energy, index, multi_kill, is_final,
+                  bpm=None):
+    """One punctuation effect chosen for the music/scene (fix44).
 
-    Rebuilt 2026-12-12 from the lolnam / janetto analysis and
-    tightened in fix35 (research/kill-presentation-patterns.md):
-    the references emphasise with camera, speed and glow; the
-    skill light itself is the flash, so an added flash on every
-    kill doubles it.  Flash therefore appears on at most one
-    shot in three (the finale excepted), chroma_leak is out of
-    the normal vocabulary, and the remaining shots carry glint
-    or nothing -- glow/haze in presentation does the rest.
-    Render still caps flash amplitude at 0.12.  Glitch, noise,
-    radial/zoom blur, motion-camera shake and the dark vignette
-    stay out; MAX_EFFECTS_PER_SHOT means the four slots colour /
-    haze / glow / punctuation.
+    Aimin's vocabulary, FFmpeg-feasible subset: flash, chroma
+    leak, zoom/radial blur, spin, film burn, glint, focus blur,
+    light leak.  Fast music gets motion punctuation (zoom/spin),
+    slow music gets light punctuation (flash/chroma/film burn);
+    quiet shots stay almost clean.  Exactly one effect per shot
+    here -- presentation accents share the same <=2 budget in
+    styles_for_plan, so nothing stacks.
     """
     cycle = index % 3
     if tier == "quiet":
-        # Quiet shots: no punctuation at all, at most a faint
-        # sharpening.  Colour/glow/haze carry the look.
         if cycle == 1:
             return _round_effects({"glint": 0.10})
+        if cycle == 2:
+            return _round_effects({"focus_blur": 0.10})
         return {}
+    fast = bpm is not None and bpm >= 140
     if tier == "medium":
-        if cycle == 0:
-            return _round_effects({"flash": 0.16})
-        if cycle == 1:
-            return _round_effects({"glint": 0.15})
-        return {}
-    # Hot: flash on one shot in three, glint or nothing on the
-    # rest.  The finale keeps its single flash punctuation; its
-    # linger is camera pull-back + fade + glow, not extra effects.
-    if is_final or cycle == 0:
+        menu = (("zoom_blur", 0.14), ("glint", 0.15),
+                ("film_burn", 0.14), ("chroma_leak", 0.10),
+                ("vr_light_leak", 0.14), ("flash", 0.14)) if fast \
+            else (("flash", 0.14), ("glint", 0.15),
+                  ("chroma_leak", 0.10), ("film_burn", 0.14),
+                  ("focus_blur", 0.12), ("vr_light_leak", 0.14))
+        name, strength = menu[index % len(menu)]
+        return _round_effects(
+            {name: strength * (0.8 + 0.4 * energy)})
+    # Hot: finale keeps its single flash; the rest rotate by BPM.
+    if is_final:
         return _round_effects({"flash": 0.18})
-    if cycle == 1:
-        return _round_effects({"glint": 0.18})
-    return {}
-
+    menu = (("zoom_blur", 0.18), ("spin_motion", 0.16),
+            ("flash", 0.18), ("chroma_leak", 0.12),
+            ("radial_blur", 0.14)) if fast \
+        else (("flash", 0.18), ("chroma_leak", 0.12),
+              ("film_burn", 0.16), ("zoom_blur", 0.16),
+              ("glint", 0.18))
+    name, strength = menu[index % len(menu)]
+    return _round_effects({name: strength})
 
 def _attach_slow_judgment(row):
     """Mirror the presentation's slow judgment onto the row.
@@ -239,7 +242,7 @@ def build_auto_judgment(plan):
             "tier": tier,
             "tier_label": TIER_LABELS[tier],
             "effects": _shot_effects(tier, energy, index,
-                                     multi_kill, is_final),
+                                     multi_kill, is_final, bpm),
             "presentation": None,  # filled below (needs the row)
             "slow_judgment": None,  # filled below (fix35-D)
             "reasons": reasons,
@@ -359,7 +362,7 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
             row["effects"] = _shot_effects(
                 picked["tier"], row.get("energy", 0.5),
                 row.get("index", 0), bool(row.get("multi_kill")),
-                bool(row.get("is_final")))
+                bool(row.get("is_final")), row.get("bpm"))
             row["presentation"] = build_presentation(
                 shot, row, plan.get("beat_frames") or (),
                 grade_name=picked["grade"],
@@ -386,6 +389,21 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
             raise PlanError("自動判断とショット計画の対応が合いません")
         style["effects"] = _round_effects(dict(row.get("effects") or {}))
         presentation = row.get("presentation")
+        # fix44: presentation accents + punctuation effect share
+        # one budget (<=2).  When slow/zoom/callout/duck already
+        # fill it, the flash/glint punctuation is dropped instead
+        # of stacking a third accent on the kill.
+        selection = (presentation or {}).get("selection") or {}
+        punctuation = {"flash", "chroma_leak", "zoom_blur",
+                       "radial_blur", "spin_motion", "film_burn"}
+        if punctuation & set(style["effects"]) \
+                and len(selection.get("chosen") or []) \
+                >= int(selection.get("budget") or 2):
+            style["effects"] = {
+                k: v for k, v in style["effects"].items()
+                if k not in punctuation}
+            row["reasons"] = list(row.get("reasons") or []) + [
+                "演出を絞るためエフェクト強調は省略"]
         if presentation:
             style["presentation"] = presentation
             if presentation.get("callout"):

@@ -9,8 +9,12 @@ Pins, with synthetic data only:
 - shallow music duck: depth cap 0.35, stop only on the finale /
   drop-aligned final kill, ordinary kills shallow or none;
 - zoom peak phased onto the slow-motion minimum;
-- flash suppressed: one punctuation at most, flash on at most
-  one shot in three (finale excepted), no chroma in auto mode;
+- flash suppressed: one punctuation at most from the effect
+  menu (fix44), flash on at most one shot in three (finale
+  excepted), chroma only as that single punctuation;
+- fix44 accent budget: ordinary kills keep one main accent
+  (usually the slow dip), so duck/zoom/callout are pruned
+  unless they win; the finale stop is never pruned;
 - scene-boundary stillness from the speed profile edges;
 - kill SFX never: sfx_volume is always 0.
 """
@@ -163,25 +167,40 @@ class MusicDuckTests(unittest.TestCase):
         self.assertEqual(MUSIC_DUCK_DEPTH,
                          {"quiet": 0.0, "medium": 0.12, "hot": 0.20})
         for tier in ("quiet", "medium", "hot"):
-            event = _pres(tier=tier)["audio_events"][0]
+            pres = _pres(tier=tier)
+            event = pres["audio_events"][0]
             self.assertFalse(event["stop"], tier)  # hot never stops
-            self.assertEqual(event["depth"], MUSIC_DUCK_DEPTH[tier])
+            # fix44: the duck is an accent; on an ordinary kill
+            # the slow dip (or callout, quiet) wins the one slot
+            # and the duck is pruned to depth 0, never stacked.
+            if "duck" in pres["selection"]["chosen"]:
+                self.assertEqual(event["depth"],
+                                 MUSIC_DUCK_DEPTH[tier])
+            else:
+                if tier != "quiet":
+                    self.assertIn("duck",
+                                  pres["selection"]["dropped"])
+                self.assertEqual(event["depth"], 0.0)
             self.assertLessEqual(event["depth"], 0.35)
 
     def test_stop_only_finale_or_drop_final_kill(self):
         finale = _pres(is_final=True)["audio_events"][0]
         self.assertTrue(finale["stop"])
         self.assertEqual(finale["depth"], 0.35)
-        drop = _pres(climax_aligned=True)["audio_events"][0]
-        self.assertTrue(drop["stop"])
-        self.assertEqual(drop["depth"], 0.35)
-        # Multi-kill alone is not a stop; only its final kill
-        # ducks a little deeper, still under the cap.
+        # A drop-aligned non-finale kill: the slow dip wins the
+        # one accent slot (fix44), so the stop is pruned rather
+        # than stacked on top of the slow.
+        drop_pres = _pres(climax_aligned=True)
+        drop = drop_pres["audio_events"][0]
+        self.assertIn("duck", drop_pres["selection"]["dropped"])
+        self.assertFalse(drop["stop"])
+        self.assertEqual(drop["depth"], 0.0)
+        # Multi-kill alone is not a stop; with the duck pruned
+        # both events stay at depth 0 under the cap.
         events = _pres(shot=_shot(390, (180, 300)),
                        multi_kill=True)["audio_events"]
         self.assertEqual([e["stop"] for e in events], [False, False])
-        self.assertLessEqual(events[-1]["depth"], 0.35)
-        self.assertGreater(events[-1]["depth"], events[0]["depth"])
+        self.assertTrue(all(e["depth"] == 0.0 for e in events))
         # In a finale multi-kill only the final kill stops.
         events = _pres(shot=_shot(510, (180, 240)),
                        multi_kill=True,
@@ -207,31 +226,44 @@ class MusicDuckTests(unittest.TestCase):
 
 class ZoomSyncTests(unittest.TestCase):
     def test_zoom_peak_on_slow_minimum(self):
+        # fix44: on the finale the slow dip + music stop are the
+        # two main accents; the beat zoom (whose peak was phased
+        # onto the slow minimum) is pruned, not stacked.
         pres = _pres(is_final=True, shot=_shot(510, (240,)))
-        beat = pres["beat_motion"]
-        period = 60 / 140
-        self.assertAlmostEqual(beat["period"], period, places=3)
-        # Phase puts the zoom peak at kill + 0.2s (mod period),
-        # exactly where playback is slowest.
-        self.assertAlmostEqual(
-            beat["phase"], ((240 + 12) / FPS) % period, places=3)
-        self.assertEqual(beat["zoom"], 0.02)
-        self.assertEqual(beat["shake_px"], 0.0)
+        self.assertEqual(pres["selection"]["chosen"],
+                         ["slow", "duck"])
+        self.assertIn("zoom", pres["selection"]["dropped"])
+        self.assertNotIn("beat_motion", pres)
+        # The validator still caps any hand-written beat motion:
+        # zoom <= 0.02 and shake forced to 0.
+        out = validate_presentation({"beat_motion": {
+            "period": 60 / 140, "phase": ((240 + 12) / FPS)
+            % (60 / 140), "zoom": 0.035, "shake_px": 5.0}})
+        self.assertEqual(out["beat_motion"]["zoom"], 0.02)
+        self.assertEqual(out["beat_motion"]["shake_px"], 0.0)
 
     def test_zoom_stays_section_boundary_only(self):
         self.assertNotIn("beat_motion", _pres(tier="hot"))
         self.assertNotIn("beat_motion", _pres(tier="quiet"))
+        # Even at a drop boundary the zoom must win an accent
+        # slot; here slow/duck outrank it and it is dropped.
         drop = _pres(tier="medium", climax_aligned=True)
-        self.assertLessEqual(drop["beat_motion"]["zoom"], 0.02)
+        self.assertNotIn("beat_motion", drop)
+        self.assertIn("zoom", drop["selection"]["dropped"])
 
 
 class FlashSuppressionTests(unittest.TestCase):
     def test_one_punctuation_and_no_chroma(self):
+        # fix44 effect menu: exactly one punctuation chosen by
+        # tier/index/music; chroma may appear only as that
+        # single punctuation, capped, never stacked.
         for tier in ("quiet", "medium", "hot"):
             for index in range(9):
                 effects = _shot_effects(tier, 0.9, index, False, False)
                 self.assertLessEqual(len(effects), 1, (tier, index))
-                self.assertNotIn("chroma_leak", effects)
+                if "chroma_leak" in effects:
+                    self.assertEqual(set(effects), {"chroma_leak"})
+                    self.assertLessEqual(effects["chroma_leak"], 0.12)
                 if "flash" in effects:
                     self.assertLessEqual(effects["flash"], 0.18)
 
@@ -241,7 +273,10 @@ class FlashSuppressionTests(unittest.TestCase):
                 "flash" in _shot_effects(tier, 0.9, index,
                                          False, False)
                 for index in range(9))
-            self.assertEqual(flashes, 3, tier)
+            # Menu rotation (fix44): flash twice in nine, i.e.
+            # at most one shot in three.
+            self.assertEqual(flashes, 2, tier)
+            self.assertLessEqual(flashes, 3, tier)
         self.assertEqual(
             sum("flash" in _shot_effects("quiet", 0.9, index,
                                          False, False)
