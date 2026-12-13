@@ -333,7 +333,7 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
         filters.append(
             f"[{angle}:v]trim=start={start:.6f}:end={end:.6f},"
             f"setpts=PTS-STARTPTS,fps={fps},"
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
             f"setsar=1,format=yuv420p,"
             f"tpad=stop=-1:stop_mode=clone,trim=end_frame={frames},"

@@ -87,15 +87,16 @@ class OnePunctuationTests(unittest.TestCase):
 
 
 class GlowCalloutTransitionTests(unittest.TestCase):
-    def test_glow_and_haze_rendered(self):
+    def test_glow_rendered_haze_cut_fix46(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["base"], 0.16)
+        self.assertEqual(pres["glow"]["base"], 0.08)
+        self.assertEqual(pres["glow"]["haze"], 0.0)
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("blend=all_mode=screen:all_opacity=0.1600", vf)
+        self.assertIn("blend=all_mode=screen:all_opacity=0.0800", vf)
         self.assertIn("curves=all='0/0 0.6/0 1/1'", vf)
-        self.assertIn("vignette=angle=0.389:mode=backward", vf)
+        self.assertIn("vignette=angle=0.000:mode=backward", vf)  # haze cut
         self.assertIn("format=gbrp", vf)
 
     def test_callout_six_percent_bottom_left_no_pop(self):

@@ -808,8 +808,8 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         if highlight:
             boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
-            "base": round(0.16 * glow_factor, 4),
-            "kill_boost": round(0.08 * glow_factor * boost_factor, 4),
+            "base": round(0.08 * glow_factor, 4),  # fix46 halved
+            "kill_boost": round(0.05 * glow_factor * boost_factor, 4),
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
@@ -817,7 +817,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             # fix43: 0.23 -> 0.17 (0026 white-washed, luminance 0.36-0.39;
             # fix38 raised 0.14 -> 0.23 for 19:00 corners/centre
             # 0.80-0.99 vs reference 1.18-1.40 bright haze).
-            "haze": round(0.17 * glow_factor, 4),
+            "haze": 0.0,  # fix46: haze layer cut (fog+glow remain)
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).

@@ -7,7 +7,7 @@
 5. Finale stronger smoothing, mist fade capped (-0.28 in fix43, -0.16 since fix45).
 6. Low angles raised (>=24deg), nearClip repair 90.
 7. Loudness measured + linear correction to -14 LUFS.
-8. NVENC CQ24 + 22M cap / libx264 CRF23.
+8. NVENC CQ20 + 35M cap / libx264 CRF18.
 9. HP bars default OFF.
 """
 import inspect
@@ -72,8 +72,8 @@ class CloserCameraCalloutTests(unittest.TestCase):
 class WeakerHazeTests(unittest.TestCase):
     def test_glow_haze_grade_weaker(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["haze"], 0.17)
-        self.assertEqual(pres["glow"]["base"], 0.16)
+        self.assertEqual(pres["glow"]["haze"], 0.0)
+        self.assertEqual(pres["glow"]["base"], 0.08)
         self.assertEqual(UNIFIED_GRADE["balance"],
                          (0.10, 0.015, -0.12))
         vf = effect_filter(
@@ -83,16 +83,17 @@ class WeakerHazeTests(unittest.TestCase):
                       ":rm=0.10:gm=0.015:bm=-0.12", vf)
         self.assertIn("brightness=-0.025", vf)
 
-    def test_replayonly_haze_floor_lower(self):
+    def test_replayonly_haze_cut_fix46(self):
         styles = _replayonly_styles({"shot-001": {}})
         glow = styles["shot-001"]["presentation"]["glow"]
-        self.assertEqual(glow["haze"], 0.18)
-        self.assertEqual(glow["base"], 0.16)
+        self.assertEqual(glow["haze"], 0.0)
+        self.assertEqual(glow["base"], 0.08)
 
     def test_fog_weaker_and_near_clip(self):
-        self.assertEqual(MODEST_FX["depthFogIntensity"], 0.14)
-        self.assertEqual(MODEST_FX["heightFogIntensity"], 0.08)
-        self.assertEqual(FINALE_FX["depthFogIntensity"], 0.22)
+        self.assertEqual(MODEST_FX["depthFogIntensity"], 0.08)
+        self.assertEqual(MODEST_FX["heightFogIntensity"], 0.0)
+        self.assertFalse(MODEST_FX["heightFogEnabled"])
+        self.assertEqual(FINALE_FX["depthFogIntensity"], 0.12)
         self.assertEqual(NEAR_CLIP_MODEST, 90.0)
         values = modest_fx_values({"nearClip": 10.0})
         self.assertEqual(values["nearClip"], 90.0)
@@ -101,25 +102,25 @@ class WeakerHazeTests(unittest.TestCase):
 class ShotLengthTests(unittest.TestCase):
     def test_target_range_by_importance(self):
         self.assertLessEqual(target_shot_seconds(["assist"], 0.5, 0),
-                             3.65)
+                             4.75)
         single_low = target_shot_seconds(["kill"], 0.0, 1)
         single_high = target_shot_seconds(["kill"], 1.0, 1)
         self.assertLess(single_low, single_high)
         self.assertGreaterEqual(
-            target_shot_seconds(["kill", "kill"], 0.5, 1), 5.9)
+            target_shot_seconds(["kill", "kill"], 0.5, 1), 7.0)
         self.assertGreaterEqual(
-            target_shot_seconds(["kill"] * 3, 0.5, 1), 6.25)
+            target_shot_seconds(["kill"] * 3, 0.5, 1), 8.0)
         for roles in (["kill"], ["kill", "kill"], ["assist"]):
             for index in range(8):
                 value = target_shot_seconds(roles, 0.5, index)
-                self.assertTrue(3.5 <= value <= 6.5, value)
+                self.assertTrue(4.5 <= value <= 9.0, value)  # fix46 long takes
 
     def test_importance_caps_span_range(self):
         pref = Preferences()
         self.assertEqual(importance_lengths(["assist"], pref),
-                         (2.7, 0.8))
+                         (3.375, 0.8))
         pre, post = importance_lengths(["kill"] * 3, pref)
-        self.assertAlmostEqual(pre + post, 6.5)
+        self.assertAlmostEqual(pre + post, 7.75)
 
 
 class WarpOverlapTests(unittest.TestCase):
@@ -206,14 +207,13 @@ class LoudnessTests(unittest.TestCase):
 
 
 class EncodeAndHpTests(unittest.TestCase):
-    def test_cq24_crf23(self):
-        self.assertIn("24", ENCODE_NVENC)
-        self.assertIn("22M", ENCODE_NVENC)
-        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "23")
+    def test_cq20_crf18(self):
+        self.assertIn("20", ENCODE_NVENC)
+        self.assertIn("35M", ENCODE_NVENC)
+        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "18")
         names = [name for name, _head in media.NVENC_PROFILES]
-        self.assertIn("p5_hq_vbr_cq24", names)
-        self.assertFalse(any("cq21" in n or "qp21" in n
-                             for n in names))
+        self.assertIn("p5_hq_vbr_cq20", names)
+        self.assertTrue(any("cq21" in n for n in names))  # fallback rung
 
     def test_hp_bars_default_off(self):
         default = inspect.signature(

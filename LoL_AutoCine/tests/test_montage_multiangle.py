@@ -515,7 +515,8 @@ class ProduceMultiangleTests(unittest.TestCase):
         out = self.root / "both.mp4"
         with patch.object(production, "capture_shots_with_multiangle",
                           side_effect=self._fake_unified) as unified:
-            result = produce(dict(self.project), out, self.ff, self.fp,
+            result = produce(dict(self.project, multiangle=True), out,
+                             self.ff, self.fp,
                              capture=self.opts, preset="clean")
         unified.assert_called_once()
         self.assertTrue(Path(result["output"]).is_file())
@@ -558,7 +559,8 @@ class ProduceMultiangleTests(unittest.TestCase):
         logs = []
         with patch.object(production, "capture_shots_with_multiangle",
                           side_effect=unified_fail):
-            result = produce(dict(self.project), out, self.ff, self.fp,
+            result = produce(dict(self.project, multiangle=True), out,
+                             self.ff, self.fp,
                              capture=self.opts, preset="clean",
                              progress=logs.append)
         self.assertTrue(Path(result["output"]).is_file())
@@ -585,15 +587,19 @@ class ProduceMultiangleTests(unittest.TestCase):
 
 
 class DesktopFlagTests(unittest.TestCase):
-    def test_project_from_fields_default_on(self):
-        self.assertTrue(project_from_fields(_values())["multiangle"])
+    def test_project_from_fields_default_off_fix46(self):
+        self.assertFalse(project_from_fields(_values())["multiangle"])
+        self.assertTrue(project_from_fields(
+            _values(multiangle=True))["multiangle"])
         self.assertFalse(project_from_fields(
             _values(multiangle=False))["multiangle"])
         with self.assertRaises(ValueError):
             project_from_fields(_values(multiangle="yes"))
 
     def test_preset_default_and_roundtrip(self):
-        self.assertTrue(validate_preset_values({})["multiangle"])
+        self.assertFalse(validate_preset_values({})["multiangle"])  # fix46 default OFF
+        self.assertTrue(validate_preset_values(
+            {"multiangle": True})["multiangle"])  # explicit saved ON kept
         self.assertFalse(validate_preset_values(
             {"multiangle": False})["multiangle"])
         with self.assertRaises(ValueError):
@@ -615,7 +621,7 @@ HAS_DISPLAY = _has_display()
 
 @unittest.skipUnless(HAS_DISPLAY, "no display (run under xvfb-run)")
 class GuiCheckboxTests(unittest.TestCase):
-    def test_checkbox_default_on_and_preset_restore(self):
+    def test_checkbox_default_off_and_preset_restore(self):
         import tkinter as tk
         from montage_studio.desktop import Studio
         root = tk.Tk()
@@ -623,7 +629,7 @@ class GuiCheckboxTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 studio = Studio(root, projects_dir=td)
                 root.update_idletasks()
-                self.assertTrue(studio.multiangle.get())
+                self.assertFalse(studio.multiangle.get())  # fix46 default OFF
                 texts = []
 
                 def walk(widget):

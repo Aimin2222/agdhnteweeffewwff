@@ -70,9 +70,10 @@ PRESET_DEFAULTS = {
     "include_deaths": False, "auto_clock": False, "auto_sync": False,
     "same_match": False, "climax_align": True,
     "music_section_auto": True, "callout": False,
-    # Multi-angle version (Aimin 2026-12-12): default ON, the
-    # checkbox on the main screen turns it off.
-    "multiangle": True,
+    # Multi-angle version: fix46 default OFF (Aimin
+    # 2026-12-13); the checkbox on the main screen turns it on.
+    # Saved presets keep their explicit values.
+    "multiangle": False,
     # Replay-only version (Aimin 2026-12-12): default ON, the
     # checkbox on the main screen turns it off.
     "replayonly": True,

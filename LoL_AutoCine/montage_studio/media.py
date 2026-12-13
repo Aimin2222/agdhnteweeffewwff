@@ -646,17 +646,22 @@ _DRIVER_VERSION_CACHE={"known":False,"value":None}
 # is (profile name for QA/logs, codec-head args after -c:v).
 # fix43: CQ21 -> CQ24 + 22M cap (0026 still 34Mbps at CQ21;
 # target ~20Mbps).  Fallback rungs move +3 likewise.
+# fix46: Aimin 2026-12-13 says replay picture looks coarse;
+# quality first again: CQ20 + 35M cap (expect roughly
+# 28-35Mbps / ~1.5x the fix43 file size at 1080p60 game
+# footage; segment + assemble are two encodes, so the cap
+# must not starve either).  Fallback rungs +1 CQ.
 NVENC_PROFILES=(
-    ("p5_hq_vbr_cq24",
-     ("-preset","p5","-tune","hq","-rc","vbr","-cq","24","-b:v","0","-maxrate","22M","-bufsize","44M")),
-    ("p4_vbr_cq25_bf0",
-     ("-preset","p4","-rc","vbr","-cq","25","-b:v","0","-maxrate","22M","-bufsize","44M","-bf","0")),
-    ("medium_vbr_hq_cq25",
-     ("-preset","medium","-rc","vbr_hq","-cq","25","-b:v","0","-maxrate","22M","-bufsize","44M")),
-    ("medium_constqp_qp24",
-     ("-preset","medium","-rc","constqp","-qp","24")),
-    ("minimal_b12m",
-     ("-b:v","12M")),
+    ("p5_hq_vbr_cq20",
+     ("-preset","p5","-tune","hq","-rc","vbr","-cq","20","-b:v","0","-maxrate","35M","-bufsize","70M")),
+    ("p4_vbr_cq21_bf0",
+     ("-preset","p4","-rc","vbr","-cq","21","-b:v","0","-maxrate","35M","-bufsize","70M","-bf","0")),
+    ("medium_vbr_hq_cq21",
+     ("-preset","medium","-rc","vbr_hq","-cq","21","-b:v","0","-maxrate","35M","-bufsize","70M")),
+    ("medium_constqp_qp20",
+     ("-preset","medium","-rc","constqp","-qp","20")),
+    ("minimal_b20m",
+     ("-b:v","20M")),
 )
 
 # Video tail shared by every adopted profile in production (the
@@ -740,47 +745,47 @@ NVENC_PROBE_CANDIDATES=(
       for name,head in NVENC_PROFILES),
     # Production-form variants: nv12 / explicit GPU / old and new
     # presets / constqp, vbr and cbr / explicit profile+level.
-    ("p5_hq_vbr_cq24_nv12_mp4",
+    ("p5_hq_vbr_cq20_nv12_mp4",
      _P5_HEAD,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_vbr_hq_cq25_nv12_gpu0_mp4",
+    ("medium_vbr_hq_cq21_nv12_gpu0_mp4",
      _MEDIUM_VBR_HQ_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_constqp_qp24_nv12_gpu0_high42_mp4",
+    ("medium_constqp_qp20_nv12_gpu0_high42_mp4",
      _MEDIUM_CONSTQP_HEAD+_GPU0+("-profile:v","high",
                                  "-level:v","4.2"),
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("fast_vbr_cq25_nv12_gpu0_mp4",
-     ("-preset","fast","-rc","vbr","-cq","25","-b:v","0","-bf","0")
+    ("fast_vbr_cq21_nv12_gpu0_mp4",
+     ("-preset","fast","-rc","vbr","-cq","21","-b:v","0","-bf","0","-maxrate","35M","-bufsize","70M")
      +_GPU0,_NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("slow_constqp_qp24_nv12_gpu0_mp4",
-     ("-preset","slow","-rc","constqp","-qp","24")+_GPU0,
+    ("slow_constqp_qp20_nv12_gpu0_mp4",
+     ("-preset","slow","-rc","constqp","-qp","20")+_GPU0,
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_cbr_b12m_nv12_gpu0_mp4",
-     ("-preset","medium","-rc","cbr","-b:v","12M",
-      "-maxrate","12M","-bufsize","24M")+_GPU0,
+    ("medium_cbr_b20m_nv12_gpu0_mp4",
+     ("-preset","medium","-rc","cbr","-b:v","20M",
+      "-maxrate","20M","-bufsize","40M")+_GPU0,
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("medium_constqp_qp24_delay0_nv12_gpu0_mp4",
+    ("medium_constqp_qp20_delay0_nv12_gpu0_mp4",
      _MEDIUM_CONSTQP_HEAD+_GPU0+("-delay","0"),
      _NVENC_TAIL_NV12,_NVENC_PROBE_INPUT,(),"mp4",False),
-    ("minimal_b12m_nv12_gpu0_mp4",
+    ("minimal_b20m_nv12_gpu0_mp4",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,(),"mp4",False),
     # Tail isolation with the minimal head: if one tail option is
     # what the driver/build rejects, exactly one of these passes
     # and production simply omits that option.
-    ("minimal_b12m_nv12_gpu0_no_timescale_mp4",
+    ("minimal_b20m_nv12_gpu0_no_timescale_mp4",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12_NO_TIMESCALE,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("minimal_b12m_nv12_gpu0_no_scenecut_mp4",
+    ("minimal_b20m_nv12_gpu0_no_scenecut_mp4",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12_NO_SCENECUT,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("minimal_b12m_nv12_gpu0_no_threads_mp4",
+    ("minimal_b20m_nv12_gpu0_no_threads_mp4",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12_NO_THREADS,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("minimal_b12m_gpu0_notail_nv12_mp4",
+    ("minimal_b20m_gpu0_notail_nv12_mp4",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_MINIMAL_NV12,
      _NVENC_PROBE_INPUT,(),"mp4",False),
-    ("minimal_b12m_notail_yuv420p_mp4",
+    ("minimal_b20m_notail_yuv420p_mp4",
      _MINIMAL_HEAD,_NVENC_TAIL_MINIMAL_YUV420P,
      _NVENC_PROBE_INPUT,(),"mp4",False),
     # Diagnostic inputs (Trial-style color/1-frame, -vf nv12,
@@ -790,17 +795,17 @@ NVENC_PROBE_CANDIDATES=(
     ("trial_color_p5_1frame",
      _P5_HEAD,_NVENC_VIDEO_TAIL,"color=s=1920x1080:r=60:d=0.1",
      ("-frames:v","1","-an"),"null",True),
-    ("vf_nv12_medium_constqp_qp24_gpu0",
+    ("vf_nv12_medium_constqp_qp20_gpu0",
      _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
      _NVENC_PROBE_INPUT,("-vf","format=nv12","-an"),"mp4",True),
-    ("color720p30_medium_constqp_qp24_nv12_gpu0",
+    ("color720p30_medium_constqp_qp20_nv12_gpu0",
      _MEDIUM_CONSTQP_HEAD+_GPU0,_NVENC_TAIL_NV12,
      "color=s=1280x720:r=30:d=0.5",("-an",),"mp4",True),
-    ("testsrc720p30_minimal_b12m_nv12_gpu0",
+    ("testsrc720p30_minimal_b20m_nv12_gpu0",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_NV12,
      "testsrc2=size=1280x720:rate=30:duration=0.5",
      ("-an",),"mp4",True),
-    ("color360p30_1frame_minimal_b12m_gpu0_notail_nv12",
+    ("color360p30_1frame_minimal_b20m_gpu0_notail_nv12",
      _MINIMAL_HEAD+_GPU0,_NVENC_TAIL_MINIMAL_NV12,
      "color=s=640x360:r=30:d=0.1",
      ("-frames:v","1","-an"),"null",True),
@@ -1412,7 +1417,7 @@ def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
     dst=prepare_candidate(dst)
     grade=shot["grade"]; contrast=1+grade*.12; sat=1+grade*.08
     # fix33: pin SAR/format before pad (see production_render).
-    vf=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2,"
+    vf=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,"
         "setsar=1,format=yuv420p,"
         "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
         f"eq=contrast={contrast:.5f}:saturation={sat:.5f},format=yuv420p,"
@@ -1421,7 +1426,7 @@ def _render_shot(source,shot,dst,ffmpeg,progress_fraction=None):
     # One shot per process, normalized H264 + lossless PCM, bounded threads.
     call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",_sec(shot["source_start"]),
         "-protocol_whitelist","file,pipe","-i",source,"-t",d,"-map","0:v:0","-map","0:a:0","-vf",vf,"-af",af,
-        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","23",
+        "-filter_threads","2","-threads","4","-c:v","libx264","-preset","fast","-crf","18",
         "-pix_fmt","yuv420p","-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000",
         "-ac","2",dst],timeout=1200,progress_fraction=progress_fraction,
         total_seconds=float(d) if progress_fraction is not None else None)

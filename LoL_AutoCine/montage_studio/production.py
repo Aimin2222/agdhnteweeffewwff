@@ -665,12 +665,12 @@ def _replayonly_styles(styles):
                        "balance":list(UNIFIED_GRADE["balance"])}
         glow=pres.get("glow")
         if not isinstance(glow,dict):
-            pres["glow"]={"base":0.16,"kill_boost":0.05,
-                          "decay_seconds":1.2,"haze":0.18}
+            pres["glow"]={"base":0.08,"kill_boost":0.05,
+                          "decay_seconds":1.2,"haze":0.0}
         else:
-            glow["base"]=max(float(glow.get("base") or 0),0.14)
-            # fix38: haze floor 0.16 -> 0.23 (corners/centre).
-            glow["haze"]=max(float(glow.get("haze") or 0),0.17)
+            glow["base"]=max(float(glow.get("base") or 0),0.08)
+            # fix46: no haze floor (layer cut, harsh review).
+            glow["haze"]=0.0
     return out
 
 
@@ -1276,7 +1276,7 @@ def _music_only_parent(out, project, effects, callout,
         # fix45: keys added after the parent was produced (hp_bars
         # joined the snapshot in fix45) compare by their default,
         # so an old bundle without the key still matches.
-        defaults = {"hp_bars": False, "multiangle": True,
+        defaults = {"hp_bars": False, "multiangle": False,
                     "replayonly": True}
         if any(old_project.get(k, defaults.get(k))
                != project.get(k, defaults.get(k)) for k in keys):
@@ -1422,12 +1422,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     shorts_out=shorts_root=None
     if mode=="both":
         shorts_out,shorts_root=_shorts_paths(out)
-    # Multi-angle (Aimin 2026-12-12): default ON whenever 3D
-    # filming happens; the checkbox turns it off.  A name clash
+    # Multi-angle: fix46 default OFF (Aimin 2026-12-13), so
+    # no direction takes are filmed unless explicitly enabled
+    # (faster production).  A name clash
     # on <stem>_multiangle.mp4 disables only the multi-angle
     # version -- a failed extra viewpoint never stops the
     # normal montage.
-    multi_enabled=project.get("multiangle",True)
+    multi_enabled=project.get("multiangle",False)
     multi_out=multi_root=None;multi_path_error=None
     if multi_enabled and opts is not None and opts["scope"]!="scan":
         try:

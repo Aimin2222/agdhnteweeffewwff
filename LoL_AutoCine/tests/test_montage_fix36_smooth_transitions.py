@@ -12,6 +12,8 @@
   game-audio afade on BOTH the xfade and concat assemble paths
 """
 import math
+import os
+from unittest.mock import patch
 import shutil
 import struct
 import subprocess
@@ -357,8 +359,10 @@ class SyntheticAssembleTests(unittest.TestCase):
                  "testsrc2=s=320x180:r=60:d=1",
                  "-c:v", "libx264", "-pix_fmt", "yuv420p",
                  str(take)], check=True)
-            out, method = _stabilized_capture(
-                take, FFMPEG, root / "segment.mov")
+            with patch.dict(os.environ,
+                            {"MONTAGE_STABILIZE": "1"}):
+                out, method = _stabilized_capture(
+                    take, FFMPEG, root / "segment.mov")
             if out is None:
                 self.skipTest(f"no stabilize filter here: {method}")
             self.assertIn(method, ("vidstab", "deshake"))

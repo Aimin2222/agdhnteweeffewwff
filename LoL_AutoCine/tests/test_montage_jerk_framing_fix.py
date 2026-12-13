@@ -5,7 +5,7 @@ Synthetic fixtures only (no real player names).  Covers:
   overhead angle (52deg, 1.5x distance) and descends slowly;
 - fixed_auto films at exactly 1x (no lolnam slow envelope) and
   with a wider FOV;
-- auto capture films only finale + biggest highlight;
+- auto capture films every filmable shot (fix46, HUD-free);
 - short (<0.3s) cutaway blinks are dropped, boundaries crossfade;
 - vignette angle is faint, non-decreasing and capped
   (measured FFmpeg
@@ -115,23 +115,23 @@ def _hand_plan(shots):
 
 
 class AutoSelectionTests(unittest.TestCase):
-    def test_only_finale_and_highlight_filmed(self):
+    def test_all_filmable_shots_filmed_fix46(self):
         shots = [_shot("shot-001", 0), _shot("shot-002", 216),
                  _shot("shot-003", 432, kills=2),
                  _shot("shot-004", 648)]
         rows = capture_selection(_hand_plan(shots), "auto")
         self.assertEqual([r["selected"] for r in rows],
-                         [False, False, True, True])
+                         [True, True, True, True])
         self.assertEqual(rows[2]["capture_role"], "highlight")
         self.assertEqual(rows[3]["capture_role"], "finale")
-        self.assertIn("録画中心", rows[0]["reason"])
+        self.assertEqual(rows[0]["capture_role"], "scene")
 
     def test_tie_highlight_is_earliest(self):
         shots = [_shot("shot-001", 0), _shot("shot-002", 216),
                  _shot("shot-003", 432)]
         rows = capture_selection(_hand_plan(shots), "auto")
         self.assertEqual([r["selected"] for r in rows],
-                         [True, False, True])
+                         [True, True, True])  # fix46: all filmed
 
     def test_all_scope_unchanged(self):
         shots = [_shot("shot-001", 0), _shot("shot-002", 216)]
@@ -153,10 +153,10 @@ class CutawayTests(unittest.TestCase):
         self.assertIn("fade=t=in", graph)
         self.assertIn("alpha=1", graph)
         self.assertIn("[v]", graph)
-        # Boundary-centred 0.70s crossfade: fade-in starts
-        # 0.35s before frame 300 (5.0s), i.e. at 4.65s.
-        self.assertIn("st=4.650000", graph)
-        self.assertIn("d=0.700", graph)
+        # Boundary-centred 0.30s crossfade (fix44): fade-in
+        # starts 0.15s before frame 300 (5.0s), i.e. 4.85s.
+        self.assertIn("st=4.850000", graph)
+        self.assertIn("d=0.300", graph)
 
 
 class VignetteTests(unittest.TestCase):

@@ -161,24 +161,23 @@ class MakePlanClimaxTestCase(unittest.TestCase):
              "victim": "B", "assisters": []},
         ]
         imp = impacts(events, ["A"], sync, 3600)
-        beats = [t / 2 for t in range(17)]  # every 0.5s, 0-8s
-        return make_plan(imp, sync, 3600, beats, 480,
+        beats = [t / 2 for t in range(21)]  # every 0.5s, 0-10s
+        return make_plan(imp, sync, 3600, beats, 600,
                          Preferences(), climax_frame=climax_frame)
 
     def test_final_kill_aligns_to_drop(self):
         base = self._plan()
-        # fix43 shot lengths: first shot shorter, finale anchor
-        # earlier than the old uniform timing.
+        # fix46 long takes: anchors later than fix43 timing.
         self.assertEqual([s["anchor_output"] for s in base["shots"]],
-                         [180, 360])
-        aligned = self._plan(climax_frame=420)
+                         [270, 540])
+        aligned = self._plan(climax_frame=480)
         anchors = [s["anchor_output"] for s in aligned["shots"]]
-        # Only the final shot moves, onto the drop (7.0s = frame 420).
-        self.assertEqual(anchors[0], 180)
-        self.assertEqual(anchors[1], 420)
-        self.assertEqual(aligned["climax_frame"], 420)
+        # Only the final shot moves, onto the drop (8.0s = frame 480).
+        self.assertEqual(anchors[0], 270)
+        self.assertEqual(anchors[1], 480)
+        self.assertEqual(aligned["climax_frame"], 480)
         self.assertTrue(aligned["climax_finale"]["used"])
-        self.assertEqual(aligned["climax_finale"]["finale_beat"], 420)
+        self.assertEqual(aligned["climax_finale"]["finale_beat"], 480)
         self.assertFalse(aligned["shots"][0]["climax_aligned"])
         self.assertTrue(aligned["shots"][1]["climax_aligned"])
 

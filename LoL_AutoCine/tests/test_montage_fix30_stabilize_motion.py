@@ -7,6 +7,8 @@ reduce the measured acceleration, and the diagnostics must see
 the jerk without any director samples.
 """
 import json
+import os
+from unittest.mock import patch
 import shutil
 import subprocess
 import sys
@@ -78,8 +80,9 @@ class StabilizeTests(unittest.TestCase):
         make_shaky(shaky)
         before = camera_diagnostics.measure_video_motion(shaky, FFMPEG)
         self.assertIsNotNone(before)
-        out, method = _stabilized_capture(
-            shaky, FFMPEG, self.root / "segment.mov")
+        with patch.dict(os.environ, {"MONTAGE_STABILIZE": "1"}):
+            out, method = _stabilized_capture(
+                shaky, FFMPEG, self.root / "segment.mov")
         if out is None:
             self.skipTest(f"no stabilize filter here: {method}")
         self.assertIn(method, ("vidstab", "deshake"))
@@ -110,7 +113,8 @@ class StabilizeTests(unittest.TestCase):
                 "events": [{"output_frame": 150, "role": "kill"}]}
         report = {}
         dst = self.root / "segment.mov"
-        render_segment(str(recording), shot, dst, FFMPEG,
+        with patch.dict(os.environ, {"MONTAGE_STABILIZE": "1"}):
+            render_segment(str(recording), shot, dst, FFMPEG,
                        {"style": "clean", "grade": 0., "accent": 0.},
                        capture=str(capture), stabilize_report=report,
                        source_has_audio=False)
@@ -184,19 +188,19 @@ class MotionMeasureTests(unittest.TestCase):
 
 
 class TransitionAndTailTests(unittest.TestCase):
-    def test_crossfade_lengthened(self):
-        self.assertEqual(CUTAWAY_CROSSFADE_SECONDS, 0.70)
+    def test_crossfade_short_fix44(self):
+        self.assertEqual(CUTAWAY_CROSSFADE_SECONDS, 0.30)
         graph = _cutaway_graph([(0, 48), (300, 600)], 600)
-        # Boundary-centred: fade-in starts 0.35s before frame 300.
-        self.assertIn("st=4.650000", graph)
+        # Boundary-centred: fade-in starts 0.15s before frame 300.
+        self.assertIn("st=4.850000", graph)
 
     def test_post_kill_tail_about_one_second(self):
         prefs = Preferences()
         self.assertEqual(prefs.post, 1.0)
         self.assertEqual(importance_lengths(["kill"], prefs),
-                         (4.0, 1.0))
+                         (5.25, 1.3))  # fix46 long take
         pre, post = importance_lengths(["kill", "kill"], prefs)
-        self.assertEqual((pre, post), (5.0, 1.5))
+        self.assertEqual((pre, post), (5.75, 1.4))
         pre, post = importance_lengths(["assist"], prefs)
         self.assertAlmostEqual(post, 0.8)
         # Finale linger stays long.

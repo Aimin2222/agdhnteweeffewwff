@@ -158,7 +158,7 @@ class PresetSaveLoadTests(unittest.TestCase):
 
     def test_bad_effects_raise(self):
         with self.assertRaises(ValueError):
-            validate_preset_values({"effects": {"spin_motion": 0.5}})
+            validate_preset_values({"effects": {"not_an_effect": 0.5}})
         with self.assertRaises(ValueError):
             validate_preset_values({"effects": {"flash": 1.5}})
         with self.assertRaises(ValueError):

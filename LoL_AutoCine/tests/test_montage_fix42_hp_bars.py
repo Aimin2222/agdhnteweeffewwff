@@ -71,11 +71,11 @@ class SmoothTransitionTests(unittest.TestCase):
             {"glitch": 0.5, "grain": 0.5}, shot, (1920, 1080))
         self.assertEqual(filters, [])
 
-    def test_transitions_smooth_and_longer(self):
+    def test_transitions_smooth_short_cuts_fix44(self):
         from montage_studio.presentation import (
             TRANSITION_CYCLE, TRANSITION_SECONDS)
         self.assertEqual(TRANSITION_CYCLE, ("fade", "dissolve"))
-        self.assertGreaterEqual(min(TRANSITION_SECONDS.values()), 0.50)
+        self.assertLessEqual(max(TRANSITION_SECONDS.values()), 0.25)  # short cuts, no mosaic dissolve
 
     def test_dof_defaults_on_for_filming(self):
         from montage_studio.render_fx import MODEST_FX, FINALE_FX

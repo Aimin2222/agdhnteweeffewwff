@@ -76,18 +76,18 @@ MODEST_FX = {
     "depthFogEnabled": True,
     "depthFogStart": 2800.0,
     "depthFogEnd": 6500.0,
-    "depthFogIntensity": 0.14,
+    "depthFogIntensity": 0.08,  # fix46: fog/haze/glow triple-stack cut
     "depthFogColor": {"r": 0.58, "g": 0.66, "b": 0.70, "a": 1.0},
-    "heightFogEnabled": True,
+    "heightFogEnabled": False,  # fix46: one fog layer cut
     "heightFogStart": 100.0,
     "heightFogEnd": 1400.0,
-    "heightFogIntensity": 0.08,
+    "heightFogIntensity": 0.0,  # fix46 layer cut
     "heightFogColor": {"r": 0.56, "g": 0.63, "b": 0.67, "a": 1.0},
     "depthOfFieldEnabled": True,
     "depthOfFieldDebug": False,
-    "depthOfFieldCircle": 6.0,
+    "depthOfFieldCircle": 2.5,  # fix46: was 6.0, edges melted
     "depthOfFieldMid": 1250.0,
-    "depthOfFieldWidth": 1000.0,
+    "depthOfFieldWidth": 1600.0,  # fix46: wider sharp band
     "depthOfFieldNear": 450.0,
     "depthOfFieldFar": 3800.0,
 }
@@ -103,9 +103,9 @@ SUN_BLEND_FRACTION = 0.25
 # Finale take state (fix40): fog a little denser and DOF a
 # little wider for the lingering last shot; still modest.
 FINALE_FX = {
-    "depthFogIntensity": 0.22,
-    "heightFogIntensity": 0.12,
-    "depthOfFieldCircle": 8.0,
+    "depthFogIntensity": 0.12,
+    "heightFogIntensity": 0.0,
+    "depthOfFieldCircle": 3.5,
 }
 
 # fix41: boolean visibility fields in the render schema.

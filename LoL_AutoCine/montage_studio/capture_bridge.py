@@ -109,7 +109,7 @@ def choose_scene_camera(roles, span_seconds, is_finale, approved_styles,
         # event records carry no champion coordinates, so the
         # camera cannot be aimed at the killer/victim midpoint
         # without a live-position read at filming time.
-        params.update({"third_dist": 1600.0, "third_elev": 44.0,
+        params.update({"third_dist": 1250.0, "third_elev": 44.0,
                        "dist_scale": 1.0})
     if style != preference[0]:
         reason += f"（{preference[0]}未承認のため{style}）"
@@ -480,7 +480,7 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
         if req["event_roles"].count("kill") == 0 and not is_finale \
                 and "third_dist" not in overrides:
             # Same widened framing as the normal assist/death take.
-            params.update({"third_dist": 1600.0, "third_elev": 44.0,
+            params.update({"third_dist": 1250.0, "third_elev": 44.0,
                            "dist_scale": 1.0})
         params.update(overrides)
         # Angular-speed cap, sign preserved (reverse orbit).
@@ -517,7 +517,7 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
                    # (52 degrees, 1.5x distance) and the +8
                    # degree fixed-auto FOV keeps the target
                    # near centre with the fight around it.
-                   third_dist=params.get("third_dist", 1080.0),
+                   third_dist=params.get("third_dist", 820.0),  # fix46: subject 20-25% frame height (was 1080, ~15%)
                    third_elev=params.get("third_elev", 38.0),
                    # Azimuth offset (opposite side / side view):
                    # Template.third_yaw is honoured by the core

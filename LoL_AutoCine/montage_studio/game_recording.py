@@ -42,8 +42,10 @@ import os
 __all__ = [
     "GAME_RECORDING_BLOCKERS_JA",
     "GameRecordingSession",
+    "adapt_game_recording_take",
     "build_recording_request",
     "game_recording_enabled",
+    "probe_game_recording",
 ]
 
 _ENV_VAR = "MONTAGE_GAME_RECORDING"
@@ -217,3 +219,93 @@ class GameRecordingSession:
     def __exit__(self, exc_type, exc, tb) -> bool:
         self.stop()
         return False
+
+
+# fix46 wiring advance (harsh review #7): the take adapter.
+# Design decided there: game audio falls back to the dor
+# recording audio (segment audio already comes from the
+# recording), and QA evidence is synthesized from an ffprobe
+# of the recorded file (duration / frame count / resolution)
+# instead of rig observations.  What remains unverified is
+# only the real-machine output shape (webm path semantics);
+# the env gate stays default OFF until a PC probe confirms
+# probe_game_recording() accepts a real game-recorded file.
+def probe_game_recording(path, ffprobe, *, expected_seconds,
+                         fps=60, width=1920, height=1080):
+    """ffprobe evidence for a game-recorded file, or raise.
+
+    Returns {duration, frames, width, height, codec} when the
+    file really is a full-size ~60fps video of the expected
+    length (tolerance 0.35s / 2% frames); ValueError with a
+    Japanese reason otherwise -- never a guessed pass."""
+    import json as _json
+    import subprocess as _sp
+    from fractions import Fraction as _Frac
+    expected = _finite(expected_seconds, "expected_seconds")
+    if expected <= 0:
+        raise ValueError("expected_seconds が不正です")
+    proc = _sp.run(
+        [str(ffprobe), "-hide_banner", "-v", "error",
+         "-protocol_whitelist", "file,pipe",
+         "-select_streams", "v:0", "-count_frames",
+         "-show_entries",
+         "stream=codec_name,width,height,avg_frame_rate,nb_read_frames",
+         "-show_entries", "format=duration",
+         "-of", "json", str(path)],
+        capture_output=True, text=True, timeout=300)
+    if proc.returncode:
+        raise ValueError(
+            "ゲーム側録画をffprobeで読めません: "
+            + (proc.stderr or "")[-300:])
+    try:
+        info = _json.loads(proc.stdout)
+        stream = info["streams"][0]
+        duration = float(info["format"]["duration"])
+        frames = int(stream["nb_read_frames"])
+        w, h = int(stream["width"]), int(stream["height"])
+        rate = float(_Frac(stream["avg_frame_rate"]))
+    except Exception as exc:
+        raise ValueError(f"ゲーム側録画のprobe結果が不正です: {exc}")
+    if (w, h) != (width, height):
+        raise ValueError(
+            f"ゲーム側録画の解像度が違います: {w}x{h}（期待 {width}x{height}）")
+    if abs(duration - expected) > 0.35:
+        raise ValueError(
+            f"ゲーム側録画の長さが違います: {duration:.2f}秒"
+            f"（期待 {expected:.2f}秒）")
+    want_frames = expected * fps
+    if abs(frames - want_frames) > max(12, want_frames * 0.02):
+        raise ValueError(
+            f"ゲーム側録画のフレーム数が違います: {frames}"
+            f"（期待 約{want_frames:.0f}）")
+    if abs(rate - fps) > 1.0:
+        raise ValueError(f"ゲーム側録画のfpsが違います: {rate}")
+    return {"duration": duration, "frames": frames,
+            "width": w, "height": h, "fps": rate,
+            "codec": stream.get("codec_name")}
+
+
+def adapt_game_recording_take(path, ffprobe, *, shot_id,
+                              expected_seconds, kill_offsets=()):
+    """Take-evidence dict for a game-recorded take (fix46).
+
+    Shape mirrors what production records for a conventional
+    take closely enough for diagnostics/QA: source marker,
+    probe evidence, event offsets as planned (enforceFrameRate
+    output is frame-stepped from startTime, so kill offsets
+    are exact by construction -- still marked unverified
+    until a PC run confirms), and the audio fallback marker
+    (dor recording audio, no native WAV)."""
+    evidence = probe_game_recording(
+        path, ffprobe, expected_seconds=expected_seconds)
+    return {
+        "shot_id": shot_id,
+        "source": "game_recording",
+        "video": str(path),
+        "audio": None,
+        "audio_fallback": "recording",
+        "qa": {"camera_style": "game_recording",
+               "probe": evidence,
+               "event_offsets": [float(k) for k in kill_offsets],
+               "unverified_on_real_machine": True},
+    }

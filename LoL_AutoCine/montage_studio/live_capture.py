@@ -880,6 +880,12 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             pool=[i for i in filmable_idx if i!=finale_idx] or filmable_idx
             highlight_idx=max(pool,key=lambda i:(kill_count(i),-i))
             auto_roles.setdefault(highlight_idx,"highlight")
+            # fix46 harsh review: normal version was half raw
+            # recording (HUD/minimap/cursor).  Film EVERY
+            # filmable shot in auto scope; multi-angle default
+            # OFF pays for the extra takes.
+            for i in filmable_idx:
+                auto_roles.setdefault(i,"scene")
     selection=[]
     for index,shot_id,filmable,reason,ranges in facts:
         capture_role=None
@@ -887,8 +893,7 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             capture_role=auto_roles.get(index)
             selected=capture_role is not None
             if filmable and not selected:
-                reason=("通常ショットのため録画中心"
-                        "（3D撮影はフィナーレと一番の見せ場のみ）")
+                reason="撮影対象外（fix46: 撮影可能な場面は全て3D撮影）"
         elif scope=="first":
             selected=index==0
             if not selected and reason is None:
@@ -1037,7 +1042,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         for row in selection:
             if row["selected"]:
                 role_label=("フィナーレ" if row.get("capture_role")=="finale"
-                            else "一番の見せ場")
+                            else "一番の見せ場" if row.get("capture_role")=="highlight"
+                            else "HUDなし通常版のため")
                 progress(f"撮影おまかせ：{row['shot_id']}を3D撮影"
                          f"（{role_label}のため）")
         progress(f"撮影おまかせ：{len(select)}ショットを3D撮影、"
@@ -1143,9 +1149,9 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         # unchanged, so start ~1316 / end ~878
                         # units).  Target ~15-25% of frame
                         # height around the kill.
-                        "third_dist":900.0,  # fix43: closer (was 975)
+                        "third_dist":750.0,  # fix46: subject 20-25% frame height
                         "elev_start":52.0,"elev_end":34.0,
-                        "dist_start":1.25,"dist_end":0.82}
+                        "dist_start":1.15,"dist_end":0.78}
                     entry={"shot_id":sid,"suffix":"-replayonly",
                            "tolerant":True,"key":"replayonly",
                            "label":"リプレイのみ","style":None,
@@ -1585,7 +1591,7 @@ def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
 
 def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
                                   stop=None,progress=lambda s:None,
-                                  backend=None,multiangle=True,
+                                  backend=None,multiangle=False,
                                   replayonly=False,hp_bars=False):
     """Normal + direction takes in ONE filming session.
 

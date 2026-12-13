@@ -273,9 +273,10 @@ class FlashSuppressionTests(unittest.TestCase):
                 "flash" in _shot_effects(tier, 0.9, index,
                                          False, False)
                 for index in range(9))
-            # Menu rotation (fix44): flash twice in nine, i.e.
-            # at most one shot in three.
-            self.assertEqual(flashes, 2, tier)
+            # Menu rotation (fix46, film_burn removed): flash
+            # at most three in nine, i.e. one shot in three.
+            self.assertEqual(flashes, 2 if tier == "medium" else 3,
+                             tier)
             self.assertLessEqual(flashes, 3, tier)
         self.assertEqual(
             sum("flash" in _shot_effects("quiet", 0.9, index,

@@ -108,11 +108,14 @@ def _shot_effects(tier, energy, index, multi_kill, is_final,
         return {}
     fast = bpm is not None and bpm >= 140
     if tier == "medium":
+        # fix46: spin/wiggle/film_burn removed from auto menu
+        # (not in lolnam/janetto references); manual plans can
+        # still render them.
         menu = (("zoom_blur", 0.14), ("glint", 0.15),
-                ("film_burn", 0.14), ("chroma_leak", 0.10),
+                ("chroma_leak", 0.10),
                 ("vr_light_leak", 0.14), ("flash", 0.14)) if fast \
             else (("flash", 0.14), ("glint", 0.15),
-                  ("chroma_leak", 0.10), ("film_burn", 0.14),
+                  ("chroma_leak", 0.10),
                   ("focus_blur", 0.12), ("vr_light_leak", 0.14))
         name, strength = menu[index % len(menu)]
         return _round_effects(
@@ -120,11 +123,11 @@ def _shot_effects(tier, energy, index, multi_kill, is_final,
     # Hot: finale keeps its single flash; the rest rotate by BPM.
     if is_final:
         return _round_effects({"flash": 0.18})
-    menu = (("zoom_blur", 0.18), ("spin_motion", 0.16),
+    menu = (("zoom_blur", 0.18),
             ("flash", 0.18), ("chroma_leak", 0.12),
             ("radial_blur", 0.14)) if fast \
         else (("flash", 0.18), ("chroma_leak", 0.12),
-              ("film_burn", 0.16), ("zoom_blur", 0.16),
+              ("zoom_blur", 0.16),
               ("glint", 0.18))
     name, strength = menu[index % len(menu)]
     return _round_effects({name: strength})

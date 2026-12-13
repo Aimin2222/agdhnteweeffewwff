@@ -86,9 +86,9 @@ class ImportanceLengthTests(unittest.TestCase):
     def setUp(self):
         self.prefs = Preferences()
 
-    def test_single_kill_keeps_preferences(self):
+    def test_single_kill_long_take_lengths_fix46(self):
         pre, post = importance_lengths(["kill"], self.prefs)
-        self.assertEqual((pre, post), (self.prefs.pre, self.prefs.post))
+        self.assertEqual((pre, post), (5.25, 1.3))  # fix46 long take
 
     def test_multi_kill_longer(self):
         pre, post = importance_lengths(["kill", "kill"], self.prefs)

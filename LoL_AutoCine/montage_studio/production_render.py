@@ -19,8 +19,10 @@ from .planner import FPS, PlanError
 # Pin SAR and pixel format BEFORE every pad and let pad
 # re-evaluate its offsets per frame, so a source whose coded
 # size/SAR changes mid-stream cannot trip Parsed_pad.
+# fix46: flags=lanczos -- the default bilinear scaler
+# softened replay footage on every resize (Aimin: coarse).
 NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
-           "force_divisible_by=2,setsar=1,format=yuv420p,"
+           "force_divisible_by=2:flags=lanczos,setsar=1,format=yuv420p,"
            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,format=yuv420p")
 NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
                  "force_divisible_by=2,setsar=1,format=yuv420p,"
@@ -32,7 +34,7 @@ NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
 # v1 is a FIXED centre crop: montage_studio does not know where the
 # kill is on screen, so a tracking crop is a v2 task.
 NORMALIZE_VERTICAL=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
-           "force_divisible_by=2,setsar=1,format=yuv420p,"
+           "force_divisible_by=2:flags=lanczos,setsar=1,format=yuv420p,"
            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
            "crop=ih*9/16:ih,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p")
 NORMALIZE_DRAFT_VERTICAL=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
@@ -45,7 +47,12 @@ ASPECT_HORIZONTAL="16:9"
 ASPECT_VERTICAL="9:16"
 ASPECTS=(ASPECT_HORIZONTAL,ASPECT_VERTICAL)
 # fix38: CRF17 -> 20 (CQ21 twin, lighter files).
-ENCODE=["-c:v","libx264","-preset","fast","-crf","23","-threads","4",
+# fix46: quality first (replay looked coarse): segment
+# CRF18 (preset stays fast: medium made CPU-fallback
+# renders crawl on synthetic tests; CRF is the quality lever).
+# Segments are re-encoded at assemble, so
+# they must start near-lossless.  File size grows ~1.5x.
+ENCODE=["-c:v","libx264","-preset","fast","-crf","18","-threads","4",
         "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # NVENC (Trial encoder_args, ported): same tail as ENCODE so only the
@@ -60,7 +67,7 @@ ENCODE=["-c:v","libx264","-preset","fast","-crf","23","-threads","4",
 # adopted on this GPU (the p5/-tune head is rejected by the user's
 # Pascal GTX 1070 Ti), via _nvenc_segment_encode() below.
 ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
-              "-cq","24","-b:v","0","-maxrate","22M","-bufsize","44M","-threads","4",  # fix38: CQ18->21
+              "-cq","20","-b:v","0","-maxrate","35M","-bufsize","70M","-threads","4",  # fix46: CQ20 quality-first
               "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # Draft stays libx264 on purpose (fix35-A): a draft is a fast
@@ -1188,8 +1195,11 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
     with CPU decode, and no adopted profile falls back to the
     libx264 intermediate -- stabilization never stops a render.
     `report`, when given, records encoder/profile/gpu_decode."""
-    if os.environ.get("MONTAGE_STABILIZE")=="0":
-        return None,"disabled"
+    # fix46 harsh review: camera already measures reversal 0;
+    # vidstab+tmix cost a generation and softened the take.
+    # Default OFF now; MONTAGE_STABILIZE=1 opts back in.
+    if os.environ.get("MONTAGE_STABILIZE")!="1":
+        return None,"disabled_default_fix46"
     out=Path(str(dst)+".stab.mp4")
     trf=Path(str(dst)+".stab.trf")
     nvenc_args=(media.nvenc_encode_args(ffmpeg)
@@ -1476,18 +1486,26 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           *gpu,"-protocol_whitelist","file,pipe","-i",source]
     points=_speed_points(style,n)
-    graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
-    graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
     use_camera=bool(capture is not None)
+    # fix46: with a filmed take the recording video is not
+    # decoded into the graph at all (audio only) -- one less
+    # scale/warp pass and no HUD frames anywhere.
+    graph=""
+    if not use_camera:
+        graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
+        graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
     if use_camera:
         capture=media.local_file(capture)
-        ranges=cutaway_ranges(shot)
-        if not ranges:raise media.MediaError("No safe camera cutaway interval")
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
                "-protocol_whitelist","file,pipe","-i",capture]
         graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawcam];"
         graph+=_warp_video("rawcam",points,"cam",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawcam]null[cam];"
-        graph+=_cutaway_graph(ranges,n)
+        # fix46 harsh review: filmed shot is 3D for its WHOLE
+        # length (kill moment included) -- switching back to
+        # the recording for the protected window brought the
+        # HUD/minimap/cursor back exactly at the kill.  The
+        # recording now supplies game audio only.
+        graph+="[cam]null[v];"
         start="[v]"
     else:start="[game]"
     graph+=start+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
@@ -2117,16 +2135,18 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
         encode=[*nvenc_args,"-r",str(FPS)]
         if not draft:
             # fix44 mosaic対策: a dissolve carries two scenes at
-            # once, so the 22M cap starved exactly the blend
-            # frames (block noise at the switch).  Assemble gets
-            # headroom; segments keep the lighter profile.
-            encode=_raise_maxrate(encode,"30M","60M")
+            # once, so the cap starved exactly the blend frames
+            # (block noise at the switch).  fix46: assemble is
+            # the second encode, so it gets 40M headroom over
+            # the 35M segment cap.
+            encode=_raise_maxrate(encode,"40M","80M")
     else:
         encode=["-c:v","libx264","-preset",
                 "ultrafast" if draft else "fast",
-                # fix44: assemble CRF 23 -> 21 (second encode of
-                # already-encoded segments; blends block first).
-                "-crf","28" if draft else "21",
+                # fix44: assemble CRF 23 -> 21; fix46 -> 18
+                # (second encode of already-encoded segments;
+                # blends and fine detail block first).
+                "-crf","28" if draft else "18",
                 "-pix_fmt","yuv420p","-r",str(FPS)]
     if blend_windows and not draft:
         # Force an I-frame at each blend start so the dissolve

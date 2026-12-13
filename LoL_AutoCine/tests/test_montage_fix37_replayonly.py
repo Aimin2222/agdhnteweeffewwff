@@ -353,12 +353,12 @@ class ProduceReplayonlyTests(unittest.TestCase):
                          ["shot-001", "shot-002"])
         self.assertEqual(result["replayonly_qa"]["replayonly"]
                          ["status"], "ready")
-        # Look: unified grade + glow/haze on every shot.
+        # Look: unified grade + glow on every shot (haze cut fix46).
         for style in manifest["styles"].values():
             pres = style["presentation"]
             self.assertEqual(pres["grade"]["name"], "unified")
-            self.assertGreaterEqual(pres["glow"]["base"], 0.16)
-            self.assertGreaterEqual(pres["glow"]["haze"], 0.16)
+            self.assertGreaterEqual(pres["glow"]["base"], 0.08)
+            self.assertEqual(pres["glow"]["haze"], 0.0)
         self.assertTrue(
             all(result["replayonly_qa"]["checks"].values()))
         beside = Path(result["replayonly_output"]).with_name(

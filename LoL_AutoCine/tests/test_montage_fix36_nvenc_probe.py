@@ -125,7 +125,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(reason, "")
             self.assertEqual(media.nvenc_profile_name(FF),
-                             "p5_hq_vbr_cq24_nv12_mp4")
+                             "p5_hq_vbr_cq20_nv12_mp4")
             args = media.nvenc_encode_args(FF)
         self.assertEqual(len(calls), 1 + 6)
         probe_call = calls[-1]
@@ -144,7 +144,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(
                 media.nvenc_profile_name(FF),
-                "medium_vbr_hq_cq25_nv12_gpu0_mp4")
+                "medium_vbr_hq_cq21_nv12_gpu0_mp4")
 
     def test_diagnostic_pass_needs_production_confirmation(self):
         # Trial-style color/1-frame passes, then the confirmation
@@ -178,7 +178,7 @@ class LadderProbeTests(unittest.TestCase):
         # args, so its confirmation is the already-failed argv and
         # is not re-run; the ladder continues to the next distinct
         # candidate, whose confirmation passes.
-        index = _candidate_index("vf_nv12_medium_constqp_qp24_gpu0")
+        index = _candidate_index("vf_nv12_medium_constqp_qp20_gpu0")
         calls = []
         outcomes = [False] * index + [True, False, True, True, True]
         with patch("montage_studio.media.subprocess.run",
@@ -187,7 +187,7 @@ class LadderProbeTests(unittest.TestCase):
             self.assertTrue(ok)
             self.assertEqual(
                 media.nvenc_profile_name(FF),
-                "testsrc720p30_minimal_b12m_nv12_gpu0")
+                "testsrc720p30_minimal_b20m_nv12_gpu0")
             args = media.nvenc_encode_args(FF)
         self.assertNotIn("-vf", args)
         self.assertEqual(args[args.index("-pix_fmt") + 1], "nv12")

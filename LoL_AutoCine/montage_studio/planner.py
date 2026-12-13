@@ -22,7 +22,7 @@ EXTENDED_PRE_SECONDS = 6.0
 EXTENSION_PENALTY = 10000
 # Finale linger cap (janetto analysis 2026-12-11): the last shot may
 # run this long past its final kill for the slow ease-out tail.
-FINALE_POST_SECONDS = 4.5
+FINALE_POST_SECONDS = 5.5  # fix46 long finale linger
 # Hard cap on one shot (fix26-14): a chained multi-kill group or a
 # Tier C plain-timing fallback must never become a giant shot, and
 # the plan as a whole must never run past the music section.
@@ -87,16 +87,20 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
     if not isfinite(energy):
         energy = 0.5
     energy = max(0.0, min(1.0, energy))
-    if is_finale or kills >= 3:
-        target = 6.5
+    # fix46 harsh review: long takes (lolnam 15-30s scenes,
+    # janetto 24s one-cut) -- fewer, longer shots.
+    if is_finale:
+        target = 9.0
+    elif kills >= 3:
+        target = 8.5
     elif kills == 2:
-        target = 5.9
+        target = 7.5
     elif kills == 1:
-        target = 3.9 + 1.2 * energy
+        target = 5.0 + 1.5 * energy
     else:
-        target = 3.5
+        target = 4.5
     target += (-0.45, 0.25, -0.20, 0.45)[int(index or 0) % 4]
-    return round(max(3.5, min(6.5, target)), 3)
+    return round(max(4.5, min(9.0, target)), 3)
 
 
 class PlanError(ValueError):
@@ -247,7 +251,7 @@ class Preferences:
     # planner clamps to available source/music, and clip sources
     # trim to the clip range, so a short material just shortens
     # the lead-in instead of failing.
-    pre: float = 4.0
+    pre: float = 5.0  # fix46: longer lead-in (溜め)
     # Short post-kill tail (Aimin 2026-12-12: about 1s after the
     # kill, then move to the next scene).  Importance scaling
     # still applies (multi-kill 1.5s, assist/death-only 0.8s);

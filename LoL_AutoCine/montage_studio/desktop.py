@@ -278,10 +278,11 @@ def project_from_fields(values):
     if mode not in ("horizontal","vertical","both"):
         raise ValueError("出力モードが不正です")
     project["output_mode"]=mode
-    # Multi-angle version (step 5 checkbox). Default ON: beside
-    # the normal montage, a _multiangle version is filmed from
-    # extra viewpoints and rendered; unchecking turns it off.
-    multiangle=values.get("multiangle",True)
+    # Multi-angle version (step 5 checkbox). fix46: default
+    # OFF (Aimin 2026-12-13: probably not needed); checking it
+    # films extra viewpoints and renders _multiangle beside
+    # the normal montage. Explicit saved values are honored.
+    multiangle=values.get("multiangle",False)
     if type(multiangle) is not bool:
         raise ValueError("複数視点版の指定が不正です")
     project["multiangle"]=multiangle
@@ -457,7 +458,7 @@ class Studio:
         self.encoder_policy=tk.StringVar(value="auto")
         self.encoder_status=tk.StringVar(value="")
         self.output_mode=tk.StringVar(value="horizontal")
-        self.multiangle=tk.BooleanVar(value=True)
+        self.multiangle=tk.BooleanVar(value=False)
         self.replayonly=tk.BooleanVar(value=True)
         self.hp_bars=tk.BooleanVar(value=False)
         # Destination folder only; the production folder/file name
@@ -3438,7 +3439,7 @@ class Studio:
         self.deaths.set(False);self.auto_clock.set(False)
         self.output_dir.set(values.get("output_dir","") or "")
         self.output_mode.set(values["output_mode"])
-        self.multiangle.set(values.get("multiangle",True))
+        self.multiangle.set(values.get("multiangle",False))
         self.replayonly.set(values.get("replayonly",True))
         self.hp_bars.set(values.get("hp_bars",False))
         self.preset.set(values["preset"])

@@ -6,7 +6,7 @@
 4. Finale linger on one take, switches pre-kill only.
 5. Slow floor raised + minterpolate never duplicates.
 6. -14 LUFS loudnorm on the final mix.
-7. NVENC CQ24 / libx264 CRF23 (fix43, lighter files).
+7. NVENC CQ20 / libx264 CRF18 (fix46, quality first).
 """
 import shutil
 import subprocess
@@ -86,17 +86,16 @@ class WarmGradeHazeTests(unittest.TestCase):
         self.assertIn("colorbalance=rs=0.08:gs=0.015:bs=-0.10"
                       ":rm=0.10:gm=0.015:bm=-0.12", vf)
 
-    def test_haze_present_one_step_weaker(self):
+    def test_haze_cut_fix46(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["haze"], 0.17)
+        self.assertEqual(pres["glow"]["haze"], 0.0)
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        # angle 0.32 * 0.17 / 0.14 = 0.389 (fix43, was 0.526).
-        self.assertIn("vignette=angle=0.389:mode=backward", vf)
+        self.assertIn("vignette=angle=0.000:mode=backward", vf)  # haze cut
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg needed")
-    def test_synthetic_frame_warm_and_corners_bright(self):
+    def test_synthetic_frame_warm_corners_not_darkened(self):
         # Cold flat frame R/B=0.82 (the 19:00 measurement).
         w, h = 320, 180
         frame = bytes([82, 95, 100]) * (w * h)
@@ -120,16 +119,17 @@ class WarmGradeHazeTests(unittest.TestCase):
                         for y in list(range(20)) + list(range(h - 20, h))
                         for x in list(range(20)) + list(range(w - 20, w))])
         self.assertGreater(centre[0] / centre[2], 1.05)
-        self.assertGreater(sum(corners) / sum(centre), 1.1)
+        self.assertAlmostEqual(sum(corners) / sum(centre), 1.0, places=2)  # haze cut: corners neither brightened nor darkened
 
 
 class ReplayOnlyCloserTests(unittest.TestCase):
-    def test_replayonly_haze_floored(self):
+    def test_replayonly_haze_cut_fix46(self):
         styles = _replayonly_styles(
             {"shot-001": {"style": "cinematic", "grade": 0.28,
                           "accent": 0.0, "presentation": {}}})
         glow = styles["shot-001"]["presentation"]["glow"]
-        self.assertGreaterEqual(glow["haze"], 0.17)
+        self.assertEqual(glow["haze"], 0.0)
+        self.assertGreaterEqual(glow["base"], 0.08)
 
 
 class FinaleLingerTests(unittest.TestCase):
@@ -172,18 +172,15 @@ class LoudnessTests(unittest.TestCase):
         self.assertIn("loudnorm=I=-14:TP=-1.0", _loudness_filter())
 
 
-class LighterEncodeTests(unittest.TestCase):
-    def test_cq24_and_crf23(self):
-        self.assertIn("24", ENCODE_NVENC)
-        self.assertIn("22M", ENCODE_NVENC)
-        self.assertNotIn("18", ENCODE_NVENC)
-        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "23")
+class QualityEncodeTests(unittest.TestCase):
+    def test_cq20_and_crf18(self):
+        self.assertIn("20", ENCODE_NVENC)
+        self.assertIn("35M", ENCODE_NVENC)
+        self.assertEqual(ENCODE[ENCODE.index("-crf") + 1], "18")
         names = [name for name, _head in media.NVENC_PROFILES]
-        self.assertEqual(names[0], "p5_hq_vbr_cq24")
+        self.assertEqual(names[0], "p5_hq_vbr_cq20")
         for name, head in media.NVENC_PROFILES:
-            self.assertNotIn("18", head, name)
             self.assertNotIn("19", head, name)
-            self.assertNotIn("21", head, name)
 
 
 if __name__ == "__main__":
