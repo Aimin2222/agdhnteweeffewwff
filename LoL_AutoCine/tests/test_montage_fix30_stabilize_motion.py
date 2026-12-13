@@ -197,16 +197,18 @@ class TransitionAndTailTests(unittest.TestCase):
     def test_post_kill_tail_about_one_second(self):
         prefs = Preferences()
         self.assertEqual(prefs.post, 1.0)
-        self.assertEqual(importance_lengths(["kill"], prefs),
-                         (5.25, 1.3))  # fix46 long take
+        pre, post = importance_lengths(["kill"], prefs)
+        self.assertAlmostEqual(pre, 3.36)  # fix54 density
+        self.assertEqual(post, 1.3)
         pre, post = importance_lengths(["kill", "kill"], prefs)
-        self.assertEqual((pre, post), (5.75, 1.4))
+        self.assertAlmostEqual(pre, 3.68)
+        self.assertEqual(post, 1.4)
         pre, post = importance_lengths(["assist"], prefs)
         self.assertAlmostEqual(post, 0.8)
-        # Finale linger stays long.
+        # Finale ends 1.5s after the last kill (fix54).
         _pre, post = importance_lengths(["kill"], prefs,
                                         is_finale=True)
-        self.assertGreater(post, 3.0)
+        self.assertEqual(post, 1.5)
 
 
 if __name__ == "__main__":

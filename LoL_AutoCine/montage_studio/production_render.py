@@ -666,7 +666,7 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
     anchor=shot.get("anchor_output")
     start=(anchor-shot["output_start"])/FPS if anchor is not None else 0.0
     width,height=size
-    fontsize=max(16,int(height*0.06*max(0.5,min(1.4,float(scale)))))
+    fontsize=max(16,int(height*0.075*max(0.5,min(1.4,float(scale)))))  # fix54 bigger KILL text
     if width<height:
         # Vertical safe zone: above the bottom 24%.
         x=int(width*0.06); y=int(height*0.74)
@@ -687,7 +687,7 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
         "MarginV, Encoding\n"
         f"Style: Callout,{family},{fontsize},&H00FFFFFF,&H000000FF,"
-        "&H00000000,&H73000000,-1,0,0,0,100,100,6,0,1,2,1,1,10,10,10,1\n\n"
+        "&H00000000,&H73000000,-1,0,0,0,100,100,6,0,1,4,2,1,10,10,10,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
         "MarginV, Effect, Text\n"
@@ -805,7 +805,7 @@ def _lut_preset_rgb(rgb, preset):
         saturation=0.90
     else:  # warm: fix38 unified grade approximation
         rgb=[rgb[0]*1.02+0.002,rgb[1]*1.001,rgb[2]*0.97-0.002]
-        saturation=0.80  # fix53 neutral-leaning
+        saturation=0.88  # fix54 mirror of UNIFIED_GRADE
     luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
     return [luma+(v-luma)*saturation for v in rgb]
 
@@ -891,9 +891,9 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.0+.04*grade:.6f},"
             +_lut3d_filter(lut))
     else:
-        vf=(f"eq=contrast={1.00+.04*grade:.6f}:saturation=0.80"
+        vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.88"
             ":brightness=0"
-            ",curves=all='0/0.015 0.25/0.255 0.75/0.75 1/0.98'"
+            ",curves=all='0/0.01 0.25/0.235 0.5/0.5 0.75/0.765 1/0.99'"
             ",colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05:gm=0.005:bm=-0.06:rh=0.02:bh=-0.02")  # fix53 mirror of UNIFIED_GRADE (2113 colour still bad; neutral-leaning)
         # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
         # synthetic R/B multiplier ~1.3x vs the old balance).
@@ -920,7 +920,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         # Section-boundary zoom punch only (<=2%, no shake).
         period=beat["period"]; phase=beat["phase"]
         pulse=(f"exp(-5*mod(t-{phase:.4f}+{period:.4f},{period:.4f}))")
-        zoom=min(0.035,beat["zoom"])  # fix50 kill push-in
+        zoom=min(0.05,beat["zoom"])  # fix54 kill landing punch
         vf+=(f",scale=w='{size[0]}*(1+{zoom:.4f}*{pulse})'"
              f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame,setsar=1,format=yuv420p"
              f",crop={size[0]}:{size[1]}:x='(iw-ow)/2':y='(ih-oh)/2'")
@@ -1035,13 +1035,13 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             t=(anchor-shot["output_start"])/FPS
             anim=(settings.get("presentation") or {}).get("callout") or {}
             scale=max(0.5,min(1.4,float(anim.get("scale",1.0))))
-            fontsize=max(16,int(size[1]*0.06*scale))
+            fontsize=max(16,int(size[1]*0.075*scale))  # fix54 bigger KILL text
             if size[0]<size[1]:
                 pos=f"x={int(size[0]*0.06)}:y={int(size[1]*0.74)}-th"
             else:
                 pos="x=48:y=h-th-48"
             vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
-                 f":fontsize={fontsize}:fontcolor=white:borderw=2"
+                 f":fontsize={fontsize}:fontcolor=white:borderw=4"
                  f":bordercolor=black:{pos}"
                  f":alpha='if(lt(t,{t+0.25:.3f}),(t-{t:.3f})/0.25,"
                  f"if(lt(t,{t+0.9:.3f}),1,"

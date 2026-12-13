@@ -167,18 +167,20 @@ class MakePlanClimaxTestCase(unittest.TestCase):
 
     def test_final_kill_aligns_to_drop(self):
         base = self._plan()
-        # fix46 long takes; fix48 picture leads hit by 1 frame.
+        # fix54 tight takes; fix48 picture leads hit by 1 frame.
         self.assertEqual([s["anchor_output"] for s in base["shots"]],
-                         [269, 539])
-        aligned = self._plan(climax_frame=480)
+                         [179, 419])
+        # fix54 density: tight takes no longer stretch the
+        # finale out to a far drop; alignment registers when
+        # the drop sits on the finale beat (7.0s = frame 420;
+        # picture leads the hit by 1 frame, fix48).
+        aligned = self._plan(climax_frame=420)
         anchors = [s["anchor_output"] for s in aligned["shots"]]
-        # Only the final shot moves, onto the drop (8.0s = frame
-        # 480; picture leads the hit by 1 frame, fix48).
-        self.assertEqual(anchors[0], 269)
-        self.assertEqual(anchors[1], 479)
-        self.assertEqual(aligned["climax_frame"], 480)
+        self.assertEqual(anchors[0], 179)
+        self.assertEqual(anchors[1], 419)
+        self.assertEqual(aligned["climax_frame"], 420)
         self.assertTrue(aligned["climax_finale"]["used"])
-        self.assertEqual(aligned["climax_finale"]["finale_beat"], 479)
+        self.assertEqual(aligned["climax_finale"]["finale_beat"], 419)
         self.assertFalse(aligned["shots"][0]["climax_aligned"])
         self.assertTrue(aligned["shots"][1]["climax_aligned"])
 

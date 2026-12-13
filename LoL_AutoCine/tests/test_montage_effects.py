@@ -146,12 +146,12 @@ class EffectFilterTests(unittest.TestCase):
         # contrast.  Fragment checks (not byte-identical) so the
         # grade can be retuned without rewriting this test.
         s = shot()
-        for style, contrast in ((BASE, "1.015200"), (CLEAN, "1.007200"),
-                                (IMPACT, "1.019200")):
+        for style, contrast in ((BASE, "1.055200"), (CLEAN, "1.047200"),
+                                (IMPACT, "1.059200")):
             vf = effect_filter(style, s)
-            self.assertIn(f"eq=contrast={contrast}:saturation=0.80"
+            self.assertIn(f"eq=contrast={contrast}:saturation=0.88"
                           ":brightness=0", vf)
-            self.assertIn("curves=all='0/0.015 0.25/0.255 0.75/0.75 1/0.98'", vf)
+            self.assertIn("curves=all='0/0.01 0.25/0.235 0.5/0.5 0.75/0.765 1/0.99'", vf)
             self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05:gm=0.005"
                           ":bm=-0.06:rh=0.02:bh=-0.02", vf)
             self.assertNotIn("hue=", vf)
@@ -305,13 +305,13 @@ class EffectFilterTests(unittest.TestCase):
         style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15,
                                      "vignette_fx": 0.2})
         vf = effect_filter(style, s)
-        self.assertIn("eq=contrast=1.007200:saturation=0.80", vf)
+        self.assertIn("eq=contrast=1.047200:saturation=0.88", vf)
         self.assertNotIn("noise=", vf)
         self.assertIn("vignette=angle=", vf)
         self.assertNotIn("exp(-25*", vf)
         # No effects at all must also never touch the events.
         vf = effect_filter(CLEAN, s)
-        self.assertIn("eq=contrast=1.007200:saturation=0.80", vf)
+        self.assertIn("eq=contrast=1.047200:saturation=0.88", vf)
         self.assertNotIn("noise=", vf)
 
     def test_mixed_events_gate_only_on_placed_ones(self):
@@ -354,9 +354,9 @@ class CalloutTests(unittest.TestCase):
         self.assertIn("drawtext=fontfile=", vf)
         self.assertIn("text='DOUBLE KILL'", vf)
         # Anchor 2.0s, shown 1.2s, name-plate (~6% of the
-        # 1080px frame height = 64px, fix43) at the bottom-left.
+        # 1080px frame height = 81px, fix54) at the bottom-left.
         self.assertIn("enable='between(t,2.000,3.200)'", vf)
-        self.assertIn("fontsize=64", vf)
+        self.assertIn("fontsize=81", vf)  # fix54: 7.5% of 1080
         self.assertIn("x=48:y=h-th-48", vf)
 
     def test_callout_off_by_default(self):

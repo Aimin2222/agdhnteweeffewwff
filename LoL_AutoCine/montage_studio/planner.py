@@ -22,7 +22,7 @@ EXTENDED_PRE_SECONDS = 6.0
 EXTENSION_PENALTY = 10000
 # Finale linger cap (janetto analysis 2026-12-11): the last shot may
 # run this long past its final kill for the slow ease-out tail.
-FINALE_POST_SECONDS = 5.5  # fix46 long finale linger
+FINALE_POST_SECONDS = 1.5  # fix54: end 1-1.5s after last kill (other-AI harsh review: finale tail was empty ground)
 # Hard cap on one shot (fix26-14): a chained multi-kill group or a
 # Tier C plain-timing fallback must never become a giant shot, and
 # the plan as a whole must never run past the music section.
@@ -89,18 +89,23 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
     energy = max(0.0, min(1.0, energy))
     # fix46 harsh review: long takes (lolnam 15-30s scenes,
     # janetto 24s one-cut) -- fewer, longer shots.
+    # fix54 density (Gemini/ChatGPT/Genspark/Claude harsh reviews:
+    # ~85% of the 2113 replay-only cut was not kill action --
+    # long lead-ins, travel between kills, 4.3s empty finale).
+    # Shots tighten around the kill; match time still only moves
+    # forward and the mixed version stays recording-main.
     if is_finale:
-        target = 9.0
+        target = 5.5
     elif kills >= 3:
-        target = 8.5
+        target = 6.5
     elif kills == 2:
-        target = 7.5
+        target = 5.8
     elif kills == 1:
-        target = 5.0 + 1.5 * energy
+        target = 3.8 + 0.9 * energy
     else:
-        target = 4.5
-    target += (-0.45, 0.25, -0.20, 0.45)[int(index or 0) % 4]
-    return round(max(4.5, min(9.0, target)), 3)
+        target = 3.5
+    target += (-0.30, 0.20, -0.15, 0.30)[int(index or 0) % 4]
+    return round(max(3.2, min(6.8, target)), 3)
 
 
 class PlanError(ValueError):
@@ -255,7 +260,7 @@ class Preferences:
     # planner clamps to available source/music, and clip sources
     # trim to the clip range, so a short material just shortens
     # the lead-in instead of failing.
-    pre: float = 5.0  # fix46: longer lead-in (溜め)
+    pre: float = 3.2  # fix54: shorter lead-in (density; was 5.0 fix46)
     # Short post-kill tail (Aimin 2026-12-12: about 1s after the
     # kill, then move to the next scene).  Importance scaling
     # still applies (multi-kill 1.5s, assist/death-only 0.8s);
@@ -570,7 +575,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             _roles, _hint, i, is_finale=is_last_group))
         _kills = _roles.count("kill")
         _post_want = frame(FINALE_POST_SECONDS if is_last_group
-                           else 1.4 if _kills >= 2
+                           else 1.2 if _kills >= 2
                            else 1.0 if _kills == 1 else 0.8)
         _before_want = max(min_before, _target - _post_want)
         opts=[]
@@ -662,7 +667,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                   round(preferences.grade*(.7+.3*strength),4),
                   climax_aligned=aligned,
                   finale_tail=bool(is_last_group
-                                   and (end-b) >= frame(3.0)))
+                                   and (end-b) >= frame(1.2)))
         shots.append(shot);cursor=end;prev_source_end=source_end
         used_source_intervals.append((start,source_end))
         if not opts:

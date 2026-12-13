@@ -27,7 +27,7 @@ class UnifiedGradeTests(unittest.TestCase):
     def test_grade_identical_every_scene(self):
         grades = [_pres(index=i)["grade"] for i in range(4)]
         self.assertTrue(all(g == grades[0] for g in grades))
-        self.assertEqual(grades[0]["saturation"], 0.80)
+        self.assertEqual(grades[0]["saturation"], 0.88)
         self.assertEqual(grades[0]["hue"], 0.0)
         self.assertGreater(grades[0]["balance"][0], 0)   # warm
         self.assertLess(grades[0]["balance"][2], 0)
@@ -36,8 +36,8 @@ class UnifiedGradeTests(unittest.TestCase):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0},
             SHOT, size=(640, 360))
-        self.assertIn("saturation=0.80", vf)
-        self.assertIn("curves=all='0/0.015", vf)
+        self.assertIn("saturation=0.88", vf)
+        self.assertIn("curves=all='0/0.01", vf)
         self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05", vf)
         self.assertNotIn("hue=", vf)
         self.assertNotIn("vignette=angle=0.30", vf)
@@ -101,7 +101,7 @@ class GlowCalloutTransitionTests(unittest.TestCase):
 
     def test_callout_six_percent_bottom_left_no_pop(self):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080), scale=1.0)
-        self.assertIn(",64,", doc)               # 6% of 1080
+        self.assertIn(",81,", doc)               # fix54: 7.5% of 1080
         self.assertIn("\\an1\\pos(48,1032)", doc)
         self.assertIn("\\fad(250,300)", doc)
         self.assertNotIn("fscx", doc)
@@ -125,8 +125,9 @@ class GlowCalloutTransitionTests(unittest.TestCase):
         pres = _pres(climax_aligned=True)
         self.assertNotIn("beat_motion", pres)
         self.assertIn("zoom", pres["selection"]["dropped"])
+        # fix54: kill flash (glow_boost) kept on every kill too.
         self.assertEqual(pres["selection"]["chosen"],
-                         ["slow", "callout"])
+                         ["slow", "callout", "glow_boost"])
         out = validate_presentation({"beat_motion": {
             "period": 0.5, "phase": 0.1, "zoom": 0.035,
             "shake_px": 5.0}})

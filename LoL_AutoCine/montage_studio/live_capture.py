@@ -798,7 +798,9 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
     sequence=build_sequence_keyframes(
         samples,plan,req.start,req.end,preset=curve_preset,
         victim_tracks=victim_tracks or None,
-        min_elevation_deg=min_elev)
+        min_elevation_deg=min_elev,
+        kill_times=[float(k.time) for k in req.kills
+                    if getattr(k,"role",None)=="kill"] or None)
     progress(f"{req.shot_id}：キーフレームを準備しました"
              f"（位置{len(sequence.get('cameraPosition') or [])}点、"
              f"カメラ曲線："

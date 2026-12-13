@@ -90,15 +90,15 @@ class ColourTests(unittest.TestCase):
     def test_grade_neutral_leaning(self):
         grade = presentation.UNIFIED_GRADE
         self.assertEqual(grade["balance"], (0.05, 0.005, -0.06))
-        self.assertEqual(grade["saturation"], 0.80)
-        self.assertEqual(grade["contrast"], 1.00)
+        self.assertEqual(grade["saturation"], 0.88)
+        self.assertEqual(grade["contrast"], 1.04)  # fix54 mild S
 
     def test_render_chain_mirrors_grade(self):
         shot = {"output_start": 0, "output_end": 60,
                 "anchor_output": 30, "events": []}
         style = {"style": "clean", "grade": 0.0, "accent": 0.0}
         vf = production_render.effect_filter(style, shot)
-        self.assertIn("saturation=0.80", vf)
+        self.assertIn("saturation=0.88", vf)
         self.assertIn("rm=0.05", vf)
         self.assertIn("bm=-0.06", vf)
         self.assertNotIn("rm=0.11", vf)

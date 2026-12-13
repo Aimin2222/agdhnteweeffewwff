@@ -244,9 +244,15 @@ class ZoomSyncTests(unittest.TestCase):
         self.assertEqual(out["beat_motion"]["zoom"], 0.035)
         self.assertEqual(out["beat_motion"]["shake_px"], 0.0)
 
-    def test_zoom_stays_section_boundary_only(self):
+    def test_zoom_lands_on_every_kill_fix54(self):
+        # fix54 kill landing: hot shots keep slow as the main
+        # accent (zoom dropped, not stacked); quiet shots now
+        # carry the small beat zoom punch on the kill frame.
         self.assertNotIn("beat_motion", _pres(tier="hot"))
-        self.assertNotIn("beat_motion", _pres(tier="quiet"))
+        quiet = _pres(tier="quiet")
+        self.assertIn("beat_motion", quiet)
+        self.assertLessEqual(quiet["beat_motion"]["zoom"], 0.05)
+        self.assertEqual(quiet["beat_motion"]["shake_px"], 0.0)
         # Even at a drop boundary the zoom must win an accent
         # slot; here slow/duck outrank it and it is dropped.
         drop = _pres(tier="medium", climax_aligned=True)

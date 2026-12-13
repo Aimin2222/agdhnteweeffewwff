@@ -165,8 +165,15 @@ TRANSITION_SECONDS = {"hot": 0.25, "medium": 0.20, "quiet": 0.15}
 # the old balance; the midtone balance below is ~1.3x warmer
 # in R/B on synthetic frames, landing near the reference
 # 1.10-1.22.  production_render's colorbalance mirrors it.
-UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.80,
-                 "contrast": 1.00, "balance": (0.05, 0.005, -0.06)}
+UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.88,
+                 "contrast": 1.04, "balance": (0.05, 0.005, -0.06)}
+# fix54: other-AI reviews called the colour flat/grey (Claude:
+# saturation index low, midtones heavy and flat; Genspark:
+# saturation fell to olive-grey).  Warm balance stays at the
+# fix53 neutral-leaning value (orange overshoot is the known
+# failure), saturation/contrast rise a little and the render
+# curves become a mild S (see production_render).  Measured
+# on synthetic frames in the fix54 test: R/B stays ~1.06-1.12.
 # fix53: 2113 still "色味がまじで酷い" at the fix50 values.
 # Halve the warm balance toward neutral, restore a little
 # saturation/contrast so skill colours are not washed out,
@@ -655,8 +662,8 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     if "beat_motion" in pres:
         # Zoom punch fits fast, high-energy section boundaries;
         # on slow music the slow dip already carries the moment.
-        scores["zoom"] = (1.2 + energy
-                          + (0.6 if bpm and bpm >= 140 else 0.0)
+        scores["zoom"] = (1.0 + energy
+                          + (0.6 if bpm and bpm >= 165 else 0.0)
                           + (0.4 if row.get("climax_aligned") else 0.0))
     if "callout" in pres:
         scores["callout"] = (1.5 + (0.5 if kill_count >= 2 else 0.0)
@@ -684,8 +691,8 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     # fix50: skill emphasis on highlight/finale -- glow boost
     # is kept outside the budget like the name-plate, so the
     # skill moment actually stands (Aimin 2026-12-13).
-    if highlight and "glow_boost" in scores \
-            and "glow_boost" not in chosen:
+    # fix54: kill flash lands on every kill, outside budget.
+    if "glow_boost" in scores and "glow_boost" not in chosen:
         chosen.append("glow_boost")
     dropped = [name for name in ranked if name not in chosen]
     for name in dropped:
@@ -831,7 +838,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
             "base": round(0.05 * glow_factor, 4),  # fix53: less fog
-            "kill_boost": round((0.09 if highlight else 0.05) * glow_factor * boost_factor, 4),  # fix50 skill emphasis
+            "kill_boost": round((0.09 if highlight else 0.07) * glow_factor * boost_factor, 4),  # fix50 skill emphasis; fix54 flash on every kill
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
@@ -873,16 +880,26 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # placement; kill + 0.2s when slow does not apply), so the
     # closest framing and the slowest playback coincide; the
     # amount follows the slow depth, capped at 2%.
-    zoom = (0.035 if highlight else
-            0.015 if tier == "hot" else 0.01) \
-        * PRESENTATION_INTENSITY["beat_motion"]  # fix50 kill push-in
+    # fix54 kill landing, unified (other-AI reviews: the kill
+    # moment was the quietest part; no zoom punch/slow/flash
+    # landed on it).  Every kill shot now carries a beat zoom
+    # candidate; the accent budget still picks ONE main accent
+    # per shot (slow on slow music, zoom punch on fast/hot,
+    # glow flash kept on highlights), so landing exists on
+    # every kill without stacking.  The zoom peak is phased
+    # onto the kill frame itself (the planner puts the kill
+    # 1 frame before the measured hit), not the slow minimum
+    # 0.2s later, so picture and beat land together.
+    zoom = (0.05 if highlight else
+            0.045 if tier == "hot" else
+            0.03 if tier == "medium" else 0.015) \
+        * PRESENTATION_INTENSITY["beat_motion"]
     if period and 0.25 <= period <= 2.0 and zoom > 0.001 \
-            and (row.get("climax_aligned") or row.get("is_final")
-             or highlight):
+            and kill_frames:
         pres["beat_motion"] = {
             "period": round(period, 4),
-            "phase": round((slow_anchor_frame / FPS) % period, 4),
-            "zoom": round(min(0.035, zoom), 4),
+            "phase": round((anchor_frame / FPS) % period, 4),
+            "zoom": round(min(0.05, zoom), 4),
             "shake_px": 0.0,
         }
 
@@ -892,7 +909,9 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     if PRESENTATION_INTENSITY["callout"] > 0.01 and kill_frames:
         # fix43: base size is 6% of frame height now, so the
         # scale centres on 1.0 instead of pushing past it.
-        scale = (0.82 + 0.18 * _clamp(factor, 0.0, 1.0)) \
+        # fix54: KILL text was thin/small and unreadable over
+        # terrain (Claude/Genspark); centre the scale above 1.
+        scale = (1.05 + 0.25 * _clamp(factor, 0.0, 1.0)) \
             * PRESENTATION_INTENSITY["callout"]
         if callout_scale is not None:
             scale *= _clamp(callout_scale, 0.7, 1.4)
@@ -1140,7 +1159,7 @@ def validate_presentation(value):
             raise PlanError("ビート動きが範囲外です")
         # Old plans may carry shake; it is never rendered again.
         out["beat_motion"] = {"period": period, "phase": phase,
-                              "zoom": min(zoom, 0.035),  # fix50 kill push-in
+                              "zoom": min(zoom, 0.05),  # fix54 kill landing punch
                               "shake_px": 0.0}
     if "callout" in value:
         callout = value["callout"]

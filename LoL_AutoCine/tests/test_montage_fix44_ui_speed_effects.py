@@ -82,7 +82,11 @@ class AccentSelectionTests(unittest.TestCase):
         row = {"tier": "quiet", "energy": 0.1, "index": 0,
                "bpm": 90.0}
         pres = build_presentation(shot(), row)
-        self.assertLessEqual(len(pres["selection"]["chosen"]), 1)
+        # fix54: kill flash kept outside the accent budget, so
+        # quiet keeps one main accent + glow_boost.
+        chosen = pres["selection"]["chosen"]
+        self.assertLessEqual(
+            len([c for c in chosen if c != "glow_boost"]), 1)
         validate_presentation(pres)
 
     def test_fast_music_effect_menu_differs(self):

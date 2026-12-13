@@ -54,20 +54,20 @@ class NoKillSfxTests(unittest.TestCase):
 
 
 class LeadInTests(unittest.TestCase):
-    def test_default_lead_in_is_five_seconds_fix46(self):
-        self.assertEqual(Preferences().pre, 5.0)
+    def test_default_lead_in_is_three_point_two_seconds_fix54(self):
+        self.assertEqual(Preferences().pre, 3.2)  # fix54 density
 
-    def test_importance_lead_ins_long_takes_fix46(self):
+    def test_importance_lead_ins_tight_fix54(self):
         prefs = Preferences()
         single, _ = importance_lengths(["kill"], prefs)
         multi, _ = importance_lengths(["kill", "kill"], prefs)
         assist, _ = importance_lengths(["assist"], prefs)
-        self.assertEqual(single, 5.25)
-        self.assertEqual(multi, 5.75)
-        self.assertAlmostEqual(assist, 3.375)
+        self.assertAlmostEqual(single, 3.36)
+        self.assertAlmostEqual(multi, 3.68)
+        self.assertAlmostEqual(assist, 2.16)
         for pre in (single, multi, assist):
-            self.assertGreaterEqual(pre, 3.0)
-            self.assertLessEqual(pre, 6.0)
+            self.assertGreaterEqual(pre, 2.0)
+            self.assertLessEqual(pre, 4.0)
 
 
 def _captures(samples):

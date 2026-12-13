@@ -514,6 +514,42 @@ VICTIM_DISTANCE_MAX_FACTOR = 1.9
 # Foreground occlusion (1610: trees/grass ate 30-50% of frame at
 # low elevation): normal/replay-only takes never go below this.
 MIN_ELEVATION_DEG = 44.0  # fix49: 40 still let a tower hide the victim (1714 shot-003)
+# fix54 kill push-in (other-AI harsh reviews: subject ~10% of
+# frame height at the kill, target 25-35%; but fix46's globally
+# closer distance was itself harshly rejected and reverted in
+# fix49).  So distance only closes around the kill itself:
+# full distance in travel, KILL_PUSH_IN_FACTOR at the kill,
+# eased in from 0.8s before, held to +0.5s, back out by +1.4s.
+# Victim pull-back still multiplies on top, so a separated
+# victim stays in frame.  Near the kill the elevation floor
+# also rises (occlusion: rock/terrain ate the subject in 2113).
+KILL_PUSH_IN_FACTOR = 0.82
+KILL_PUSH_IN_RAMP = (-0.8, -0.1)
+KILL_PUSH_IN_HOLD_END = 0.5
+KILL_PUSH_IN_OUT_END = 1.4
+KILL_OCCLUSION_ELEVATION_BONUS_DEG = 6.0
+
+
+def kill_push_in_weight(t, kill_time):
+    """0 in travel, 1 across the kill (smoothstep edges)."""
+    rel = float(t) - float(kill_time)
+    a, b = KILL_PUSH_IN_RAMP
+    if rel <= a or rel >= KILL_PUSH_IN_OUT_END:
+        return 0.0
+    if rel < b:
+        return _ease01((rel - a) / (b - a))
+    if rel <= KILL_PUSH_IN_HOLD_END:
+        return 1.0
+    return 1.0 - _ease01((rel - KILL_PUSH_IN_HOLD_END)
+                         / (KILL_PUSH_IN_OUT_END
+                            - KILL_PUSH_IN_HOLD_END))
+
+
+def kill_distance_factor(t, kill_times):
+    """Distance multiplier from the strongest nearby kill."""
+    weight = max((kill_push_in_weight(t, k) for k in kill_times),
+                 default=0.0)
+    return 1.0 - (1.0 - KILL_PUSH_IN_FACTOR) * weight, weight
 
 
 def _ease01(u):
@@ -591,7 +627,8 @@ def build_sequence_keyframes(samples, plan, start, end,
                              smooth_sigma=None,
                              preset=None,
                              victim_tracks=None,
-                             min_elevation_deg=None) -> dict:
+                             min_elevation_deg=None,
+                             kill_times=None) -> dict:
     """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
 
     ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
@@ -692,12 +729,26 @@ def build_sequence_keyframes(samples, plan, start, end,
                 victim_distance_factor(separation, weight))
         if dist_factor != 1.0:
             offset = tuple(v * dist_factor for v in offset)
-        offset = _raise_elevation(offset, min_elevation_deg)
+        # fix54: close in only around the kill; raise the
+        # occlusion elevation floor there too (explicit
+        # low-angle takes pass min_elevation_deg=None and
+        # keep their angle, but still get the push-in).
+        push_factor, push_weight = kill_distance_factor(
+            t, kill_times or ())
+        if push_factor != 1.0:
+            offset = tuple(v * push_factor for v in offset)
+        effective_min_elev = min_elevation_deg
+        if min_elevation_deg and push_weight > 0:
+            effective_min_elev = (
+                min_elevation_deg
+                + KILL_OCCLUSION_ELEVATION_BONUS_DEG * push_weight)
+        offset = _raise_elevation(offset, effective_min_elev)
         raw_positions.append(tuple(focus[a] + offset[a]
                                    for a in range(3)))
         rotation = plan.rotation_at(t)
         if rotation is not None and (victim_curves
-                                     or min_elevation_deg):
+                                     or min_elevation_deg
+                                     or kill_times):
             # Aim at the (possibly midpoint) focus from the
             # final offset, not the original target offset.
             try:

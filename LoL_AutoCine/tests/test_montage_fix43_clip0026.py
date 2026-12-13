@@ -46,14 +46,14 @@ def _pres():
 
 
 class CloserCameraCalloutTests(unittest.TestCase):
-    def test_callout_six_percent(self):
+    def test_callout_seven_half_percent(self):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080))
-        self.assertIn(",64,", doc)  # 1080 * 0.06 = 64.8 -> 64
+        self.assertIn(",81,", doc)  # fix54: 1080 * 0.075 = 81
         style = {"style": "cinematic", "grade": 0.28, "accent": 0.0,
                  "callout": True, "presentation": _pres()}
         vf = effect_filter(style, SHOT, fontfile="/tmp/font.ttf",
                            size=(1920, 1080), ass_path="")
-        self.assertIn("fontsize=64", vf)
+        self.assertIn("fontsize=105", vf)  # fix54 scale>1
 
     def test_low_angles_raised(self):
         angles = {a["key"]: a for a in extra_angles(
@@ -102,25 +102,26 @@ class WeakerHazeTests(unittest.TestCase):
 class ShotLengthTests(unittest.TestCase):
     def test_target_range_by_importance(self):
         self.assertLessEqual(target_shot_seconds(["assist"], 0.5, 0),
-                             4.75)
+                             3.8)
         single_low = target_shot_seconds(["kill"], 0.0, 1)
         single_high = target_shot_seconds(["kill"], 1.0, 1)
         self.assertLess(single_low, single_high)
         self.assertGreaterEqual(
-            target_shot_seconds(["kill", "kill"], 0.5, 1), 7.0)
+            target_shot_seconds(["kill", "kill"], 0.5, 1), 5.5)
         self.assertGreaterEqual(
-            target_shot_seconds(["kill"] * 3, 0.5, 1), 8.0)
+            target_shot_seconds(["kill"] * 3, 0.5, 1), 6.5)
         for roles in (["kill"], ["kill", "kill"], ["assist"]):
             for index in range(8):
                 value = target_shot_seconds(roles, 0.5, index)
-                self.assertTrue(4.5 <= value <= 9.0, value)  # fix46 long takes
+                self.assertTrue(3.2 <= value <= 6.8, value)  # fix54 tight takes
 
     def test_importance_caps_span_range(self):
         pref = Preferences()
-        self.assertEqual(importance_lengths(["assist"], pref),
-                         (3.375, 0.8))
+        pre, post = importance_lengths(["assist"], pref)
+        self.assertAlmostEqual(pre, 2.16)
+        self.assertEqual(post, 0.8)
         pre, post = importance_lengths(["kill"] * 3, pref)
-        self.assertAlmostEqual(pre + post, 7.75)
+        self.assertAlmostEqual(pre + post, 5.5)
 
 
 class WarpOverlapTests(unittest.TestCase):

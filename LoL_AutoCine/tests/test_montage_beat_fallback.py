@@ -83,7 +83,7 @@ class TestBeatFallback(unittest.TestCase):
             self.assertIn(shot["anchor_output"], plan["beat_frames"])
             pre = (shot["events"][0]["source_frame"]
                    - shot["source_start"]) / FPS
-            self.assertLessEqual(pre, 5.0 + 1e-9)  # fix46 default pre-roll
+            self.assertLessEqual(pre, 3.2 + 1e-9)  # fix54 default pre-roll
 
     def test_unalignable_beats_fall_back_to_plain_timing(self):
         # Beats exist but far too late/sparse for any window.
@@ -96,7 +96,7 @@ class TestBeatFallback(unittest.TestCase):
         self.assertEqual(len(align["unaligned_shots"]), 3)
         self.assertEqual(align["unaligned_event_ids"], ["1", "2", "3"])
         # Plain timing: pre-roll follows the importance target
-        # length (fix46: 4.5-9.0s long takes), varies by shot.
+        # length (fix54: 3.2-6.8s tight takes), varies by shot.
         pre_rolls = [(shot["anchor_output"]
                       - shot["output_start"]) / FPS
                      for shot in plan["shots"]]

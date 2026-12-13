@@ -129,7 +129,7 @@ class PresentationBuildTests(unittest.TestCase):
         # rotates, saturation pulled down (no per-scene cycling).
         self.assertEqual(quiet["grade"], hot["grade"])
         self.assertEqual(hot["grade"]["hue"], 0.0)
-        self.assertAlmostEqual(hot["grade"]["saturation"], 0.80)
+        self.assertAlmostEqual(hot["grade"]["saturation"], 0.88)
         # Glow base + bright haze on every shot (constant base
         # look); fix50: on the highlight/finale the skill glow
         # boost is kept outside the budget (skill emphasis).
@@ -155,8 +155,10 @@ class PresentationBuildTests(unittest.TestCase):
                          ["slow", "duck", "callout", "glow_boost"])
         self.assertIn("speed", hot)
         self.assertIn("callout", hot)
-        # The quiet shot's one accent is the small callout.
-        self.assertEqual(quiet["selection"]["chosen"], ["callout"])
+        # The quiet shot's one accent is the small callout,
+        # plus the fix54 kill flash kept outside the budget.
+        self.assertEqual(quiet["selection"]["chosen"],
+                         ["callout", "glow_boost"])
         self.assertLessEqual(quiet["callout"]["scale"], 1.4)
         # Recording <-> 3D cutaway crossfade is 0.30s (fix44:
         # long dissolves read as mosaic double-exposure).
@@ -227,9 +229,9 @@ class PresentationBuildTests(unittest.TestCase):
         # Unified grade fragments: saturation down, warm balance,
         # lifted blacks -- and no hue rotation anywhere.
         self.assertNotIn("hue=h=", vf)
-        self.assertIn("saturation=0.80", vf)
+        self.assertIn("saturation=0.88", vf)
         self.assertIn("colorbalance=", vf)
-        self.assertIn("curves=all='0/0.015", vf)
+        self.assertIn("curves=all='0/0.01", vf)
         # Highlight glow (screen blend) + bright haze edges.
         self.assertIn("blend=all_mode=screen", vf)
         self.assertIn("vignette=angle=", vf)
@@ -241,7 +243,7 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
         self.assertNotIn("mod(t-", vf)            # no beat zoom
-        self.assertIn("fontsize=64", vf)          # callout kept
+        self.assertIn("fontsize=105", vf)         # callout kept, fix54 bigger
         self.assertIn("DOUBLE KILL", vf)
         self.assertIn("0.0900*exp(-(t-2.100000000)", vf)  # fix50 skill glow
         # Finale tail: 72-frame fog fade (brightness -0.16 max, fix45,
