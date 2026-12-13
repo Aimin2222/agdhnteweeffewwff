@@ -28,9 +28,9 @@ EFFECT_TAIL = ("grain", "bars")
 KILL_MOMENT_EFFECTS = ("flash", "chroma_leak", "glitch", "zoom_blur", "radial_blur")
 # Trial VIDEO_EFFECT_DEFAULTS for the adopted effects.
 EFFECT_DEFAULTS = {"motion_camera": 0.35, "radial_blur": 0.25, "zoom_blur": 0.25,
-                   "glitch": 0.30, "chroma_leak": 0.35, "flash": 0.55,
+                   "glitch": 0.0, "chroma_leak": 0.35, "flash": 0.55,
                    "focus_blur": 0.20, "vignette_fx": 0.20, "glint": 0.25,
-                   "vr_light_leak": 0.25, "grain": 0.15, "bars": 0.06}
+                   "vr_light_leak": 0.25, "grain": 0.0, "bars": 0.06}
 DIRECTION_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"style": {"type": "string", "enum": list(STYLES)},

@@ -469,7 +469,11 @@ def _effect_filters(effects, shot, size):
     (factor 1 outside the window, so scale + crop are identity there).
     """
     w, h = size
-    e = {k: v for k, v in effects.items() if v > 0.001}
+    # fix42 (Aimin: block-noise transitions look cheap): glitch
+    # and grain are abolished -- dropped even from old plans /
+    # manual presets, never rendered as noise again.
+    e = {k: v for k, v in effects.items()
+         if v > 0.001 and k not in ("glitch", "grain")}
     if not e:
         return []
     # One punctuation only (2026-12-12 rebuild): flash, chroma,
@@ -477,9 +481,9 @@ def _effect_filters(effects, shot, size):
     # stack in the same window and read as broken video.  Keep
     # the strongest single one (flash wins ties); the rest are
     # dropped even for old plans / manual presets.
-    punctuation = ("flash", "chroma_leak", "glitch", "zoom_blur",
+    punctuation = ("flash", "chroma_leak", "zoom_blur",
                    "radial_blur", "motion_camera")
-    reference = {"flash": 0.15, "chroma_leak": 0.08, "glitch": 0.1,
+    reference = {"flash": 0.15, "chroma_leak": 0.08,
                  "zoom_blur": 0.1, "radial_blur": 0.1,
                  "motion_camera": 0.1}
     present = [name for name in punctuation if name in e]
@@ -511,13 +515,6 @@ def _effect_filters(effects, shot, size):
     k = e.get("radial_blur")
     if k and gate:
         f.append(f"tmix=frames=2:weights='1 2':enable={gate}")
-    k = e.get("glitch")
-    if k and gate:
-        # Manual-only now (out of auto/presets); still capped at
-        # 3px and faint noise so it cannot wreck the frame.
-        px = max(1, min(3, round(10 * k * w / 1920)))
-        f.append(f"rgbashift=rh={px}:bh=-{px}:enable={gate}")
-        f.append(f"noise=alls={max(2, int(10 * k))}:allf=t+u:enable={gate}")
     k = e.get("chroma_leak")
     if k and gate:
         px = max(1, min(3, round(12 * k * w / 1920)))
@@ -568,9 +565,6 @@ def _effect_filters(effects, shot, size):
         # old mix 0.10+0.28k tinted the whole shot orange; keep
         # only a faint warm wash.
         f.append(f"colorize=hue=28:saturation=0.85:lightness=0.62:mix={0.03 + 0.07 * k:.3f}")
-    k = e.get("grain")
-    if k:
-        f.append(f"noise=alls={int(18 * k)}:allf=t")
     k = e.get("bars")
     if k and not (w < h):
         # Cinema bars are meaningless in 9:16 (design section 4.5):

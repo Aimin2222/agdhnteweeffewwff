@@ -91,11 +91,11 @@ EFFECT_PRESETS = {
 }
 EFFECT_LABELS = {
     "motion_camera": "モーションカメラ", "radial_blur": "放射ブラー",
-    "zoom_blur": "ズームブラー", "glitch": "グリッチ",
+    "zoom_blur": "ズームブラー",
     "chroma_leak": "色収差", "flash": "フラッシュ",
     "focus_blur": "フォーカスブラー", "vignette_fx": "ビネット",
     "glint": "グリント", "vr_light_leak": "光漏れ",
-    "grain": "グレイン", "bars": "シネマバー",
+    "bars": "シネマバー",
 }
 
 
@@ -291,6 +291,12 @@ def project_from_fields(values):
     if type(replayonly) is not bool:
         raise ValueError("リプレイのみ版の指定が不正です")
     project["replayonly"]=replayonly
+    # HP bars (fix42): the Replay API has no per-champion bar flag,
+    # so this is all champions or none.  Default ON (all).
+    hp_bars=values.get("hp_bars",True)
+    if type(hp_bars) is not bool:
+        raise ValueError("体力バーの指定が不正です")
+    project["hp_bars"]=hp_bars
     # Project preset (one-click, design section 5.2): the name of the
     # preset the values came from, recorded in the manifest only.
     # produce() never uses it; it is not fingerprinted and does not
@@ -451,6 +457,7 @@ class Studio:
         self.output_mode=tk.StringVar(value="horizontal")
         self.multiangle=tk.BooleanVar(value=True)
         self.replayonly=tk.BooleanVar(value=True)
+        self.hp_bars=tk.BooleanVar(value=True)
         # Destination folder only; the production folder/file name
         # is decided by the app at start (Aimin 2026-12-11).
         self.output_dir=tk.StringVar(value="")
@@ -1220,10 +1227,16 @@ class Studio:
                         variable=self.multiangle).pack(side="left",padx=(8,0))
         ttk.Checkbutton(ori,text="リプレイのみ版も作る",
                         variable=self.replayonly).pack(side="left",padx=(8,0))
+        ttk.Checkbutton(ori,text="体力バーを残す（全員分）",
+                        variable=self.hp_bars).pack(side="left",padx=(8,0))
         ttk.Label(step5,
             text="「リプレイのみ版も作る」は、通常版に加えて録画映像を使わず"
             "3Dカメラ撮影だけで作った版も一緒に出力します"
             "（dor.ggフォルダと同じ試合のリプレイが必要です）。",
+            wraplength=740).pack(anchor="w",pady=(2,0))
+        ttk.Label(step5,
+            text="体力バーは対象だけ残す設定がリプレイAPIにないため、"
+            "全員分残すか全員消すかのどちらかになります。",
             wraplength=740).pack(anchor="w",pady=(2,0))
         eff=ttk.Frame(step5);eff.pack(fill="x",pady=(2,0))
         ttk.Label(eff,text="エフェクト").pack(side="left")
@@ -3096,6 +3109,7 @@ class Studio:
         values["output_mode"]=self.output_mode.get()
         values["multiangle"]=self.multiangle.get()
         values["replayonly"]=self.replayonly.get()
+        values["hp_bars"]=self.hp_bars.get()
         values["project_preset"]=self.selected_preset.get()
         if not self._apply_simple_sync(values):return
         # dor.gg sync decision (design 3.2): when the dor material /
@@ -3331,6 +3345,7 @@ class Studio:
             "encoder_policy":self.encoder_policy.get(),"output_mode":self.output_mode.get(),
             "multiangle":self.multiangle.get(),
             "replayonly":self.replayonly.get(),
+            "hp_bars":self.hp_bars.get(),
             "preset":self.preset.get(),"instruction":self.instruction.get(),
             "model":self.model.get(),"capture_scope":capture_scope,
             "mode":self.mode.get(),"project_preset":self.selected_preset.get(),
@@ -3395,6 +3410,7 @@ class Studio:
         self.output_mode.set(values["output_mode"])
         self.multiangle.set(values.get("multiangle",True))
         self.replayonly.set(values.get("replayonly",True))
+        self.hp_bars.set(values.get("hp_bars",True))
         self.preset.set(values["preset"])
         self.instruction.set(values["instruction"])
         self.model.set(values["model"])
@@ -3850,6 +3866,7 @@ class Studio:
         values["output_mode"] = self.output_mode.get()
         values["multiangle"] = self.multiangle.get()
         values["replayonly"] = self.replayonly.get()
+        values["hp_bars"] = self.hp_bars.get()
         if not self._apply_simple_sync(values):
             return None
         # Same dor sync decision as production start (design 3.3):

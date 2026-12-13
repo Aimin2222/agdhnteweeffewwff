@@ -919,7 +919,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         angle_style=None,angle_params=None,output_suffix="",
                         angle_entries=None,tolerant=False,failures=None,
                         unified_multiangle=False,unified_replayonly=False,
-                        replayonly_failures=None,session_info=None):
+                        replayonly_failures=None,session_info=None,
+                        hp_bars=True):
     """Explicit selected-shot host. Never accepts commands or paths from model.
     The caller must hold the Studio process lock and supply a fresh confirmation.
 
@@ -1252,8 +1253,11 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         # HUD: hide the interface, keep champion HP bars (Trial
         # core/hud.py 方式).  Saved values are restored in finally;
         # a HUD failure never stops filming.
-        saved_hud=hide_hud(api,keep_champion_bars=True)
-        progress("HUD：体力バーだけ残して他は隠します"
+        saved_hud=hide_hud(api,keep_champion_bars=bool(hp_bars))
+        progress(("HUD：全員の体力バーだけ残して他は隠します"
+                  "（対象だけ残す設定はリプレイAPIにありません）"
+                  if hp_bars else
+                  "HUD：体力バーも含めて全部隠します")
                  if saved_hud else
                  "HUD：非表示にできませんでした。そのまま撮影します")
         # fix36-E: modest game-engine DOF/fog for filming only,
@@ -1286,7 +1290,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 continue
             tpl=req.template
             tpl.name="CameraQA Montage "+req.shot_id+suffix  # existing measured observer
-            tpl.hide_hud=True; tpl.keep_champion_bars=True
+            tpl.hide_hud=True; tpl.keep_champion_bars=bool(hp_bars)
             angle_label=f"・{entry['label']}" if entry.get("label") else ""
             progress(f"3D撮影中 {i+1}/{len(requests)}{angle_label}")
             # fix40: per-take fog/DOF keyframe state; the finale
@@ -1490,10 +1494,10 @@ def _convert_replay_error(fn):
         raise PlanError(str(e)) from e
 
 
-def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None):
+def capture_shots(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None,stop=None,progress=lambda s:None,backend=None,hp_bars=True):
     return _convert_replay_error(lambda: _capture_shots_impl(
         project,plan,options,root,ffmpeg,ffprobe,shot_ids=shot_ids,
-        stop=stop,progress=progress,backend=backend))
+        stop=stop,progress=progress,backend=backend,hp_bars=hp_bars))
 
 
 def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
@@ -1582,7 +1586,7 @@ def capture_multiangle_shots(project,plan,options,root,ffmpeg,ffprobe,*,
 def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
                                   stop=None,progress=lambda s:None,
                                   backend=None,multiangle=True,
-                                  replayonly=False):
+                                  replayonly=False,hp_bars=True):
     """Normal + direction takes in ONE filming session.
 
     Aimin 2026-12-12: do not scan twice -- one same-match scan,
@@ -1618,7 +1622,7 @@ def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
         failures=failures,unified_multiangle=bool(multiangle),
         unified_replayonly=bool(replayonly),
         replayonly_failures=replayonly_failures,
-        session_info=session_info))
+        session_info=session_info,hp_bars=hp_bars))
     normal={};takes={};replayonly_takes={}
     meta=session_info.get("angle_meta") or {}
     replayonly_meta=session_info.get("replayonly_meta") or {}

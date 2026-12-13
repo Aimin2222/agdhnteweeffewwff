@@ -148,7 +148,8 @@ TRANSITION_CYCLE = ("fade", "dissolve")
 # should connect smoothly).  Lengthened from 0.30/0.24/0.18s;
 # assemble floors/caps them to [0.40, 0.65]s and never lets a
 # blend reach the next kill (production_render._plan_transitions).
-TRANSITION_SECONDS = {"hot": 0.55, "medium": 0.48, "quiet": 0.40}
+# fix42 (Aimin: smooth scene/camera switches): lengthened again.
+TRANSITION_SECONDS = {"hot": 0.65, "medium": 0.58, "quiet": 0.50}
 
 # One unified grade for the whole montage (measured references:
 # HSV saturation median 0.23-0.34 vs our old 0.48, R/B 1.10-1.22
@@ -1026,7 +1027,7 @@ def validate_presentation(value):
         # fix36-B: upper bound 0.45 -> 0.70 for the lengthened
         # scene transitions; old plans (<=0.45) stay valid and
         # are floored at assemble time.
-        if not 0.05 <= duration <= 0.70:
+        if not 0.05 <= duration <= 0.80:
             raise PlanError("遷移が範囲外です")
         # Old plans may carry geometric xfade names; they render
         # as a plain fade now instead of failing the production.

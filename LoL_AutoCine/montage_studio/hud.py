@@ -2,9 +2,13 @@
 
 Ported from the Trial's core/hud.py (reference only; the Trial itself
 is unchanged).  Flag names are Replay API render properties, the same
-ones the Lolnam Editor UI operates.  There is no enemy-only health
-bar flag, so champion health bars stay visible for everyone while
-every interface element (score, minimap, chat, frames, ...) hides.
+ones the Lolnam Editor UI operates.  There is no per-champion / ally / enemy health-bar flag in the
+Replay API render properties (verified against the LeagueDirector
+field names and the Lolnam Editor render schema, fix42): only the
+category flags healthBarChampions/Structures/Wards/Pets/Minions
+exist.  So 'target and victim only' is impossible; the choice is
+all champions' bars or none (keep_champion_bars).  Every interface
+element (score, minimap, chat, frames, ...) hides either way.
 
 Restoration guarantee (fix26): "we hid the HUD" and "we restored it"
 are tracked separately.  Hiding records the previous value of EVERY

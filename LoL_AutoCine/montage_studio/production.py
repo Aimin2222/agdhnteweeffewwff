@@ -1199,6 +1199,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
         raise PlanError("複数視点版の指定が不正です")
     if "replayonly" in project and type(project["replayonly"]) is not bool:
         raise PlanError("リプレイのみ版の指定が不正です")
+    if "hp_bars" in project and type(project["hp_bars"]) is not bool:
+        raise PlanError("体力バーの指定が不正です")
     opts=validate_capture_options(capture)
     recording_only=project.get("input_mode")=="recording_only"
     replay_only=project.get("input_mode")=="replay_only"
@@ -1393,12 +1395,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     stop=stop,progress=progress,
                     multiangle=bool(multi_enabled
                                     and multi_root is not None),
-                    replayonly=replay_root is not None)
+                    replayonly=replay_root is not None,
+                    hp_bars=project.get("hp_bars",True))
                 raw=unified["normal"]
                 extra=unified.get("multiangle")
                 replay_extra=unified.get("replayonly")
             elif opts:
-                raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress)
+                raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress,hp_bars=project.get("hp_bars",True))
             else:
                 raw={}
             captures=_capture_record(root,raw)
@@ -1844,7 +1847,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
                 captures[sid]=copy.deepcopy(record)
             if opts:
                 raw=capture_shots(old["project"],plan,opts,root,ffmpeg,ffprobe,shot_ids=changed,
-                                  stop=stop,progress=progress)
+                                  stop=stop,progress=progress,hp_bars=old["project"].get("hp_bars",True))
                 captures.update(_capture_record(root,raw))
             plan["scope"]="REPLAY_ONLY_CAPTURE" if old["project"].get("input_mode")=="replay_only" else ("HYBRID_CAPTURE_CANDIDATE" if captures else "RECORDING_PRODUCTION")
             rows,candidate,qa=_render_bundle(root,vproject,plan,styles,captures,old["assets"],old["engine"],

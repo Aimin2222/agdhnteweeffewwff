@@ -111,8 +111,10 @@ class CutawayCrossfadeTests(unittest.TestCase):
 
 class SceneTransitionTests(unittest.TestCase):
     def test_presentation_defaults_lengthened(self):
+        # fix42: lengthened again for smoother scene/camera
+        # switches (was hot 0.55 / medium 0.48 / quiet 0.40).
         self.assertEqual(TRANSITION_SECONDS,
-                         {"hot": 0.55, "medium": 0.48, "quiet": 0.40})
+                         {"hot": 0.65, "medium": 0.58, "quiet": 0.50})
         shot = _shot(0, 0)
         for tier, expected in TRANSITION_SECONDS.items():
             pres = build_presentation(
@@ -122,13 +124,14 @@ class SceneTransitionTests(unittest.TestCase):
 
     def test_validation_bounds(self):
         base = {"tier": "hot", "energy": 0.5, "factor": 1.0}
-        for ok in (0.18, 0.45, 0.55, 0.70):  # old plans stay valid
+        # Old plans stay valid; fix42 raises the cap to 0.80.
+        for ok in (0.18, 0.45, 0.55, 0.65, 0.70, 0.80):
             out = validate_presentation(dict(
                 base, transition={"name": "fade", "duration": ok}))
             self.assertEqual(out["transition"]["duration"], ok)
         with self.assertRaises(PlanError):
             validate_presentation(dict(
-                base, transition={"name": "fade", "duration": 0.71}))
+                base, transition={"name": "fade", "duration": 0.81}))
 
     def test_plan_transitions_floor_and_cap(self):
         shots = [_shot(0, 0), _shot(1, 240), _shot(2, 480)]
@@ -153,8 +156,10 @@ class SceneTransitionTests(unittest.TestCase):
                 self.assertGreater(duration, 0)
 
     def test_edge_dips_lengthened_finale_fog_fade(self):
+        # glint puts effects in play (grain was abolished in
+        # fix42 and no longer triggers the edge dips).
         style = {"style": "clean", "grade": 0., "accent": 0.,
-                 "effects": {"grain": 0.1}}
+                 "effects": {"glint": 0.25}}
         dip = effect_filter(style, _shot(1, 0, length=216))
         # fix38: partial fog dips (brightness -0.22 max over
         # 0.3s at both edges), never fade to black.

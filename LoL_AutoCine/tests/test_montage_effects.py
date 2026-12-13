@@ -168,13 +168,14 @@ class EffectFilterTests(unittest.TestCase):
     def test_each_effect_produces_its_fragment(self):
         s = shot()
         # 2026-12-12 rebuild caps: gentle 98.5% drift (no shake),
-        # zoom punch without tmix ghosting, chroma/glitch <=3px,
+        # zoom punch without tmix ghosting, chroma <=3px,
         # flash amplitude <=0.12, faint vignette/glint/light-leak.
+        # fix42: glitch/grain are abolished (see below), so they
+        # have no fragment here.
         cases = {
             "motion_camera": "crop=w=iw*0.985",
             "zoom_blur": "scale=w='1920*(1+0.0400*",
             "radial_blur": "tmix=frames=2:weights='1 2'",
-            "glitch": "rgbashift=rh=3:bh=-3",
             "chroma_leak": "rgbashift=rh=3:bh=-3",
             "flash": "0.120*exp(-25*",
             "focus_blur": "gblur=sigma=2.60",
@@ -182,13 +183,23 @@ class EffectFilterTests(unittest.TestCase):
             "glint": "unsharp=lx=5:ly=5:la=0.350",
             "vr_light_leak": "colorize=hue=28:saturation=0.85"
                              ":lightness=0.62:mix=0.048",
-            "grain": "noise=alls=2:allf=t",
             "bars": "drawbox=x=0:y=0:w=iw:h=ih*0.007",
         }
         for name, fragment in cases.items():
             with self.subTest(effect=name):
                 style = dict(BASE, effects={name: EFFECT_DEFAULTS[name]})
                 self.assertIn(fragment, effect_filter(style, s))
+        # fix42 abolition: defaults are 0 and even an explicit
+        # strength (old plan / manual preset) is dropped at render
+        # time -- no noise filter, no glitch rgbashift, and the
+        # chain is exactly the no-effects chain.
+        for name, strength in (("glitch", 0.3), ("grain", 0.15)):
+            with self.subTest(abolished=name):
+                self.assertEqual(EFFECT_DEFAULTS[name], 0.0)
+                vf = effect_filter(dict(BASE, effects={name: strength}), s)
+                self.assertNotIn("noise=", vf)
+                self.assertNotIn("rgbashift", vf)
+                self.assertEqual(vf, effect_filter(BASE, s))
 
     def test_effects_apply_in_trial_order(self):
         # One punctuation only: flash/chroma/motion-camera no longer
@@ -196,23 +207,26 @@ class EffectFilterTests(unittest.TestCase):
         # (chroma here) survives, the rest are dropped.  The
         # surviving effects still apply in Trial EFFECT_ORDER.
         s = shot()
+        # grain stays in the input to prove fix42 drops it at
+        # render time; bars is the surviving tail effect.
         style = dict(BASE, effects={"flash": 0.55, "chroma_leak": 0.35,
                                     "grain": 0.15, "motion_camera": 0.35,
-                                    "vignette_fx": 0.2})
+                                    "vignette_fx": 0.2, "bars": 0.06})
         vf = effect_filter(style, s)
         self.assertIn("rgbashift=rh=3:bh=-3", vf)
         self.assertNotIn("crop=w=iw*0.985", vf)
         self.assertNotIn("exp(-25*", vf)
+        self.assertNotIn("noise=", vf)
         self.assertLess(vf.index("rgbashift=rh=3"),
                         vf.index("vignette=angle="))
         self.assertLess(vf.index("vignette=angle="),
-                        vf.index("noise=alls=2"))
+                        vf.index("drawbox="))
 
     def test_kill_moment_effects_are_gated_around_the_anchor(self):
         s = shot()
         # Kill window is kill+0.10..+0.45s (anchor 2.0s here).
         gate = "between(t,2.100,2.450)"
-        for name in ("flash", "chroma_leak", "glitch", "radial_blur"):
+        for name in ("flash", "chroma_leak", "radial_blur"):
             with self.subTest(effect=name):
                 style = dict(BASE, effects={name: EFFECT_DEFAULTS[name]})
                 self.assertIn(f"enable='{gate}'", effect_filter(style, s))
@@ -222,6 +236,12 @@ class EffectFilterTests(unittest.TestCase):
         vf = effect_filter(style, s)
         self.assertIn("between(t,2.100000000,2.450000000)", vf)
         self.assertNotIn("tmix", vf)
+        # fix42: glitch is abolished, so it gets no kill gate and
+        # renders no noise/rgbashift even when explicitly set.
+        vf = effect_filter(dict(BASE, effects={"glitch": 0.3}), s)
+        self.assertNotIn(f"enable='{gate}'", vf)
+        self.assertNotIn("noise=", vf)
+        self.assertNotIn("rgbashift", vf)
 
     def test_whole_shot_effects_have_no_gate(self):
         s = shot()
@@ -232,6 +252,8 @@ class EffectFilterTests(unittest.TestCase):
         vf = effect_filter(style, s)
         # Only focus_blur is gated now (finale-tail DOF approximation,
         # after the last event +1.0s); the rest run whole-shot.
+        # grain in the input is dropped (fix42 abolition).
+        self.assertNotIn("noise=", vf)
         self.assertEqual(vf.count("enable="), 1)
         self.assertIn("enable='gt(t,3.000)'", vf)
 
@@ -278,10 +300,14 @@ class EffectFilterTests(unittest.TestCase):
              "output_end": 90,
              "events": [{"id": "1", "match_time": 600.0,
                          "source_frame": 36000}]}
-        style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15})
+        # grain is abolished (fix42): dropped at render time, so
+        # vignette_fx is the whole-shot effect that still applies.
+        style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15,
+                                     "vignette_fx": 0.2})
         vf = effect_filter(style, s)
         self.assertIn("eq=contrast=1.047200:saturation=0.85", vf)
-        self.assertIn("noise=alls=2:allf=t", vf)
+        self.assertNotIn("noise=", vf)
+        self.assertIn("vignette=angle=", vf)
         self.assertNotIn("exp(-25*", vf)
         # No effects at all must also never touch the events.
         vf = effect_filter(CLEAN, s)
