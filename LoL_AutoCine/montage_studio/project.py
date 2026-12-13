@@ -667,6 +667,12 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
             # must actually use Beat This!, not just have it
             # installed on paper.  Opt-outs are honoured.
             from . import beat_this_env
+            if beat_this_env.beat_this_disabled() or \
+                    beat_this_env.auto_setup_disabled():
+                beat_report = dict(beat_report)
+                beat_report["reason"] = (
+                    str(beat_report.get("reason") or "")
+                    + "／自動導入は無効化設定のため実行せず")[:500]
             if not beat_this_env.beat_this_disabled() and not \
                     beat_this_env.auto_setup_disabled():
                 progress("音ハメ：Beat This!が未導入／未完了のため、"
@@ -677,6 +683,14 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                     beat_result, beat_report = analyze_beat_this(
                         music, ffmpeg, sec, start, tool_config)
                 except Exception as exc:
+                    # fix50: 1816 fell back with no reason in
+                    # diagnostics.  Record the setup failure
+                    # itself, not just the log line.
+                    beat_report = {
+                        "tool": "beat_this",
+                        "status": "SETUP_FAILED",
+                        "reason": f"{type(exc).__name__}: {exc}"[:500],
+                    }
                     progress(f"音ハメ：Beat This!の導入に失敗したため"
                              f"従来推定で制作します（{exc}）")
         tool_reports.append(beat_report)

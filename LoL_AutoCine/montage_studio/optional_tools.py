@@ -186,7 +186,8 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
     use_worker = False
     if runner is None and importer is None:
         from . import beat_this_env
-        use_worker = beat_this_env.status()["state"] == "ready"
+        env_status = beat_this_env.status()
+        use_worker = env_status["state"] == "ready"
     importer = importer or importlib.import_module
     file2beats = None
     if runner is None and not use_worker:
@@ -195,7 +196,8 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
             file2beats = getattr(module, "File2Beats")
         except Exception as exc:  # ImportError and broken installs
             return None, _report(
-                "beat_this", "NOT_INSTALLED", type(exc).__name__)
+                "beat_this", "NOT_INSTALLED",
+                f"{type(exc).__name__}: {exc}"[:300])  # fix50 reason recorded
     temp_path = None
     try:
         if runner is None:
@@ -251,7 +253,9 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
             "beat_this", "USED",
             "isolated venv worker" if use_worker else "in-process")
     except Exception as exc:
-        return None, _report("beat_this", "FAILED", type(exc).__name__)
+        return None, _report(
+            "beat_this", "FAILED",
+            f"{type(exc).__name__}: {exc}"[:300])  # fix50
     finally:
         if temp_path is not None:
             try:

@@ -42,12 +42,15 @@ class AccentSelectionTests(unittest.TestCase):
         pres = build_presentation(shot(2), row,
                                   beat_frames=(0, 60, 120, 180, 240))
         sel = pres["selection"]
-        # fix48: callout name-plate always kept outside the
-        # accent budget; finale accents still at most two.
+        # fix48: callout always kept outside the budget;
+        # fix50: highlight skill glow too.  Finale main
+        # accents still at most two.
         self.assertIn("callout", sel["chosen"])
         self.assertLessEqual(
-            len([c for c in sel["chosen"] if c != "callout"]), 2)
-        self.assertEqual(sel["budget"], 3)
+            len([c for c in sel["chosen"]
+                 if c not in ("callout", "glow_boost")]), 2)
+        self.assertEqual(sel["budget"], len(sel["chosen"]))
+        self.assertLessEqual(sel["budget"], 4)
         # Dropped accents are really gone from the render dict.
         if "zoom" in sel["dropped"]:
             self.assertNotIn("beat_motion", pres)
@@ -65,12 +68,15 @@ class AccentSelectionTests(unittest.TestCase):
                "climax_aligned": True, "bpm": 160.0}
         pres = build_presentation(shot(2), row,
                                   beat_frames=(0, 60, 120, 180))
-        # One main accent + always-kept callout marker (fix48).
+        # One main accent + always-kept callout marker (fix48)
+        # + highlight skill glow (fix50, multi-kill shot).
         chosen = pres["selection"]["chosen"]
         self.assertIn("callout", chosen)
+        self.assertIn("glow_boost", chosen)
         self.assertEqual(
-            len([c for c in chosen if c != "callout"]), 1)
-        self.assertEqual(pres["selection"]["budget"], 2)
+            len([c for c in chosen
+                 if c not in ("callout", "glow_boost")]), 1)
+        self.assertEqual(pres["selection"]["budget"], 3)
 
     def test_quiet_keeps_one_accent(self):
         row = {"tier": "quiet", "energy": 0.1, "index": 0,

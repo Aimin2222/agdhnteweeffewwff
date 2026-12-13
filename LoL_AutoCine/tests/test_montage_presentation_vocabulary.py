@@ -114,13 +114,14 @@ class PresentationBuildTests(unittest.TestCase):
             sel = pres["selection"]
             self.assertLessEqual(len(sel["chosen"]), sel["budget"])
             # fix48: callout name-plate is always kept outside
-            # the accent budget, so budget may reach 3
-            # (finale two accents + callout marker).
-            self.assertLessEqual(sel["budget"], 3)
+            # the accent budget; fix50: highlight glow boost
+            # too, so budget may reach 4 (finale two accents +
+            # callout marker + skill glow).
+            self.assertLessEqual(sel["budget"], 4)
             if "callout" in sel["chosen"]:
                 self.assertLessEqual(
                     len([c for c in sel["chosen"]
-                         if c != "callout"]), 2)
+                         if c not in ("callout", "glow_boost")]), 2)
         quiet, _medium, hot = (r["presentation"] for r in rows)
         # Music structure: quiet section weaker than the climax.
         self.assertLess(quiet["factor"], hot["factor"])
@@ -128,14 +129,14 @@ class PresentationBuildTests(unittest.TestCase):
         # rotates, saturation pulled down (no per-scene cycling).
         self.assertEqual(quiet["grade"], hot["grade"])
         self.assertEqual(hot["grade"]["hue"], 0.0)
-        self.assertAlmostEqual(hot["grade"]["saturation"], 0.85)
+        self.assertAlmostEqual(hot["grade"]["saturation"], 0.75)
         # Glow base + bright haze on every shot (constant base
-        # look); the kill boost is an accent and is pruned when
-        # slow/duck win the budget (fix44), so it reads 0 here.
-        self.assertEqual(hot["glow"]["haze"], 0.08)  # fix49 weak haze back
+        # look); fix50: on the highlight/finale the skill glow
+        # boost is kept outside the budget (skill emphasis).
+        self.assertEqual(hot["glow"]["haze"], 0.12)  # fix50 corner lift
         self.assertGreater(hot["glow"]["base"], 0)
-        self.assertIn("glow_boost", hot["selection"]["dropped"])
-        self.assertEqual(hot["glow"]["kill_boost"], 0.0)
+        self.assertIn("glow_boost", hot["selection"]["chosen"])
+        self.assertGreater(hot["glow"]["kill_boost"], 0.0)
         # Finale multi-kill: music stop, no kill SFX (removed).
         finale_event = hot["audio_events"][0]
         self.assertTrue(finale_event["stop"])
@@ -148,9 +149,10 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("beat_motion", hot)
         self.assertIn("zoom", hot["selection"]["dropped"])
         # Finale main accents: speed ramp + music duck/stop,
-        # plus the always-kept callout marker (fix48).
+        # plus always-kept callout marker (fix48) and skill
+        # glow boost (fix50).
         self.assertEqual(hot["selection"]["chosen"],
-                         ["slow", "duck", "callout"])
+                         ["slow", "duck", "callout", "glow_boost"])
         self.assertIn("speed", hot)
         self.assertIn("callout", hot)
         # The quiet shot's one accent is the small callout.
@@ -225,25 +227,23 @@ class PresentationBuildTests(unittest.TestCase):
         # Unified grade fragments: saturation down, warm balance,
         # lifted blacks -- and no hue rotation anywhere.
         self.assertNotIn("hue=h=", vf)
-        self.assertIn("saturation=0.85", vf)
+        self.assertIn("saturation=0.75", vf)
         self.assertIn("colorbalance=", vf)
-        self.assertIn("curves=all='0/0.02", vf)
+        self.assertIn("curves=all='0/0.03", vf)
         # Highlight glow (screen blend) + bright haze edges.
         self.assertIn("blend=all_mode=screen", vf)
         self.assertIn("vignette=angle=", vf)
         self.assertIn("mode=backward", vf)
         # fix44 accent budget: the finale's main accents are
-        # slow + music stop, so flash / beat zoom / glow boost
-        # are pruned instead of stacked -- none of their
-        # fragments may appear in the render chain.  fix48:
-        # the callout name-plate is the kill marker and is
-        # always kept outside the budget.
+        # slow + music stop, so flash / beat zoom are pruned
+        # instead of stacked.  fix48: callout marker always
+        # kept; fix50: skill glow boost kept too (below).
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
         self.assertNotIn("mod(t-", vf)            # no beat zoom
         self.assertIn("fontsize=64", vf)          # callout kept
         self.assertIn("DOUBLE KILL", vf)
-        self.assertIn("0.0000*exp(-(t-2.100000000)", vf)
+        self.assertIn("0.0900*exp(-(t-2.100000000)", vf)  # fix50 skill glow
         # Finale tail: 72-frame fog fade (brightness -0.16 max, fix45,
         # never true black) at the shot end.
         finale = dict(shot, finale_tail=True)

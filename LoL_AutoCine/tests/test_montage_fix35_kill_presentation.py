@@ -231,16 +231,17 @@ class ZoomSyncTests(unittest.TestCase):
         # onto the slow minimum) is pruned, not stacked.
         # fix48: callout marker always kept outside the budget.
         pres = _pres(is_final=True, shot=_shot(510, (240,)))
+        # fix50: skill glow boost kept outside the budget too.
         self.assertEqual(pres["selection"]["chosen"],
-                         ["slow", "duck", "callout"])
+                         ["slow", "duck", "callout", "glow_boost"])
         self.assertIn("zoom", pres["selection"]["dropped"])
         self.assertNotIn("beat_motion", pres)
         # The validator still caps any hand-written beat motion:
-        # zoom <= 0.02 and shake forced to 0.
+        # zoom <= 0.035 (fix50 push-in) and shake forced to 0.
         out = validate_presentation({"beat_motion": {
             "period": 60 / 140, "phase": ((240 + 12) / FPS)
             % (60 / 140), "zoom": 0.035, "shake_px": 5.0}})
-        self.assertEqual(out["beat_motion"]["zoom"], 0.02)
+        self.assertEqual(out["beat_motion"]["zoom"], 0.035)
         self.assertEqual(out["beat_motion"]["shake_px"], 0.0)
 
     def test_zoom_stays_section_boundary_only(self):

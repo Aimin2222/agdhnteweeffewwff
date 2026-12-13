@@ -5,7 +5,8 @@ Synthetic fixtures only (no real player names).  Covers:
   overhead angle (52deg, 1.5x distance) and descends slowly;
 - fixed_auto films at exactly 1x (no lolnam slow envelope) and
   with a wider FOV;
-- auto capture films every filmable shot (fix46, HUD-free);
+- auto capture films finale+highlight only (fix50 mixed:
+  recording main + 3D accent);
 - short (<0.3s) cutaway blinks are dropped, boundaries crossfade;
 - vignette angle is faint, non-decreasing and capped
   (measured FFmpeg
@@ -115,23 +116,30 @@ def _hand_plan(shots):
 
 
 class AutoSelectionTests(unittest.TestCase):
-    def test_all_filmable_shots_filmed_fix46(self):
+    def test_mixed_finale_highlight_only_fix50(self):
         shots = [_shot("shot-001", 0), _shot("shot-002", 216),
                  _shot("shot-003", 432, kills=2),
                  _shot("shot-004", 648)]
         rows = capture_selection(_hand_plan(shots), "auto")
+        # fix50 mixed: recording main, 3D accent on finale +
+        # highlight only; other shots stay on the recording.
         self.assertEqual([r["selected"] for r in rows],
-                         [True, True, True, True])
+                         [False, False, True, True])
         self.assertEqual(rows[2]["capture_role"], "highlight")
         self.assertEqual(rows[3]["capture_role"], "finale")
-        self.assertEqual(rows[0]["capture_role"], "scene")
+        self.assertIsNone(rows[0]["capture_role"])
+        self.assertIn("混合版", rows[0]["reason"])
 
     def test_tie_highlight_is_earliest(self):
         shots = [_shot("shot-001", 0), _shot("shot-002", 216),
                  _shot("shot-003", 432)]
         rows = capture_selection(_hand_plan(shots), "auto")
+        # fix50 mixed: earliest highlight + finale filmed,
+        # middle shot stays on the recording.
         self.assertEqual([r["selected"] for r in rows],
-                         [True, True, True])  # fix46: all filmed
+                         [True, False, True])
+        self.assertEqual(rows[0]["capture_role"], "highlight")
+        self.assertEqual(rows[2]["capture_role"], "finale")
 
     def test_all_scope_unchanged(self):
         shots = [_shot("shot-001", 0), _shot("shot-002", 216)]

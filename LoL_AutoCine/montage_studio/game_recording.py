@@ -46,6 +46,8 @@ __all__ = [
     "build_recording_request",
     "game_recording_enabled",
     "probe_game_recording",
+    "plan_game_recording_takes",
+    "convert_args",
 ]
 
 _ENV_VAR = "MONTAGE_GAME_RECORDING"
@@ -309,3 +311,41 @@ def adapt_game_recording_take(path, ffprobe, *, shot_id,
                "event_offsets": [float(k) for k in kill_offsets],
                "unverified_on_real_machine": True},
     }
+
+
+def plan_game_recording_takes(requests, root):
+    """fix50 wiring advance: per-take recording plan.
+
+    ``requests`` is [(shot_id, start, end), ...] in match
+    seconds.  Returns validated /replay/recording request
+    bodies plus output paths under ``root``, so the filming
+    session can execute them take by take once a PC probe
+    confirms the output shape.  Pure planning: sends nothing.
+    """
+    from pathlib import Path as _Path
+    root = _Path(root)
+    takes = []
+    for shot_id, start, end in requests:
+        out = root / f"{shot_id}-game.webm"
+        takes.append({
+            "shot_id": shot_id,
+            "output": str(out),
+            "request": build_recording_request(
+                str(out), start, end),
+            "expected_seconds": float(end) - float(start),
+        })
+    return {"enabled": game_recording_enabled(),
+            "takes": takes,
+            "unverified_on_real_machine": True,
+            "blockers_ja": GAME_RECORDING_BLOCKERS_JA}
+
+
+def convert_args(ffmpeg, src, dst):
+    """FFmpeg argv converting a game-recorded webm to the
+    h264 MP4 shape the renderer expects (60fps CFR)."""
+    return [str(ffmpeg), "-hide_banner", "-v", "error",
+            "-nostdin", "-n", "-protocol_whitelist",
+            "file,pipe", "-i", str(src), "-an",
+            "-r", "60", "-fps_mode", "cfr",
+            "-c:v", "libx264", "-crf", "16",
+            "-pix_fmt", "yuv420p", str(dst)]

@@ -404,7 +404,11 @@ def _suspected_causes(shot):
                if dup_qa.get("accepted_over_limit") else "")
             + "）。撮影側（ゲーム描画／キャプチャ）の"
             "フレーム供給不足が疑われます。描画時に"
-            "重複除去＋ブレンド補間で滑らかにしています。")
+            "重複除去＋ブレンド補間で滑らかにしています。"
+            + ("実効30fps未満は質の門として不合格水準です。"
+               "ゲーム側録画（enforceFrameRate）への切替か"
+               "撮影負荷の低減が必要です。"
+               if dup_qa.get("effective_fps", 60) < 30 else ""))
     motion = shot.get("video_motion") or {}
     accel = motion.get("acceleration_px_per_frame2") or {}
     if accel.get("mean", 0) > MOTION_ACCEL_MEAN_WARN or \

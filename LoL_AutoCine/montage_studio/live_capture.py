@@ -954,12 +954,11 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             pool=[i for i in filmable_idx if i!=finale_idx] or filmable_idx
             highlight_idx=max(pool,key=lambda i:(kill_count(i),-i))
             auto_roles.setdefault(highlight_idx,"highlight")
-            # fix46 harsh review: normal version was half raw
-            # recording (HUD/minimap/cursor).  Film EVERY
-            # filmable shot in auto scope; multi-angle default
-            # OFF pays for the extra takes.
-            for i in filmable_idx:
-                auto_roles.setdefault(i,"scene")
+            # fix50 (Aimin 2026-12-13): mixed version back.
+            # Normal = recording main + 3D accent (finale +
+            # highlight only, cutaway ranges); replay-only is
+            # the all-3D version.  fix46 filming every shot
+            # erased the actual-match replay version.
     selection=[]
     for index,shot_id,filmable,reason,ranges in facts:
         capture_role=None
@@ -967,7 +966,7 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             capture_role=auto_roles.get(index)
             selected=capture_role is not None
             if filmable and not selected:
-                reason="撮影対象外（fix46: 撮影可能な場面は全て3D撮影）"
+                reason="混合版のため録画メイン（3Dはフィナーレ＋見せ場のみ）"
         elif scope=="first":
             selected=index==0
             if not selected and reason is None:
@@ -1080,6 +1079,22 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         if not shot_ids:raise PlanError("部分撮影範囲なし")
     elif shot_ids is not None:raise PlanError("部分撮影にはscope=changedが必要")
     selection=capture_selection(plan,opts["scope"],shot_ids,handoff)
+    # fix50: game-side recording plan recorded for the session
+    # (env-gated, default OFF; execution waits for PC probe).
+    try:
+        from .game_recording import (game_recording_enabled,
+                                     plan_game_recording_takes)
+        if game_recording_enabled():
+            progress("警告：ゲーム側録画が有効ですが実機未検証のため"
+                     "撮影切替はまだ行いません（計画のみ記録）")
+            if session_info is not None:
+                session_info["game_recording"] = \
+                    plan_game_recording_takes(
+                        [(r["shot_id"], 0.0, 1.0)
+                         for r in selection if r["selected"]],
+                        root)
+    except Exception:
+        pass
     by_id={s["shot_id"]:s for s in shots}
     select=[by_id[row["shot_id"]] for row in selection if row["selected"]]
     if opts["scope"]=="changed" and set(shot_ids)!={s["shot_id"] for s in select}:
@@ -1434,11 +1449,22 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                     try:failed.unlink()
                                     except FileNotFoundError:pass
                                 continue
+                            eff=(info.get("duplicate_qa") or {}).get(
+                                "effective_fps")
                             progress(
-                                f"{req.shot_id}の重複フレームは"
-                                f"{dup:.0%}のままです（撮り直し後も"
-                                "改善せず、このまま使います）")
+                                f"警告：{req.shot_id}の重複フレームは"
+                                f"{dup:.0%}のままです（実効約{eff}fps、"
+                                "撮り直し後も改善せず）。"
+                                + ("実効30fps未満のため滑らかさは"
+                                   "大きく落ちます。撮影負荷"
+                                   "（解像度／他アプリ）を確認して"
+                                   "ください。" if eff is not None
+                                   and eff < 30 else
+                                   "このまま使います。"))
                             info["duplicate_qa"]["accepted_over_limit"]=True
+                            if eff is not None and eff < 30:
+                                info["duplicate_qa"][
+                                    "below_30fps"]=True
                         if duplicate_retaken and isinstance(
                                 info.get("duplicate_qa"),dict):
                             info["duplicate_qa"]["retaken"]=True

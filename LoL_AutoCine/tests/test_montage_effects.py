@@ -146,14 +146,14 @@ class EffectFilterTests(unittest.TestCase):
         # contrast.  Fragment checks (not byte-identical) so the
         # grade can be retuned without rewriting this test.
         s = shot()
-        for style, contrast in ((BASE, "1.045200"), (CLEAN, "1.037200"),
-                                (IMPACT, "1.049200")):
+        for style, contrast in ((BASE, "1.035200"), (CLEAN, "1.027200"),
+                                (IMPACT, "1.039200")):
             vf = effect_filter(style, s)
-            self.assertIn(f"eq=contrast={contrast}:saturation=0.85"
-                          ":brightness=-0.025", vf)
-            self.assertIn("curves=all='0/0.02 0.25/0.255 0.75/0.74 1/0.97'", vf)
-            self.assertIn("colorbalance=rs=0.10:gs=0.02:bs=-0.13:rm=0.13:gm=0.02"
-                          ":bm=-0.16:rh=0.06:bh=-0.08", vf)
+            self.assertIn(f"eq=contrast={contrast}:saturation=0.75"
+                          ":brightness=-0.01", vf)
+            self.assertIn("curves=all='0/0.03 0.25/0.26 0.75/0.75 1/0.97'", vf)
+            self.assertIn("colorbalance=rs=0.08:gs=0.01:bs=-0.09:rm=0.11:gm=0.015"
+                          ":bm=-0.13:rh=0.04:bh=-0.05", vf)
             self.assertNotIn("hue=", vf)
         # Cinematic keeps its unsharp + soft anchor pulse; clean has
         # neither; impact keeps the two-frame trailing blend.
@@ -305,13 +305,13 @@ class EffectFilterTests(unittest.TestCase):
         style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15,
                                      "vignette_fx": 0.2})
         vf = effect_filter(style, s)
-        self.assertIn("eq=contrast=1.037200:saturation=0.85", vf)
+        self.assertIn("eq=contrast=1.027200:saturation=0.75", vf)
         self.assertNotIn("noise=", vf)
         self.assertIn("vignette=angle=", vf)
         self.assertNotIn("exp(-25*", vf)
         # No effects at all must also never touch the events.
         vf = effect_filter(CLEAN, s)
-        self.assertIn("eq=contrast=1.037200:saturation=0.85", vf)
+        self.assertIn("eq=contrast=1.027200:saturation=0.75", vf)
         self.assertNotIn("noise=", vf)
 
     def test_mixed_events_gate_only_on_placed_ones(self):

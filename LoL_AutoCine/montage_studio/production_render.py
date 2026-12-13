@@ -802,8 +802,8 @@ def _lut_preset_rgb(rgb, preset):
              rgb[2]*0.89-0.05*glow]
         saturation=0.90
     else:  # warm: fix38 unified grade approximation
-        rgb=[rgb[0]*1.07+0.008,rgb[1]*1.005,rgb[2]*0.91-0.006]
-        saturation=0.85
+        rgb=[rgb[0]*1.04+0.004,rgb[1]*1.002,rgb[2]*0.95-0.003]
+        saturation=0.75  # fix50 orange overshoot
     luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
     return [luma+(v-luma)*saturation for v in rgb]
 
@@ -889,10 +889,10 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.0+.04*grade:.6f},"
             +_lut3d_filter(lut))
     else:
-        vf=(f"eq=contrast={1.03+.04*grade:.6f}:saturation=0.85"
-            ":brightness=-0.025"
-            ",curves=all='0/0.02 0.25/0.255 0.75/0.74 1/0.97'"
-            ",colorbalance=rs=0.10:gs=0.02:bs=-0.13:rm=0.13:gm=0.02:bm=-0.16:rh=0.06:bh=-0.08")  # fix49 mirror of UNIFIED_GRADE balance
+        vf=(f"eq=contrast={1.02+.04*grade:.6f}:saturation=0.75"
+            ":brightness=-0.01"
+            ",curves=all='0/0.03 0.25/0.26 0.75/0.75 1/0.97'"
+            ",colorbalance=rs=0.08:gs=0.01:bs=-0.09:rm=0.11:gm=0.015:bm=-0.13:rh=0.04:bh=-0.05")  # fix50 mirror of UNIFIED_GRADE (1816 orange overshoot R/B 1.31 -> target 1.12-1.16)
         # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
         # synthetic R/B multiplier ~1.3x vs the old balance).
     if name!="clean" and accent>0:
@@ -918,7 +918,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         # Section-boundary zoom punch only (<=2%, no shake).
         period=beat["period"]; phase=beat["phase"]
         pulse=(f"exp(-5*mod(t-{phase:.4f}+{period:.4f},{period:.4f}))")
-        zoom=min(0.02,beat["zoom"])
+        zoom=min(0.035,beat["zoom"])  # fix50 kill push-in
         vf+=(f",scale=w='{size[0]}*(1+{zoom:.4f}*{pulse})'"
              f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame,setsar=1,format=yuv420p"
              f",crop={size[0]}:{size[1]}:x='(iw-ow)/2':y='(ih-oh)/2'")
@@ -938,7 +938,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 for t in _event_times(shot)]
         pulse=(pulses[0] if len(pulses)==1 else
                "max("+",".join(pulses)+")") if pulses else "0"
-        vf+=(f",vignette=angle={min(0.56,0.32*glow['haze']/0.14):.3f}:mode=backward"
+        vf+=(f",vignette=angle={min(0.56,0.32*glow['haze']/0.14):.3f}:mode=backward"  # fix50 haze 0.12 -> angle 0.274 corner lift
              ",format=gbrp,split[glowbase][glowsrc];"
              "[glowsrc]curves=all='0/0 0.6/0 1/1'"
              f",gblur=sigma={sigma:.1f}"
@@ -1533,13 +1533,13 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
           *gpu,"-protocol_whitelist","file,pipe","-i",source]
     points=_speed_points(style,n)
     use_camera=bool(capture is not None)
-    # fix46: with a filmed take the recording video is not
-    # decoded into the graph at all (audio only) -- one less
-    # scale/warp pass and no HUD frames anywhere.
-    graph=""
-    if not use_camera:
-        graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
-        graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
+    # fix50 mixed version: recording is the main footage and
+    # the filmed 3D camera accents the cutaway ranges outside
+    # the protected kill window (kill moment stays on the
+    # actual-match recording).  Replay-only (source None)
+    # remains all-3D above.
+    graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
+    graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
     if use_camera:
         capture=media.local_file(capture)
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
@@ -1547,12 +1547,11 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
         graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawcam];"
         graph+=_warp_video("rawcam",points,"cam",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawcam]null[cam];"
-        # fix46 harsh review: filmed shot is 3D for its WHOLE
-        # length (kill moment included) -- switching back to
-        # the recording for the protected window brought the
-        # HUD/minimap/cursor back exactly at the kill.  The
-        # recording now supplies game audio only.
-        graph+="[cam]null[v];"
+        ranges=cutaway_ranges(shot)
+        if ranges:
+            graph+=_cutaway_graph(ranges,n)
+        else:
+            graph+="[game]null[v];"
         start="[v]"
     else:start="[game]"
     graph+=start+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"

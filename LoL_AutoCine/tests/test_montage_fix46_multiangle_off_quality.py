@@ -81,7 +81,7 @@ if __name__ == "__main__":
 
 
 class HarshReviewTests(unittest.TestCase):
-    def test_auto_scope_films_every_filmable_shot(self):
+    def test_auto_scope_mixed_finale_highlight_fix50(self):
         from montage_studio.live_capture import capture_selection
         shots = [{"shot_id": f"shot-00{i}",
                   "output_start": (i - 1) * 360,
@@ -103,7 +103,13 @@ class HarshReviewTests(unittest.TestCase):
             self.skipTest("synthetic plan lacks cutaway geometry")
         filmable = [r for r in selection if r["filmable"]]
         self.assertEqual(len(filmable), 4)
-        self.assertTrue(all(r["selected"] for r in filmable))
+        # fix50 mixed version: recording main + 3D accent on
+        # finale + highlight only (fix46 all-shot filming
+        # erased the actual-match version).
+        chosen = {r["shot_id"]: r["capture_role"]
+                  for r in selection if r["selected"]}
+        self.assertEqual(chosen, {"shot-001": "highlight",
+                                  "shot-004": "finale"})
 
     def test_stabilization_default_off(self):
         import os

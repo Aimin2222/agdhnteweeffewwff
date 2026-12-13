@@ -79,20 +79,20 @@ class TransitionFogTests(unittest.TestCase):
 class WarmGradeHazeTests(unittest.TestCase):
     def test_warm_balance_recorded_and_rendered(self):
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.13, 0.02, -0.16))
+                         (0.11, 0.015, -0.13))
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": _pres()}, SHOT, size=(640, 360))
-        self.assertIn("colorbalance=rs=0.10:gs=0.02:bs=-0.13"
-                      ":rm=0.13:gm=0.02:bm=-0.16", vf)
+        self.assertIn("colorbalance=rs=0.08:gs=0.01:bs=-0.09"
+                      ":rm=0.11:gm=0.015:bm=-0.13", vf)
 
     def test_haze_cut_fix46(self):
         pres = _pres()
-        self.assertEqual(pres["glow"]["haze"], 0.08)
+        self.assertEqual(pres["glow"]["haze"], 0.12)
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("vignette=angle=0.183:mode=backward", vf)  # haze cut
+        self.assertIn("vignette=angle=0.274:mode=backward", vf)  # haze cut
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg needed")
     def test_synthetic_frame_warm_corners_not_darkened(self):
@@ -119,7 +119,7 @@ class WarmGradeHazeTests(unittest.TestCase):
                         for y in list(range(20)) + list(range(h - 20, h))
                         for x in list(range(20)) + list(range(w - 20, w))])
         self.assertGreater(centre[0] / centre[2], 1.05)
-        self.assertAlmostEqual(sum(corners) / sum(centre), 1.06, places=2)  # haze cut: corners neither brightened nor darkened
+        self.assertAlmostEqual(sum(corners) / sum(centre), 1.18, places=2)  # fix50 haze 0.12 corner lift
 
 
 class ReplayOnlyCloserTests(unittest.TestCase):

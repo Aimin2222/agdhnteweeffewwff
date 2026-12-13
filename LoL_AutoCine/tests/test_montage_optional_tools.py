@@ -280,7 +280,7 @@ class AssAndTransitionTest(unittest.TestCase):
         # shown for 1.2s (2.00 -> 3.20).
         self.assertNotIn("\\move(", doc)
         self.assertIn("\\an1\\pos(48,1032)", doc)
-        self.assertIn("Style: Callout,Meiryo,51,", doc)
+        self.assertIn("Style: Callout,Meiryo,77,", doc)  # fix43 6%+scale
         self.assertIn("Dialogue: 0,0:00:02.00,0:00:03.20,", doc)
         self.assertIn("\\fad(", doc)
         self.assertIn("Meiryo", doc)

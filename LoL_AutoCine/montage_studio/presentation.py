@@ -165,8 +165,13 @@ TRANSITION_SECONDS = {"hot": 0.25, "medium": 0.20, "quiet": 0.15}
 # the old balance; the midtone balance below is ~1.3x warmer
 # in R/B on synthetic frames, landing near the reference
 # 1.10-1.22.  production_render's colorbalance mirrors it.
-UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.85,
-                 "contrast": 1.03, "balance": (0.13, 0.02, -0.16)}  # fix49: 1714 R/B 1.050 still blue vs reference 1.10-1.22
+UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.75,
+                 "contrast": 1.02, "balance": (0.11, 0.015, -0.13)}
+# fix50: 1816 overshot orange (R/B 1.31, saturation 0.375,
+# luminance down) after fix49 strengthened the balance from
+# the 1714 value (R/B 1.05).  Back toward 1714, slightly
+# warmer than it, saturation down: target R/B 1.12-1.16,
+# saturation ~0.30 (reference 1.10-1.22 / 0.23-0.34).
 # Kept as a one-entry tuple for callers that iterate palettes.
 GRADE_PALETTES = (UNIFIED_GRADE,)
 
@@ -663,7 +668,7 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     glow = pres.get("glow") or {}
     if glow.get("kill_boost", 0) > 0.01:
         scores["glow_boost"] = 0.7 + 0.5 * energy \
-            + (0.3 if highlight else 0.0)
+            + (1.4 if highlight else 0.0)  # fix50 skill emphasis wins budget
     budget = 2 if row.get("is_final") else ACCENT_BUDGET.get(tier, 1)
     ranked = sorted(scores, key=lambda name: (-scores[name], name))
     # fix48: the victim name-plate is the kill marker, not an
@@ -672,6 +677,12 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     chosen = ranked[:budget]
     if "callout" in scores and "callout" not in chosen:
         chosen.append("callout")
+    # fix50: skill emphasis on highlight/finale -- glow boost
+    # is kept outside the budget like the name-plate, so the
+    # skill moment actually stands (Aimin 2026-12-13).
+    if highlight and "glow_boost" in scores \
+            and "glow_boost" not in chosen:
+        chosen.append("glow_boost")
     dropped = [name for name in ranked if name not in chosen]
     for name in dropped:
         if name == "slow":
@@ -816,7 +827,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
             "base": round(0.08 * glow_factor, 4),  # fix46 halved
-            "kill_boost": round(0.05 * glow_factor * boost_factor, 4),
+            "kill_boost": round((0.09 if highlight else 0.05) * glow_factor * boost_factor, 4),  # fix50 skill emphasis
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
@@ -824,7 +835,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             # fix43: 0.23 -> 0.17 (0026 white-washed, luminance 0.36-0.39;
             # fix38 raised 0.14 -> 0.23 for 19:00 corners/centre
             # 0.80-0.99 vs reference 1.18-1.40 bright haze).
-            "haze": 0.08,  # fix49: weak haze back (1714 corners/centre 0.705 vs reference 1.18-1.40; fix46 cut was too far)
+            "haze": 0.12,  # fix50: corners still 0.70 at haze 0.08 (1816); stronger backward-vignette lift, not more fog
         }
 
     # 5. Beat-synced zoom/shake (smooth pulse, never a jump).
@@ -847,15 +858,16 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # placement; kill + 0.2s when slow does not apply), so the
     # closest framing and the slowest playback coincide; the
     # amount follows the slow depth, capped at 2%.
-    zoom = (0.02 if highlight else
+    zoom = (0.035 if highlight else
             0.015 if tier == "hot" else 0.01) \
-        * PRESENTATION_INTENSITY["beat_motion"]
+        * PRESENTATION_INTENSITY["beat_motion"]  # fix50 kill push-in
     if period and 0.25 <= period <= 2.0 and zoom > 0.001 \
-            and (row.get("climax_aligned") or row.get("is_final")):
+            and (row.get("climax_aligned") or row.get("is_final")
+             or highlight):
         pres["beat_motion"] = {
             "period": round(period, 4),
             "phase": round((slow_anchor_frame / FPS) % period, 4),
-            "zoom": round(min(0.02, zoom), 4),
+            "zoom": round(min(0.035, zoom), 4),
             "shake_px": 0.0,
         }
 
@@ -1113,7 +1125,8 @@ def validate_presentation(value):
             raise PlanError("ビート動きが範囲外です")
         # Old plans may carry shake; it is never rendered again.
         out["beat_motion"] = {"period": period, "phase": phase,
-                              "zoom": min(zoom, 0.02), "shake_px": 0.0}
+                              "zoom": min(zoom, 0.035),  # fix50 kill push-in
+                              "shake_px": 0.0}
     if "callout" in value:
         callout = value["callout"]
         if not isinstance(callout, dict) or set(callout) != {"scale"}:
@@ -1165,7 +1178,7 @@ def validate_presentation(value):
         if not isinstance(sel, dict) or set(sel) != {
                 "budget", "chosen", "dropped", "reason"} \
                 or type(sel["budget"]) is not int \
-                or not 0 <= sel["budget"] <= 3 \
+                or not 0 <= sel["budget"] <= 4 \
                 or not isinstance(sel["chosen"], list) \
                 or not isinstance(sel["dropped"], list) \
                 or any(name not in ACCENT_LABELS
