@@ -14,7 +14,7 @@ from pathlib import Path
 
 from montage_studio import media
 from montage_studio.production import (
-    _music_only_parent, _snapshot, produce)
+    _app_fingerprint, _music_only_parent, _snapshot, produce)
 from montage_studio.production_render import (
     _black_intervals, verify_segment)
 from test_montage_studio_preview import BEATS, EVENTS, pulses
@@ -38,6 +38,8 @@ class SnapshotAndParentTests(unittest.TestCase):
                        "music": "/x/old.mp3", "input_mode": "both"}
             (root / "manifest.json").write_text(json.dumps({
                 "project": project,
+                # fix55: reuse requires the current app stamp.
+                "app_fingerprint": _app_fingerprint(),
                 "direction": {"effects_mode": "auto",
                               "requested": {"callout": True}}}),
                 encoding="utf-8")

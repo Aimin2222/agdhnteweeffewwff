@@ -37,6 +37,44 @@ from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
 SCHEMA="AC_MONTAGE_PRODUCTION_V1"
 MAX_MANIFEST=16*1024*1024
 
+_APP_FINGERPRINT=None
+
+
+def _app_fingerprint():
+    """Hash of the app source that decides plan/camera/color/render.
+
+    fix55 (Aimin 2026-12-14): after `git pull` updated the app, a
+    music-only change still reused the previous bundle's plan and
+    segments, so the new camera/color/density never appeared --
+    "最初から前回のつかったらあらしくならん".  Every finished
+    bundle is stamped with this fingerprint (see _finish) and a
+    music-only remake only reuses a bundle stamped with the
+    CURRENT fingerprint.  Bundles from before this stamp (no
+    fingerprint) never match, so the first production after an
+    update is always fresh; music-only reuse works again from
+    that fresh bundle onward.
+    """
+    global _APP_FINGERPRINT
+    if _APP_FINGERPRINT is not None:
+        return _APP_FINGERPRINT
+    here = Path(__file__).resolve().parent
+    digest = hashlib.sha256()
+    for folder in (here, here.parent / "core"):
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.glob("*.py")):
+            digest.update(path.parent.name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.name.encode("utf-8"))
+            digest.update(b"\0")
+            try:
+                digest.update(path.read_bytes())
+            except OSError:
+                digest.update(b"<unreadable>")
+            digest.update(b"\0")
+    _APP_FINGERPRINT = digest.hexdigest()
+    return _APP_FINGERPRINT
+
 
 class EncodeProgress:
     """Overall encode percentage for one render bundle.
@@ -1203,6 +1241,10 @@ def _finish(root,out,candidate,manifest,assets,stop,ffmpeg=None):
             require_events=bool(
                 manifest["project"].get("events_json"))),
             assets):raise PlanError("素材の原本変更を検出")
+    # fix55: stamp which app source produced this bundle, so a
+    # later music-only remake can refuse bundles made before an
+    # app update (their plan/segments carry the old look).
+    manifest["app_fingerprint"]=_app_fingerprint()
     manifest["output"]={"path":str(out),**_file_info(candidate)}
     # Camera smoothness diagnostics (Aimin 2026-12-12): written in
     # the bundle root and beside the MP4 so the jerk cause can be
@@ -1270,10 +1312,17 @@ _MUSIC_ONLY_IGNORE = {"music", "music_start", "music_duration",
 
 
 def _music_only_parent(out, project, effects, callout,
-                       effects_auto, exclude_event_ids):
-    """Newest sibling bundle reusable for a music-only change."""
+                       effects_auto, exclude_event_ids,
+                       progress=None):
+    """Newest sibling bundle reusable for a music-only change.
+
+    fix55: the bundle must also carry the current app
+    fingerprint.  A bundle produced before an app update holds
+    the old plan/camera/color in its segments; reusing it would
+    silently keep the old look (Aimin 2026-12-14)."""
     if exclude_event_ids:
         return None
+    stale_app = False
     candidates = []
     for root in out.parent.glob("*.autocine"):
         manifest = root / "manifest.json"
@@ -1308,7 +1357,16 @@ def _music_only_parent(out, project, effects, callout,
             continue
         if bool(requested.get("callout")) != bool(callout):
             continue
+        if old.get("app_fingerprint") != _app_fingerprint():
+            # Everything else matches, but this bundle was made
+            # by an older app: its footage is the old look.
+            stale_app = True
+            continue
         return manifest
+    if stale_app and progress is not None:
+        progress("アプリ更新前の映像のため、前回分は再利用せず"
+                 "最初から制作します（新しいカメラ・色・構成を"
+                 "反映するためです）")
     return None
 
 
@@ -1322,6 +1380,13 @@ def _remake_bundle(parent_manifest, out, root, project, ffmpeg,
     _p, old_root, old = _load_parent(
         parent_manifest, ffmpeg, ffprobe,
         music_only_new_music=project["music"])
+    # fix55: sibling (multi-angle / replay-only) bundles reach
+    # here without _music_only_parent's check; refuse old-app
+    # footage here too instead of silently keeping its look.
+    if old.get("app_fingerprint") != _app_fingerprint():
+        raise PlanError(
+            "アプリ更新前の映像のため再利用しません"
+            "（通常制作で作り直してください）")
     plan = copy.deepcopy(old["plan"])
     duration = plan["duration_frames"] / FPS
     music_duration = media.duration(
@@ -1478,7 +1543,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
         # mismatch falls through to the normal production below.
         parent_manifest=_music_only_parent(
             out,project,effects,callout,effects_auto,
-            exclude_event_ids)
+            exclude_event_ids,progress=progress)
         if parent_manifest is not None and mode!="both":
             try:
                 rffmpeg,rffprobe=media.tools(

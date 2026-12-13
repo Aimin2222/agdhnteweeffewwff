@@ -21,7 +21,7 @@ from montage_studio.direction import ADOPTED_EFFECTS, validate_style
 from montage_studio.presentation import (
     build_presentation, validate_presentation)
 from montage_studio.production import (
-    _music_only_parent, _segment_workers)
+    _app_fingerprint, _music_only_parent, _segment_workers)
 from montage_studio.production_render import (
     _cutaway_graph, _effect_filters, _plan_transitions,
     _raise_maxrate)
@@ -182,6 +182,8 @@ class SpeedReuseTests(unittest.TestCase):
                        "input_mode": "both"}
             (root / "manifest.json").write_text(json.dumps({
                 "project": project,
+                # fix55: reuse requires the current app stamp.
+                "app_fingerprint": _app_fingerprint(),
                 "direction": {"effects_mode": "auto",
                               "requested": {"callout": True}}}),
                 encoding="utf-8")
