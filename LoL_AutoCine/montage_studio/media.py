@@ -124,7 +124,11 @@ def local_file(value, suffixes=None):
         raise MediaError("only local filesystem paths are supported")
     p=Path(value).expanduser()
     if not p.is_file() or p.is_symlink():
-        raise MediaError("素材は既存のローカル通常ファイルを指定してください")
+        # fix45: name the missing file -- a bare message made the
+        # music-only reuse failure undiagnosable from the log.
+        raise MediaError(
+            "素材は既存のローカル通常ファイルを指定してください"
+            f"（見つかりません: {p}）")
     p=p.resolve(strict=True)
     if suffixes and p.suffix.lower() not in suffixes:
         raise MediaError(f"未対応のファイル拡張子: {p.suffix}")

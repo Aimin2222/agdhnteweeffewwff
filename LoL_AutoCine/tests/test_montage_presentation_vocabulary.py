@@ -234,14 +234,14 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("fontsize=64", vf)       # no callout
         self.assertNotIn("DOUBLE KILL", vf)
         self.assertIn("0.0000*exp(-(t-2.100000000)", vf)
-        # Finale tail: 72-frame fog fade (brightness -0.28 max, fix43,
+        # Finale tail: 72-frame fog fade (brightness -0.16 max, fix45,
         # never true black) at the shot end.
         finale = dict(shot, finale_tail=True)
         vf_finale = effect_filter(styles[shot["shot_id"]], finale,
                                   fontfile="/usr/share/fonts/truetype/"
                                            "dejavu/DejaVuSans-Bold.ttf",
                                   size=(1920, 1080))
-        self.assertIn("-0.28*clip((t-2.4000)/1.2000,0,1)", vf_finale)
+        self.assertIn("-0.16*clip((t-2.4000)/1.2000,0,1)", vf_finale)
         self.assertNotIn("fade=t=out:s=144:n=72", vf_finale)
 
 

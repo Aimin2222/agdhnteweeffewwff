@@ -4,7 +4,7 @@
 2. Haze/glow/fog one step weaker, grade less warm/bright.
 3. Shot length 3.5-6.5s by importance/energy (not uniform 4.7s).
 4. Warp-piece overlap: no near-duplicate pairs at breakpoints.
-5. Finale stronger smoothing, mist fade capped (-0.28).
+5. Finale stronger smoothing, mist fade capped (-0.28 in fix43, -0.16 since fix45).
 6. Low angles raised (>=24deg), nearClip repair 90.
 7. Loudness measured + linear correction to -14 LUFS.
 8. NVENC CQ24 + 22M cap / libx264 CRF23.
@@ -177,8 +177,8 @@ class FinaleTests(unittest.TestCase):
                  "effects": {"glint": 0.2}, "presentation": _pres()}
         finale = dict(SHOT, finale_tail=True)
         vf = effect_filter(style, finale, size=(640, 360))
-        self.assertIn("eq=brightness='-0.28*clip(", vf)
-        self.assertIn("color=0x3a2f26", vf)
+        self.assertIn("eq=brightness='-0.16*clip(", vf)
+        self.assertIn("color=0x4a3b2e", vf)
         vf = effect_filter(style, dict(SHOT, shot_id="shot-002"),
                            size=(640, 360))
         self.assertIn("-0.16*", vf)

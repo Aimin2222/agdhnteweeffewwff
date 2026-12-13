@@ -841,7 +841,7 @@ def _snapshot(project):
         raise PlanError("制作情報が空です")
     allowed=("schema","recording","music","events_json","replay","reference","sync","clock_ocr",
              "player_aliases","music_start","music_duration","preferences","beats","manual_events_json",
-             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools","multiangle","replayonly")
+             "input_mode","auto_sync","sync_method","climax_override","climax_align","music_section_auto","encoder_policy","output_mode","project_preset","dor_clips","optional_tools","multiangle","replayonly","hp_bars")
     p={key:copy.deepcopy(project[key]) for key in allowed if key in project}
     for name in ("recording","music","events_json","replay","reference","manual_events_json"):
         path=p.get(name)
@@ -1043,7 +1043,8 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             encode_progress.segment_start(i,len(shots))
             offset=capture.get("qa",{}).get("native_audio_offset",0.)
             head=_capture_head_offset(capture)
-            row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
+            try:
+                row=render_checked(None,shot,root,name,ffmpeg,ffprobe,style,
                                capture=root/capture["video"],
                                capture_audio=root/capture["audio"],
                                # The video head seek (capture_offset)
@@ -1055,6 +1056,35 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                                capture_offset=head,
                                encoder_policy=encoder_policy,aspect=aspect,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
+            except media.MediaError as exc:
+                # fix45: a black dedicated take must not kill the
+                # whole replay-only version (1403).  Supplement
+                # that one shot with the recording footage and
+                # record it; replay_only input mode has no
+                # recording, so it still stops loudly.
+                if (replay_only or not replay_bundle
+                        or "sustained black" not in str(exc)
+                        or not project.get("recording")):
+                    raise
+                progress(f"リプレイのみ版 {sid} の3D映像が黒いため"
+                         f"録画映像で補います（{exc}）")
+                shot_source=shot.get("source_file") or project["recording"]
+                has_audio=True
+                if shot.get("source_file"):
+                    try:
+                        media.stream(media.probe(
+                            media.local_file(shot_source),ffprobe),
+                            "audio")
+                    except Exception:
+                        has_audio=False
+                row=render_checked(
+                    shot_source,shot,root,name,ffmpeg,ffprobe,style,
+                    capture=None,encoder_policy=encoder_policy,
+                    aspect=aspect,source_has_audio=has_audio,
+                    progress_fraction=encode_progress.segment_fraction(
+                        i,len(shots),n))
+                row["replayonly_recording_fallback"]=True
+                row["replayonly_fallback_reason"]=str(exc)
             encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         else:
@@ -1104,6 +1134,11 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     qa["repaired_segments"]=sum(bool(r["automatic_repair"]) and not r["reused"] for r in rows)
     qa["freeze_candidate_shots"]=[r["shot_id"] for r in rows if r["qa"]["freeze_candidate"]]
     qa["captured_shots"]=len(captures)
+    # fix45: replay-only shots supplemented with recording
+    # footage because the dedicated take was black.
+    qa["replayonly_recording_fallback_shots"]=[
+        r["shot_id"] for r in rows
+        if r.get("replayonly_recording_fallback")]
     if plan.get("truncation"):
         # The montage ended early (filming material ran out/failed,
         # or the music ended): the manifest plan carries the full
@@ -1142,7 +1177,13 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
 def _finish(root,out,candidate,manifest,assets,stop,ffmpeg=None):
     _stop(stop)
     media.verify_candidate(candidate)
-    if not _same(_fingerprints(manifest["project"]),assets):raise PlanError("素材の原本変更を検出")
+    # fix45: a music-only remake manifest may have no events_json
+    # (see _remake_bundle); only require it when recorded.
+    if not _same(_fingerprints(
+            manifest["project"],
+            require_events=bool(
+                manifest["project"].get("events_json"))),
+            assets):raise PlanError("素材の原本変更を検出")
     manifest["output"]={"path":str(out),**_file_info(candidate)}
     # Camera smoothness diagnostics (Aimin 2026-12-12): written in
     # the bundle root and beside the MP4 so the jerk cause can be
@@ -1232,7 +1273,13 @@ def _music_only_parent(out, project, effects, callout,
         if old_project.get("music") == project.get("music"):
             continue  # same music: a normal fresh production
         keys = (set(old_project) | set(project)) - _MUSIC_ONLY_IGNORE
-        if any(old_project.get(k) != project.get(k) for k in keys):
+        # fix45: keys added after the parent was produced (hp_bars
+        # joined the snapshot in fix45) compare by their default,
+        # so an old bundle without the key still matches.
+        defaults = {"hp_bars": False, "multiangle": True,
+                    "replayonly": True}
+        if any(old_project.get(k, defaults.get(k))
+               != project.get(k, defaults.get(k)) for k in keys):
             continue
         direction = old.get("direction") or {}
         requested = direction.get("requested") or {}
@@ -1249,7 +1296,13 @@ def _music_only_parent(out, project, effects, callout,
 def _remake_bundle(parent_manifest, out, root, project, ffmpeg,
                    ffprobe, stop, progress, *, replay_bundle=False):
     """Re-assemble one finished bundle with the new music only."""
-    _p, old_root, old = _load_parent(parent_manifest, ffmpeg, ffprobe)
+    # fix45: the old output MP4 and the old music/events files are
+    # NOT required -- the user may have moved the previous MP4 or
+    # replaced the track.  Only the reused material (segments,
+    # captures, recording/clips) must still verify.
+    _p, old_root, old = _load_parent(
+        parent_manifest, ffmpeg, ffprobe,
+        music_only_new_music=project["music"])
     plan = copy.deepcopy(old["plan"])
     duration = plan["duration_frames"] / FPS
     music_duration = media.duration(
@@ -1280,10 +1333,21 @@ def _remake_bundle(parent_manifest, out, root, project, ffmpeg,
         changed=set())
     qa = dict(qa)
     qa["music_only_remake"] = True
-    assets = _fingerprints(project)
+    # fix45: a combined project may carry no events_json (it is
+    # generated during a normal produce).  Inherit the parent's
+    # when it still exists; when neither exists the plan already
+    # carries the events, so fingerprint without requiring it.
+    mproject = dict(project)
+    if not mproject.get("events_json"):
+        old_events = (old.get("project") or {}).get("events_json")
+        if old_events and Path(old_events).is_file():
+            mproject["events_json"] = old_events
+    assets = _fingerprints(
+        mproject,
+        require_events=bool(mproject.get("events_json")) or False)
     manifest = {"schema": SCHEMA,
                 "status": "PASS_LOCAL_MEDIA_CANDIDATE",
-                "project": project, "assets": assets,
+                "project": mproject, "assets": assets,
                 "engine": old["engine"], "plan": plan,
                 "styles": old["styles"], "segments": rows,
                 "captures": captures, "music_start": start,
@@ -1868,7 +1932,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             raise
 
 
-def _load_parent(path,ffmpeg,ffprobe):
+def _load_parent(path,ffmpeg,ffprobe,*,music_only_new_music=None):
     p=media.local_file(path,{".json"});root=p.parent
     if p.name!="manifest.json" or (root/"hold.json").exists():raise PlanError("成功した制作履歴を指定してください")
     m=_json_read(p);complete=_json_read(root/"complete.json")
@@ -1876,12 +1940,43 @@ def _load_parent(path,ffmpeg,ffprobe):
             complete.get("schema")!=SCHEMA or complete.get("manifest_sha256")!=_sha(p) or
             complete.get("output_sha256")!=m["output"]["sha256"]):
         raise PlanError("完成履歴の証拠が不足")
-    if (not _same(_file_info(m["output"]["path"]),{k:m["output"][k] for k in ("bytes","sha256")}) or
+    if music_only_new_music is not None:
+        # fix45 music-only remake: the previous MP4 may have been
+        # moved/deleted and the old track/events file replaced;
+        # neither is reused, so neither is required.  Everything
+        # actually reused (recording/clips/replay fingerprints,
+        # segment + capture hashes below, engine identity) still
+        # verifies exactly as before.
+        old_project={k:v for k,v in m["project"].items()
+                     if k not in ("music","events_json")}
+        old_assets={k:v for k,v in m["assets"].items()
+                    if k not in ("music","events_json")}
+        # _fingerprints requires a music entry; give it the new
+        # track and drop that entry before comparing.
+        old_project["music"]=music_only_new_music
+        checked={k:v for k,v in _fingerprints(
+            old_project,require_events=False).items()
+            if k!="music"}
+        if (not _same(checked,old_assets) or
+                not _same(_engine_for_compare(_engine(ffmpeg,ffprobe)),
+                          _engine_for_compare(m["engine"]))):
+            raise PlanError("旧素材・レンダラーの同一性HOLD")
+    elif (not _same(_file_info(m["output"]["path"]),{k:m["output"][k] for k in ("bytes","sha256")}) or
             not _same(_fingerprints(m["project"]),m["assets"]) or
             not _same(_engine_for_compare(_engine(ffmpeg,ffprobe)),_engine_for_compare(m["engine"]))):
         raise PlanError("旧出力・素材・レンダラーの同一性HOLD")
     plan=m["plan"]
-    shots=_plan_check(plan,m["project"].get("recording"),m["project"]["music"],m["music_start"],ffprobe)
+    if music_only_new_music is not None:
+        # Validate the plan against the NEW track (the old one may
+        # be gone); start clamped the same way _remake_bundle does.
+        new_duration=media.duration(
+            media.probe(music_only_new_music,ffprobe),"audio")
+        start=min(float(m.get("music_start") or 0.0),
+                  max(0.0,new_duration-plan["duration_frames"]/FPS))
+        shots=_plan_check(plan,m["project"].get("recording"),
+                          music_only_new_music,start,ffprobe)
+    else:
+        shots=_plan_check(plan,m["project"].get("recording"),m["project"]["music"],m["music_start"],ffprobe)
     ids=[s["shot_id"] for s in shots]
     _verify_capture_entries(root,m["captures"],ids)
     rows=m["segments"]

@@ -55,8 +55,10 @@ class TransitionFogTests(unittest.TestCase):
                     {"presentation": {"transition": {
                         "name": "fadewhite", "duration": 0.5}}},
                     {"presentation": {}}]}}
+        # fix45: old-plan name sanitised to dissolve and the
+        # duration capped at TRANSITION_MAX_SECONDS (0.30).
         self.assertEqual(_plan_transitions(plan),
-                         [("dissolve", 0.5)])
+                         [("dissolve", 0.3)])
 
     def test_edge_dips_and_finale_are_fog_not_black(self):
         style = {"style": "cinematic", "grade": 0.28,
@@ -69,8 +71,8 @@ class TransitionFogTests(unittest.TestCase):
         finale = dict(SHOT, finale_tail=True)
         vf = effect_filter(style, finale, size=(640, 360))
         self.assertNotIn("fade=t=out", vf)
-        self.assertIn("eq=brightness='-0.28*clip(", vf)
-        self.assertIn("color=0x3a2f26", vf)
+        self.assertIn("eq=brightness='-0.16*clip(", vf)
+        self.assertIn("color=0x4a3b2e", vf)
         self.assertNotIn("color=black:t=fill[finblack]", vf)
 
 

@@ -178,11 +178,11 @@ class SceneTransitionTests(unittest.TestCase):
         finale = effect_filter(
             {"style": "clean", "grade": 0., "accent": 0.},
             _shot(3, 0, length=420, finale=True))
-        # Finale fog fade: brightness eases to -0.28 (fix43
-        # dark cap) over the FINALE_FADE_FRAMES window, never
+        # Finale fog fade: brightness eases to -0.16 (fix45
+        # dark cap; fix43 was -0.28, tail still near-black) over the FINALE_FADE_FRAMES window, never
         # true black.
         start = (420 - FINALE_FADE_FRAMES) / 60
-        self.assertIn(f"-0.28*clip((t-{start:.4f})/"
+        self.assertIn(f"-0.16*clip((t-{start:.4f})/"
                       f"{FINALE_FADE_FRAMES / 60:.4f},0,1)", finale)
         self.assertNotIn("fade=t=out", finale)
 

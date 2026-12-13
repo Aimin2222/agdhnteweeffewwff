@@ -175,9 +175,9 @@ class VarietyTests(unittest.TestCase):
         self.assertNotIn("min(-0.16*", out)
         finale = effect_filter(
             style, _shot("shot-004", end=420, finale_tail=True))
-        # Finale mist ease-out over the last 1.2s, capped -0.28.
+        # Finale mist ease-out over the last 1.2s, capped -0.16 (fix45).
         self.assertNotIn("fade=", finale)
-        self.assertIn("-0.28*clip((t-5.8000)/1.2000,0,1)", finale)
+        self.assertIn("-0.16*clip((t-5.8000)/1.2000,0,1)", finale)
 
     def test_clean_path_has_no_fade(self):
         style = {"style": "clean", "grade": 0.18, "accent": 0.0}

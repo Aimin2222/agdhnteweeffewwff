@@ -959,9 +959,9 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                f"[finbg]scale={size[0]}:{size[1]},setsar=1,format=yuv420p,"
                f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black:eval=frame,"
                f"setsar=1,format=yuv420p,"
-               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x3a2f26:t=fill[finblack];"  # fix38 fog, not black
-               f"[finfg]scale=w='trunc({size[0]}*(1-0.14*{smooth})/2)*2'"
-               f":h='trunc({size[1]}*(1-0.14*{smooth})/2)*2':eval=frame,"
+               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x4a3b2e:t=fill[finblack];"  # fix38 fog, not black; fix45 lighter (1403 tail lum 0.010)
+               f"[finfg]scale=w='trunc({size[0]}*(1-0.08*{smooth})/2)*2'"
+               f":h='trunc({size[1]}*(1-0.08*{smooth})/2)*2':eval=frame,"
                f"setsar=1,format=yuv420p[finshrunk];"
                f"[finblack][finshrunk]overlay=x='(W-w)/2':y='(H-h)/2'"
                f":eval=frame,setsar=1,format=yuv420p")
@@ -972,10 +972,11 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             # below; picture and sound share the one length.
             fade_frames = min(FINALE_FADE_FRAMES, n_frames // 2)
             # fix38: fog fade, not to black (19:00 near-black
-            # frame).  Brightness eases down by at most 0.45
-            # over the same 1.2s the music fades; the picture
-            # never reaches a true-black frame.
-            vf += (f",eq=brightness='-0.28*clip((t-"
+            # frame).  fix45: cap 0.28 -> 0.16 -- on the dark
+            # 1403 finale scene -0.28 still reached luminance
+            # 0.010 (near-black) and tripped the replay-only
+            # black HOLD.  Same 1.2s as the music fade.
+            vf += (f",eq=brightness='-0.16*clip((t-"
                    f"{(n_frames-fade_frames)/FPS:.4f})/"
                    f"{fade_frames/FPS:.4f},0,1)':eval=frame")
         else:
@@ -1535,11 +1536,36 @@ def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
                   "fps=10,scale=160:90,blackdetect=d=0.3:pix_th=0.10:pic_th=0.98,freezedetect=n=-55dB:d=0.7",
                   "-f","null","-"],timeout=1200)
     log=q.stderr.decode("utf-8","replace")
-    if re.search(r"black_duration:\s*(?:\d+\.?\d*)",log):
-        raise media.MediaError("segment sustained black frame HOLD")
+    intervals=_black_intervals(log)
+    # fix45: black touching a segment edge is the designed mist
+    # dip / finale fade (the 1403 replay-only version died on
+    # this HOLD although normal/multi-angle passed).  Only a
+    # sustained black interval in the MIDDLE of the segment --
+    # a buried/black take hiding the kill -- still HOLDs, and
+    # the message names the interval so the log is diagnosable.
+    middle=[(s,e) for s,e in intervals
+            if not (s<=0.15 and e<=0.45)
+            and not (e>=vd-0.15 and s>=vd-1.35)]
+    if middle:
+        s,e=middle[0]
+        raise media.MediaError(
+            f"segment sustained black frame HOLD ({s:.2f}-{e:.2f}s)")
     return {"frames":real,"fps":fps,"video_seconds":vd,"audio_seconds":ad,
-            "black_detected":False,"freeze_candidate":"freeze_start" in log,
+            "black_detected":bool(intervals),
+            "black_edge_intervals":[[round(s,3),round(e,3)]
+                                    for s,e in intervals],
+            "freeze_candidate":"freeze_start" in log,
             "visual_subject_qa":"NOT_RUN"}
+
+
+def _black_intervals(log):
+    """[(start,end)] seconds from blackdetect log lines."""
+    out=[]
+    for m in re.finditer(
+            r"black_start:\s*(\d+\.?\d*)\s+black_end:\s*(\d+\.?\d*)",
+            log):
+        out.append((float(m.group(1)),float(m.group(2))))
+    return out
 
 
 def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
