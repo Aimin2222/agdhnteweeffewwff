@@ -49,8 +49,14 @@ TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
 # beat-this itself plus the modules its README lists; torch and
 # torchaudio come from the CPU index in the previous step, so pip
 # must not replace them with a CUDA build from PyPI.
+# fix52: soundfile is beat_this's own fallback audio loader.  Our
+# worker decodes PCM WAV itself (torchaudio >=2.9 load needs
+# TorchCodec + FFmpeg shared libraries, absent on the PC), but
+# soundfile covers the File2Beats fallback for non-PCM files.
+# A retry of a previously failed setup re-runs these pip commands
+# in the existing venv, so the broken install self-heals.
 PYPI_PACKAGES = ("beat-this", "tqdm", "einops", "soxr",
-                 "rotary-embedding-torch")
+                 "rotary-embedding-torch", "soundfile")
 
 
 class BeatThisSetupError(RuntimeError):

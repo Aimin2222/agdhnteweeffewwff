@@ -11,5 +11,9 @@
 # Python environment, e.g. PySceneDetect:
 #   pip install -r requirements-optional.txt
 # A manual beat-this install additionally needs PyTorch 2.0+.
+# soundfile (fix52) is beat_this's fallback audio loader;
+# torchaudio >=2.9 load needs TorchCodec, so the app decodes its
+# own PCM WAV and uses Audio2Beats instead of File2Beats.
 beat-this
+soundfile
 scenedetect

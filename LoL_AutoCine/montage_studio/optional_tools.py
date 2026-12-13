@@ -190,10 +190,15 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
         use_worker = env_status["state"] == "ready"
     importer = importer or importlib.import_module
     file2beats = None
+    audio2beats = None
     if runner is None and not use_worker:
         try:
             module = importer("beat_this.inference")
             file2beats = getattr(module, "File2Beats")
+            # fix52: prefer the tensor entry point; File2Beats
+            # loads via torchaudio, which needs TorchCodec since
+            # 2.9 and fails on the PC (see beat_this_worker).
+            audio2beats = getattr(module, "Audio2Beats", None)
         except Exception as exc:  # ImportError and broken installs
             return None, _report(
                 "beat_this", "NOT_INSTALLED",
@@ -233,18 +238,32 @@ def analyze_beat_this(music, ffmpeg, seconds, start, config=None, *,
             device = config.get("beat_this_device", "cpu")
             if device == "auto":
                 device = "cuda"
+            # fix52: decode our mono 22050 Hz PCM WAV ourselves
+            # and use Audio2Beats when available; File2Beats is
+            # only the fallback for older installs / non-PCM.
+            signal = rate = None
+            if audio2beats is not None:
+                try:
+                    from .beat_this_worker import load_wav_signal
+                    signal, rate = load_wav_signal(audio_path)
+                except Exception:
+                    signal = rate = None
+            cls = audio2beats if signal is not None else file2beats
             try:
-                tracker = file2beats(
+                tracker = cls(
                     checkpoint_path=config.get(
                         "beat_this_checkpoint", "final0"),
                     device=device, dbn=False)
             except TypeError:
                 # Older/newer API without one of the keyword names:
                 # retry with the documented minimal construction.
-                tracker = file2beats(
+                tracker = cls(
                     checkpoint_path=config.get(
                         "beat_this_checkpoint", "final0"))
-            beats, downbeats = tracker(audio_path)
+            if signal is not None:
+                beats, downbeats = tracker(signal, rate)
+            else:
+                beats, downbeats = tracker(audio_path)
         result = validate_beat_result(beats, downbeats, seconds)
         if result is None:
             return None, _report("beat_this", "INVALID_OUTPUT")
