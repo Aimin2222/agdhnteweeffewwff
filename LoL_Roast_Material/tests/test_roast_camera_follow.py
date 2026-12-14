@@ -109,22 +109,25 @@ class ProbeTest(unittest.TestCase):
         self.addCleanup(patcher3.stop)
 
     def probe(self, sample_lists):
+        sent = []
         with mock.patch.object(material, "_sample_camera",
                                side_effect=sample_lists):
-            return probe_camera_follow(FakeApi(), self.player,
-                                       self.segment, lambda line: None)
+            return probe_camera_follow(
+                FakeApi(), self.player, self.segment,
+                lambda line: None, players=[self.player],
+                key_sender=lambda key, progress: sent.append(key))
 
-    def test_attach_moves(self):
+    def test_lock_key_moves(self):
         mode = self.probe([samples((1000.0, 2000.0, 1000.0),
                                    (1600.0, 2000.0, 1400.0))])
-        self.assertEqual(mode, "attach")
+        self.assertEqual(mode, "lock")
 
-    def test_manual_when_only_fps_moves(self):
+    def test_attach_when_lock_fixed(self):
         fixed = samples((13243.0, 1911.0, 11945.0),
                         (13243.0, 1911.0, 11945.0))
         moving = samples((1000.0, 100.0, 1000.0),
                          (1800.0, 100.0, 1500.0))
-        self.assertEqual(self.probe([fixed, moving]), "manual")
+        self.assertEqual(self.probe([fixed, moving]), "attach")
 
     def test_fixed_camera_raises_instead_of_filming(self):
         fixed = samples((13243.0, 1911.0, 11945.0),

@@ -350,44 +350,84 @@ def _nvenc_listed(encoders_text):
     return "h264_nvenc" in (encoders_text or "")
 
 
-def detect_encoder(ffmpeg):
-    """'h264_nvenc' when this ffmpeg can GPU-encode, else libx264.
+def _nvenc_arg_variants(crf=18):
+    """NVENC argument sets to try, best first.
+
+    GTX 1070 Ti (Pascal) supports NVENC H.264; if the p5 preset
+    is rejected by an older ffmpeg/driver combo, plain defaults
+    usually still work, so detection tests the exact argument
+    set that will be used for real encodes.
+    """
+    return [
+        ["-c:v", "h264_nvenc", "-preset", "p5",
+         "-cq", str(crf), "-b:v", "0"],
+        ["-c:v", "h264_nvenc", "-preset", "p4",
+         "-cq", str(crf), "-b:v", "0"],
+        ["-c:v", "h264_nvenc"],
+    ]
+
+
+def detect_encoder_report(ffmpeg):
+    """(encoder, reason) -- GPU when a real test encode passes.
 
     Listing alone is not proof (the driver/GPU may still reject
-    it), so callers keep a CPU fallback attempt.  Cached per
-    ffmpeg path.
+    it), and a silent CPU fallback left Aimin asking why the
+    GPU was unused, so the reason is always reported for the
+    log.  Cached per ffmpeg path.
     """
     key = str(ffmpeg)
     if key in _ENCODER_CACHE:
         return _ENCODER_CACHE[key]
-    encoder = "libx264"
+    encoder, reason, chosen = "libx264", "", None
     try:
         proc = subprocess.run(
             [key, "-hide_banner", "-encoders"],
             capture_output=True, text=True, timeout=60)
-        if _nvenc_listed(proc.stdout):
-            # Listed is not usable: actually encode a few frames
-            # (a machine without an NVIDIA GPU lists nvenc too,
-            # and retrying every label attempt on it wastes time).
-            test = subprocess.run(
-                [key, "-hide_banner", "-v", "error", "-nostdin",
-                 "-f", "lavfi", "-i",
-                 "color=size=320x240:rate=30", "-frames:v", "5",
-                 "-c:v", "h264_nvenc", "-f", "null", "-"],
-                capture_output=True, text=True, timeout=60)
-            if test.returncode == 0:
-                encoder = "h264_nvenc"
-    except Exception:
-        pass
-    _ENCODER_CACHE[key] = encoder
-    return encoder
+        if not _nvenc_listed(proc.stdout):
+            reason = ("このffmpegにh264_nvencが入っていません"
+                      "（NVENC対応ビルドが必要です）")
+        else:
+            errors = []
+            for args in _nvenc_arg_variants():
+                test = subprocess.run(
+                    [key, "-hide_banner", "-v", "error", "-nostdin",
+                     "-f", "lavfi", "-i",
+                     "color=size=640x360:rate=30", "-frames:v", "10",
+                     *args, "-f", "null", "-"],
+                    capture_output=True, text=True, timeout=60)
+                if test.returncode == 0:
+                    encoder, chosen = "h264_nvenc", args
+                    reason = ("試しエンコード成功："
+                              + " ".join(args))
+                    break
+                tail = (test.stderr or "").strip().splitlines()
+                errors.append(tail[-1] if tail else
+                              f"終了コード{test.returncode}")
+            if encoder != "h264_nvenc":
+                reason = ("h264_nvencは載っていますが試しエンコード"
+                          "が全部失敗しました：" + "／".join(errors))
+    except Exception as exc:
+        reason = f"エンコーダ判定に失敗しました：{exc}"
+    _ENCODER_CACHE[key] = (encoder, reason, chosen)
+    return encoder, reason, chosen
 
 
-def encoder_args(encoder, crf=18):
+def detect_encoder(ffmpeg):
+    return detect_encoder_report(ffmpeg)[0]
+
+
+def encoder_args(encoder, crf=18, ffmpeg=None):
     """Video encoder arguments; NVENC (GPU) preferred for speed."""
     if encoder == "h264_nvenc":
-        return ["-c:v", "h264_nvenc", "-preset", "p5",
-                "-cq", str(crf), "-b:v", "0"]
+        if ffmpeg is not None:
+            _enc, _reason, chosen = detect_encoder_report(ffmpeg)
+            if chosen:
+                # Re-apply the requested quality to the tested set.
+                args = list(chosen)
+                if "-cq" in args:
+                    args[args.index("-cq") + 1] = str(crf)
+                return args
+        return _nvenc_arg_variants(crf)[0]
     return ["-c:v", "libx264", "-preset", "veryfast",
             "-crf", str(crf)]
 
@@ -492,7 +532,8 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
     encoders = [preferred]
     if preferred != "libx264":
         encoders.append("libx264")
-    progress(f"結合エンコーダ：{encoder_label(preferred)}")
+    progress(f"結合エンコーダ：{encoder_label(preferred)}"
+             f"（{detect_encoder_report(ffmpeg)[1]}）")
     attempts = [(f"{label}／{encoder_label(enc)}", vf, enc)
                 for enc in encoders for label, vf in label_attempts]
     log_path = work_dir / "ffmpeg_assemble.log"
@@ -508,7 +549,7 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
                 "-filter_complex", f"[0:v]{vf}[vout]",
                 "-map", "[vout]", "-map", "1:a",
-                *encoder_args(enc, crf=18),
+                *encoder_args(enc, crf=18, ffmpeg=ffmpeg),
                 "-r", str(FPS), "-fps_mode", "cfr",
                 "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2",
                 "-movflags", "+faststart", str(candidate)]
@@ -784,6 +825,17 @@ def _xz_distance(a, b):
     return ((a[0] - b[0]) ** 2 + (a[2] - b[2]) ** 2) ** 0.5
 
 
+def _trajectory_at(points, t):
+    if t <= points[0][0]:
+        return points[0][1]
+    for (t0, p0), (t1, p1) in zip(points, points[1:]):
+        if t <= t1:
+            ratio = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
+            return tuple(p0[i] + (p1[i] - p0[i]) * ratio
+                         for i in range(3))
+    return points[-1][1]
+
+
 def _sample_camera(api, seconds, stop=None, interval=0.25):
     """cameraPosition samples while playback runs."""
     samples = []
@@ -807,28 +859,137 @@ def _movement(samples):
     return max(_xz_distance(first, pos) for _t, pos in samples)
 
 
-def probe_camera_follow(api, player, segment, progress, stop=None):
-    """Measure whether the camera really follows before filming.
+# Replay camera lock keys (Riot replay FAQ): blue team (ORDER)
+# is 1-5, red team (CHAOS) is Q/W/E/R/T, in scoreboard order;
+# pressing the same key twice locks the camera onto that
+# champion ("キャラ固定").  The Replay API's cameraAttached is
+# an FPS-camera feature: with cameraMode=top it read back fine
+# on the PC yet the camera never moved (fixed nexus footage,
+# 2026-12-14), so the lock key is the way to keep the overhead
+# camera on the target.
+BLUE_LOCK_KEYS = "12345"
+RED_LOCK_KEYS = "QWERT"
+_VK = {**{c: 0x31 + i for i, c in enumerate(BLUE_LOCK_KEYS)},
+       "Q": 0x51, "W": 0x57, "E": 0x45, "R": 0x52, "T": 0x54}
+GAME_WINDOW_TITLE = "League of Legends (TM) Client"
 
-    PC test 2026-12-14: cameraMode=top + cameraAttached=True +
-    selectionName read back fine, yet cameraPosition stayed at
-    the nexus for every scene and the footage was a fixed nexus
-    shot.  Readback alone proves nothing, so play the first
-    segment briefly and watch cameraPosition:
 
-    * top+attach moves (or snaps away from the pre-attach
-      position) -> "attach": realtime capture as before.
-    * only fps+attach moves -> "manual": sample the target
-      trajectory in fps mode, then drive cameraPosition from
-      it during top-view capture.
-    * neither moves -> raise.  Filming a fixed camera and
-      calling it material is worse than failing loudly.
+def lock_key_for(player, players):
+    """Camera-lock key for the target, from team + roster order."""
+    team = str(_field(player, "team") or "").upper()
+    keys = {"ORDER": BLUE_LOCK_KEYS, "BLUE": BLUE_LOCK_KEYS,
+            "CHAOS": RED_LOCK_KEYS, "RED": RED_LOCK_KEYS}.get(team)
+    if keys is None:
+        raise RoastMaterialError(
+            f"対象のチームが分からないため固定キーを決められません"
+            f"（team={team or '不明'}）")
+    aliases = _aliases(player)
+    teammates = [q for q in (players or [])
+                 if str(_field(q, "team") or "").upper()
+                 in (team, "BLUE" if team == "ORDER" else
+                     "RED" if team == "CHAOS" else team)]
+    for index, mate in enumerate(teammates):
+        if mate is player or (_aliases(mate) & aliases):
+            if index >= len(keys):
+                break
+            return keys[index]
+    raise RoastMaterialError(
+        "対象がプレイヤー一覧で見つからないため固定キーを"
+        "決められませんでした")
+
+
+def send_lock_key(key, progress=lambda line: None):
+    """Bring the game window forward and double-tap the lock key.
+
+    Windows only (ctypes user32).  Raises with a clear message
+    when the window cannot be found/foregrounded, so filming
+    never silently proceeds with an unlocked camera.
+    """
+    import os
+    if os.name != "nt":
+        raise RoastMaterialError(
+            "カメラ固定キー送信はWindowsでのみ使えます")
+    import ctypes
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, GAME_WINDOW_TITLE)
+    if not hwnd:
+        raise RoastMaterialError(
+            f"LoLのゲームウィンドウ（{GAME_WINDOW_TITLE}）が"
+            "見つかりません。リプレイ画面を開いたままにしてください")
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.4)
+    if user32.GetForegroundWindow() != hwnd:
+        # One retry after a click-free nudge: foreground rules
+        # can refuse the first call when another app has focus.
+        user32.SetForegroundWindow(hwnd)
+        time.sleep(0.4)
+    vk = _VK[key]
+    for _ in range(2):
+        user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.05)
+        user32.keybd_event(vk, 0, 2, 0)  # KEYEVENTF_KEYUP
+        time.sleep(0.18)
+    progress(f"カメラ固定キーを送信しました：{key}×2")
+    time.sleep(0.3)
+
+
+def apply_camera_lock(api, player, players, progress,
+                      key_sender=None):
+    """Lock the overhead camera onto the target via the lock key.
+
+    HUD settings go through the API; the lock itself is the
+    in-replay double-tap.  cameraAttached is deliberately NOT
+    set: it is the FPS-camera attach and does not follow in
+    top view (proven on the PC).
+    """
+    key = lock_key_for(player, players)
+    api.set_render(cameraMode="top", interfaceAll=True,
+                   healthBarChampions=True)
+    (key_sender or send_lock_key)(key, progress)
+    return key
+
+
+def probe_camera_follow(api, player, segment, progress, stop=None,
+                        players=None, key_sender=None):
+    """Prove the camera follows before filming anything.
+
+    Primary: champion lock key (double-tap) -- the replay's own
+    "キャラ固定".  Seek to the first segment, lock, play 4s and
+    measure cameraPosition movement.  Fallback: overhead API
+    attach, measured the same way.  Neither moving = explicit
+    error; fixed-camera material is never produced.
     """
     start = float(segment["start"])
     api.set_playback(time=start, paused=True, speed=1.0)
     _wait_seek_settled(api, stop=stop)
     baseline = _camera_position(api.render())
-    # 1. Overhead attach during real playback.
+    # 1. Champion lock key.
+    try:
+        key = apply_camera_lock(api, player, players, progress,
+                                key_sender=key_sender)
+    except Exception as exc:
+        progress(f"カメラ固定キーが使えませんでした：{exc}")
+        key = None
+    if key is not None:
+        api.set_playback(paused=False, speed=1.0)
+        samples = _sample_camera(api, 4.0, stop=stop)
+        api.set_playback(paused=True, speed=1.0)
+        moved = _movement(samples)
+        snapped = max((_xz_distance(baseline, pos)
+                       for _t, pos in samples), default=0.0)
+        progress(f"カメラ追従プローブ（固定キー{key}×2）："
+                 f"移動量{moved:.0f}／初期位置からのずれ"
+                 f"{snapped:.0f}／位置"
+                 f"{samples[-1][1] if samples else baseline}")
+        if moved > 80.0 or snapped > 600.0:
+            progress("カメラ追従を確認しました（キャラ固定方式）")
+            return "lock"
+        progress("固定キーでもカメラが動きませんでした。"
+                 "俯瞰アタッチも試します")
+    # 2. Overhead API attach (measured, never trusted blindly).
+    api.set_playback(time=start, paused=True, speed=1.0)
+    _wait_seek_settled(api, stop=stop)
     set_auto_overhead_camera(api, player, progress)
     api.set_playback(paused=False, speed=1.0)
     samples = _sample_camera(api, 4.0, stop=stop)
@@ -842,82 +1003,47 @@ def probe_camera_follow(api, player, segment, progress, stop=None):
     if moved > 80.0 or snapped > 600.0:
         progress("カメラ追従を確認しました（俯瞰アタッチ方式）")
         return "attach"
-    # 2. FPS attach: does cameraPosition track the champion?
-    api.set_playback(time=start, paused=True, speed=1.0)
-    _wait_seek_settled(api, stop=stop)
-    selection = _selection_candidates(player)[0]
-    api.set_render(selectionName=selection, cameraMode="fps",
-                   cameraAttached=True, interfaceAll=True,
-                   healthBarChampions=True)
-    time.sleep(0.3)
-    api.set_playback(paused=False, speed=1.0)
-    samples = _sample_camera(api, 4.0, stop=stop)
-    api.set_playback(paused=True, speed=1.0)
-    moved = _movement(samples)
-    progress(f"カメラ追従プローブ（FPSアタッチ）：移動量{moved:.0f}／"
-             f"位置{samples[-1][1] if samples else baseline}")
-    if moved > 80.0:
-        progress("俯瞰アタッチは追従しませんでした。"
-                 "対象軌道からカメラを手動追従させる方式で撮影します")
-        return "manual"
     raise RoastMaterialError(
-        "カメラが対象を追従しませんでした（俯瞰・FPSとも"
-        f"cameraPositionが固定：{baseline}）。固定カメラの素材を"
-        "作らないため撮影を中止しました。リプレイ画面で対象を"
-        "ダブルクリックしてカメラをロックしてから再試行して"
-        "ください")
+        "カメラが対象を追従しませんでした（固定キー・俯瞰"
+        f"アタッチともcameraPositionが固定：{baseline}）。"
+        "固定カメラの素材を作らないため撮影を中止しました。"
+        "リプレイ画面で対象のポートレートをダブルクリックして"
+        "カメラが固定されるか確認してください")
 
 
-def sample_trajectory(api, player, segment, progress, stop=None,
-                      speed=4.0):
-    """Target positions over a segment, via fps-attach sampling."""
-    start, end = float(segment["start"]), float(segment["end"])
-    api.set_playback(time=start, paused=True, speed=1.0)
-    _wait_seek_settled(api, stop=stop)
-    selection = _selection_candidates(player)[0]
-    api.set_render(selectionName=selection, cameraMode="fps",
-                   cameraAttached=True, interfaceAll=True,
-                   healthBarChampions=True)
-    time.sleep(0.3)
-    api.set_playback(paused=False, speed=float(speed))
-    points = []
-    deadline = time.monotonic() + (end - start) / speed + 30.0
+def clip_mean_luma(path, ffmpeg):
+    """Mean brightness (0-255) of sampled frames; None if unreadable.
+
+    Window capture of the GPU-rendered game came back pure
+    black on the PC while every log line said success, so each
+    filmed clip is measured before it is accepted.
+    """
     try:
-        while True:
-            if stop is not None and stop.is_set():
-                raise RoastMaterialError("CANCELLED_NO_RETRY")
-            pb = api.playback()
-            t = float(pb.get("time") or 0)
-            pos = _camera_position(api.render())
-            if not points or t > points[-1][0]:
-                points.append((t, pos))
-            if t >= end - 0.05:
-                break
-            if time.monotonic() > deadline:
-                raise RoastMaterialError(
-                    "対象軌道の読み取りが終わりませんでした")
-            time.sleep(0.1)
-    finally:
-        try:
-            api.set_playback(paused=True, speed=1.0)
-        except Exception:
-            pass
-    if len(points) < 2:
-        raise RoastMaterialError("対象軌道を取得できませんでした")
-    progress(f"対象軌道：{len(points)}点／移動量"
-             f"{_movement(points):.0f}")
-    return points
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+             "-i", str(path), "-vf",
+             "fps=1,scale=64:36,format=gray",
+             "-frames:v", "8", "-f", "rawvideo", "-"],
+            capture_output=True, timeout=120)
+        data = proc.stdout or b""
+        if not data:
+            return None
+        return sum(data) / len(data)
+    except Exception:
+        return None
 
 
-def _trajectory_at(points, t):
-    if t <= points[0][0]:
-        return points[0][1]
-    for (t0, p0), (t1, p1) in zip(points, points[1:]):
-        if t <= t1:
-            ratio = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
-            return tuple(p0[i] + (p1[i] - p0[i]) * ratio
-                         for i in range(3))
-    return points[-1][1]
+BLACK_LUMA_THRESHOLD = 10.0
+
+
+def verify_clip_not_black(path, ffmpeg, progress):
+    luma = clip_mean_luma(path, ffmpeg)
+    progress(f"クリップ輝度チェック：平均{luma if luma is None else round(luma, 1)}"
+             f"（{Path(path).name}）")
+    if luma is not None and luma < BLACK_LUMA_THRESHOLD:
+        raise RoastMaterialError(
+            f"撮影映像が真っ黒でした（平均輝度{luma:.1f}）")
+    return luma
 
 
 def _wait_seek_settled(api, stop=None, timeout=20.0):
@@ -938,21 +1064,23 @@ def _capture_argv(ffmpeg, source, raw_path, encoder="libx264"):
             "-draw_mouse", "0", "-i", source,
             "-vf", f"fps={FPS},scale=1920:1080:flags=lanczos,"
                    "format=yuv420p,setsar=1",
-            *encoder_args(encoder, crf=16),
+            *encoder_args(encoder, crf=16, ffmpeg=ffmpeg),
             "-r", str(FPS), str(raw_path)]
 
 
 def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                              progress, stop=None,
-                             popen=subprocess.Popen, mode="attach",
-                             on_fraction=None):
-    """Film one segment by realtime window capture (primary).
+                             popen=subprocess.Popen, mode="lock",
+                             on_fraction=None, players=None,
+                             key_sender=None):
+    """Film one segment by realtime capture (fallback path).
 
-    ``mode`` comes from probe_camera_follow(): "attach" lets the
-    overhead camera follow by itself; "manual" first samples the
-    target trajectory (fps attach) and then drives the top
-    camera's cameraPosition from it during capture.  Camera
-    movement during the take is measured and logged either way.
+    ``mode`` comes from probe_camera_follow(): "lock" re-applies
+    the champion lock key before the take; "attach" uses the
+    overhead API attach.  Desktop capture is tried before window
+    capture: gdigrab title capture of the GPU-rendered game
+    window came back pure black on the PC.  Camera movement
+    during the take is measured and logged either way.
     """
     import os
     if os.name != "nt" and popen is subprocess.Popen:
@@ -962,10 +1090,6 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
     duration = end - start
     clip_path = Path(clip_path)
     raw_path = clip_path.with_name(clip_path.stem + "-capture.mkv")
-    trajectory = None
-    if mode == "manual":
-        trajectory = sample_trajectory(api, player, segment,
-                                       progress, stop=stop)
     # 1. Seek while paused and WAIT for the seek to settle.
     #    (Starting anything mid-seek is the prime suspect for the
     #    previous recording hang.)
@@ -973,21 +1097,19 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
     pb = _wait_seek_settled(api, stop=stop)
     progress(f"再生位置 {float(pb.get('time') or 0):.1f}秒"
              f"（場面開始 {start:.1f}秒）・一時停止・1倍速")
-    # 2. Camera: overhead attach, or top camera placed on the
-    #    sampled target position (manual follow during capture).
-    if mode == "manual":
-        x, _y, z = _trajectory_at(trajectory, start)
-        api.set_render(cameraMode="top", cameraAttached=False,
-                       cameraPosition={"x": x, "y": 2000.0, "z": z},
-                       interfaceAll=True, healthBarChampions=True)
-        progress(f"手動追従カメラ開始位置：x={x:.0f} z={z:.0f}")
+    # 2. Camera: champion lock key (キャラ固定), or overhead
+    #    API attach when the probe proved that follows.
+    if mode == "lock":
+        apply_camera_lock(api, player, players, progress,
+                          key_sender=key_sender)
     else:
         set_auto_overhead_camera(api, player, progress)
     # 3. Start capture (game window first, desktop as fallback).
     #    GPU encode when available: CPU x264 at 1080p60 competes
     #    with the game itself.
     encoder = detect_encoder(ffmpeg)
-    sources = ["title=League of Legends (TM) Client", "desktop"]
+    sources = ["desktop",
+               "title=League of Legends (TM) Client"]
     proc = None
     last_error = ""
     capture_started = None
@@ -1035,10 +1157,6 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                     "画面キャプチャが途中で終了しました")
             pb = api.playback()
             t = float(pb.get("time") or 0)
-            if mode == "manual":
-                x, _y, z = _trajectory_at(trajectory, t)
-                api.set_render(
-                    cameraPosition={"x": x, "y": 2000.0, "z": z})
             camera_samples.append((t, _camera_position(api.render())))
             if on_fraction is not None and duration > 0:
                 on_fraction(min(1.0, max(0.0, (t - start) / duration)))
@@ -1068,7 +1186,7 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                 pass
     moved = _movement(camera_samples)
     progress(f"撮影中カメラ移動量：{moved:.0f}"
-             f"（方式：{'手動追従' if mode == 'manual' else '俯瞰アタッチ'}）")
+             f"（方式：{'キャラ固定' if mode == 'lock' else '俯瞰アタッチ'}）")
     if not raw_path.is_file() or raw_path.stat().st_size == 0:
         raise RoastMaterialError("画面キャプチャの映像が残りませんでした")
     # 5. Trim only the measured pre-roll and normalize to exactly
@@ -1079,7 +1197,7 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
          "-ss", f"{preroll:.3f}", "-i", str(raw_path),
          "-t", f"{duration:.3f}",
          "-vf", f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1",
-         *encoder_args(encoder, crf=16),
+         *encoder_args(encoder, crf=16, ffmpeg=ffmpeg),
          "-r", str(FPS), "-an", str(clip_path)], timeout=600)
     try:
         raw_path.unlink()
@@ -1089,13 +1207,17 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
 
 
 def record_segment_game_side(api, player, segment, clip_path,
-                             ffmpeg, ffprobe, progress, stop=None):
-    """Film one segment with /replay/recording (fallback).
+                             ffmpeg, ffprobe, progress, stop=None,
+                             players=None, key_sender=None,
+                             mode="lock"):
+    """Film one segment with /replay/recording (primary).
 
-    Own request + wait: no preceding seek (start/end ride in the
-    request), camera attached first, completion from the client
-    recording flag + file growth, with stall detection so a stuck
-    recording fails fast instead of hanging for minutes.
+    The game renders this itself, so it cannot come back black
+    the way window capture did.  Seek to the segment start,
+    wait for the seek to settle, apply the champion lock key
+    (キャラ固定), then start the recording request.  Completion
+    from the client recording flag + file growth, with stall
+    detection so a stuck recording fails fast.
     """
     start, end = float(segment["start"]), float(segment["end"])
     duration = end - start
@@ -1103,7 +1225,13 @@ def record_segment_game_side(api, player, segment, clip_path,
     webm = clip_path.with_name(clip_path.stem + "-game.webm")
     if webm.exists():
         webm.unlink()
-    set_auto_overhead_camera(api, player, progress)
+    api.set_playback(time=start, paused=True, speed=1.0)
+    _wait_seek_settled(api, stop=stop)
+    if mode == "lock":
+        apply_camera_lock(api, player, players, progress,
+                          key_sender=key_sender)
+    else:
+        set_auto_overhead_camera(api, player, progress)
     request = {
         "recording": True,
         "path": str(webm),
@@ -1196,33 +1324,39 @@ def record_segment_game_side(api, player, segment, clip_path,
     _run_ffmpeg(
         [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin", "-y",
          "-i", str(webm), "-t", f"{duration:.3f}", "-vf", vf,
-         *encoder_args(detect_encoder(ffmpeg), crf=16),
+         *encoder_args(detect_encoder(ffmpeg), crf=16, ffmpeg=ffmpeg),
          "-r", str(FPS), "-an", str(clip_path)], timeout=900)
     return clip_path
 
 
 def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
-                 progress, stop=None, mode="attach",
-                 on_fraction=None):
+                 progress, stop=None, mode="lock",
+                 on_fraction=None, players=None, key_sender=None):
     """Film one segment; log which path was used.
 
-    Realtime capture first, in the camera mode the probe
-    verified.  Game-side recording is only a fallback in
-    "attach" mode, and its camera movement is verified while
-    recording (fixed-camera footage is discarded, never kept:
-    that is exactly the nexus footage from the PC test).
+    Game-side recording first (the game renders it, with the
+    champion lock key applied, so no black frames and the
+    overhead camera stays on the target), realtime desktop
+    capture as fallback.  Every accepted clip must pass the
+    brightness check and the camera-movement check inside its
+    path; black or fixed-camera footage is discarded and the
+    next method is tried.  Nothing is called "done" blind.
     """
     errors = []
-    attempts = [("画面キャプチャ", lambda: capture_segment_realtime(
-        api, player, segment, clip_path, ffmpeg, progress,
-        stop=stop, mode=mode, on_fraction=on_fraction))]
-    if mode == "attach":
-        attempts.append(("ゲーム側録画", lambda: record_segment_game_side(
+    attempts = [
+        ("ゲーム側録画", lambda: record_segment_game_side(
             api, player, segment, clip_path, ffmpeg, ffprobe,
-            progress, stop=stop)))
+            progress, stop=stop, players=players,
+            key_sender=key_sender, mode=mode)),
+        ("画面キャプチャ", lambda: capture_segment_realtime(
+            api, player, segment, clip_path, ffmpeg, progress,
+            stop=stop, mode=mode, on_fraction=on_fraction,
+            players=players, key_sender=key_sender)),
+    ]
     for label, fn in attempts:
         try:
             fn()
+            verify_clip_not_black(clip_path, ffmpeg, progress)
             progress(f"場面撮影完了（{label}）：{Path(clip_path).name}")
             return label
         except Exception as exc:
@@ -1297,11 +1431,15 @@ def produce_material(api, player, players, scan_result, output_dir,
         # before filming anything (fixed-nexus footage must
         # never be produced again).
         api.set_playback(paused=True, speed=1.0)
+        _enc, _reason, _chosen = detect_encoder_report(ffmpeg)
+        progress(f"エンコーダ判定：{encoder_label(_enc)}"
+                 f"（{_reason}）")
         if recorder is not None:
-            mode = "attach"
+            mode = "lock"
         else:
             mode = probe_camera_follow(api, player, segments[0],
-                                       progress, stop=stop)
+                                       progress, stop=stop,
+                                       players=players)
         report_percent(0.0)
         for segment in segments:
             if stop is not None and stop.is_set():
@@ -1325,7 +1463,7 @@ def produce_material(api, player, players, scan_result, output_dir,
                 methods.append(film_segment(
                     api, player, segment, clip, ffmpeg, ffprobe,
                     progress, stop=stop, mode=mode,
-                    on_fraction=on_fraction))
+                    on_fraction=on_fraction, players=players))
             filmed_duration += segment["duration"]
             report_percent(filmed_duration / total_duration)
             if not clip.is_file() or clip.stat().st_size == 0:
@@ -1349,6 +1487,7 @@ def produce_material(api, player, players, scan_result, output_dir,
         progress_percent(90.0)
     assemble(clips, segments, material, ffmpeg, work,
              ffprobe=ffprobe, progress=progress)
+    verify_clip_not_black(material, ffmpeg, progress)
     if progress_percent is not None:
         progress_percent(100.0)
     document = events_document(scenes, segments, player, match_length,

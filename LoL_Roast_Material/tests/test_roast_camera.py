@@ -87,26 +87,29 @@ class CameraTest(unittest.TestCase):
 
 
 class FilmSegmentFallbackTest(unittest.TestCase):
-    def test_capture_failure_falls_back_to_game_recording(self):
+    def test_game_failure_falls_back_to_capture(self):
         api = FakeApi()
         logs = []
         with tempfile.TemporaryDirectory() as td:
             clip = Path(td) / "scene-000.mp4"
 
-            def fake_game(api_, player_, segment, clip_path,
-                          ffmpeg, ffprobe, progress, stop=None):
+            def fake_capture(api_, player_, segment, clip_path,
+                             ffmpeg, progress, **kw):
                 Path(clip_path).write_bytes(b"mp4")
 
             with mock.patch.object(
-                    rm, "capture_segment_realtime",
-                    side_effect=rm.RoastMaterialError("capture boom")), \
+                    rm, "record_segment_game_side",
+                    side_effect=rm.RoastMaterialError("game boom")), \
                     mock.patch.object(
-                        rm, "record_segment_game_side",
-                        side_effect=fake_game):
+                        rm, "capture_segment_realtime",
+                        side_effect=fake_capture), \
+                    mock.patch.object(
+                        rm, "clip_mean_luma", return_value=90.0):
                 method = rm.film_segment(
                     api, player(), {"start": 100.0, "end": 116.0},
-                    clip, "ffmpeg", "ffprobe", logs.append)
-            self.assertEqual(method, "ゲーム側録画")
+                    clip, "ffmpeg", "ffprobe", logs.append,
+                    players=[player()])
+            self.assertEqual(method, "画面キャプチャ")
             self.assertTrue(clip.is_file())
             self.assertTrue(any("次の方法で撮影します" in line
                                 for line in logs))
@@ -130,8 +133,8 @@ class FilmSegmentFallbackTest(unittest.TestCase):
 
 
 class GameSideRecordingTest(unittest.TestCase):
-    def test_no_seek_before_recording_and_stall_fails_fast(self):
-        """Recording request carries start/end; no seek is sent.
+    def test_lock_then_recording_and_stall_fails_fast(self):
+        """Seek, lock key, then recording request with start/end.
 
         A recording that never starts must fail via stall
         detection, not hang for minutes.
@@ -161,11 +164,14 @@ class GameSideRecordingTest(unittest.TestCase):
                 with self.assertRaises(rm.RoastMaterialError) as ctx:
                     rm.record_segment_game_side(
                         api, player(), {"start": 100.0, "end": 116.0},
-                        clip, "ffmpeg", "ffprobe", logs.append)
+                        clip, "ffmpeg", "ffprobe", logs.append,
+                        players=[player()],
+                        key_sender=lambda key, progress: None)
             self.assertIn("開始しませんでした", str(ctx.exception))
         seeks = [c for c in api.calls
                  if c[0] == "set_playback" and "time" in c[1]]
-        self.assertEqual(seeks, [])
+        self.assertEqual(len(seeks), 1)
+        self.assertEqual(seeks[0][1]["time"], 100.0)
         starts = [c[1] for c in api.calls
                   if c[0] == "set_recording" and c[1].get("recording")]
         self.assertEqual(len(starts), 1)
