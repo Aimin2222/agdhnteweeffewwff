@@ -177,3 +177,34 @@ class DesktopFullWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TimelineTest(unittest.TestCase):
+    def test_sample_extraction(self):
+        from roast_app.replay_api import timeline_sample_from
+        sample = timeline_sample_from(
+            [{"summonerName": "Aimin", "championName": "カリスタ",
+              "team": "ORDER", "level": 9, "isDead": False,
+              "items": [{"displayName": "ブレード・オブ・ザ・ルインドキング",
+                         "count": 1},
+                        {"displayName": "体力ポーション", "count": 2}],
+              "scores": {"kills": 2, "deaths": 1, "assists": 3,
+                         "creepScore": 120, "wardScore": 4.5}}],
+            {"summonerName": "Aimin", "currentGold": 850.0},
+            {"gameTime": 612.34})
+        self.assertEqual(sample["time"], 612.3)
+        self.assertEqual(sample["active_current_gold"], 850.0)
+        row = sample["players"][0]
+        self.assertEqual(row["items"][1], "体力ポーション×2")
+        self.assertEqual(row["creep_score"], 120)
+
+    def test_full_json_carries_timeline_and_unavailable(self):
+        players = roster()
+        doc = M.full_events_document(
+            [], M.plan_full_chunks(400.0), players[0], 400.0,
+            "x.mp4", capture_speed=8.0,
+            timeline=[{"time": 0.0, "players": []}])
+        self.assertEqual(len(doc["timeline"]), 1)
+        self.assertTrue(any("ゴールド" in u for u in
+                            doc["timeline_note"]["unavailable"]))
+        self.assertFalse(M.HUD_FIELDS["interfaceScoreboard"])

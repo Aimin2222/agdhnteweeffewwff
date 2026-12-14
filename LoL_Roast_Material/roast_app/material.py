@@ -74,6 +74,11 @@ HUD_FIELDS = {
 }
 
 
+def _timeline_unavailable():
+    from .replay_api import TIMELINE_UNAVAILABLE
+    return list(TIMELINE_UNAVAILABLE)
+
+
 def apply_hud(api, progress=lambda line: None):
     """Apply commentary HUD settings; never fail filming on it."""
     try:
@@ -341,7 +346,8 @@ def events_document(scenes, segments, player, match_length,
 def full_events_document(scenes, segments, player, match_length,
                          material_name, *, capture_speed,
                          scan_events=None, hud=None,
-                         filming_methods=None):
+                         filming_methods=None, timeline=None,
+                         timeline_errors=None):
     """Events JSON for full-match material (video_time=match_time)."""
     totals = {"kills": 0, "deaths": 0, "assists": 0}
     for scene in scenes:
@@ -380,6 +386,16 @@ def full_events_document(scenes, segments, player, match_length,
             {**scene, "label": scene_label(scene)} for scene in scenes
         ],
         "scan_events": scan_events or [],
+        "timeline": timeline or [],
+        "timeline_note": {
+            "sample_interval_game_seconds": 4,
+            "contents": ("時刻ごとの全員のアイテム・レベル・"
+                         "K/D/A・CS・ワードスコア・デス状態と、"
+                         "activeplayerの所持ゴールド。常時"
+                         "スコアボード表示の代わりに使う"),
+            "unavailable": _timeline_unavailable(),
+            "errors": timeline_errors or [],
+        },
         "note": ("フル試合素材。動画時刻＝試合時刻。この素材MP4と"
                  "このJSONをClaudeチャットに投げると、映像を見て"
                  "フル解説（酷評＋プロアドバイス、ペン入れ・一時停止"
@@ -655,7 +671,7 @@ def _plan_path(work_dir):
 def write_plan(work_dir, *, material, events, segments, scenes,
                player, match_length, clips, test_mode=False,
                mode="highlight", capture_speed=1.0,
-               scan_events=None):
+               scan_events=None, timeline=None):
     """Persist everything the join needs, before filming ends, so a
     failed join can be retried without re-filming."""
     plan = {
@@ -668,6 +684,7 @@ def write_plan(work_dir, *, material, events, segments, scenes,
         "segments": segments, "scenes": scenes,
         "mode": mode, "capture_speed": float(capture_speed),
         "scan_events": scan_events or [],
+        "timeline": timeline or [],
     }
     _plan_path(work_dir).write_text(
         json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -696,7 +713,8 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
                 plan["scenes"], segments, plan["player"],
                 plan["match_length"], material.name,
                 capture_speed=plan.get("capture_speed", 1.0),
-                scan_events=plan.get("scan_events"))
+                scan_events=plan.get("scan_events"),
+                timeline=plan.get("timeline"))
         else:
             document = events_document(
                 plan["scenes"], segments, plan["player"],
@@ -1843,7 +1861,10 @@ def produce_full_material(api, player, players, scan_result,
                        player=player, match_length=match_length,
                        clips=clips, mode="full",
                        capture_speed=speed,
-                       scan_events=list(scan_result.events or []))
+                       scan_events=list(scan_result.events or []),
+                       timeline=list(
+                           getattr(scan_result, "timeline", [])
+                           or []))
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
@@ -1863,7 +1884,10 @@ def produce_full_material(api, player, players, scan_result,
         capture_speed=speed,
         scan_events=list(scan_result.events or []),
         hud=hud_shown or dict(HUD_FIELDS),
-        filming_methods=methods)
+        filming_methods=methods,
+        timeline=list(getattr(scan_result, "timeline", []) or []),
+        timeline_errors=list(
+            getattr(scan_result, "timeline_errors", []) or []))
     events_path.write_text(
         json.dumps(document, ensure_ascii=False, indent=1),
         encoding="utf-8")

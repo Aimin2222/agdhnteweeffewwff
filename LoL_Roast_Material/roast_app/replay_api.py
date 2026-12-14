@@ -81,6 +81,11 @@ class ScanResult:
     length: float = 0.0
     complete: bool = False
     total_events: int = 0
+    # Time-series samples taken during the scan (items / scores /
+    # level / active-player gold), so commentary does not need a
+    # permanent scoreboard overlay.  See timeline_sample_from().
+    timeline: list = field(default_factory=list)
+    timeline_errors: list = field(default_factory=list)
 
 
 class ReplayAPI:
@@ -157,6 +162,14 @@ class ReplayAPI:
     def playerlist(self):
         data = self.get("/liveclientdata/playerlist")
         return data if isinstance(data, list) else []
+
+    def activeplayer(self):
+        data = self.get("/liveclientdata/activeplayer")
+        return data if isinstance(data, dict) else {}
+
+    def gamestats(self):
+        data = self.get("/liveclientdata/gamestats")
+        return data if isinstance(data, dict) else {}
 
     def eventdata(self):
         data = self.get("/liveclientdata/eventdata")
@@ -303,6 +316,74 @@ def dedupe_events(events, window=DEDUPE_WINDOW_SECONDS):
     return [event for _t, event in kept]
 
 
+# What the live-client data cannot give us, recorded in the
+# events JSON so commentary knows to read it from the HUD
+# footage instead of inventing numbers.
+TIMELINE_UNAVAILABLE = [
+    "全プレイヤーの所持ゴールド（取得できるのはactiveplayer分のみ）",
+    "チームゴールド合計",
+    "スキル／サモナースペルのクールダウン残り秒（HUD映像で確認）",
+    "ワード位置・視界範囲（ミニマップ映像で確認）",
+]
+
+
+def timeline_sample_from(playerlist, activeplayer, gamestats,
+                         fallback_time=0.0):
+    """One timeline sample from live-client payloads (pure).
+
+    Items / scores / level / dead state for every player, plus
+    the active player's current gold (the only gold the API
+    exposes).  Item display names are kept as reported.
+    """
+    try:
+        t = float((gamestats or {}).get("gameTime") or fallback_time)
+    except (TypeError, ValueError):
+        t = float(fallback_time or 0)
+    players = []
+    for row in playerlist or []:
+        if not isinstance(row, dict):
+            continue
+        items = []
+        for item in row.get("items") or []:
+            if isinstance(item, dict):
+                name = (item.get("displayName")
+                        or item.get("rawDisplayName") or "")
+                if name:
+                    count = item.get("count") or 1
+                    items.append(name if count == 1
+                                 else f"{name}×{count}")
+        scores = row.get("scores") or {}
+        players.append({
+            "name": row.get("summonerName") or "",
+            "champion": row.get("championName") or "",
+            "team": row.get("team") or "",
+            "level": row.get("level"),
+            "is_dead": bool(row.get("isDead")),
+            "respawn_timer": row.get("respawnTimer"),
+            "items": items,
+            "kills": scores.get("kills"),
+            "deaths": scores.get("deaths"),
+            "assists": scores.get("assists"),
+            "creep_score": scores.get("creepScore"),
+            "ward_score": scores.get("wardScore"),
+        })
+    active = activeplayer or {}
+    gold = active.get("currentGold")
+    return {
+        "time": round(t, 1),
+        "players": players,
+        "active_player": active.get("summonerName") or "",
+        "active_current_gold": gold,
+    }
+
+
+def fetch_timeline_sample(api, fallback_time=0.0):
+    return timeline_sample_from(api.playerlist(),
+                                api.activeplayer(),
+                                api.gamestats(),
+                                fallback_time=fallback_time)
+
+
 def scan_match(api, progress=lambda *a: None, stop=None,
                speed=8.0, poll_seconds=0.5):
     """Play the replay at high speed and collect every event.
@@ -334,6 +415,20 @@ def scan_match(api, progress=lambda *a: None, stop=None,
     deadline = time.monotonic() + length / float(speed) + 180.0
     last_time = -1.0
     stalled_since = None
+    timeline = []
+    timeline_errors = []
+    last_sample_time = -999.0
+
+    def sample_timeline(t):
+        nonlocal last_sample_time
+        if t - last_sample_time < 4.0:
+            return
+        last_sample_time = t
+        try:
+            timeline.append(fetch_timeline_sample(api, t))
+        except Exception as exc:
+            if len(timeline_errors) < 3:
+                timeline_errors.append(str(exc))
     try:
         while True:
             if stop is not None and stop.is_set():
@@ -345,6 +440,7 @@ def scan_match(api, progress=lambda *a: None, stop=None,
             collect()
             pb = api.playback()
             t = float(pb.get("time") or 0)
+            sample_timeline(t)
             progress(min(100.0, 100.0 * t / length) if length else 0.0)
             if t >= length - 0.5:
                 break
@@ -372,7 +468,8 @@ def scan_match(api, progress=lambda *a: None, stop=None,
     events = dedupe_events(collected)
     progress(100.0)
     return ScanResult(events=events, length=length, complete=True,
-                      total_events=len(events))
+                      total_events=len(events), timeline=timeline,
+                      timeline_errors=timeline_errors)
 
 
 def _wait_seek_settled(api, stop=None, timeout=20.0,
