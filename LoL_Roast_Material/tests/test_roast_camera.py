@@ -166,7 +166,7 @@ class GameSideRecordingTest(unittest.TestCase):
                         api, player(), {"start": 100.0, "end": 116.0},
                         clip, "ffmpeg", "ffprobe", logs.append,
                         players=[player()],
-                        key_sender=lambda key, progress: None)
+                        key_sender=lambda key, progress: None, mode="lock")
             self.assertIn("開始しませんでした", str(ctx.exception))
         seeks = [c for c in api.calls
                  if c[0] == "set_playback" and "time" in c[1]]

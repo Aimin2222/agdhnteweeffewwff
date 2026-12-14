@@ -108,6 +108,7 @@ class NvencReportTest(unittest.TestCase):
             if "p5" in argv:
                 return mock.Mock(stdout="", returncode=1,
                                  stderr="preset not supported")
+            Path(argv[-1]).write_bytes(b"\x00" * 1024)
             return mock.Mock(stdout="", returncode=0, stderr="")
 
         with mock.patch.object(rm.subprocess, "run",

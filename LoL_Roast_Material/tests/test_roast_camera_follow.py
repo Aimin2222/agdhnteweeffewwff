@@ -118,22 +118,32 @@ class ProbeTest(unittest.TestCase):
                 key_sender=lambda key, progress: sent.append(key))
 
     def test_lock_key_moves(self):
-        mode = self.probe([samples((1000.0, 2000.0, 1000.0),
+        # FPS attach cannot confirm on FakeApi (top readback),
+        # manual lock fixed, then lock key moves.
+        fixed = samples((13243.0, 1911.0, 11945.0),
+                        (13243.0, 1911.0, 11945.0))
+        mode = self.probe([fixed,
+                           samples((1000.0, 2000.0, 1000.0),
                                    (1600.0, 2000.0, 1400.0))])
         self.assertEqual(mode, "lock")
+
+    def test_manual_lock_preserved(self):
+        moving = samples((1000.0, 2000.0, 1000.0),
+                         (1600.0, 2000.0, 1400.0))
+        self.assertEqual(self.probe([moving]), "manual")
 
     def test_attach_when_lock_fixed(self):
         fixed = samples((13243.0, 1911.0, 11945.0),
                         (13243.0, 1911.0, 11945.0))
         moving = samples((1000.0, 100.0, 1000.0),
                          (1800.0, 100.0, 1500.0))
-        self.assertEqual(self.probe([fixed, moving]), "attach")
+        self.assertEqual(self.probe([fixed, fixed, moving]), "attach")
 
     def test_fixed_camera_raises_instead_of_filming(self):
         fixed = samples((13243.0, 1911.0, 11945.0),
                         (13243.0, 1911.0, 11945.0))
         with self.assertRaises(material.RoastMaterialError):
-            self.probe([fixed, fixed])
+            self.probe([fixed, fixed, fixed])
 
 
 class TrajectoryTest(unittest.TestCase):
