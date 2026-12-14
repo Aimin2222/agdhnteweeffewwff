@@ -554,7 +554,10 @@ def judge_slow_motion(*, tier, energy, motion, bpm, beat_frames=(),
         bpm_value = None
     period = _beat_period_seconds(beat_frames, bpm_value)
     if bpm_value is None and period:
-        bpm_value = 60.0 / period
+        derived = 60.0 / period
+        # Downbeat-spaced frames derive ~25 BPM, not a tempo;
+        # recording it broke validation downstream (fix57).
+        bpm_value = derived if 30.0 <= derived <= 300.0 else None
     beat_offset = (_nearest_offset_seconds(beat_frames,
                                            kill_output_frame)
                    if kill_output_frame is not None else None)

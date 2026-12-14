@@ -258,8 +258,9 @@ def build_auto_judgment(plan):
                       if _sorted_e else 0.5)
     _octave = ((plan.get("beat_alignment") or {})
                .get("octave_tempo") or {})
-    _effective_bpm = (_octave.get("chosen_bpm")
-                      if _octave.get("halved") else None)
+    _chosen = _octave.get("chosen_bpm") if _octave.get("halved") else None
+    _effective_bpm = (_chosen if isinstance(_chosen, (int, float))
+                      and 40.0 <= _chosen <= 220.0 else None)
     if not _effective_bpm:
         # Music BPM may still carry the pre-halving value while
         # the plan beats are already halved; trust the beats.
@@ -269,7 +270,11 @@ def build_auto_judgment(plan):
         if _gaps and isinstance(_raw_bpm, (int, float)) \
                 and _raw_bpm > 160:
             _beat_bpm = 60.0 * FPS / _gaps[len(_gaps) // 2]
-            if _beat_bpm < _raw_bpm * 0.65:
+            # Only a plausible half-tempo counts: beat_frames may
+            # hold downbeats (gap ~2.4s -> ~25 BPM), which is not
+            # a tempo and broke slow-judgment validation (fix57).
+            if 40.0 <= _beat_bpm <= 220.0 \
+                    and _raw_bpm * 0.35 <= _beat_bpm < _raw_bpm * 0.65:
                 _effective_bpm = round(_beat_bpm, 3)
     _strengths = []
     _prev_kill = None
