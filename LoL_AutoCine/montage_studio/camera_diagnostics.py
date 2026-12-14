@@ -541,6 +541,7 @@ def build_report(plan, captures, motion=None):
             "duplicate_qa": qa.get("duplicate_qa"),
             # fix59 E: dark/buried-frame gate outcome per take.
             "dark_qa": qa.get("dark_qa"),
+            "flicker_qa": qa.get("flicker_qa"),
             # fix51: game-side recording outcome per take
             # (used / fallback reason / probe), so the PC test
             # can prove which path filmed each shot.
@@ -794,13 +795,24 @@ def analyze_frame_flicker(frames):
                 for i in range(2, len(frames)))
     med1 = d1[len(d1) // 2]
     med2 = d2[len(d2) // 2]
+    jump_ratio = sum(1 for v in d1 if v > 25.0) / len(d1)
+    # fix62: 1725 flicker was NOT pure A/B alternation
+    # (shot medians diff1 35.7/diff2 37.0, whole-video
+    # 12.5/18.8) so the fix61 med2<med1/2 signature missed
+    # it.  A normal take measures diff1 median ~1 (1511:
+    # 0.97); any raw take whose median consecutive-frame
+    # diff exceeds 6 is a jumping camera, whatever the
+    # period.  Raw takes carry no transitions/effects yet,
+    # so the median is a safe hard gate.
     return {"frames_measured": len(frames),
             "diff1_median": round(med1, 2),
             "diff2_median": round(med2, 2),
-            "flicker": bool(med1 > 20.0 and med2 < med1 * 0.5)}
+            "jump_frame_ratio": round(jump_ratio, 4),
+            "flicker": bool(med1 > 6.0 or jump_ratio > 0.2)}
 
 
-def measure_frame_flicker(path, ffmpeg, frame_count=None):
+def measure_frame_flicker(path, ffmpeg, frame_count=None,
+                          start_frame=0):
     """Frame-level flicker QA on a converted take (fix61).
 
     160x90 gray, first ``frame_count`` frames.  Returns
@@ -810,7 +822,8 @@ def measure_frame_flicker(path, ffmpeg, frame_count=None):
         proc = subprocess.run(
             [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
              "-protocol_whitelist", "file,pipe", "-i", str(path),
-             "-vf", f"scale={width}:{height},format=gray",
+             "-vf", (f"trim=start_frame={int(start_frame)},"
+                     f"scale={width}:{height},format=gray"),
              "-f", "rawvideo", "-"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL, timeout=300, check=False)

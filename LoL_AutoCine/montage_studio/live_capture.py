@@ -561,6 +561,21 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
     dark_qa=measure_dark_frames(
         raw,ffmpeg,start_seconds=correction,
         duration_seconds=n/FPS)
+    # fix62: flicker gate on conventional takes too -- the
+    # fallback must be verified, not assumed clean.
+    from .camera_diagnostics import measure_frame_flicker
+    flicker_qa=measure_frame_flicker(
+        raw,ffmpeg,frame_count=n,
+        start_frame=int(round(correction*FPS)))
+    if not flicker_qa:
+        raise PlanError(
+            "従来撮影チラつき検査が測れなかったため"
+            "このテイクは採用しません")
+    if flicker_qa.get("flicker"):
+        raise PlanError(
+            "従来撮影チラつき検出（カメラ跳ね）"
+            f"diff1中央値{flicker_qa.get('diff1_median')}／"
+            f"跳ねフレーム率{flicker_qa.get('jump_frame_ratio')}")
     # Decode raw picture before accepting it as an input to the renderer.
     media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin","-protocol_whitelist","file,pipe",
                 "-i",raw,"-map","0:v:0","-an","-f","null","-"],timeout=1200)
@@ -581,7 +596,8 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
             # the manifest QA and the diagnostics JSON.
             "camera_diagnostics":_take_camera_diagnostics(take),
             "duplicate_qa":duplicate_qa,
-            "dark_qa":dark_qa}
+            "dark_qa":dark_qa,
+            "flicker_qa":flicker_qa}
 
 
 @dataclass(frozen=True)
@@ -1128,11 +1144,16 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
     from .camera_diagnostics import measure_frame_flicker
     flicker_qa=measure_frame_flicker(
         raw,ffmpeg,frame_count=min(n,frames))
-    if flicker_qa and flicker_qa.get("flicker"):
+    if not flicker_qa:
         raise PlanError(
-            "ゲーム側録画チラつき検出（交互カメラ）"
+            "ゲーム側録画チラつき検査が測れなかったため"
+            "このテイクは採用しません（従来撮影へ）")
+    if flicker_qa.get("flicker"):
+        raise PlanError(
+            "ゲーム側録画チラつき検出（カメラ跳ね）"
             f"diff1中央値{flicker_qa.get('diff1_median')}／"
-            f"diff2中央値{flicker_qa.get('diff2_median')}")
+            f"diff2中央値{flicker_qa.get('diff2_median')}／"
+            f"跳ねフレーム率{flicker_qa.get('jump_frame_ratio')}")
     media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin",
                 "-protocol_whitelist","file,pipe",
                 "-i",raw,"-map","0:v:0","-an","-f","null","-"],
@@ -1951,9 +1972,16 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         # or a readback mismatch disable it and filming proceeds
         # exactly as before (render_fx.py).  Real-machine look is
         # unverified; say so in the log and the capture QA.
-        fx_session=RenderFxSession(api).apply()
+        fx_session=RenderFxSession(api,extra={
+            # fix62: DOF/fog/sun are unverified and a flicker
+            # suspect; keep them OFF while filming.  nearClip
+            # object-erase repair (render_fx) stays.
+            "depthOfFieldEnabled":False,
+            "depthFogEnabled":False,
+            "heightFogEnabled":False,
+            "sunDirection":None}).apply()
         if fx_session.diagnostics["status"]=="applied":
-            progress("撮影FX：控えめな被写界深度と霧を適用します"
+            progress("撮影FX：被写界深度と霧は無効化して撮影します（fix62）"
                      "（実機未検証、撮影後に復元します）")
         else:
             progress("撮影FX：適用しませんでした。そのまま撮影します"

@@ -64,6 +64,12 @@ def _distances(seq):
             for row in seq["cameraPosition"]]
 
 
+def _at(seq, values, t):
+    """Value at sparse key nearest time t (fix62)."""
+    times = [row["time"] for row in seq["cameraPosition"]]
+    return values[min(range(len(times)),
+                      key=lambda i: abs(times[i] - t))]
+
 def _solve_distances(dists, kill_times):
     """fix60: desired distances through the spherical solver
     (limit_effective_distances was deleted in the rewrite)."""
@@ -95,7 +101,7 @@ class ElevationFloorTest(unittest.TestCase):
         self.assertGreaterEqual(min(elev), 40.0 - 0.01)
         # Kill key: 40 + 4 bonus, raised further by the
         # absolute height floor at push-in distance.
-        self.assertGreaterEqual(elev[120], 43.5)  # fix61 60Hz keys, calm pitch rate
+        self.assertGreaterEqual(_at(seq, elev, 2.0), 43.5)  # fix61 60Hz keys, calm pitch rate
         self.assertAlmostEqual(elev[0], 40.0, delta=0.05)
 
 
@@ -114,8 +120,8 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG)
         dist = _distances(seq)
-        self.assertAlmostEqual(dist[120], 560.0, delta=15.0)
-        self.assertGreaterEqual(min(dist[90:151]), 559.5)
+        self.assertAlmostEqual(_at(seq, dist, 2.0), 560.0, delta=15.0)
+        self.assertGreaterEqual(min(dist), 559.5)
         times = [row["time"] for row in seq["cameraPosition"]]
         self.assertLessEqual(_max_log_rate(times, dist),
                              cs.DIST_LOG_RATE_MAX + 0.01)
@@ -126,7 +132,7 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertAlmostEqual(_distances(seq)[120], 540.0,
+        self.assertAlmostEqual(_at(seq, _distances(seq), 2.0), 540.0,
                                delta=1.0)
 
     def test_floor_disabled_absolute_floor_holds(self):
@@ -136,7 +142,7 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=None)
-        self.assertAlmostEqual(_distances(seq)[120], 500.0,
+        self.assertAlmostEqual(_at(seq, _distances(seq), 2.0), 500.0,
                                delta=1.0)
         # absolute_distance_floor=None opt-out was deleted with
         # limit_effective_distances (fix60); no replacement.
@@ -148,15 +154,15 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             diagnostics=diag)
-        self.assertGreaterEqual(_distances(seq)[60], 559.5)
+        self.assertGreaterEqual(_at(seq, _distances(seq), 1.5), 559.5)
         self.assertIn("kill_occupancy", diag)
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertGreaterEqual(_distances(seq)[60], 539.5)
-        self.assertLess(_distances(seq)[60], 559.5)
+        self.assertGreaterEqual(_at(seq, _distances(seq), 1.5), 539.5)
+        self.assertLess(_at(seq, _distances(seq), 1.5), 559.5)
 
 
 class NearClipObjectEraseTest(unittest.TestCase):
@@ -233,7 +239,7 @@ class VictimWeightSeparationTest(unittest.TestCase):
         # Offset x is 0, so position x is the focus x:
         # 0.5 * 1200 separation at the kill.
         self.assertAlmostEqual(
-            seq["cameraPosition"][120]["value"]["x"], 600.0,
+            _at(seq, [r["value"]["x"] for r in seq["cameraPosition"]], 2.0), 600.0,
             delta=500.0)  # fix61 centre clamp: subject priority
         stats = sc.victim_framing_stats(SAMPLES, [(2.0, victim)])
         self.assertEqual(stats["kills"][0]["focus_weight"], 0.5)
@@ -433,7 +439,7 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
             SAMPLES, _Plan(distance=1000.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG)
-        rot_y = seq["cameraRotation"][60]["value"]["y"]
+        rot_y = _at(seq, [r["value"]["y"] for r in seq["cameraRotation"]], 1.0)
         # Aiming at ground would read ~44-45deg; chest aim is
         # shallower by roughly atan(110 / distance).
         self.assertLess(rot_y, 42.0)
@@ -459,7 +465,7 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
         self.assertEqual(diag["centre_margin_fraction"], 0.15)
         # Spread clamp pulled the kill distance well past the
         # plain victim-factor distance, subject to rate caps.
-        self.assertLess(_distances(seq)[120], 1000.0)  # fix61 occupancy hard cap beats framing
+        self.assertLess(_at(seq, _distances(seq), 2.0), 1000.0)  # fix61 occupancy hard cap beats framing
         self.assertIn("subject_occupancy_estimate", diag)
         # fix60 occupancy band kill 25-40% (was target 35-45).
         self.assertEqual(diag["occupancy_kill"], [0.25, 0.4])
@@ -527,7 +533,7 @@ class DeepReviewAdditionsTest(unittest.TestCase):
             diagnostics=diag)
         elev = _elevations(seq)
         self.assertGreaterEqual(min(elev), 40.0 - 0.01)
-        self.assertGreaterEqual(elev[120], 43.5)  # fix61 60Hz keys, calm pitch rate
+        self.assertGreaterEqual(_at(seq, elev, 2.0), 43.5)  # fix61 60Hz keys, calm pitch rate
         self.assertEqual(diag["pitch_floor_deg"], 40.0)
         # Explicit low-angle take: pitch floor 25, not 40.
         seq = sc.build_sequence_keyframes(

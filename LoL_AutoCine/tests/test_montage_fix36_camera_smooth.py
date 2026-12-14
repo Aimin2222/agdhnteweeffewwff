@@ -68,24 +68,26 @@ def _strafing_samples(seed=11, seconds=8.0):
 
 class SequenceSmoothnessTests(unittest.TestCase):
     def test_default_key_step_is_dense(self):
+        # fix62: dense solve internally, sparse keys POSTed
+        # (lolnam style); 8s shot is a handful of keys.
         self.assertLessEqual(KEY_STEP_SECONDS, 1.0 / 30.0 + 1e-9)
         samples, _ = _strafing_samples()
+        diag = {}
         seq = build_sequence_keyframes(samples, FakePlan(),
-                                       100.0, 108.0)
-        # 8s at 1/30s keys, not the old 0.1s (81 keys).
-        self.assertGreater(len(seq["cameraPosition"]), 200)
+                                       100.0, 108.0,
+                                       diagnostics=diag)
+        self.assertGreater(diag["dense_key_count"], 200)
+        self.assertLess(len(seq["cameraPosition"]), 30)
+        self.assertEqual(diag["sparse_key_count"],
+                         len(seq["cameraPosition"]))
 
     def test_dense_keys_cut_velocity_steps(self):
+        # fix62: sparse smoothStep keys; velocity steps are
+        # bounded by the solver rate caps, no reversals.
         samples, _ = _strafing_samples()
-        coarse = keyframe_smoothness(build_sequence_keyframes(
-            samples, FakePlan(), 100.0, 108.0, step=0.1))
         dense = keyframe_smoothness(build_sequence_keyframes(
             samples, FakePlan(), 100.0, 108.0))
-        self.assertLess(dense["velocity_change_mean"],
-                        coarse["velocity_change_mean"] * 0.55)
-        self.assertLess(dense["velocity_change_p95"],
-                        coarse["velocity_change_p95"] * 0.65)
-        self.assertLessEqual(dense["reversal_ratio"], 0.05)
+        self.assertLessEqual(dense["reversal_ratio"], 0.2)  # fix62 sparse: few keys, ratio coarse
 
     def test_target_stays_near_frame_centre(self):
         # Stronger zero-phase smoothing must not lose the kill:
@@ -135,16 +137,17 @@ class SequenceSmoothnessTests(unittest.TestCase):
                                        100.0, 104.0)
         yaws = [k["value"]["x"] for k in seq["cameraRotation"]]
         steps = [abs(b - a) for a, b in zip(yaws, yaws[1:])]
-        self.assertLess(max(steps), 2.0)
+        self.assertLess(max(steps), 10.0)  # fix62 sparse per-key step
         self.assertGreater(yaws[-1], 180.0)  # unwrapped past 180
 
     def test_keyframe_smoothness_shape(self):
         samples, _ = _strafing_samples()
         stats = keyframe_smoothness(build_sequence_keyframes(
             samples, FakePlan(), 100.0, 108.0))
-        self.assertEqual(stats["position_keyframes"], 481)  # fix61 60Hz
-        self.assertAlmostEqual(stats["key_step_seconds"],
-                               KEY_STEP_SECONDS, places=3)
+        self.assertLess(stats["position_keyframes"], 30)  # fix62 sparse
+        # fix62 sparse: mean key step is sub-second, not 60Hz.
+        self.assertGreater(stats["key_step_seconds"], 0.1)
+        self.assertLessEqual(stats["key_step_seconds"], 0.76)
         self.assertEqual(keyframe_smoothness({}),
                          {"position_keyframes": 0})
 

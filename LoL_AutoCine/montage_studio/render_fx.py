@@ -311,7 +311,11 @@ def modest_fx_values(before, extra=None, particles=None) -> dict:
     if _is_number(radius) and radius < SKYBOX_RADIUS_MINIMUM:
         values["skyboxRadius"] = SKYBOX_RADIUS_MODEST
     for key, value in (extra or {}).items():
-        if key in before and _valid_value(key, value):
+        if value is None:
+            # fix62: explicit None removes a default (e.g.
+            # sunDirection off while isolating flicker).
+            values.pop(key, None)
+        elif key in before and _valid_value(key, value):
             values[key] = copy.deepcopy(value)
     # Ordering sanity the client may rely on; drop a broken pair
     # rather than sending it.  near/far are checked against the
@@ -477,6 +481,10 @@ class RenderFxSession:
         finale = bool(finale)
         if not self.applied or self._take_updates_disabled:
             return False
+        if self.applied.get("depthFogEnabled") is False:
+            # fix62: FX disabled for filming; no per-take writes.
+            self._take_finale = finale
+            return True
         if self._take_finale is finale:
             return True
         values = {}

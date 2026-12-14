@@ -642,6 +642,116 @@ def filter_trajectory_outliers(samples, spike_distance=500.0):
     return out
 
 
+# fix62: lolnam-style sparse keys.  The dense 60Hz key list
+# (fix61) is suspected of fighting enforceFrameRate game
+# recording: 1620/1725 takes jump between cameras frame to
+# frame.  lolnam passes a handful of keys once and lets the
+# game interpolate.  We still solve dense internally (QA
+# gate, occupancy), then decimate to sparse keys whose
+# smoothStep interpolation stays within a bounded error of
+# the dense solved curve, so subject tracking is preserved
+# by construction rather than by key density.
+SPARSE_MAX_GAP_SECONDS = 0.75
+SPARSE_MIN_GAP_SECONDS = 0.15
+SPARSE_POSITION_TOLERANCE = 60.0   # game units
+SPARSE_ANGLE_TOLERANCE_DEG = 3.0
+
+
+def _sparse_key_indices(key_times, positions_xyz, rotations,
+                        kill_times=None):
+    """Indices of sparse keys approximating the dense curve.
+
+    Mandatory: first, last, and around each kill
+    (kill-0.5s / kill / kill+0.4s nearest dense keys).
+    Between mandatory anchors, Ramer-Douglas-Peucker on
+    position (60u) + yaw/pitch (3deg) keeps interpolation
+    error bounded; gaps are capped at 0.75s and non-
+    mandatory keys closer than 0.15s are dropped.
+    Returns (indices, max_position_error_units)."""
+    n = len(key_times)
+    if n <= 3:
+        return list(range(n)), 0.0
+    yaw = _unwrap_degrees([r["x"] for r in rotations])
+    mandatory = {0, n - 1}
+    for kt in kill_times or ():
+        for off in (-0.5, 0.0, 0.4):
+            mandatory.add(min(range(n),
+                              key=lambda i: abs(key_times[i]
+                                                - (kt + off))))
+    keep = set(mandatory)
+
+    def deviation(i, a, b):
+        if b <= a:
+            return 0.0
+        u = (key_times[i] - key_times[a]) / \
+            max(1e-9, key_times[b] - key_times[a])
+        pos = math.sqrt(sum(
+            (positions_xyz[i][c] - (positions_xyz[a][c]
+             + u * (positions_xyz[b][c]
+                    - positions_xyz[a][c]))) ** 2
+            for c in range(3))) / SPARSE_POSITION_TOLERANCE
+        ang = max(
+            abs(yaw[i] - (yaw[a] + u * (yaw[b] - yaw[a]))),
+            abs(rotations[i]["y"] - (rotations[a]["y"]
+                + u * (rotations[b]["y"]
+                       - rotations[a]["y"])))
+        ) / SPARSE_ANGLE_TOLERANCE_DEG
+        return max(pos, ang)
+
+    stack = [(a, b) for a, b in zip(sorted(mandatory),
+                                    sorted(mandatory)[1:])]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        worst, worst_dev = None, 1.0
+        for i in range(a + 1, b):
+            dev = deviation(i, a, b)
+            if dev > worst_dev:
+                worst, worst_dev = i, dev
+        if worst is not None:
+            keep.add(worst)
+            stack.append((a, worst))
+            stack.append((worst, b))
+    indices = sorted(keep)
+    # Cap the gap: insert dense midpoints where needed.
+    capped = [indices[0]]
+    for idx in indices[1:]:
+        while (key_times[idx] - key_times[capped[-1]]
+               > SPARSE_MAX_GAP_SECONDS
+               and idx - capped[-1] > 1):
+            mid = min(range(capped[-1] + 1, idx),
+                      key=lambda i: abs(
+                          key_times[i] - (key_times[capped[-1]]
+                                          + SPARSE_MAX_GAP_SECONDS)))
+            if mid <= capped[-1]:
+                break
+            capped.append(mid)
+        capped.append(idx)
+    # Drop non-mandatory keys violating the minimum gap.
+    pruned = [capped[0]]
+    for idx in capped[1:]:
+        if (idx not in mandatory
+                and key_times[idx] - key_times[pruned[-1]]
+                < SPARSE_MIN_GAP_SECONDS):
+            continue
+        pruned.append(idx)
+    if pruned[-1] != n - 1:
+        pruned.append(n - 1)
+    # Measured worst interpolation error vs the dense curve.
+    max_err = 0.0
+    for a, b in zip(pruned, pruned[1:]):
+        for i in range(a + 1, b):
+            u = (key_times[i] - key_times[a]) / max(
+                1e-9, key_times[b] - key_times[a])
+            err = math.sqrt(sum(
+                (positions_xyz[i][c] - (positions_xyz[a][c]
+                 + u * (positions_xyz[b][c]
+                        - positions_xyz[a][c]))) ** 2
+                for c in range(3)))
+            max_err = max(max_err, err)
+    return pruned, round(max_err, 1)
+
 def build_sequence_keyframes(samples, plan, start, end,
                              step=KEY_STEP_SECONDS,
                              smooth_sigma=None,
@@ -821,26 +931,39 @@ def build_sequence_keyframes(samples, plan, start, end,
                            key=lambda i: abs(key_times[i] - kill_times[0]))
             diagnostics["effective_distance_kill"] = rows[kill_key]["distance"]
             diagnostics["kill_occupancy"] = rows[kill_key]["occupancy"]
-    # Direct-set first key: linear blend everywhere except the
-    # final key ease-out; no smoothStep ease-in from a prior pose.
-    def blend(index, total):
-        return "smoothStep" if index == total - 1 else "linear"
+    # fix62: sparse lolnam-style keys, smoothStep blend,
+    # game-side interpolation.  Dense solve above is only
+    # for QA/occupancy; what is POSTed is a handful of keys.
+    sparse_idx, sparse_err = _sparse_key_indices(
+        key_times, positions_xyz, rotations,
+        kill_times=kill_times)
+    if diagnostics is not None:
+        diagnostics.update({
+            "key_mode": "sparse_lolnam_fix62",
+            "dense_key_count": len(key_times),
+            "sparse_key_count": len(sparse_idx),
+            "sparse_key_times": [round(key_times[i], 3)
+                                 for i in sparse_idx],
+            "sparse_max_interp_error_units": sparse_err,
+        })
     positions = [{
-        "time": round(t, 6),
-        "value": {"x": xyz[0], "y": xyz[1], "z": xyz[2]},
-        "blend": blend(index, len(key_times)),
-    } for index, (t, xyz) in enumerate(zip(key_times, positions_xyz))]
-    # Unwrap rotation yaw for game-side interpolation.
+        "time": round(key_times[i], 6),
+        "value": {"x": positions_xyz[i][0],
+                  "y": positions_xyz[i][1],
+                  "z": positions_xyz[i][2]},
+        "blend": "smoothStep",
+    } for i in sparse_idx]
     yaw_column = _unwrap_degrees([r["x"] for r in rotations])
     rotation_keys = [{
         "time": round(key_times[i], 6),
         "value": {"x": yaw_column[i], "y": rotations[i]["y"],
                   "z": rotations[i]["z"]},
-        "blend": blend(i, len(key_times)),
-    } for i in range(len(key_times))]
+        "blend": "smoothStep",
+    } for i in sparse_idx]
     fov_keys = [{
-        "time": round(t, 6), "value": fovs[i], "blend": "smoothStep",
-    } for i, t in enumerate(key_times)]
+        "time": round(key_times[i], 6), "value": fovs[i],
+        "blend": "smoothStep",
+    } for i in sparse_idx]
     return {
         "cameraPosition": positions,
         "cameraRotation": rotation_keys,

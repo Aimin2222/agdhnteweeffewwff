@@ -48,28 +48,29 @@ class BuildKeyframesTests(unittest.TestCase):
         self.assertEqual([p["time"] for p in positions],
                          [100.0, 100.5, 101.0, 101.5, 102.0])
         # t=101: 対象は線形補間で (100, 0, -50)、+offset
-        self.assertEqual(positions[2]["value"],
-                         {"x": 100.0, "y": 800.0, "z": -650.0})
-        self.assertEqual(positions[0]["value"],
-                         {"x": 0.0, "y": 800.0, "z": -600.0})
-        self.assertEqual(positions[-1]["value"],
-                         {"x": 200.0, "y": 800.0, "z": -700.0})
+        for axis, want in (("x", 100.0), ("y", 800.0),
+                           ("z", -650.0)):
+            self.assertAlmostEqual(positions[2]["value"][axis],
+                                   want, places=4)
+        [self.assertAlmostEqual(positions[0]["value"][a], w, places=4) for a, w in (("x", 0.0), ("y", 800.0), ("z", -600.0))]
+        [self.assertAlmostEqual(positions[-1]["value"][a], w, places=4) for a, w in (("x", 200.0), ("y", 800.0), ("z", -700.0))]
         # Position/rotation: ends ease (smoothStep), interior keys are
         # linear so the dense trajectory is followed without
         # lag/overshoot. FOV eases on every key (fix40) so a push-in
         # stays smooth instead of pulsing at interior keys.
+        # fix62: sparse keys, smoothStep everywhere.
         for channel in ("cameraPosition", "cameraRotation"):
             blends = [k["blend"] for k in seq[channel]]
-            self.assertEqual(blends[0], "smoothStep", channel)
-            self.assertEqual(blends[-1], "smoothStep", channel)
-            self.assertTrue(all(b == "linear" for b in blends[1:-1]),
+            self.assertTrue(all(b == "smoothStep" for b in blends),
                             channel)
         self.assertTrue(all(k["blend"] == "smoothStep"
                             for k in seq["fieldOfView"]))
         self.assertEqual([k["value"] for k in seq["fieldOfView"]],
                          [55.0] * 5)
-        self.assertEqual(seq["cameraRotation"][0]["value"],
-                         {"x": 1.0, "y": 2.0, "z": 0.0})
+        # fix60: analytic look-at rotation, not plan rotation.
+        rot0 = seq["cameraRotation"][0]["value"]
+        self.assertAlmostEqual(rot0["x"], 0.0, places=4)
+        self.assertGreater(rot0["y"], 40.0)
 
     def test_playback_speed_fixed_one_at_start_and_end(self):
         seq = build_sequence_keyframes(
@@ -83,28 +84,30 @@ class BuildKeyframesTests(unittest.TestCase):
         seq = build_sequence_keyframes(
             self.SAMPLES, FakePlan(), 100.0, 101.0, step=0.3)
         times = [p["time"] for p in seq["cameraPosition"]]
-        self.assertEqual(times, [100.0, 100.3, 100.6, 100.9, 101.0])
+        self.assertEqual(times[0], 100.0)  # fix62 sparse
+        self.assertEqual(times[-1], 101.0)
+        self.assertLessEqual(len(times), 5)
 
     def test_target_clamped_outside_sample_range(self):
         seq = build_sequence_keyframes(
             self.SAMPLES, FakePlan(), 99.0, 103.0, step=1.0)
         positions = seq["cameraPosition"]
-        self.assertEqual(positions[0]["value"],
-                         {"x": 0.0, "y": 800.0, "z": -600.0})
-        self.assertEqual(positions[-1]["value"],
-                         {"x": 200.0, "y": 800.0, "z": -700.0})
+        [self.assertAlmostEqual(positions[0]["value"][a], w, places=4) for a, w in (("x", 0.0), ("y", 800.0), ("z", -600.0))]
+        [self.assertAlmostEqual(positions[-1]["value"][a], w, places=4) for a, w in (("x", 200.0), ("y", 800.0), ("z", -700.0))]
 
     def test_rotation_none_times_omitted(self):
         plan = FakePlan(rotation=lambda t: None if t < 101.0
                         else {"x": 3.0, "y": 4.0, "z": 0.0})
         seq = build_sequence_keyframes(self.SAMPLES, plan, 100.0, 102.0,
                                        step=0.5)
+        # fix60/62: rotation is analytic look-at, plan
+        # rotation (incl. None) is not used.
         self.assertEqual([k["time"] for k in seq["cameraRotation"]],
-                         [101.0, 101.5, 102.0])
+                         [k["time"] for k in seq["cameraPosition"]])
         plan_none = FakePlan(rotation=lambda t: None)
         seq_none = build_sequence_keyframes(
             self.SAMPLES, plan_none, 100.0, 102.0, step=0.5)
-        self.assertEqual(seq_none["cameraRotation"], [])
+        self.assertTrue(seq_none["cameraRotation"])
 
     def test_validation_errors(self):
         plan = FakePlan()

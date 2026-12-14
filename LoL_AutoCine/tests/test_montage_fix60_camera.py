@@ -38,7 +38,7 @@ class SolverTests(unittest.TestCase):
         seq = build_sequence_keyframes(
             SAMPLES, Plan(), 0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=40.0, diagnostics=diag)
-        self.assertEqual(seq["cameraPosition"][0]["blend"], "linear")
+        self.assertEqual(seq["cameraPosition"][0]["blend"], "smoothStep")  # fix62 sparse
         self.assertGreaterEqual(diag["first_key_pitch_deg"], 40.0)
         self.assertLessEqual(diag["first_key_pitch_deg"], 60.0)
         self.assertGreaterEqual(diag["first_key_occupancy"], 0.14)
@@ -120,25 +120,27 @@ class SolverTests(unittest.TestCase):
             Orbit(), 0.0, 4.0)
         yaws = [k["value"]["x"] for k in seq["cameraRotation"]]
         self.assertGreater(yaws[-1], 180.0)
+        # fix62 sparse keys: per-key yaw step is larger,
+        # but still unwrapped (no 360 spin).
         self.assertLess(max(abs(b - a) for a, b in
-                            zip(yaws, yaws[1:])), 2.0)
+                            zip(yaws, yaws[1:])), 10.0)
 
     def test_segment_start_anchor_keyframes(self):
-        # Same pose at t and t+0.033s (one 30Hz interval).
+        # fix62: sparse lolnam keys replace the dense anchor
+        # pair; first key is the direct-set solved pose and
+        # key count is a handful, recorded in diagnostics.
         diag = {}
         seq = build_sequence_keyframes(
             SAMPLES, Plan(), 0.0, 4.0, kill_times=[2.0],
             diagnostics=diag)
-        self.assertTrue(diag["segment_start_anchor"])
         pos = seq["cameraPosition"]
-        rot = seq["cameraRotation"]
-        self.assertAlmostEqual(pos[1]["time"] - pos[0]["time"],
-                               KEY_STEP_SECONDS, places=6)
-        self.assertEqual(pos[0]["value"], pos[1]["value"])
-        self.assertEqual(rot[0]["value"], rot[1]["value"])
-        self.assertEqual(pos[0]["blend"], "linear")
-        # Motion resumes after the anchor interval.
-        self.assertNotEqual(pos[1]["value"], pos[2]["value"])
+        self.assertEqual(diag["key_mode"], "sparse_lolnam_fix62")
+        self.assertEqual(diag["sparse_key_count"], len(pos))
+        self.assertLessEqual(len(pos), 14)
+        self.assertEqual(pos[0]["time"], 0.0)
+        self.assertEqual(pos[-1]["time"], 4.0)
+        self.assertTrue(all(k["blend"] == "smoothStep"
+                            for k in pos))
 
     def test_keyframe_density_30hz(self):
         self.assertAlmostEqual(KEY_STEP_SECONDS, 1.0 / 60.0)  # fix61

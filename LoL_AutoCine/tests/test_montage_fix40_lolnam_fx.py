@@ -36,7 +36,7 @@ class FovInterpolationTests(unittest.TestCase):
         pos = [k["blend"] for k in seq["cameraPosition"]]
         self.assertEqual(pos[0], "smoothStep")
         self.assertEqual(pos[-1], "smoothStep")
-        self.assertTrue(all(b == "linear" for b in pos[1:-1]))
+        self.assertTrue(all(b == "smoothStep" for b in pos))  # fix62 sparse
         values = [k["value"] for k in seq["fieldOfView"]]
         self.assertEqual(values, sorted(values))
         self.assertAlmostEqual(values[0], 50.0, delta=1.0)
