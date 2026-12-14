@@ -407,31 +407,82 @@ def full_events_document(scenes, segments, player, match_length,
 # Own media helpers (no montage imports anywhere in this app).
 # ----------------------------------------------------------------------
 
+def _ffmpeg_candidate_dirs():
+    """Folders that may hold an ffmpeg build, best first.
+
+    PATH order alone left the app on a CPU-only ffmpeg while an
+    NVENC build sat in another folder (2026-12-14), so every
+    candidate is collected and the NVENC-passing one wins.
+    """
+    import os
+    dirs = []
+    if os.name == "nt":
+        dirs += [r"C:\ffmpeg\bin",
+                 r"C:\Program Files\ffmpeg\bin",
+                 r"C:\ProgramData\chocolatey\bin"]
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            winget = Path(local) / "Microsoft" / "WinGet" / "Packages"
+            try:
+                dirs += [str(d) for d in sorted(
+                    winget.glob("*[Ff][Ff]mpeg*/**/bin"))
+                    if (d / "ffmpeg.exe").is_file()]
+            except OSError:
+                pass
+        home = Path.home()
+        dirs += [str(home / "scoop" / "shims"),
+                 str(home / "ffmpeg" / "bin")]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if entry:
+            dirs.append(entry)
+    seen, out = set(), []
+    for d in dirs:
+        k = d.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(d)
+    return out
+
+
 def find_ffmpeg_tools(ffmpeg=None, ffprobe=None):
-    """Locate ffmpeg/ffprobe: explicit, PATH, then common folders."""
+    """Locate ffmpeg/ffprobe, preferring an NVENC-passing build."""
     import os
     import shutil
+    if ffmpeg and ffprobe:
+        return str(ffmpeg), str(ffprobe)
+    exe = ".exe" if os.name == "nt" else ""
     candidates = []
-    if os.name == "nt":
-        candidates += [r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin"]
-    def find(name, given):
-        if given:
-            return str(given)
-        found = shutil.which(name)
-        if found:
-            return found
-        for folder in candidates:
-            exe = Path(folder) / (name + ".exe")
-            if exe.is_file():
-                return str(exe)
-        return None
-    ffmpeg = find("ffmpeg", ffmpeg)
-    ffprobe = find("ffprobe", ffprobe)
-    if not ffmpeg or not ffprobe:
+    if ffmpeg:
+        candidates.append(str(ffmpeg))
+    for folder in _ffmpeg_candidate_dirs():
+        cand = Path(folder) / ("ffmpeg" + exe)
+        if cand.is_file() and str(cand) not in candidates:
+            candidates.append(str(cand))
+    which = shutil.which("ffmpeg")
+    if which and which not in candidates:
+        candidates.append(which)
+    if not candidates:
         raise RoastMaterialError(
             "ffmpeg/ffprobeが見つかりません。ffmpegをインストールして"
             "PATHを通すか、C:\\ffmpeg\\bin に置いてください")
-    return ffmpeg, ffprobe
+    fallback = None
+    for cand in candidates:
+        sibling = Path(cand).with_name("ffprobe" + exe)
+        probe = str(ffprobe) if ffprobe else (
+            str(sibling) if sibling.is_file()
+            else shutil.which("ffprobe"))
+        if not probe:
+            continue
+        if fallback is None:
+            fallback = (cand, probe)
+        if detect_encoder_report(cand)[0] == "h264_nvenc":
+            return cand, probe
+    if fallback is None:
+        raise RoastMaterialError(
+            "ffmpegは見つかりましたがffprobeが見つかりません。"
+            "同じフォルダにffprobeも置いてください："
+            + "／".join(candidates))
+    return fallback
 
 
 def _escape_filter_path(path):
@@ -463,7 +514,10 @@ def _nvenc_arg_variants(crf=18):
          "-cq", str(crf), "-b:v", "0"],
         ["-c:v", "h264_nvenc", "-preset", "p4",
          "-cq", str(crf), "-b:v", "0"],
-        ["-c:v", "h264_nvenc"],
+        # Older ffmpeg/driver combos only know the named presets.
+        ["-c:v", "h264_nvenc", "-preset", "fast",
+         "-rc", "vbr", "-cq", str(crf), "-b:v", "0"],
+        ["-c:v", "h264_nvenc", "-b:v", "8M"],
     ]
 
 
@@ -484,7 +538,8 @@ def detect_encoder_report(ffmpeg):
             [key, "-hide_banner", "-encoders"],
             capture_output=True, text=True, timeout=60)
         if not _nvenc_listed(proc.stdout):
-            reason = ("このffmpegにh264_nvencが入っていません"
+            reason = (f"このffmpeg（{key}）にh264_nvencが"
+                      "入っていません"
                       "（NVENC対応ビルドが必要です）")
         else:
             errors = []
@@ -502,8 +557,9 @@ def detect_encoder_report(ffmpeg):
                     test = subprocess.run(
                         [key, "-hide_banner", "-v", "error",
                          "-nostdin", "-y", "-f", "lavfi", "-i",
-                         "color=size=640x360:rate=30",
-                         "-frames:v", "10", *args,
+                         "color=size=1280x720:rate=30",
+                         "-frames:v", "30",
+                         "-vf", "format=yuv420p", *args,
                          "-pix_fmt", "yuv420p", tmp_name],
                         capture_output=True, text=True, timeout=60)
                     wrote = (os.path.isfile(tmp_name)
@@ -519,11 +575,15 @@ def detect_encoder_report(ffmpeg):
                               + " ".join(args))
                     break
                 tail = (test.stderr or "").strip().splitlines()
-                errors.append(tail[-1] if tail else
-                              f"終了コード{test.returncode}")
+                label = " ".join(args[2:]) or "既定"
+                errors.append(
+                    f"[{label}] "
+                    + (" / ".join(tail[-2:]) if tail else
+                       f"終了コード{test.returncode}"))
             if encoder != "h264_nvenc":
-                reason = ("h264_nvencは載っていますが試しエンコード"
-                          "が全部失敗しました：" + "／".join(errors))
+                reason = (f"h264_nvencは載っていますが試し"
+                          f"エンコードが全部失敗しました（{key}）："
+                          + "／".join(errors))
     except Exception as exc:
         reason = f"エンコーダ判定に失敗しました：{exc}"
     _ENCODER_CACHE[key] = (encoder, reason, chosen)
