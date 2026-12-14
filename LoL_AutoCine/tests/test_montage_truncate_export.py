@@ -28,7 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core.players import Player
 from core.scanner import ScanResult
 from montage_studio import media, production
-from montage_studio.live_capture import Backend, capture_shots
+from montage_studio.live_capture import (
+    Backend, capture_shots, capture_shots_with_multiangle)
 from montage_studio.planner import PlanError, truncate_plan
 from montage_studio.production import produce, _json_read
 from test_montage_studio_preview import BEATS, EVENTS, pulses, plan
@@ -89,6 +90,12 @@ class FakeSource:
 
 def hand_plan():
     p = plan()
+    # fix63 standard takes: an ordinary single-kill shot may
+    # have no >=18-frame cutaway range outside the protected
+    # kill window, so capture_selection would HOLD it.  This
+    # fixture is a capture-ready plan; mark shot-001 as the
+    # highlight (shrunken protected window, filmable).
+    p["shots"][0]["highlight"] = True
     p["capture_handoff"] = {
         "sync_anchors": {"match0": 0.0, "video0": 0.0,
                          "match1": 8.0, "video1": 8.0},
@@ -167,7 +174,7 @@ class CaptureTruncationTests(unittest.TestCase):
                 backend=self._backend(record), progress=log.append)
         self.assertEqual(sorted(results), ["shot-001"])
         self.assertEqual([s["shot_id"] for s in p["shots"]], ["shot-001"])
-        self.assertEqual(p["duration_frames"], 180)
+        self.assertEqual(p["duration_frames"], 149)  # fix63 standard take
         events = p["truncation"]["events"]
         self.assertEqual(len(events), 1)
         self.assertEqual(events[0]["kind"], "capture_failure")
@@ -204,14 +211,14 @@ class TruncatePlanTests(unittest.TestCase):
             "reason": "楽曲が1ショット目の終わりで終わるため、"
                       "そこで動画も終わりにします"})
         self.assertEqual(dropped, ["shot-002"])
-        self.assertEqual(p["duration_frames"], 179)
+        self.assertEqual(p["duration_frames"], 149)  # fix63
         self.assertEqual(
             [r["shot_id"] for r in p["capture_handoff"]["shots"]],
             ["shot-001"])
         event = p["truncation"]["events"][0]
         self.assertEqual(event["original_shots"], 2)
-        self.assertEqual(event["original_duration_frames"], 449)
-        self.assertEqual(event["new_duration_frames"], 179)
+        self.assertEqual(event["original_duration_frames"], 329)
+        self.assertEqual(event["new_duration_frames"], 149)
 
     def test_truncate_to_zero_is_rejected(self):
         with self.assertRaises(PlanError):
@@ -274,9 +281,11 @@ class ProduceTruncationTests(unittest.TestCase):
 
         backend = helper._backend(record)
         log = []
+        # Production now films through the unified
+        # multiangle/replayonly session (fix60/63).
         with patch.object(
-                production, "capture_shots",
-                side_effect=lambda *a, **k: capture_shots(
+                production, "capture_shots_with_multiangle",
+                side_effect=lambda *a, **k: capture_shots_with_multiangle(
                     *a, backend=backend, **k)):
             out = produce(self.project, self.root / "truncated.mp4",
                           self.ff, self.fp, capture=OPTS,
@@ -284,20 +293,20 @@ class ProduceTruncationTests(unittest.TestCase):
         self.assertTrue(Path(out["output"]).is_file())
         manifest = _json_read(out["manifest"])
         self.assertEqual(len(manifest["segments"]), 1)
-        self.assertEqual(manifest["plan"]["duration_frames"], 180)
+        self.assertEqual(manifest["plan"]["duration_frames"], 149)
         self.assertEqual(sorted(manifest["captures"]), ["shot-001"])
         event = manifest["plan"]["truncation"]["events"][0]
         self.assertEqual(event["kind"], "capture_failure")
         self.assertEqual(event["dropped_shot_ids"], ["shot-002"])
         self.assertEqual(out["qa"]["truncation"],
                          manifest["plan"]["truncation"])
-        # Music (9s file) is trimmed to the 3.0s video, not used up.
-        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 3.0)
+        # Music (9s file) is trimmed to the video, not used up.
+        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 149 / 60)
         self.assertTrue(any("終わりにして書き出します" in m
                             for m in log))
 
     def test_music_ends_first_ends_video_there(self):
-        # Selected music section is 4.0s but the plan runs 7.0s:
+        # Selected music section is 4.0s but the plan runs 5.5s:
         # the video ends at the last shot inside the music instead
         # of stopping, and the rest of the track is not used.
         p = hand_plan()
@@ -316,11 +325,11 @@ class ProduceTruncationTests(unittest.TestCase):
         self.assertTrue(Path(out["output"]).is_file())
         manifest = _json_read(out["manifest"])
         self.assertEqual(len(manifest["segments"]), 1)
-        self.assertEqual(manifest["plan"]["duration_frames"], 179)
+        self.assertEqual(manifest["plan"]["duration_frames"], 149)
         event = manifest["plan"]["truncation"]["events"][0]
         self.assertEqual(event["kind"], "music_end")
         self.assertEqual(event["dropped_shot_ids"], ["shot-002"])
-        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 3.0)
+        self.assertAlmostEqual(out["qa"]["music_used_seconds"], 149 / 60)
         self.assertTrue(any("楽曲が終わるため" in m for m in log))
 
 

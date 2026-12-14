@@ -26,10 +26,11 @@ class FakePlan:
             if rotation is None else rotation
 
     def offset_at(self, t):
-        # fix59: realistic offset above the 700 absolute
-        # distance floor / height floor (was (10, 20, 30),
-        # which the floors now push out along its direction).
-        return (0.0, 800.0, -600.0)
+        # fix63: distance 1250 at FOV55 is inside the normal
+        # occupancy band (8-14%), so the solver keeps the
+        # desired offset exactly (a closer offset would be
+        # pushed out to the band top by design).
+        return (0.0, 1000.0, -750.0)
 
     def rotation_at(self, t):
         return self._rotation(t) if callable(self._rotation) else self._rotation
@@ -48,23 +49,19 @@ class BuildKeyframesTests(unittest.TestCase):
         self.assertEqual([p["time"] for p in positions],
                          [100.0, 100.5, 101.0, 101.5, 102.0])
         # t=101: 対象は線形補間で (100, 0, -50)、+offset
-        for axis, want in (("x", 100.0), ("y", 800.0),
-                           ("z", -650.0)):
+        for axis, want in (("x", 100.0), ("y", 1000.0),
+                           ("z", -800.0)):
             self.assertAlmostEqual(positions[2]["value"][axis],
                                    want, places=4)
-        [self.assertAlmostEqual(positions[0]["value"][a], w, places=4) for a, w in (("x", 0.0), ("y", 800.0), ("z", -600.0))]
-        [self.assertAlmostEqual(positions[-1]["value"][a], w, places=4) for a, w in (("x", 200.0), ("y", 800.0), ("z", -700.0))]
-        # Position/rotation: ends ease (smoothStep), interior keys are
-        # linear so the dense trajectory is followed without
-        # lag/overshoot. FOV eases on every key (fix40) so a push-in
-        # stays smooth instead of pulsing at interior keys.
-        # fix62: sparse keys, smoothStep everywhere.
-        for channel in ("cameraPosition", "cameraRotation"):
+        [self.assertAlmostEqual(positions[0]["value"][a], w, places=4) for a, w in (("x", 0.0), ("y", 1000.0), ("z", -750.0))]
+        [self.assertAlmostEqual(positions[-1]["value"][a], w, places=4) for a, w in (("x", 200.0), ("y", 1000.0), ("z", -850.0))]
+        # fix63: quasi-dense linear keys on every channel
+        # (smoothStep eased velocity to zero at each key).
+        for channel in ("cameraPosition", "cameraRotation",
+                        "fieldOfView"):
             blends = [k["blend"] for k in seq[channel]]
-            self.assertTrue(all(b == "smoothStep" for b in blends),
+            self.assertTrue(all(b == "linear" for b in blends),
                             channel)
-        self.assertTrue(all(k["blend"] == "smoothStep"
-                            for k in seq["fieldOfView"]))
         self.assertEqual([k["value"] for k in seq["fieldOfView"]],
                          [55.0] * 5)
         # fix60: analytic look-at rotation, not plan rotation.
@@ -76,15 +73,15 @@ class BuildKeyframesTests(unittest.TestCase):
         seq = build_sequence_keyframes(
             self.SAMPLES, FakePlan(), 100.0, 102.0, step=0.5)
         self.assertEqual(seq["playbackSpeed"], [
-            {"time": 100.0, "value": 1.0, "blend": "smoothStep"},
-            {"time": 102.0, "value": 1.0, "blend": "smoothStep"},
+            {"time": 100.0, "value": 1.0, "blend": "linear"},
+            {"time": 102.0, "value": 1.0, "blend": "linear"},
         ])
 
     def test_end_included_when_step_does_not_divide(self):
         seq = build_sequence_keyframes(
             self.SAMPLES, FakePlan(), 100.0, 101.0, step=0.3)
         times = [p["time"] for p in seq["cameraPosition"]]
-        self.assertEqual(times[0], 100.0)  # fix62 sparse
+        self.assertEqual(times[0], 100.0)  # fix63 quasi-dense
         self.assertEqual(times[-1], 101.0)
         self.assertLessEqual(len(times), 5)
 
@@ -92,8 +89,8 @@ class BuildKeyframesTests(unittest.TestCase):
         seq = build_sequence_keyframes(
             self.SAMPLES, FakePlan(), 99.0, 103.0, step=1.0)
         positions = seq["cameraPosition"]
-        [self.assertAlmostEqual(positions[0]["value"][a], w, places=4) for a, w in (("x", 0.0), ("y", 800.0), ("z", -600.0))]
-        [self.assertAlmostEqual(positions[-1]["value"][a], w, places=4) for a, w in (("x", 200.0), ("y", 800.0), ("z", -700.0))]
+        [self.assertAlmostEqual(positions[0]["value"][a], w, places=4) for a, w in (("x", 0.0), ("y", 1000.0), ("z", -750.0))]
+        [self.assertAlmostEqual(positions[-1]["value"][a], w, places=4) for a, w in (("x", 200.0), ("y", 1000.0), ("z", -850.0))]
 
     def test_rotation_none_times_omitted(self):
         plan = FakePlan(rotation=lambda t: None if t < 101.0
@@ -232,6 +229,10 @@ class FakeApi:
         self.post_calls = []
         self.custom_value = "delegated"
 
+    def render(self):
+        return {"selectionName": "Hero", "cameraMode": "top",
+                "cameraAttached": True}
+
     def set_render(self, **kw):
         self.render_calls.append(kw)
 
@@ -247,20 +248,32 @@ class FakeApi:
 
 
 class ProxyTests(unittest.TestCase):
-    def test_pose_writes_dropped_only_while_playing(self):
+    def test_pose_writes_dropped_after_one_post(self):
+        # fix63: baseline pose writes pass before playing;
+        # the first playing pose write clears the selection
+        # and POSTs the sequence exactly once; pose writes
+        # are then dropped for the whole shot, including
+        # while paused (pause never clears/re-posts).
         api = FakeApi()
-        proxy = SequenceApiProxy(api)
+        sequence = {"cameraPosition": []}
+        proxy = SequenceApiProxy(api, sequence)
         pose = {"selectionOffset": {"x": 0, "y": 1, "z": 2},
                 "cameraRotation": {"x": 0, "y": 1, "z": 0},
                 "fieldOfView": 55.0}
-        proxy.set_render(**pose)  # 再生前は通る
+        proxy.set_render(**pose)  # 再生前（基準取得）は通る
         self.assertEqual(api.render_calls, [pose])
         self.assertEqual(proxy.suppressed_writes, 0)
+        self.assertEqual(api.post_calls, [])
 
         proxy.set_playback(paused=False)
         self.assertTrue(proxy.playing)
-        proxy.set_render(**pose)  # 再生中は全部落ちて何も送らない
-        self.assertEqual(api.render_calls, [pose])
+        proxy.set_render(**pose)  # 選択解除＋sequence 1回POST
+        self.assertEqual(proxy.sequence_posts, 1)
+        self.assertEqual(api.post_calls,
+                         [("/replay/sequence", sequence)])
+        self.assertEqual(api.render_calls[-1], {
+            "selectionName": "", "cameraAttached": False,
+            "cameraMode": "fps"})
         self.assertEqual(proxy.suppressed_writes, 1)
 
         proxy.set_render(interfaceAll=False, **pose)  # HUD は通す
@@ -274,11 +287,19 @@ class ProxyTests(unittest.TestCase):
 
         proxy.set_playback(paused=True)
         self.assertFalse(proxy.playing)
-        proxy.set_render(**pose)  # 一時停止後は再び通る
-        self.assertEqual(api.render_calls[-1], pose)
-        self.assertEqual(proxy.suppressed_writes, 2)
+        proxy.set_render(**pose)  # 一時停止中も解除せず落とす
+        self.assertNotEqual(api.render_calls[-1], pose)
+        self.assertEqual(proxy.suppressed_writes, 3)
+        self.assertEqual(proxy.sequence_posts, 1)
+        self.assertTrue(proxy.sequence_active)
+
+        proxy.set_playback(paused=False)  # 再開でも再POSTしない
+        proxy.set_render(**pose)
+        self.assertEqual(proxy.sequence_posts, 1)
+        self.assertEqual(len(api.post_calls), 1)
         self.assertEqual(api.playback_calls,
-                         [{"paused": False}, {"paused": True}])
+                         [{"paused": False}, {"paused": True},
+                          {"paused": False}])
 
     def test_delegation_and_sequence_post(self):
         api = FakeApi()

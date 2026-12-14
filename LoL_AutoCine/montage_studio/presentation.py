@@ -822,6 +822,19 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     # fix54: kill flash lands on every kill, outside budget.
     if "glow_boost" in scores and "glow_boost" not in chosen:
         chosen.append("glow_boost")
+    # fix63 (janetto LTK FINALE reference, Aimin 2026-12-14:
+    # wide shot vs skill-moment push-in contrast): on medium /
+    # hot / highlight kill shots the zoom punch is base
+    # vocabulary like the glow boost, not an accent competing
+    # with slow/duck -- before this the finale (the shot that
+    # most needs the punch) always dropped it to slow+duck.
+    # The renderer shape is a Gaussian centred on each kill
+    # (sigma 0.075s, peak <=5%), so it rises smoothly over
+    # ~150ms with no single-frame step; quiet shots keep the
+    # old competition, staying wide as the contrast base.
+    if "zoom" in scores and "zoom" not in chosen \
+            and (highlight or tier in ("medium", "hot")):
+        chosen.append("zoom")
     dropped = [name for name in ranked if name not in chosen]
     for name in dropped:
         if name == "slow":
@@ -972,7 +985,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             boost_factor = max(boost_factor, 0.9)
         pres["glow"] = {
             "base": round(0.05 * glow_factor, 4),  # fix53: less fog
-            "kill_boost": round((0.09 if highlight else 0.07) * glow_factor * boost_factor, 4),  # fix50 skill emphasis; fix54 flash on every kill
+            "kill_boost": round((0.11 if highlight else 0.085) * glow_factor * boost_factor, 4),  # fix50 skill emphasis; fix54 flash on every kill; fix63 janetto skill bloom a step stronger (opacity only, no new filter)
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
@@ -1024,12 +1037,19 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # onto the kill frame itself (the planner puts the kill
     # 1 frame before the measured hit), not the slow minimum
     # 0.2s later, so picture and beat land together.
-    zoom = (0.05 if highlight else
-            0.045 if tier == "hot" else
-            0.03 if tier == "medium" else 0.015) \
+    # fix63: amounts up a step toward the janetto push-in
+    # (renderer cap 0.05 is the ceiling; a bigger punch needs
+    # a production_render change, not a plan value), and the
+    # punch no longer needs a known BPM -- the renderer
+    # phases the Gaussian on the kill event times, period /
+    # phase are the plan record, so an unknown tempo records
+    # a neutral 0.5s instead of dropping the punch entirely.
+    zoom = (0.05 if highlight or tier == "hot" else
+            0.045 if tier == "medium" else 0.03) \
         * PRESENTATION_INTENSITY["beat_motion"]
-    if period and 0.25 <= period <= 2.0 and zoom > 0.001 \
-            and kill_frames:
+    if zoom > 0.001 and kill_frames:
+        if not period or not 0.25 <= period <= 2.0:
+            period = 0.5
         pres["beat_motion"] = {
             "period": round(period, 4),
             "phase": round((anchor_frame / FPS) % period, 4),

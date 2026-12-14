@@ -148,10 +148,12 @@ class SceneTransitionTests(unittest.TestCase):
             (TRANSITION_MIN_SECONDS, TRANSITION_MAX_SECONDS),
             (0.12, 0.30))
         plan = _plan(shots, [0.05, 0.70, 0.55])
+        # fix61: xfade "fade" goes through black, so every
+        # planned transition renders as a true dissolve.
         self.assertEqual(
             _plan_transitions(plan),
-            [("fade", TRANSITION_MIN_SECONDS),
-             ("fade", TRANSITION_MAX_SECONDS)])
+            [("dissolve", TRANSITION_MIN_SECONDS),
+             ("dissolve", TRANSITION_MAX_SECONDS)])
 
     def test_plan_transitions_never_cover_kill(self):
         for anchor_at in (6, 18, 30, 60, 120):
@@ -269,7 +271,9 @@ class SyntheticAssembleTests(unittest.TestCase):
                 root, names, music, plan, 0.0, FFMPEG, FFPROBE,
                 lambda m: None, draft=True)
             self.assertNotIn("transition_fallback", qa)
-            self.assertEqual(qa["transitions"], ["fade", "fade"])
+            # fix61: dissolve, never fade-through-black.
+            self.assertEqual(qa["transitions"],
+                             ["dissolve", "dissolve"])
             # fix56 afterglow: fade is 36 frames (0.6s), not 1.0s
             self.assertEqual(qa["audio_fade_out_seconds"], 0.6)
             # Total duration preserved (3 x 2s) despite xfades.

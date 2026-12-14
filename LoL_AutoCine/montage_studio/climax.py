@@ -41,6 +41,12 @@ CONFIDENCE_SCALE = 0.5
 # reachable window (pre-roll >= 0.5s by construction), so the finale
 # lands on the closest reachable beat to the drop.
 CLIMAX_WEIGHT = 2.0
+# A highest-energy window must beat the head window's mean
+# energy by at least this much (energy is 0..1, p90-normalised)
+# to move the section off the head.  Below it the song is
+# effectively flat and the argmax is noise picking an arbitrary
+# late window; the head (with its intro phrasing) wins.
+ENERGY_SECTION_MIN_GAIN = 0.02
 
 
 @dataclass(frozen=True)
@@ -417,21 +423,62 @@ class ClimaxState:
 MUSIC_SECTION_DROP_POSITION = 0.75
 
 
-def choose_music_section(file_duration, climax, want_seconds):
+def _highest_energy_start(energy, energy_step, want, file_duration):
+    """Start of the highest-mean-energy window of ``want`` seconds.
+
+    fix63: when no clear climax/drop exists, the section used
+    to be fixed at the head of the song (often a quiet intro).
+    With the energy curve supplied, the loudest window of the
+    wanted length wins instead; ties keep the earliest window,
+    so a flat song still starts at the head.  A merely
+    near-flat song (best window beats the head window by less
+    than ENERGY_SECTION_MIN_GAIN mean energy) also stays at
+    the head -- that difference is measurement noise, not a
+    louder section.  Returns None when the curve cannot
+    describe the file.
+    """
+    try:
+        step = float(energy_step)
+        curve = np.clip(np.asarray(energy, dtype=np.float64), 0.0, 1.0)
+    except (TypeError, ValueError):
+        return None
+    if step <= 0 or curve.ndim != 1 or len(curve) == 0 \
+            or not np.all(np.isfinite(curve)):
+        return None
+    width = max(1, int(round(want / step)))
+    if width >= len(curve):
+        return 0.0
+    window_sums = np.convolve(
+        curve, np.ones(width, dtype=np.float64), mode="valid")
+    best = int(np.argmax(window_sums))
+    if (window_sums[best] - window_sums[0]) / width \
+            < ENERGY_SECTION_MIN_GAIN:
+        return 0.0
+    start = best * step
+    return min(max(start, 0.0), max(0.0, file_duration - want))
+
+
+def choose_music_section(file_duration, climax, want_seconds,
+                         energy=None, energy_step=0.5):
     """Choose which part of the uploaded song to use.
 
     Pure function. file_duration is the whole file length (seconds),
     climax is the whole-file ClimaxResult (times from the file start),
-    want_seconds is the wanted section length. Returns (start,
-    duration): start >= 0, start + duration <= file_duration,
-    duration <= want_seconds, duration >= 4 (unless the file itself
-    is shorter than 4s, in which case (0, file_duration) is returned
-    and the caller's section validation rejects it as usual).
-    The drop (or the climax start when there is no drop) is placed
-    at ~75% of the section. No climax means (0, min(want,
-    file_duration)): the current behaviour, the start of the song.
-    want_seconds under 4s raises PlanError (the function's contract;
-    the caller clamps first, so this is normally unreachable).
+    want_seconds is the wanted section length (fix63: sized from
+    the 25-30s target-duration shot selection, see
+    estimate_want_seconds). Returns (start, duration): start >= 0,
+    start + duration <= file_duration, duration <= want_seconds,
+    duration >= 4 (unless the file itself is shorter than 4s, in
+    which case (0, file_duration) is returned and the caller's
+    section validation rejects it as usual). The drop (or the
+    climax start when there is no drop) is placed at ~75% of the
+    section. With no clear climax, the highest-energy window of
+    the wanted length is chosen when ``energy`` (the whole-file
+    curve, one value per energy_step seconds) is supplied;
+    without it the head of the song is used, as before.
+    want_seconds under 4s raises PlanError (the function's
+    contract; the caller clamps first, so this is normally
+    unreachable).
     """
     from .planner import PlanError  # lazy: planner -> climax (CLIMAX_WEIGHT)
 
@@ -448,41 +495,50 @@ def choose_music_section(file_duration, climax, want_seconds):
         target = (climax.drop_time if climax.drop_time is not None
                   else climax.climax_start)
     if target is None:
-        return (0.0, min(want, file_duration))
+        start = _highest_energy_start(
+            energy, energy_step, want, file_duration)
+        if start is None:
+            start = 0.0
+        return (start, min(want, file_duration - start))
     start = min(max(target - MUSIC_SECTION_DROP_POSITION * want, 0.0),
                 file_duration - want)
     return (start, min(want, file_duration - start))
 
 
 def estimate_want_seconds(impacts, prefs, file_duration):
-    """Estimate the wanted music-section length from the kill range.
+    """Estimate the wanted music-section length from the scenes.
 
-    Pure function. want = (last - first) + n_groups * (pre + post)
-    + 2.0, clamped to [4, min(900, file_duration)]. The grouping rule
-    is make_plan()'s (same group_gap split, deaths filtered the same
-    way). The estimate is deliberately generous: a section that is too
-    long only leaves unused music at render time, while one that is
-    too short cannot hold the plan. Raises PlanError when no
-    candidate event survives the death filter.
+    Pure function, fix63: the section is sized to the montage
+    itself, not to the match-time span between the first and
+    last kill (which produced minutes-long sections for a
+    ~15s video).  The same candidate filter, 8s chaining,
+    shot-cap splitting and target-duration selection as
+    make_plan() decide which scene groups are adopted, and
+    want = their estimated on-screen seconds + 2.0s of slack
+    (beat alignment can stretch a shot slightly; unused music
+    at the tail is harmless, a section too short to hold the
+    plan is not), clamped to [4, min(900, file_duration)].
+    In scene_scope="auto" the estimate therefore lands near
+    the 25-30s target whenever enough kills/assists exist;
+    explicit kill-only / kill+assist scopes keep sizing to
+    every adopted scene.  Raises PlanError when no candidate
+    scene survives the scope/death filters.
     """
-    from .planner import PlanError, frame  # lazy: planner -> climax
+    from .planner import (  # lazy: planner -> climax
+        PlanError, candidate_impacts, estimate_group_seconds,
+        group_impacts, select_groups_for_target, split_long_groups)
 
-    candidates = sorted(
-        (e for e in impacts
-         if prefs.include_deaths or e.role != "death"),
-        key=lambda e: e.video_frame)
+    candidates = candidate_impacts(list(impacts or ()), prefs)
     if not candidates:
         raise PlanError("区間の推定にはイベントが必要です")
-    first = min(e.match_time for e in candidates)
-    last = max(e.match_time for e in candidates)
-    gap = frame(prefs.group_gap)
-    groups = 0
-    last_frame = None
-    for e in candidates:
-        if last_frame is None or e.video_frame - last_frame > gap:
-            groups += 1
-        last_frame = e.video_frame
-    want = (last - first) + groups * (prefs.pre + prefs.post) + 2.0
+    groups, _caps = split_long_groups(
+        group_impacts(candidates, prefs.group_gap), prefs)
+    selected, _record = select_groups_for_target(groups, prefs)
+    estimated = sum(
+        estimate_group_seconds(groups[i], prefs,
+                               is_finale=i == selected[-1])
+        for i in selected)
+    want = estimated + 2.0
     return max(4.0, min(want, 900.0, float(file_duration)))
 
 
@@ -541,9 +597,3 @@ class MusicSectionState:
             return False
         self.status = self.EDITED_STATUS
         return True
-
-
-# choose_music_section() is SPEC ONLY (climax-drop-design.md section 5).
-# It is the next feature (music-section auto-selection) and is NOT
-# implemented here: file_duration, climax and want_seconds in,
-# (start, duration) out, with the drop at ~75% of the section.

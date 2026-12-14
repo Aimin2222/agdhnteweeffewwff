@@ -111,26 +111,31 @@ class GlowCalloutTransitionTests(unittest.TestCase):
         self.assertNotIn("move(", doc)
 
     def test_transitions_fade_family_only(self):
-        self.assertEqual(TRANSITION_CYCLE,
-                         ("fade", "dissolve"))
+        # fix61: xfade fade goes through black; dissolve only.
+        self.assertEqual(TRANSITION_CYCLE, ("dissolve",))
         for index in range(6):
             self.assertIn(_pres(index=index)["transition"]["name"],
                           TRANSITION_CYCLE)
         out = validate_presentation(
             {"transition": {"name": "circleopen", "duration": 0.3}})
-        self.assertEqual(out["transition"]["name"], "fade")
+        self.assertEqual(out["transition"]["name"], "dissolve")
 
     def test_beat_motion_section_only_no_shake(self):
-        self.assertNotIn("beat_motion", _pres())
-        # fix44: at a climax the slow dip wins the one accent
-        # slot, so the beat zoom is dropped, not stacked.
-        # fix59: kill callout abolished.
+        # fix63: a hot shot keeps the zoom punch outside the
+        # accent budget even when slow wins the main slot.
+        hot = _pres()
+        self.assertIn("beat_motion", hot)
+        self.assertEqual(hot["beat_motion"]["zoom"], 0.05)
+        self.assertEqual(hot["beat_motion"]["shake_px"], 0.0)
+        self.assertEqual(hot["glow"]["kill_boost"], 0.085)
+        # At a climax slow still wins the main accent slot;
+        # glow boost (fix54) and zoom punch (fix63) are kept
+        # outside it.  fix59: kill callout abolished.
         pres = _pres(climax_aligned=True)
-        self.assertNotIn("beat_motion", pres)
-        self.assertIn("zoom", pres["selection"]["dropped"])
-        # fix54: kill flash (glow_boost) kept on every kill too.
+        self.assertIn("beat_motion", pres)
+        self.assertNotIn("zoom", pres["selection"]["dropped"])
         self.assertEqual(pres["selection"]["chosen"],
-                         ["slow", "glow_boost"])  # fix59 no callout
+                         ["slow", "glow_boost", "zoom"])
         out = validate_presentation({"beat_motion": {
             "period": 0.5, "phase": 0.1, "zoom": 0.035,
             "shake_px": 5.0}})

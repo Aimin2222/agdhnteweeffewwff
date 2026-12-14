@@ -420,6 +420,10 @@ class ReplayFlow:
         self.selected = None
         self.scan_result = None
         self.include_assists = False
+        # fix63 scene scope (see DorFlow.set_scene_scope):
+        # standalone default is legacy kill-only; the GUI
+        # sets "auto" (おまかせ) at startup.
+        self.scene_scope = "kill"
         self._checked = {}  # event_id -> bool; unknown ids default checked
         self.same_match_confirmed = False
         self.status = ""
@@ -479,7 +483,24 @@ class ReplayFlow:
                                  self.include_assists)
 
     def set_include_assists(self, include):
+        # Legacy explicit toggle (see DorFlow).
         self.include_assists = bool(include)
+        self.scene_scope = "kill_assist" if include else "kill"
+
+    def set_scene_scope(self, scope):
+        """fix63 場面の選び方 for the kill list.
+
+        "auto" (おまかせ) lists assist scenes too so they can
+        be unchecked/excluded; adoption is the planner's
+        target-duration decision.  "kill" hides assists;
+        "kill_assist" lists (and adopts) them all.
+        """
+        if scope not in ("auto", "kill", "kill_assist"):
+            raise PlanError(
+                "場面の選び方は auto（おまかせ）/ kill（キルだけ）/ "
+                "kill_assist（キル＋アシスト）のいずれかです")
+        self.scene_scope = scope
+        self.include_assists = scope != "kill"
 
     def is_checked(self, event_id):
         return self._checked.get(event_id, True)

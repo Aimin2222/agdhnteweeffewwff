@@ -1,7 +1,7 @@
-"""fix29: no kill SFX, 3-5s lead-in, camera diagnostics JSON.
+"""fix29: no kill SFX, standard lead-in, camera diagnostics JSON.
 
 Aimin 2026-12-12: synthesized kill sounds are out for good; the
-lead-in before a kill may run 3-5 seconds; and every production
+lead-in before a kill is the fix63 standard 1.5 seconds; and every production
 writes a camera diagnostics JSON so jerkiness has measured causes.
 Synthetic data only.
 """
@@ -54,20 +54,21 @@ class NoKillSfxTests(unittest.TestCase):
 
 
 class LeadInTests(unittest.TestCase):
-    def test_default_lead_in_is_three_point_two_seconds_fix54(self):
-        self.assertEqual(Preferences().pre, 3.2)  # fix54 density
+    def test_default_lead_in_is_standard_fix63(self):
+        self.assertEqual(Preferences().pre, 1.5)  # fix63 standard
+        self.assertEqual(Preferences().post, 1.2)
 
-    def test_importance_lead_ins_tight_fix54(self):
+    def test_importance_lead_ins_standard_fix63(self):
         prefs = Preferences()
         single, _ = importance_lengths(["kill"], prefs)
         multi, _ = importance_lengths(["kill", "kill"], prefs)
         assist, _ = importance_lengths(["assist"], prefs)
-        self.assertAlmostEqual(single, 3.36)
-        self.assertAlmostEqual(multi, 3.68)
-        self.assertAlmostEqual(assist, 2.16)
+        self.assertAlmostEqual(single, 1.5)
+        self.assertAlmostEqual(multi, 1.725)   # double x1.15
+        self.assertAlmostEqual(assist, 1.2)    # assist x0.8
         for pre in (single, multi, assist):
-            self.assertGreaterEqual(pre, 2.0)
-            self.assertLessEqual(pre, 4.0)
+            self.assertGreaterEqual(pre, 1.0)
+            self.assertLessEqual(pre, 2.0)
 
 
 def _captures(samples):

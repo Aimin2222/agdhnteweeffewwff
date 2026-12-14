@@ -1,27 +1,35 @@
-"""fix61 subject-relative spherical camera solver.
+"""Subject-relative spherical camera solver (fix63 distance).
 
-Replaces the fix54-59 patchwork (stacked distance multipliers,
-separate position/rotation smoothing, elevation/distance floors
-fighting each other).  One clean pipeline:
+One clean pipeline:
 
 1. Desired offset (from the plan) -> spherical (yaw, pitch, dist)
    around the smoothed subject/focus point.
-2. Occlusion-proxy yaw candidate (8 directions, no terrain data
-   exists in the app, so scoring is a documented proxy).
-3. Hard clamps: pitch 25-60deg, subject screen-height occupancy
-   (normal 15-25%, kill 25-40%), screen-margin framing pull-back.
+2. Occlusion-proxy yaw candidate (no terrain data exists in the
+   app, so scoring is a documented proxy).
+3. Hard constraints, in priority order: victim/subject screen-
+   margin framing (pull back as far as needed, uncapped), then
+   the distance floors, then the occupancy *upper* bound (never
+   closer than the band).  There is deliberately NO distance
+   ceiling / occupancy lower-bound clamp: fix62's ceiling pulled
+   the camera in whenever framing wanted it out, which is why
+   1842 was too close by design.
 4. Zero-phase smoothing of yaw/pitch/log-distance only, then
-   rate caps (yaw 25deg/s, pitch 15deg/s, |d ln d/dt| 0.25/s;
-   tighter within +-0.25s of a kill).  Subject trajectory is
-   smoothed by the caller (zero-phase).
+   rate caps (tighter within +-0.25s of a kill).  The hard
+   constraints are then re-applied as a rate-capped majorant
+   (anticipating pull-back / lingering far), never as a bare
+   per-key max(): the bare max() broke the 0.20 log-rate cap
+   (0.35-0.53/s measured) whenever framing/floor jumped,
+   while the majorant keeps framing, the 800 kill floor and
+   the occupancy upper bound at every key AND the rate cap.
 5. Rotation is ALWAYS analytic look-at (chest height) computed
-   from the final solved offset.  No plan rotation, no stale
-   fallback: failure raises and the take falls back upstream.
+   from the final solved offset.
 
-Occupancy formula: occ = H / (2 * dist * tan(fov/2)), H=180u.
-At FOV45: occ15% -> dist1449, 25% -> 869, 40% -> 543.  Hence
-distance floors 500/540/560 (nearClip 300 + margin); the old 700/720 floors capped kill occupancy at ~30% and, stacked
-with pull-backs, left the subject 6-10% in 1511.
+Occupancy: occ = H / (2 * dist * tan(fov/2)), H=180u.
+fix63 bands (1842 reviews): normal 8-14%, kill 12-20%, FOV
+55-60.  At FOV57.5 that is dist ~1180-2070 normal and
+~830-1380 at the kill; floors 700 absolute / 800 at the kill
+(replay-only also 800) sit under the kill band, so the band --
+not the floor -- is what normally decides.
 """
 from __future__ import annotations
 
@@ -30,17 +38,22 @@ import math
 PITCH_MIN_DEG = 25.0
 PITCH_MAX_DEG = 60.0
 SUBJECT_HEIGHT_UNITS = 180.0
-OCCUPANCY_NORMAL = (0.15, 0.25)
-OCCUPANCY_KILL = (0.25, 0.40)
+OCCUPANCY_NORMAL = (0.08, 0.14)
+OCCUPANCY_KILL = (0.12, 0.20)
 CENTER_MARGIN_FRACTION = 0.15
 FRAMING_INNER_FRACTION = 1.0 - 2.0 * CENTER_MARGIN_FRACTION  # 0.7
-FRAMING_SOLVE_MAX_FACTOR = 2.2
+# QA centre-offset limit = the framing inner fraction itself:
+# framing guarantees the subject inside the 15% screen margin
+# (centre offset <= 0.70 of the half-frame), so a stricter QA
+# threshold (the old 0.50) failed legitimate killer/victim
+# focus blends that framing had deliberately produced.
+CENTRE_OFFSET_MAX = FRAMING_INNER_FRACTION
 FRAMING_SUBJECT_RADIUS = 90.0
 FRAME_ASPECT = 16.0 / 9.0
 FOCUS_HEIGHT_OFFSET = 100.0
-ABSOLUTE_DISTANCE_FLOOR = 500.0
-KILL_DISTANCE_FLOOR = 560.0
-REPLAYONLY_KILL_DISTANCE_FLOOR = 540.0
+ABSOLUTE_DISTANCE_FLOOR = 700.0
+KILL_DISTANCE_FLOOR = 800.0
+REPLAYONLY_KILL_DISTANCE_FLOOR = 800.0
 YAW_RATE_MAX = 10.0  # fix61 smoothness first
 PITCH_RATE_MAX = 6.0
 DIST_LOG_RATE_MAX = 0.20  # reach kill occupancy within ramp
@@ -222,6 +235,27 @@ def _rate_limit(values, caps):
     return [0.5 * (a + b) for a, b in zip(upper, lower)]
 
 
+def _rate_capped_majorant(values, caps):
+    """Smallest cap-Lipschitz curve that is >= values everywhere.
+
+    This is the lower envelope of _rate_limit(): forward and
+    backward max-propagation give f[i] = max_j(values[j] -
+    cap-distance(i, j)), which never dips below values (hard
+    constraints hold at every key) and never moves faster
+    than the per-interval caps (smoothness holds too).  A
+    jump in the hard floor becomes an anticipating ramp up
+    before it and a capped decay after it, instead of a zoom
+    step.  The price is sitting farther than strictly needed
+    around the jump -- accepted: there is no distance ceiling
+    and smoothness outranks subject size."""
+    f = list(values)
+    for i in range(1, len(f)):
+        f[i] = max(f[i], f[i - 1] - caps[i - 1])
+    for i in range(len(f) - 2, -1, -1):
+        f[i] = max(f[i], f[i + 1] - caps[i])
+    return f
+
+
 def _caps(times, kill_times, normal, still):
     caps = []
     for i in range(len(times) - 1):
@@ -290,27 +324,22 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         w = kill_weight(times[i], kill_times)
         pitches[i] = max(pitch_floor + 4.0 * w,
                          min(PITCH_MAX_DEG, pitches[i]))
-        # framing pull-back (margin enforced, capped factor)
-        if framing_required[i] > dists[i]:
-            dists[i] = min(framing_required[i],
-                           dists[i] * FRAMING_SOLVE_MAX_FACTOR)
-        # occupancy distance band, interpolated by kill weight
-        occ_min = OCCUPANCY_NORMAL[0] + w * (
-            OCCUPANCY_KILL[0] - OCCUPANCY_NORMAL[0])
+        # Hard constraints, priority order (fix63):
+        # 1. victim/subject framing: pull back uncapped so
+        #    everyone stays inside the screen margin;
+        # 2. distance floors (700 absolute, 800 at the kill);
+        # 3. occupancy upper bound: never closer than the
+        #    band top.  No distance ceiling: occupancy below
+        #    the band (subject smaller) is accepted whenever
+        #    framing asks for it -- the dying victim staying
+        #    in frame beats subject size.
         occ_max = OCCUPANCY_NORMAL[1] + w * (
             OCCUPANCY_KILL[1] - OCCUPANCY_NORMAL[1])
-        dist_max = occupancy_distance(occ_min, fovs[i])
         dist_min = occupancy_distance(occ_max, fovs[i])
         floor = max(ABSOLUTE_DISTANCE_FLOOR,
                     (kill_distance_floor or 0.0) if w > 0 else 0.0)
-        dist_min = max(dist_min, floor)
-        # fix61: occupancy is the hard constraint.  Victim
-        # framing may pull back only to the occupancy floor
-        # distance; beyond that the victim leaves frame edge
-        # rather than shrinking the subject (1620: framing
-        # 1761-2103 crushed occupancy to ~10%).
-        dists[i] = min(dists[i], dist_max)
-        dists[i] = max(dists[i], dist_min)
+        dists[i] = max(dists[i], framing_required[i],
+                       dist_min, floor)
     # Smooth spherical channels only, then rate caps, re-clamp.
     step = (times[-1] - times[0]) / (n - 1) if n > 1 else 0.0
     yaws = _rate_limit(_smooth(yaws, smooth_sigma, step),
@@ -323,32 +352,31 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         _smooth([math.log(d) for d in dists], smooth_sigma, step),
         _caps(times, kill_times, DIST_LOG_RATE_MAX,
               STILLNESS_DIST_LOG_RATE_MAX))
-    # Final distance clamps (floors + occupancy ceiling) are
-    # applied to the whole curve, then the log-distance rate
-    # cap is re-applied: clamping per-key after rate limiting
-    # reintroduced zoom jumps (measured 0.73/s vs cap 0.35/s
-    # when the kill occupancy ceiling pulled distance down).
-    final_dists = []
-    for i in range(n):
-        dist = max(ABSOLUTE_DISTANCE_FLOOR, math.exp(logd[i]))
-        if kill_weight(times[i], kill_times) > 0.5:
-            dist = max(dist, kill_distance_floor or 0.0)
+    # Re-apply the hard constraints to the smoothed curve as
+    # a rate-capped majorant: the result is >= the hard floor
+    # (framing / 800 kill floor / occupancy upper bound) at
+    # every key AND within the log-rate caps on every
+    # interval.  The old bare max() after rate limiting let
+    # framing/floor jumps through as 0.35-0.53/s zoom steps
+    # against the 0.20 cap; the majorant anticipates the
+    # pull-back and decays at the cap instead.  Smoothness
+    # first (Aimin), hard constraints unbroken.
+    def hard_floor(i):
         w = kill_weight(times[i], kill_times)
-        occ_min = OCCUPANCY_NORMAL[0] + w * (
-            OCCUPANCY_KILL[0] - OCCUPANCY_NORMAL[0])
-        dist_ceiling = occupancy_distance(occ_min, fovs[i])
-        dist = min(dist, dist_ceiling)  # fix61 hard cap
-        final_dists.append(dist)
-    logd = _rate_limit(
-        [math.log(d) for d in final_dists],
+        occ_max = OCCUPANCY_NORMAL[1] + w * (
+            OCCUPANCY_KILL[1] - OCCUPANCY_NORMAL[1])
+        return max(framing_required[i],
+                   occupancy_distance(occ_max, fovs[i]),
+                   ABSOLUTE_DISTANCE_FLOOR,
+                   (kill_distance_floor or 0.0) if w > 0 else 0.0)
+    hard_floors = [hard_floor(i) for i in range(n)]
+    logd = _rate_capped_majorant(
+        [max(logd[i], math.log(hard_floors[i]))
+         for i in range(n)],
         _caps(times, kill_times, DIST_LOG_RATE_MAX,
               STILLNESS_DIST_LOG_RATE_MAX))
-    final_dists = [max(ABSOLUTE_DISTANCE_FLOOR, math.exp(v))
-                   for v in logd]
-    for i in range(n):
-        if kill_weight(times[i], kill_times) > 0.5:
-            final_dists[i] = max(final_dists[i],
-                                 kill_distance_floor or 0.0)
+    final_dists = [max(math.exp(logd[i]), hard_floors[i])
+                   for i in range(n)]
     offsets, rotations, rows = [], [], []
     for i in range(n):
         pitch = max(pitch_floor + 4.0 * kill_weight(times[i], kill_times),
@@ -359,20 +387,12 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         horiz = dist * math.cos(pitch_r)
         offset = (horiz * math.sin(yaw_r), dist * math.sin(pitch_r),
                   horiz * math.cos(yaw_r))
-        # fix61: clamp effective focus near the subject so
-        # centre_offset stays within margin (victim blend
-        # was dragging the subject off-centre).  Offset is
-        # re-based on the caller's focus point.
-        rel_focus = tuple(focus_points[i][a] - targets[i][a]
-                          for a in range(3))
-        rel_norm = math.sqrt(sum(c * c for c in rel_focus))
-        max_rel = 0.20 * dist * math.tan(
-            math.radians(fovs[i]) / 2.0) * FRAME_ASPECT
-        if rel_norm > max_rel > 0:
-            rel_focus = tuple(c * max_rel / rel_norm
-                              for c in rel_focus)
-        eff_focus = tuple(targets[i][a] + rel_focus[a]
-                          for a in range(3))
+        # Victim framing is the hard constraint (fix63): the
+        # focus point is used exactly as planned (killer/
+        # victim blend).  The old clamp that dragged focus
+        # back toward the subject invalidated the framing
+        # distance and pushed the victim out of frame.
+        eff_focus = focus_points[i]
         cam = tuple(eff_focus[a] + offset[a] for a in range(3))
         offsets.append(tuple(cam[a] - focus_points[i][a]
                              for a in range(3)))
@@ -424,13 +444,46 @@ def solve_camera(times, targets, focus_points, desired_offsets,
                 for a in range(3))), 1)
         else:
             rows[i]["velocity_change"] = 0.0
+    def _band(values):
+        if not values:
+            return None
+        return {"min": round(min(values), 4),
+                "mean": round(sum(values) / len(values), 4),
+                "max": round(max(values), 4)}
+    kill_rows = [r for r in rows if r["kill_weight"] > 0.5]
+    normal_rows = [r for r in rows if r["kill_weight"] <= 0.5]
     diag = {
-        "solver": "spherical_fix61",
+        "solver": "spherical_fix63",
+        "effective_distance": _band(
+            [r["distance"] for r in rows]),
+        "effective_distance_kill": _band(
+            [r["distance"] for r in kill_rows]),
+        "effective_distance_normal": _band(
+            [r["distance"] for r in normal_rows]),
+        "effective_occupancy": _band(
+            [r["occupancy"] for r in rows]),
+        "effective_occupancy_kill": _band(
+            [r["occupancy"] for r in kill_rows]),
+        "effective_occupancy_normal": _band(
+            [r["occupancy"] for r in normal_rows]),
+        "distance_floors": {
+            "absolute": ABSOLUTE_DISTANCE_FLOOR,
+            "kill": kill_distance_floor},
+        "distance_ceiling": None,
         "pitch_floor_deg": pitch_floor,
         "pitch_range_deg": [PITCH_MIN_DEG, PITCH_MAX_DEG],
         "occupancy_normal": list(OCCUPANCY_NORMAL),
         "occupancy_kill": list(OCCUPANCY_KILL),
         "centre_margin_fraction": CENTER_MARGIN_FRACTION,
+        "centre_offset_max": CENTRE_OFFSET_MAX,
+        "distance_log_rate_max": DIST_LOG_RATE_MAX,
+        "distance_log_rate_stillness_max":
+            STILLNESS_DIST_LOG_RATE_MAX,
+        "distance_log_rate_observed_max": round(max(
+            (abs(math.log(final_dists[i] / final_dists[i - 1]))
+             / max(1e-9, times[i] - times[i - 1])
+             for i in range(1, n)), default=0.0), 4),
+        "distance_hard_floor_mode": "rate_capped_majorant",
         "occlusion_yaw_offset_deg": yaw_offset,
         "occlusion_proxy_scores": {str(k): v for k, v in occ_scores.items()},
         "framing_required_distance_max": round(
@@ -454,19 +507,26 @@ def camera_qa_gate(rows, dark_ratio=None):
             OCCUPANCY_KILL[0] - OCCUPANCY_NORMAL[0])
         occ_hi = OCCUPANCY_NORMAL[1] + w * (
             OCCUPANCY_KILL[1] - OCCUPANCY_NORMAL[1])
-        # small tolerance for smoothing/floor interaction
+        # fix63: occupancy is an upper bound only (too
+        # close).  Below-band occupancy means framing pulled
+        # back for the victim, which outranks subject size,
+        # so it is recorded in diagnostics, not a violation.
         if not (PITCH_MIN_DEG - 0.01 <= row["pitch_deg"]
                 <= PITCH_MAX_DEG + 0.01):
             violations.append({"time": row["time"], "check": "pitch",
                                "value": row["pitch_deg"]})
-        if row["occupancy"] < occ_lo * 0.92 or \
-                row["occupancy"] > occ_hi * 1.08:
+        if row["occupancy"] > occ_hi * 1.08:
             violations.append({"time": row["time"],
                                "check": "occupancy",
                                "value": row["occupancy"],
                                "band": [round(occ_lo, 3),
                                         round(occ_hi, 3)]})
-        if row["centre_offset"] > CENTER_MARGIN_FRACTION + 0.10:
+        # Centre offset: victim-blend focus legitimately
+        # moves the subject off centre up to the framing
+        # margin (CENTRE_OFFSET_MAX = FRAMING_INNER_FRACTION
+        # = 0.70 of the half-frame); only beyond the margin
+        # framing itself guarantees is it a violation.
+        if row["centre_offset"] > CENTRE_OFFSET_MAX:
             violations.append({"time": row["time"],
                                "check": "centre_offset",
                                "value": row["centre_offset"]})

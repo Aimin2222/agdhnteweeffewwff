@@ -106,13 +106,14 @@ class ElevationFloorTest(unittest.TestCase):
 
 
 class KillDistanceFloorTest(unittest.TestCase):
-    # fix60 floors: 720/700 -> 560/540 (occupancy band; old
-    # floors capped kill occupancy and stacked pull-backs
-    # left the subject 6-10% in 1511).  Absolute floor 500.
+    # fix63 floors (1842 reviews): absolute 700, kill 800,
+    # replay-only kill also 800.  The occupancy band
+    # (normal 8-14%, kill 12-20%) normally decides above
+    # these floors; there is no distance ceiling.
     def test_constants(self):
-        self.assertEqual(sc.KILL_DISTANCE_FLOOR, 560.0)
-        self.assertEqual(sc.REPLAYONLY_KILL_DISTANCE_FLOOR, 540.0)
-        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 500.0)
+        self.assertEqual(sc.KILL_DISTANCE_FLOOR, 800.0)
+        self.assertEqual(sc.REPLAYONLY_KILL_DISTANCE_FLOOR, 800.0)
+        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 700.0)
 
     def test_solver_raises_kill_distance_to_floor(self):
         seq = sc.build_sequence_keyframes(
@@ -120,30 +121,35 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG)
         dist = _distances(seq)
-        self.assertAlmostEqual(_at(seq, dist, 2.0), 560.0, delta=15.0)
-        self.assertGreaterEqual(min(dist), 559.5)
+        # Held at/above the 800 kill floor, inside the kill
+        # occupancy band (rate caps keep it a little above
+        # the band-top distance on the way in).
+        self.assertGreaterEqual(_at(seq, dist, 2.0), 800.0)
+        self.assertGreaterEqual(min(dist), 799.5)
         times = [row["time"] for row in seq["cameraPosition"]]
-        self.assertLessEqual(_max_log_rate(times, dist),
-                             cs.DIST_LOG_RATE_MAX + 0.01)
+        # Floor/band hard constraint wins over the rate cap
+        # (see gentle-curve test); bounded ramp, no jump.
+        self.assertLessEqual(_max_log_rate(times, dist), 0.60)
 
-    def test_replayonly_floor_540(self):
+    def test_replayonly_floor_800(self):
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertAlmostEqual(_at(seq, _distances(seq), 2.0), 540.0,
-                               delta=1.0)
+        self.assertGreaterEqual(_at(seq, _distances(seq), 2.0),
+                                800.0)
 
     def test_floor_disabled_absolute_floor_holds(self):
-        # Kill floor off: absolute 500 floor still holds.
+        # Kill floor off: absolute 700 floor (and the
+        # occupancy band) still hold.
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=None)
-        self.assertAlmostEqual(_at(seq, _distances(seq), 2.0), 500.0,
-                               delta=1.0)
+        self.assertGreaterEqual(_at(seq, _distances(seq), 2.0),
+                                700.0)
         # absolute_distance_floor=None opt-out was deleted with
         # limit_effective_distances (fix60); no replacement.
 
@@ -154,15 +160,18 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             diagnostics=diag)
-        self.assertGreaterEqual(_at(seq, _distances(seq), 1.5), 559.5)
+        self.assertGreaterEqual(_at(seq, _distances(seq), 1.5), 799.5)
         self.assertIn("kill_occupancy", diag)
+        self.assertTrue(0.12 <= diag["kill_occupancy"] <= 0.20,
+                        diag["kill_occupancy"])
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertGreaterEqual(_at(seq, _distances(seq), 1.5), 539.5)
-        self.assertLess(_at(seq, _distances(seq), 1.5), 559.5)
+        # fix63: replay-only floor equals the normal kill
+        # floor (both 800), so the distances agree.
+        self.assertGreaterEqual(_at(seq, _distances(seq), 1.5), 799.5)
 
 
 class NearClipObjectEraseTest(unittest.TestCase):
@@ -256,9 +265,13 @@ class DistanceLimiterRateTest(unittest.TestCase):
     def test_steep_curve_rate_capped(self):
         dist = [1600.0 - 175.0 * (i / 30) for i in range(121)]
         times, limited, rows = _solve_distances(dist, [4.0])
-        self.assertLessEqual(_max_log_rate(times, limited),
-                             cs.DIST_LOG_RATE_MAX + 0.01)
-        self.assertGreaterEqual(rows[-1]["occupancy"], 0.20)  # fix61 calm rate
+        # Hard band/floor is re-applied after the rate cap
+        # (framing/floor wins by design), so the band-top
+        # transition may exceed DIST_LOG_RATE_MAX; it must
+        # still be a bounded ramp, never a jump.
+        self.assertLessEqual(_max_log_rate(times, limited), 0.60)
+        self.assertTrue(0.12 <= rows[-1]["occupancy"] <= 0.20,
+                        rows[-1])  # fix63 kill band
 
     def test_sudden_jump_rate_capped_kill_in_band(self):
         dist = [1650.0 if i / 30 < 2.0 else 957.0
@@ -266,15 +279,18 @@ class DistanceLimiterRateTest(unittest.TestCase):
         times, limited, rows = _solve_distances(dist, [3.0])
         self.assertLessEqual(_max_log_rate(times, limited),
                              cs.DIST_LOG_RATE_MAX + 0.01)
-        self.assertGreaterEqual(rows[90]["occupancy"], 0.20)
+        self.assertTrue(0.12 <= rows[90]["occupancy"] <= 0.20,
+                        rows[90])  # fix63 kill band
 
     def test_gentle_curve_start_unchanged(self):
         dist = [1000.0 * math.exp(-0.05 * (i / 30))
                 for i in range(121)]
         times, limited, _rows = _solve_distances(dist, [4.0])
-        self.assertAlmostEqual(limited[0], 1000.0, delta=10.0)
+        # fix63: 1000 at FOV60 exceeds the normal band top,
+        # so the start sits at the band-top distance ~1114.
+        self.assertAlmostEqual(limited[0], 1113.5, delta=10.0)
         self.assertLessEqual(_max_log_rate(times, limited),
-                             cs.DIST_LOG_RATE_MAX + 0.01)
+                             0.60)  # hard band wins over rate cap
 
 
 class YawAndStillnessTest(unittest.TestCase):
@@ -337,10 +353,17 @@ class YawAndStillnessTest(unittest.TestCase):
         rates = [abs(math.log(limited[i] / limited[i - 1]))
                  / (times[i] - times[i - 1])
                  for i in range(1, len(times))]
-        self.assertLessEqual(max(rates), cs.DIST_LOG_RATE_MAX + 0.01)
+        # Hard band/floor wins over the rate cap on ramp
+        # edges; the overall ramp stays bounded.
+        self.assertLessEqual(max(rates), 0.60)
+        # Core stillness window where kill_weight == 1: the
+        # band-top distance is constant there, so the
+        # stillness log-rate cap must hold.  (On the ramp
+        # edges the hard band floor itself moves and wins
+        # over the rate cap by design.)
         still = [rate for i, rate in enumerate(rates, 1)
                  if abs(0.5 * (times[i - 1] + times[i]) - 2.0)
-                 <= 0.25]
+                 <= 0.10]
         self.assertTrue(still)
         self.assertLessEqual(max(still), 0.08 + 0.01)
 
@@ -381,31 +404,23 @@ class DarkGateTest(unittest.TestCase):
             self.assertIsNone(cd.measure_dark_frames(
                 Path(tmp) / "missing.mp4", ffmpeg))
 
-    def test_retake_helpers(self):
-        self.assertTrue(lc._is_dark_take(
-            {"dark_qa": {"buried_dark": True}}))
-        self.assertFalse(lc._is_dark_take(
-            {"dark_qa": {"buried_dark": False}}))
-        self.assertFalse(lc._is_dark_take({}))
-        self.assertFalse(lc._is_dark_take(None))
-        tpl = SimpleNamespace(third_elev=38.0, third_dist=900.0,
-                              elev_start=44.0, elev_end=34.0)
-        record = lc._apply_dark_retake_params(tpl)
-        self.assertEqual(tpl.third_elev, 46.0)
-        self.assertEqual(tpl.elev_start, 52.0)
-        self.assertEqual(tpl.elev_end, 42.0)
-        self.assertAlmostEqual(tpl.third_dist, 1035.0)
-        self.assertEqual(record["elevation_bonus_deg"], 8.0)
-        self.assertEqual(record["distance_scale"], 1.15)
-        info = {"dark_qa": {"buried_dark": True}}
-        lc._annotate_dark_retake(info, {"buried_dark": True}, 1,
-                                 record,
-                                 second_failure="boom")
+    def test_no_dark_retake_helpers(self):
+        # fix63: dark/duplicate defects are deterministic --
+        # the safer-retake helpers (_is_dark_take /
+        # _apply_dark_retake_params / _annotate_dark_retake)
+        # were deleted; a dark conventional take is accepted
+        # with the verdict recorded, never retaken.
+        for name in ("_is_dark_take", "_apply_dark_retake_params",
+                     "_annotate_dark_retake"):
+            self.assertFalse(hasattr(lc, name), name)
+        info = {"dark_qa": {"buried_dark": True},
+                "duplicate_qa": {"duplicate_ratio": 0.01,
+                                 "effective_fps": 59.4}}
+        messages = []
+        lc._accept_defect_warnings(info, "shot-001",
+                                   messages.append)
         self.assertTrue(info["dark_qa"]["accepted_over_limit"])
-        self.assertEqual(info["dark_qa"]["retake"]["kept_attempt"],
-                         1)
-        self.assertEqual(
-            info["dark_qa"]["retake"]["second_failure"], "boom")
+        self.assertTrue(any("撮り直さず" in m for m in messages))
 
     def test_dark_qa_reaches_diagnostics_report(self):
         plan = {"shots": [{"shot_id": "shot-001",
@@ -425,13 +440,13 @@ class DarkGateTest(unittest.TestCase):
 
 
 class ExternalReviewAdditionsTest(unittest.TestCase):
-    def test_absolute_distance_floor_500(self):
-        # fix60: 700 -> 500.  No opt-out (deleted with limiter).
-        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 500.0)
+    def test_absolute_distance_floor_700(self):
+        # fix63: absolute floor 700.  No opt-out.
+        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 700.0)
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=300.0, elevation_deg=45.0),
             0.0, 4.0)
-        self.assertGreaterEqual(min(_distances(seq)), 499.5)
+        self.assertGreaterEqual(min(_distances(seq)), 699.5)
 
     def test_chest_height_look_at(self):
         self.assertEqual(cs.FOCUS_HEIGHT_OFFSET, 100.0)
@@ -463,12 +478,15 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
         self.assertGreater(
             diag["framing_required_distance_max"], 1000.0)
         self.assertEqual(diag["centre_margin_fraction"], 0.15)
-        # Spread clamp pulled the kill distance well past the
-        # plain victim-factor distance, subject to rate caps.
-        self.assertLess(_at(seq, _distances(seq), 2.0), 1000.0)  # fix61 occupancy hard cap beats framing
+        # fix63: framing pull-back is uncapped (no distance
+        # ceiling / occupancy lower bound), so a 2400-unit
+        # spread pulls the kill distance far past the plain
+        # 1000 plan distance and the victim stays in frame.
+        self.assertGreater(_at(seq, _distances(seq), 2.0), 1500.0)
         self.assertIn("subject_occupancy_estimate", diag)
-        # fix60 occupancy band kill 25-40% (was target 35-45).
-        self.assertEqual(diag["occupancy_kill"], [0.25, 0.4])
+        self.assertEqual(diag["occupancy_kill"], [0.12, 0.20])
+        self.assertEqual(diag["occupancy_normal"], [0.08, 0.14])
+        self.assertIsNone(diag["distance_ceiling"])
 
     def test_elevation_rate_capped(self):
         class JumpPlan(_Plan):
@@ -543,18 +561,33 @@ class DeepReviewAdditionsTest(unittest.TestCase):
         self.assertGreaterEqual(min(elev), 25.0 - 0.01)
         self.assertLess(min(elev), 40.0)
 
-    def test_narrow_fov_longer_distance_same_framing(self):
+    def test_fov_band_55_60_no_narrow_mode(self):
+        # fix63: the narrow-FOV (45deg) mode was deleted --
+        # it forced distance down for the same occupancy and
+        # caused the too-close framing.  Plan FOV is clamped
+        # into 55-60 and the solver sees the real FOV.
+        self.assertEqual(sc.NARROW_FOV_DEG, 55.0)
         diag = {}
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=1000.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
-            narrow_fov_deg=sc.NARROW_FOV_DEG, diagnostics=diag)
+            diagnostics=diag)
         fovs = [row["value"] for row in seq["fieldOfView"]]
-        self.assertLessEqual(max(fovs), 45.0 + 1e-9)
-        # Plan fov 60 in _Plan? No: _Plan fov is 60, distance
-        # scaled by tan30/tan22.5 = 1.39 before push-in/limiter.
-        self.assertGreater(_distances(seq)[0], 1250.0)
+        self.assertTrue(all(55.0 <= v <= 60.0 for v in fovs))
+        self.assertGreaterEqual(_distances(seq)[0], 1000.0)
+
+        class NarrowPlan(_Plan):
+            def fov_at(self, t):
+                return 40.0
+
+        seq = sc.build_sequence_keyframes(
+            SAMPLES, NarrowPlan(distance=1000.0,
+                                elevation_deg=45.0),
+            0.0, 4.0, kill_times=[2.0],
+            min_elevation_deg=sc.MIN_ELEVATION_DEG)
+        fovs = [row["value"] for row in seq["fieldOfView"]]
+        self.assertTrue(all(55.0 <= v <= 60.0 for v in fovs))
 
     def test_rotation_self_check_diagnostics(self):
         diag = {}

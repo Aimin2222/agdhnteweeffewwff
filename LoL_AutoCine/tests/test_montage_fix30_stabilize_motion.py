@@ -194,18 +194,19 @@ class TransitionAndTailTests(unittest.TestCase):
         # Boundary-centred: fade-in starts 0.15s before frame 300.
         self.assertIn("st=4.850000", graph)
 
-    def test_post_kill_tail_about_one_second(self):
+    def test_post_kill_tail_standard_fix63(self):
         prefs = Preferences()
-        self.assertEqual(prefs.post, 1.0)
+        self.assertEqual(prefs.pre, 1.5)   # fix63 standard
+        self.assertEqual(prefs.post, 1.2)
         pre, post = importance_lengths(["kill"], prefs)
-        self.assertAlmostEqual(pre, 3.36)  # fix54 density
-        self.assertEqual(post, 1.3)
+        self.assertAlmostEqual(pre, 1.5)
+        self.assertEqual(post, 1.2)
         pre, post = importance_lengths(["kill", "kill"], prefs)
-        self.assertAlmostEqual(pre, 3.68)
-        self.assertEqual(post, 1.4)
+        self.assertAlmostEqual(pre, 1.725)  # double x1.15
+        self.assertAlmostEqual(post, 1.38)
         pre, post = importance_lengths(["assist"], prefs)
-        self.assertAlmostEqual(post, 0.8)
-        # Finale ends 1.5s after the last kill (fix54).
+        self.assertAlmostEqual(post, 0.96)  # assist x0.8
+        # Finale ends 1.5s after the last kill.
         _pre, post = importance_lengths(["kill"], prefs,
                                         is_finale=True)
         self.assertEqual(post, 1.5)
@@ -223,10 +224,13 @@ class FinalePullBackTests(unittest.TestCase):
         cam = _camera(group, sync, 5760, 6540, 0.7, 0.5, 0,
                       is_finale=True)
         last = cam["scene_keyframes"][-1]
-        self.assertEqual(last["zoom"], -12.0)
-        self.assertEqual(last["fov"], 5.0)
+        # fix58 cap: finale pull-back is zoom -10 / fov +4
+        # (was -12/+5, subject shrank back to a dot); the
+        # non-finale exit eases back only part-way (zoom 4).
+        self.assertEqual(last["zoom"], -10.0)
+        self.assertEqual(last["fov"], 4.0)
         cam = _camera(group, sync, 5760, 6540, 0.7, 0.5, 0)
-        self.assertEqual(cam["scene_keyframes"][-1]["zoom"], 0.0)
+        self.assertEqual(cam["scene_keyframes"][-1]["zoom"], 4.0)
 
     def test_recording_finale_zoom_out_and_fade(self):
         from montage_studio.production_render import effect_filter
@@ -238,4 +242,7 @@ class FinalePullBackTests(unittest.TestCase):
                             "accent": 0.}, shot)
         self.assertIn("scale=w=", vf)
         self.assertIn("pad=1920:1080", vf)
-        self.assertIn("fade=t=out:s=528:n=72", vf)
+        # fix56 finale tail: brightness fog fade over the last
+        # 1.2s (never true black), not an ffmpeg fade to black.
+        self.assertIn("eq=brightness='-0.12*clip((t-8.8000)/1.2000,0,1)'", vf)
+        self.assertNotIn("fade=t=out", vf)

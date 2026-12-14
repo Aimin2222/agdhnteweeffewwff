@@ -265,7 +265,10 @@ class AccentRotationTests(unittest.TestCase):
         chosen1 = _select_accents(
             self._pres(), row1, tier="hot", energy=0.5,
             highlight=False, kill_count=1)["selection"]["chosen"]
-        self.assertEqual(chosen0, ["slow"])
+        # fix63: hot zoom punch is kept outside the budget,
+        # so index 0 records slow (main) + zoom (retained);
+        # index 1 still rotates the main hero to zoom.
+        self.assertEqual(chosen0, ["slow", "zoom"])
         self.assertEqual(chosen1, ["zoom"])
 
 

@@ -24,7 +24,14 @@ BEATS=[x*.5 for x in range(20)]
 
 def plan():
     es=impacts(EVENTS,["Owner"],SYNC,540)
-    return make_plan(es,SYNC,540,BEATS,600)
+    # Fixture shape is two shots (kill, then double kill).
+    # fix63 chains kills within 8s into one scene by default,
+    # which would merge this fixture into a single shot and
+    # defeat every consumer that films/truncates shot-002;
+    # pin the old narrow gap here.  The 8s default itself is
+    # covered by the fix63 planner tests.
+    return make_plan(es,SYNC,540,BEATS,600,
+                     Preferences(group_gap=2.2))
 
 def pulses(rate=11025,sec=10):
     t=np.arange(rate*sec)/rate

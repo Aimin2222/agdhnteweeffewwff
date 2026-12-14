@@ -148,16 +148,24 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
                 for i, (t, r) in enumerate(zip(times, roles))]
 
     def test_one_group_formula(self):
-        # Kills 5.0-6.0s, one group (1.0s apart <= group_gap 2.2s).
+        # fix63: want = estimated on-screen seconds of the
+        # adopted groups + 2.0 slack (not the match-time span
+        # + pre/post).  Kills 5.0-6.0s chain into one finale
+        # group: span 1.0 + 3.0 finale + 2.0 slack.
         want = estimate_want_seconds(
             self._impacts([5.0, 6.0]), Preferences(), 120.0)
-        self.assertAlmostEqual(want, 1.0 + 1 * (5.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(want, 6.0)
 
     def test_two_groups_formula(self):
-        # Kills 5.0s and 8.0s: 3.0s apart > group_gap, so two groups.
+        # Kills 5.0s and 20.0s: 15s apart > 8s chain gap, so
+        # two groups: single 2.6 + finale 3.0 + 2.0 slack.
+        # (5.0/8.0 now chain into one scene in fix63.)
         want = estimate_want_seconds(
+            self._impacts([5.0, 20.0]), Preferences(), 120.0)
+        self.assertAlmostEqual(want, 7.6)
+        chained = estimate_want_seconds(
             self._impacts([5.0, 8.0]), Preferences(), 120.0)
-        self.assertAlmostEqual(want, 3.0 + 2 * (5.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(chained, 8.0)  # span 3+3+2
 
     def test_deaths_excluded(self):
         # Only a death with include_deaths=False: no candidates.
@@ -168,19 +176,30 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         want = estimate_want_seconds(
             self._impacts([5.0, 20.0], ["death", "kill"]),
             Preferences(), 120.0)
-        self.assertAlmostEqual(want, 0.0 + 1 * (5.0 + 1.0) + 2.0)
+        self.assertAlmostEqual(want, 5.0)  # finale 3.0 + slack
 
     def test_deaths_included(self):
         prefs = Preferences(include_deaths=True)
         want = estimate_want_seconds(
             self._impacts([5.0, 20.0], ["death", "kill"]),
             prefs, 120.0)
-        self.assertAlmostEqual(want, 15.0 + 2 * (5.0 + 1.0) + 2.0)
+        # Death scene 2.1 + finale kill 3.0 + 2.0 slack; the
+        # 15s match-time gap no longer inflates the section.
+        self.assertAlmostEqual(want, 7.1)
 
     def test_clamp_to_900(self):
+        # Explicit kill+assist adopts every scene, so a huge
+        # scene list still clamps the section to 900s.  (In
+        # auto the 25-30s target caps it far below this.)
+        times = [100.0 + 60.0 * i for i in range(400)]
         want = estimate_want_seconds(
-            self._impacts([5.0, 1500.0]), Preferences(), 2000.0)
+            self._impacts(times),
+            Preferences(scene_scope="kill_assist"), 2000.0)
         self.assertAlmostEqual(want, 900.0)
+        auto = estimate_want_seconds(
+            self._impacts(times),
+            Preferences(scene_scope="auto"), 2000.0)
+        self.assertLessEqual(auto, 32.0)
 
     def test_clamp_to_file_duration(self):
         want = estimate_want_seconds(
@@ -188,7 +207,7 @@ class EstimateWantSecondsTestCase(unittest.TestCase):
         self.assertAlmostEqual(want, 8.0)
 
     def test_clamp_to_minimum_4(self):
-        # A single kill: (0) + 1 group * (5.0 + 1.0) + 2.0 = 8.0, >= 4.
+        # A single kill: finale 3.0 + 2.0 slack = 5.0, >= 4.
         # A zero-range estimate cannot go below 4 either.
         want = estimate_want_seconds(
             self._impacts([5.0]), Preferences(), 120.0)
@@ -305,7 +324,8 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
         self.assertEqual(section["mode"], "AUTO")
         self.assertFalse(section["fallback"])
         self.assertAlmostEqual(section["climax"]["drop_time"], 30.0, delta=2.0)
-        self.assertAlmostEqual(section["want_seconds"], 9.0)  # pre 5.0
+        # fix63 want: chained finale group (span 1 + 3) + slack.
+        self.assertAlmostEqual(section["want_seconds"], 6.0)
         # The drop sits inside the chosen section, at ~75% of it
         # (measured against the DETECTED drop: the section is built
         # around what the detector found).
@@ -336,7 +356,7 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
         self.assertIn("手動", section["reason"])
         self.assertAlmostEqual(start, 0.0)
 
-    def test_flat_music_falls_back_to_head(self):
+    def test_flat_music_fallback_energy_window(self):
         pcm = (0.5 * np.sin(2 * np.pi * 220
                             * np.arange(11025 * 120) / 11025)
                ).astype(np.float32)
@@ -346,8 +366,15 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
         self.assertEqual(section["mode"], "AUTO")
         self.assertTrue(section["fallback"])
         self.assertEqual(section["climax"]["method"], "NO_CLEAR_CLIMAX")
-        self.assertEqual(section["start"], 0.0)
-        self.assertIn("先頭からの区間", section["reason"])
+        # fix63: no clear climax picks the highest-energy
+        # window of the wanted length instead of always the
+        # head; a near-flat curve may land anywhere, but the
+        # section stays inside the file and the reason names
+        # the section actually chosen.
+        self.assertGreaterEqual(section["start"], 0.0)
+        self.assertLessEqual(
+            section["start"] + section["duration"], 120.0)
+        self.assertIn("区間", section["reason"])
         # Production continues: a plan was still made.
         self.assertTrue(plan["shots"])
 
@@ -405,13 +432,13 @@ class PrepareMusicSectionTestCase(unittest.TestCase):
             _step_pcm(30.0, 120.0))
         section = plan["music_section"]
         self.assertEqual(section["climax"]["drop_time"], 50.0)
-        # Drop 50s at 75% of an 8.0s section: start = 50 - 6.0.
-        self.assertAlmostEqual(section["start"], 44.0, delta=1.0)
+        # Drop 50s at 75% of the 6.0s section: start = 45.5.
+        self.assertAlmostEqual(section["start"], 45.5, delta=1.0)
         self.assertIn("手動で指定したクライマックス時刻", section["reason"])
         # The override was consumed as a file-absolute drop for the
         # section choice, so prepare() must NOT re-apply it as a
         # section-relative time for the finale (50s is outside the
-        # 8.0s section): the plan is still made.
+        # 6.0s section): the plan is still made.
         self.assertTrue(plan["shots"])
         self.assertTrue(section["override_used"])
 

@@ -106,27 +106,34 @@ class WeakerHazeTests(unittest.TestCase):
 
 class ShotLengthTests(unittest.TestCase):
     def test_target_range_by_importance(self):
+        # fix63 standard lengths: assist ~2.16s, single kill
+        # 1.5+1.2=2.7s nominal, multi-kill nominal only (the
+        # chained span + standard rolls decide the real cut).
         self.assertLessEqual(target_shot_seconds(["assist"], 0.5, 0),
-                             3.8)
+                             2.3)
         single_low = target_shot_seconds(["kill"], 0.0, 1)
         single_high = target_shot_seconds(["kill"], 1.0, 1)
         self.assertLess(single_low, single_high)
         self.assertGreaterEqual(
-            target_shot_seconds(["kill", "kill"], 0.5, 1), 5.5)
+            target_shot_seconds(["kill", "kill"], 0.5, 1), 4.2)
         self.assertGreaterEqual(
-            target_shot_seconds(["kill"] * 3, 0.5, 1), 6.5)
+            target_shot_seconds(["kill"] * 3, 0.5, 1), 5.4)
         for roles in (["kill"], ["kill", "kill"], ["assist"]):
             for index in range(8):
                 value = target_shot_seconds(roles, 0.5, index)
-                self.assertTrue(3.2 <= value <= 6.8, value)  # fix54 tight takes
+                self.assertTrue(2.0 <= value <= 5.5, value)
 
     def test_importance_caps_span_range(self):
         pref = Preferences()
+        # fix63: standard 1.5/1.2 scaled by importance
+        # (assist x0.8, triple kill x1.25).
         pre, post = importance_lengths(["assist"], pref)
-        self.assertAlmostEqual(pre, 2.16)
-        self.assertEqual(post, 0.8)
+        self.assertAlmostEqual(pre, 1.2)
+        self.assertAlmostEqual(post, 0.96)
+        self.assertEqual(importance_lengths(["kill"], pref),
+                         (1.5, 1.2))
         pre, post = importance_lengths(["kill"] * 3, pref)
-        self.assertAlmostEqual(pre + post, 5.5)
+        self.assertAlmostEqual(pre + post, 3.375)
 
 
 class WarpOverlapTests(unittest.TestCase):
@@ -176,10 +183,12 @@ class WarpOverlapTests(unittest.TestCase):
 
 class FinaleTests(unittest.TestCase):
     def test_finale_smoothing_stronger(self):
-        self.assertEqual(FINALE_SMOOTH_SIGMA_SECONDS, 0.22)
+        # fix61 stronger finale smoothing; fix63 presets are
+        # smoothing-only (no dist_end pull-back multiplier).
+        self.assertEqual(FINALE_SMOOTH_SIGMA_SECONDS, 0.35)
         linger = CAMERA_CURVE_PRESETS["linger"]
         self.assertEqual(linger["position_sigma"], 0.09)
-        self.assertEqual(linger["dist_end"], 1.03)
+        self.assertNotIn("dist_end", linger)
 
     def test_finale_window_protected_from_kill_minus_1_2(self):
         windows = slice_windows(8.0, [4.0], 3, finale=True)

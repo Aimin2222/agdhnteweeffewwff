@@ -16,9 +16,7 @@ from montage_studio.presentation import (
     UNIFIED_GRADE, build_presentation, validate_presentation)
 from montage_studio.production_render import (
     ass_callout_document, effect_filter)
-from montage_studio.sequence_capture import (
-    KILL_PUSH_IN_FACTOR, kill_distance_factor,
-    kill_push_in_weight)
+from montage_studio.camera_solver import kill_weight, solve_camera
 
 SHOT = {"shot_id": "shot-001", "source_start": 0,
         "source_end": 300, "output_start": 0, "output_end": 300,
@@ -62,20 +60,32 @@ class DensityTests(unittest.TestCase):
 
 class CameraPushInTests(unittest.TestCase):
     def test_push_in_only_around_kill(self):
-        self.assertEqual(kill_push_in_weight(5.0, 10.0), 0.0)
-        self.assertEqual(kill_push_in_weight(10.0, 10.0), 1.0)
-        self.assertEqual(kill_push_in_weight(12.0, 10.0), 0.0)
-        factor, weight = kill_distance_factor(10.0, [10.0])
-        self.assertEqual(weight, 1.0)
-        self.assertAlmostEqual(factor, KILL_PUSH_IN_FACTOR)
-        # Travel distance unchanged (fix49 distance kept).
-        self.assertEqual(kill_distance_factor(5.0, [10.0])[0], 1.0)
-        self.assertEqual(kill_distance_factor(10.0, [])[0], 1.0)
-        # Smooth edges, never a jump.
-        weights = [kill_push_in_weight(9.0 + 0.1 * i, 10.0)
-                   for i in range(30)]
+        # fix63: the kill push-in factor helpers were deleted
+        # (multiplier consolidation); the push-in is now the
+        # solver occupancy band itself, driven by kill_weight
+        # (normal 8-14% -> kill 12-20%), smooth at the edges.
+        self.assertEqual(kill_weight(5.0, [10.0]), 0.0)
+        self.assertEqual(kill_weight(10.0, [10.0]), 1.0)
+        self.assertEqual(kill_weight(12.0, [10.0]), 0.0)
+        weights = [kill_weight(8.0 + 0.1 * i, [10.0])
+                   for i in range(50)]
         steps = [abs(b - a) for a, b in zip(weights, weights[1:])]
         self.assertLess(max(steps), 0.35)
+        # A too-close desired offset is held at the normal
+        # band top in travel and allowed closer (but never
+        # under the 800 kill floor) across the kill.
+        n = 241
+        times = [i / 60.0 for i in range(n)]
+        targets = [(0.0, 0.0, 0.0)] * n
+        offsets = [(0.0, 283.0, -283.0)] * n  # distance ~400
+        _o, _r, rows, _d = solve_camera(
+            times, targets, list(targets), offsets,
+            [60.0] * n, kill_times=[2.0], yaw_offset_deg=0.0)
+        travel = rows[0]["distance"]
+        kill = min(rows, key=lambda r: abs(r["time"] - 2.0))
+        self.assertLess(kill["distance"], travel)
+        self.assertGreaterEqual(kill["distance"], 800.0)
+        self.assertLessEqual(kill["occupancy"], 0.20 + 0.001)
 
 
 class KillLandingTests(unittest.TestCase):

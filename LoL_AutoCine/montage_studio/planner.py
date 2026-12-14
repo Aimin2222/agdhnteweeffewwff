@@ -61,18 +61,39 @@ BEAT_SYNC_TOLERANCE_MS = 1000.0 / FPS
 # 2.5-4x in the warp record; dead time target <=0.4s on screen.
 DEAD_COMPRESSION_RANGE = (2.5, 4.0)
 ACTION_LEAD_SECONDS = 1.2
+# fix63 (1842 reviews): the montage length is decided first.
+# A standard single-kill shot is 1.5s before + 1.2s after the
+# kill (2.7s), so a 25-30s montage needs roughly 9-11 such
+# shots.  In scene_scope="auto" the planner reverse-calculates
+# how many shot groups to adopt from this target: assist-only
+# scenes fill a short kill list, and surplus kill scenes are
+# dropped by strength instead of running minutes long.  Kills
+# chained within CHAIN_GAP_SECONDS are one continuous scene
+# (one shot), not separate cuts that replay the same fight.
+TARGET_DURATION_SECONDS = (25.0, 30.0)
+STANDARD_PRE_SECONDS = 1.5
+STANDARD_POST_SECONDS = 1.2
+CHAIN_GAP_SECONDS = 8.0
+SCENE_SCOPES = ("auto", "kill", "kill_assist")
+# Beat cuts quantise the standard pre/post: at 120 BPM the
+# nearest beat to a 1.2s post-roll is 1.0s or 1.5s.  The
+# pre/post caps therefore allow this much overshoot so beat
+# scoring can actually reach the standard lengths instead of
+# always rounding down to the shorter beat.
+BEAT_QUANTIZATION_ALLOWANCE_SECONDS = 0.2
 
 
 def importance_lengths(roles, preferences, is_finale=False):
-    """(pre, post) seconds for one scene, scaled by importance.
+    """(pre, post) second caps for one scene, scaled by importance.
 
-    Aimin 2026-12-11: every shot the same length is monotonous --
-    a great kill gets a longer shot, an ordinary one a shorter
-    shot.  Multi-kills (2+ kill-role events) run longest, a single
-    kill keeps the preference lengths, assist/death-only scenes
-    run shortest.  The finale keeps its long-tail post cap
-    (FINALE_POST_SECONDS) regardless; only its pre-roll scales.
-    Pure function of the group's roles.
+    fix63: the standard single kill is exactly the preference
+    lengths (default 1.5s before / 1.2s after, per the 1842
+    reviews).  Multi-kills get a little more room around the
+    chain, assist/death-only scenes run shortest, and the
+    finale keeps its FINALE_POST_SECONDS linger regardless.
+    These are caps: target_shot_seconds() plus beat alignment
+    decide the actual shot length inside them.  Pure function
+    of the group's roles.
     """
     if roles is None or isinstance(roles, (str, bytes)):
         raise PlanError("場面の役割一覧が不正です")
@@ -80,17 +101,14 @@ def importance_lengths(roles, preferences, is_finale=False):
     if not isinstance(preferences, Preferences):
         raise PlanError("制作設定（Preferences）が不正です")
     kills = roles.count("kill")
-    # fix43 (0026 analysis): caps now span the 3.5-6.5s target
-    # range; target_shot_seconds picks the actual length inside
-    # them, so uniform ~4.7s shots no longer happen.
     if kills >= 3:
-        pre_scale, post_scale = 1.25, 1.5
+        pre_scale, post_scale = 1.25, 1.25
     elif kills == 2:
-        pre_scale, post_scale = 1.15, 1.4
+        pre_scale, post_scale = 1.15, 1.15
     elif kills == 1:
-        pre_scale, post_scale = 1.05, 1.3
+        pre_scale, post_scale = 1.0, 1.0
     else:
-        pre_scale, post_scale = 0.675, 0.8
+        pre_scale, post_scale = 0.8, 0.8
     pre = preferences.pre * pre_scale
     post = (FINALE_POST_SECONDS if is_finale
             else min(3.0, preferences.post * post_scale))
@@ -98,15 +116,17 @@ def importance_lengths(roles, preferences, is_finale=False):
 
 
 def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
-    """Desired shot length 3.5-6.5s by importance (fix43).
+    """Desired shot length by importance (fix63 standard lengths).
 
-    0026 measured 17/18 shots at 4.57-4.78s: beat scoring
-    preferred the maximum pre/post every time.  Strong kills
-    run long, ordinary kills follow music energy, assist/death
-    scenes run shortest; a small deterministic cycle keeps even
-    same-tier shots from landing identical.  The finale target
-    is the top of the range (its linger tail may exceed it when
-    material/music allow)."""
+    A single kill targets the standard 1.5s + 1.2s = 2.7s,
+    nudged by music energy and a small deterministic cycle so
+    same-tier shots are not identical.  Multi-kill targets are
+    nominal: a chained group's real length is its kill span
+    plus the standard pre/post (the min-before/min-after
+    protection in make_plan enforces that), so these values
+    only steer beat scoring.  Assist/death-only scenes are
+    shortest; the finale is the standard pre plus its linger.
+    """
     roles = list(roles or ())
     kills = roles.count("kill")
     try:
@@ -116,32 +136,20 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
     if not isfinite(energy):
         energy = 0.5
     energy = max(0.0, min(1.0, energy))
-    # fix46 harsh review: long takes (lolnam 15-30s scenes,
-    # janetto 24s one-cut) -- fewer, longer shots.
-    # fix54 density (Gemini/ChatGPT/Genspark/Claude harsh reviews:
-    # ~85% of the 2113 replay-only cut was not kill action --
-    # long lead-ins, travel between kills, 4.3s empty finale).
-    # Shots tighten around the kill; match time still only moves
-    # forward and the mixed version stays recording-main.
-    # fix56 density: one kill 3.2-3.8s (perfect-10 proposal
-    # 2.2-3.8s, floored by the existing >=3.2s density contract
-    # and the ~1s kill-visibility protection on both sides);
-    # multi-kill / finale keep longer takes so successive kills
-    # and the linger stay readable.
+    cycle = (-0.10, 0.08, -0.05, 0.10)[int(index or 0) % 4]
     if is_finale:
-        target = 5.0
+        target = STANDARD_PRE_SECONDS + FINALE_POST_SECONDS
     elif kills >= 3:
-        target = 6.5
+        target = 5.4
     elif kills == 2:
-        target = 5.6
+        target = 4.2
     elif kills == 1:
-        target = 3.25 + 0.45 * energy
-        target += (-0.10, 0.08, -0.05, 0.10)[int(index or 0) % 4]
-        return round(max(3.2, min(3.8, target)), 3)
+        target = 2.6 + 0.2 * energy
+        return round(max(2.4, min(3.0, target + cycle)), 3)
     else:
-        target = 3.2
-    target += (-0.30, 0.20, -0.15, 0.30)[int(index or 0) % 4]
-    return round(max(3.2, min(6.8, target)), 3)
+        target = 2.16
+        return round(max(2.0, min(2.3, target + cycle / 2.0)), 3)
+    return round(max(2.0, min(MAX_SHOT_SECONDS, target + cycle)), 3)
 
 
 class PlanError(ValueError):
@@ -656,31 +664,41 @@ def impacts(events: Iterable[dict], aliases: Iterable[str], sync: Sync, total_fr
 
 @dataclass(frozen=True)
 class Preferences:
-    # Longer lead-in (Aimin 2026-12-12: 3-5s before the kill is
-    # fine).  Single kill pre=4.0s, multi-kill 5.0s (x1.25),
-    # assist/death-only 3.2s (x0.8) via importance_lengths.  The
-    # planner clamps to available source/music, and clip sources
-    # trim to the clip range, so a short material just shortens
-    # the lead-in instead of failing.
-    pre: float = 3.2  # fix54: shorter lead-in (density; was 5.0 fix46)
-    # Short post-kill tail (Aimin 2026-12-12: about 1s after the
-    # kill, then move to the next scene).  Importance scaling
-    # still applies (multi-kill 1.5s, assist/death-only 0.8s);
-    # only the finale keeps its long linger
-    # (FINALE_POST_SECONDS in importance_lengths).
-    post: float = 1.0
-    group_gap: float = 2.2
+    # fix63 standard shot (1842 reviews): 1.5s before the kill,
+    # 1.2s after it.  importance_lengths() scales these caps by
+    # scene importance; the planner clamps to available
+    # source/music, so short material shortens the shot instead
+    # of failing.
+    pre: float = STANDARD_PRE_SECONDS
+    post: float = STANDARD_POST_SECONDS
+    # Kills chained within this gap are one continuous scene /
+    # one shot (fix63).  Long chains are still split under
+    # MAX_SHOT_SECONDS by split_long_groups().
+    group_gap: float = CHAIN_GAP_SECONDS
     camera_intensity: float = .7
     grade: float = .28
     include_deaths: bool = False
-    # Kill scenes only by default (Aimin 2026-12-11): assist scenes
-    # enter the plan only when explicitly enabled.  The GUI checkbox
-    # previously filtered only the kill list, not the plan, so
-    # assists leaked into production.
+    # Legacy scene scope (Aimin 2026-12-11): kill scenes only by
+    # default; assist scenes enter only when explicitly enabled.
+    # Kept for existing callers/project files: when scene_scope
+    # is None, include_assists alone decides ("kill" /
+    # "kill_assist") exactly as before fix63.
     include_assists: bool = False
+    # fix63 scene scope.  None = legacy include_assists
+    # behaviour above (the current GUI's キルだけ / キル＋アシスト
+    # radio, whose untouched default is indistinguishable from
+    # an explicit キルだけ choice, so it must never silently
+    # gain assist scenes).  "kill" = explicit kill-only, always
+    # respected.  "kill_assist" = explicit kill+assist, all
+    # scenes adopted as before.  "auto" (おまかせ) = adopt shot
+    # groups to fill TARGET_DURATION_SECONDS, adding assist-only
+    # scenes only when the kills alone fall short.  An explicit
+    # scene_scope wins over the legacy boolean.
+    scene_scope: str | None = None
 
     def __post_init__(self):
-        for name,lo,hi in (("pre",.5,5),("post",.5,3),("group_gap",.5,5),
+        for name,lo,hi in (("pre",.5,5),("post",.5,3),
+                           ("group_gap",.5,CHAIN_GAP_SECONDS),
                            ("camera_intensity",0,1),("grade",0,1)):
             if not lo <= number(getattr(self,name),name) <= hi:
                 raise PlanError(f"{name}: outside supported range")
@@ -688,6 +706,307 @@ class Preferences:
             raise PlanError("include_deaths must be boolean")
         if type(self.include_assists) is not bool:
             raise PlanError("include_assists must be boolean")
+        if self.scene_scope is not None \
+                and self.scene_scope not in SCENE_SCOPES:
+            raise PlanError(
+                "場面の選び方は auto（おまかせ）/ kill（キルだけ）/ "
+                "kill_assist（キル＋アシスト）のいずれかです")
+
+    @property
+    def effective_scene_scope(self) -> str:
+        """Resolved scene scope; legacy callers keep old behaviour."""
+        if self.scene_scope is not None:
+            return self.scene_scope
+        return "kill_assist" if self.include_assists else "kill"
+
+
+def candidate_impacts(events, preferences):
+    """Events that may enter grouping, in source order.
+
+    Deaths enter only with include_deaths (unchanged).  Assist
+    events are dropped only in the explicit/legacy kill-only
+    scope; in "kill_assist" they are all adopted, and in "auto"
+    they survive to grouping so select_groups_for_target() can
+    adopt assist-only scenes when the kills fall short.  This
+    is the single filter make_plan() and the music-section
+    estimate (climax.estimate_want_seconds) share, so the two
+    can never disagree about which scenes exist.
+    """
+    if not isinstance(preferences, Preferences):
+        raise PlanError("制作設定（Preferences）が不正です")
+    scope = preferences.effective_scene_scope
+    return sorted(
+        (e for e in events
+         if (preferences.include_deaths or e.role != "death")
+         and (scope != "kill" or e.role != "assist")),
+        key=lambda e: e.video_frame)
+
+
+def group_impacts(events, group_gap_seconds):
+    """Chain events within group_gap_seconds into scene groups.
+
+    fix63: the default gap is CHAIN_GAP_SECONDS (8s), so kills
+    in one continuous fight become one shot instead of cuts
+    that jump around the same scene.  Groups stay in source
+    order; match time only moves forward.
+    """
+    groups = []
+    gap = frame(group_gap_seconds)
+    for e in sorted(events, key=lambda e: e.video_frame):
+        if groups and e.video_frame - groups[-1][-1].video_frame <= gap:
+            groups[-1].append(e)
+        else:
+            groups.append([e])
+    return groups
+
+
+def split_long_groups(groups, preferences):
+    """Split chained groups that cannot fit under the shot cap.
+
+    Returns (groups, split_hi_caps): a chain spanning more
+    than MAX_SHOT_SECONDS minus the standard pre/post rolls
+    becomes consecutive shots (every kill stays on screen, no
+    giant shot).  split_hi_caps maps a head chunk's index to
+    the latest source frame it may use, sharing the gap to the
+    next chunk's first kill so source ranges never overlap.
+    """
+    span_budget = MAX_SHOT_FRAMES - frame(preferences.pre) \
+        - frame(max(preferences.post, 1.6))
+    split_groups = []
+    split_hi_caps = {}
+    for group in groups:
+        chunk = [group[0]]
+        for e in group[1:]:
+            if e.video_frame - chunk[0].video_frame > span_budget:
+                gap = e.video_frame - chunk[-1].video_frame
+                split_hi_caps[len(split_groups)] = \
+                    chunk[-1].video_frame + max(1, gap // 2)
+                split_groups.append(chunk)
+                chunk = [e]
+            else:
+                chunk.append(e)
+        split_groups.append(chunk)
+    return split_groups, split_hi_caps
+
+
+def estimate_group_seconds(group, preferences, is_finale=False):
+    """Estimated on-screen seconds for one scene group.
+
+    Nominal expected lengths, calibrated to what make_plan()
+    actually cuts: beat quantisation rounds the 1.5s/1.2s
+    standard caps down as often as up, so a single kill
+    averages ~2.6s on screen, an assist-only scene ~2.1s, and
+    the finale ~3.0s with its linger.  ANY multi-event group
+    (kill+assist and assist chains included, not only
+    multi-kills) is its event span plus ~2.5s: make_plan()
+    keeps every event inside the shot with ~1s of protection
+    on each side (span + 2.0s floor) inside the standard
+    pre/post caps plus beat allowance (span + ~2.9s ceiling),
+    and measured cuts land at span + ~2.48s.  Counting a
+    kill+assist chain as a 2.6s single kill underestimated a
+    span-4.5s chain (really ~7.0s) and skewed both the
+    target-duration selection and the music-section want.
+    This is the unit both count in, so they agree by
+    construction.
+    """
+    if not group:
+        raise PlanError("場面グループが空です")
+    if not isinstance(preferences, Preferences):
+        raise PlanError("制作設定（Preferences）が不正です")
+    kills = sum(1 for e in group if e.role == "kill")
+    span = (group[-1].video_frame - group[0].video_frame) / FPS
+    if is_finale and kills >= 2:
+        estimate = span + 3.0
+    elif len(group) >= 2:
+        estimate = max(3.0 if is_finale else 0.0, span + 2.5)
+    elif is_finale:
+        estimate = 3.0
+    elif kills == 1:
+        estimate = 2.6
+    else:
+        estimate = 2.1
+    return round(min(MAX_SHOT_SECONDS, estimate), 3)
+
+
+def select_groups_for_target(groups, preferences, music_seconds=None):
+    """Decide which scene groups the montage adopts (fix63).
+
+    Returns (selected_indices, record).  Explicit scopes keep
+    the pre-fix63 behaviour exactly: "kill" and "kill_assist"
+    adopt every group candidate_impacts() let through (the
+    caller already filtered assists out for "kill").
+    "auto" reverse-calculates the shot count from
+    TARGET_DURATION_SECONDS (25-30s, narrowed to the music
+    section when that is shorter): kill groups are adopted
+    first; if they fall short of the target, assist-only
+    groups fill the gap (scenes between kills before edge
+    scenes, stronger first); if they overshoot, the weakest
+    kill groups are dropped by shot_strength, always keeping
+    the final kill group as the finale.  Death-only groups
+    reach here only when include_deaths was explicit, so they
+    count as base scenes and are never auto-added.  Selected
+    indices are chronological; the record explains the choice
+    for the plan/warnings.
+    """
+    if not isinstance(preferences, Preferences):
+        raise PlanError("制作設定（Preferences）が不正です")
+    if not groups or any(not group for group in groups):
+        raise PlanError("場面グループが空です")
+    scope = preferences.effective_scene_scope
+    low, high = TARGET_DURATION_SECONDS
+    if music_seconds is not None:
+        music_seconds = number(music_seconds, "music seconds")
+        if music_seconds <= 0:
+            raise PlanError("楽曲区間の長さが不正です")
+        low = min(low, music_seconds)
+        high = min(high, music_seconds)
+    estimates = [estimate_group_seconds(group, preferences)
+                 for group in groups]
+    kill_idx = [i for i, group in enumerate(groups)
+                if any(e.role == "kill" for e in group)]
+    assist_idx = [i for i, group in enumerate(groups)
+                  if i not in kill_idx
+                  and any(e.role == "assist" for e in group)]
+    base_idx = [i for i in range(len(groups)) if i not in assist_idx]
+
+    def estimated_total(indices):
+        if not indices:
+            return 0.0
+        total = sum(estimates[i] for i in indices)
+        # The chronological last shot carries the finale
+        # linger: count it with the finale estimate itself
+        # (the same unit climax.estimate_want_seconds uses),
+        # not a separate post-cap difference that disagreed
+        # with it for chained groups.
+        last = max(indices)
+        total += (estimate_group_seconds(
+                      groups[last], preferences, is_finale=True)
+                  - estimates[last])
+        return round(total, 3)
+
+    def record(selected, assist_added, dropped, reason):
+        return {
+            "scope": scope,
+            "target_seconds": [low, high],
+            "estimated_seconds": estimated_total(selected),
+            "kill_groups": len(kill_idx),
+            "assist_groups_available": len(assist_idx),
+            "assist_groups_added": assist_added,
+            "dropped_groups": dropped,
+            "selected_groups": len(selected),
+            "reason": reason,
+        }
+
+    if scope != "auto":
+        selected = list(range(len(groups)))
+        return selected, record(
+            selected, 0, 0,
+            "場面の選び方が明示指定のため、全場面を採用します"
+            if scope == "kill_assist" else
+            "キルだけ指定のため、アシスト場面は追加しません")
+
+    # Strengths for ranking, with momentum from the previous
+    # kill group and the finale bonus on the last kill group.
+    strengths = {}
+    prev_kill_time = None
+    for i, group in enumerate(groups):
+        strengths[i] = shot_strength(
+            [e.role for e in group],
+            [e.match_time for e in group],
+            index=i, total=len(groups),
+            is_finale=bool(kill_idx) and i == kill_idx[-1],
+            prev_kill_time=prev_kill_time)
+        kills = [e.match_time for e in group if e.role == "kill"]
+        if kills:
+            prev_kill_time = max(kills)
+
+    def pick_next(candidates, context, penalty):
+        """Strongest candidate, discounted near already-picked
+        scenes (match-time diversity): identical single kills
+        would otherwise be selected purely from the late game
+        by the position ramp in shot_strength."""
+        best = None
+        for i in candidates:
+            score = strengths[i] - penalty(i)
+            if context:
+                gap = min(abs(groups[i][0].match_time
+                              - groups[j][0].match_time)
+                          for j in context)
+                score -= 0.45 / (1.0 + gap / 90.0)
+            if best is None or score > best[0]:
+                best = (score, i)
+        return best[1] if best else None
+
+    selected = list(base_idx)
+    dropped = 0
+    if estimated_total(selected) > high and len(selected) > 1:
+        # Overshoot: keep the finale kill group, then the
+        # strongest remaining base groups that still fit.
+        finale = kill_idx[-1] if kill_idx else base_idx[-1]
+        kept = [finale]
+        remaining = [i for i in base_idx if i != finale]
+        while remaining:
+            i = pick_next(remaining, kept, lambda _i: 0.0)
+            remaining.remove(i)
+            if estimated_total(kept + [i]) <= high:
+                kept.append(i)
+        dropped = len(base_idx) - len(kept)
+        selected = sorted(kept)
+
+    assist_added = 0
+    if estimated_total(selected) < low and assist_idx:
+        if kill_idx:
+            first_kill = groups[kill_idx[0]][0].video_frame
+            last_kill = groups[kill_idx[-1]][-1].video_frame
+
+            def edge(group):
+                return not (first_kill <= group[0].video_frame
+                            and group[-1].video_frame <= last_kill)
+        else:
+            def edge(group):
+                return False
+        remaining = list(assist_idx)
+        while remaining and estimated_total(selected) < low:
+            # Interior assists before edge assists (opening /
+            # finale stay kills when possible), then strength
+            # with match-time diversity.
+            i = pick_next(
+                remaining, selected,
+                lambda _i: 1.0 if edge(groups[_i]) else 0.0)
+            remaining.remove(i)
+            if estimated_total(selected + [i]) <= high:
+                selected.append(i)
+                assist_added += 1
+        selected.sort()
+    if not selected:
+        # Only assist scenes and none fit the (tiny) music
+        # section: keep the last one so make_plan's existing
+        # music-cap error path decides, instead of planning
+        # zero shots here.
+        selected = [assist_idx[-1]]
+        assist_added = 1
+
+    total = estimated_total(selected)
+    if assist_added and dropped:
+        reason = (f"目標{low:.0f}〜{high:.0f}秒に合わせ、"
+                  f"弱いキル場面{dropped}件を外し、"
+                  f"アシスト場面{assist_added}件を追加しました"
+                  f"（推定{total:.1f}秒）")
+    elif assist_added:
+        reason = (f"キルだけでは目標{low:.0f}秒に届かないため、"
+                  f"アシスト場面{assist_added}件を自動で追加しました"
+                  f"（推定{total:.1f}秒）")
+    elif dropped:
+        reason = (f"目標{low:.0f}〜{high:.0f}秒に収めるため、"
+                  f"強さの低いキル場面{dropped}件を外しました"
+                  f"（推定{total:.1f}秒）")
+    elif total < low:
+        reason = (f"キルとアシストを合わせても推定{total:.1f}秒で、"
+                  f"目標{low:.0f}秒に届きません")
+    else:
+        reason = (f"キル場面だけで目標{low:.0f}〜{high:.0f}秒に"
+                  f"収まります（推定{total:.1f}秒）")
+    return selected, record(selected, assist_added, dropped, reason)
 
 
 @dataclass(frozen=True)
@@ -931,19 +1250,35 @@ def evaluate_plan_quality(plan, judgment=None):
         if not metrics["strength"]["finale_is_strongest"]:
             failures.append("フィナーレが最強になっていない")
     anchors = [sh.get("anchor_output", 0) / FPS for sh in shots]
-    metrics["first_kill_s"] = round(anchors[0], 3)
+    # fix63 chained groups: the anchor is the LAST kill of a
+    # continuous scene, so first-kill placement and dead time
+    # are measured from the shot's first event, not the anchor
+    # (the span between chained kills is action, not dead time).
+    def _first_event_s(shot):
+        frames = [e.get("output_frame") for e in shot.get("events") or []
+                  if isinstance(e, dict)
+                  and isinstance(e.get("output_frame"), (int, float))]
+        return min(frames) / FPS if frames else None
+    first_event = _first_event_s(shots[0])
+    first_kill_s = first_event if first_event is not None else anchors[0]
+    metrics["first_kill_s"] = round(first_kill_s, 3)
     metrics["last_kill_before_end_s"] = round(
         duration_s - anchors[-1], 3)
-    if anchors[0] > 1.5:
+    if first_kill_s > 1.5:
         failures.append(
-            f"最初のキルが{anchors[0]:.1f}秒と遅い（目標1.5秒以内）")
+            f"最初のキルが{first_kill_s:.1f}秒と遅い（目標1.5秒以内）")
     if duration_s - anchors[-1] < 1.0:
         failures.append("最後のキル後の余韻が1.0秒未満")
-    # Dead time: pre-kill beyond the action lead, as a share.
+    # Dead time: lead-in before the first event beyond the
+    # action lead, as a share.
     dead = 0.0
     for sh in shots:
-        pre = (sh.get("anchor_output", 0)
-               - sh.get("output_start", 0)) / FPS
+        first = _first_event_s(sh)
+        if first is None:
+            pre = (sh.get("anchor_output", 0)
+                   - sh.get("output_start", 0)) / FPS
+        else:
+            pre = first - sh.get("output_start", 0) / FPS
         dead += max(0.0, pre - ACTION_LEAD_SECONDS - 0.3)
     metrics["dead_ratio_estimate"] = round(
         dead / duration_s, 4) if duration_s else None
@@ -1133,47 +1468,33 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         strong_beats |= {max(0, d - 1) for d in downbeats}
     strong_beat_frames = sorted(strong_beats)
     beat_period = _beat_period(beats)
-    selected = sorted((e for e in events
-                       if (preferences.include_deaths or e.role!="death")
-                       and (preferences.include_assists or e.role!="assist")),
-                      key=lambda e:e.video_frame)
+    # fix63: one candidate filter, one grouping rule, one
+    # target-duration selection (shared with the music-section
+    # estimate in climax.py).  Explicit kill-only / kill+assist
+    # scopes adopt exactly what they adopted before; only
+    # scene_scope="auto" fills 25-30s with assist scenes or
+    # drops surplus kill scenes.
+    candidates = candidate_impacts(events, preferences)
     music_seconds = music_frames / FPS
     first_beat_seconds = beats[0] / FPS if beats else None
-    if not selected:
+    if not candidates:
         raise PlanError(
             f"対象のキルが0件のため制作できません（イベント{len(events)}件／"
             f"ビート{len(beats)}個／楽曲区間{music_seconds:.1f}秒）。"
             "対象とキルの選択を確認してください")
-    groups = []
-    for e in selected:
-        if groups and e.video_frame-groups[-1][-1].video_frame <= frame(preferences.group_gap):
-            groups[-1].append(e)
-        else:
-            groups.append([e])
-    # Split a chained group whose span alone cannot fit under the
-    # shot cap (fix26-14): consecutive sub-shots keep every kill on
-    # screen instead of one giant shot. The span budget leaves room
-    # for the normal pre/post rolls inside MAX_SHOT_FRAMES.
-    span_budget = MAX_SHOT_FRAMES - frame(preferences.pre) \
-        - frame(max(preferences.post, 1.6))
-    split_groups = []
-    split_hi_caps = {}
-    for group in groups:
-        chunk = [group[0]]
-        for e in group[1:]:
-            if e.video_frame - chunk[0].video_frame > span_budget:
-                # The head chunk must end before the next chunk's
-                # first kill (source ranges never overlap), sharing
-                # the gap between the boundary kills.
-                gap = e.video_frame - chunk[-1].video_frame
-                split_hi_caps[len(split_groups)] = \
-                    chunk[-1].video_frame + max(1, gap // 2)
-                split_groups.append(chunk)
-                chunk = [e]
-            else:
-                chunk.append(e)
-        split_groups.append(chunk)
-    groups = split_groups
+    all_groups, all_split_hi_caps = split_long_groups(
+        group_impacts(candidates, preferences.group_gap), preferences)
+    selected_indices, scene_selection = select_groups_for_target(
+        all_groups, preferences, music_seconds=music_seconds)
+    groups = [all_groups[i] for i in selected_indices]
+    split_hi_caps = {
+        new_i: all_split_hi_caps[old_i]
+        for new_i, old_i in enumerate(selected_indices)
+        if old_i in all_split_hi_caps}
+    selected = [e for group in groups for e in group]
+    selection_omitted = [
+        e.event_id for i, group in enumerate(all_groups)
+        if i not in selected_indices for e in group]
     # fix48 wave composition (Valorant/CS): open with the
     # second-best scene, close with the best.  Strength = kills
     # weighted over assists/deaths.  Only with >=3 scenes.
@@ -1209,7 +1530,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                       "reason": "match time moves forward only; "
                                 "wave reorder recorded, not applied",
                       "strengths": group_strengths}
-    shots=[]; omitted=[]; cursor=0; prev_source_end=0
+    shots=[]; omitted=list(selection_omitted); cursor=0; prev_source_end=0
     used_source_intervals=[]
     music_omitted = []
     aligned_shots=[]; extended_shots=[]; unaligned_shots=[]
@@ -1228,19 +1549,17 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # source ranges overlap (same moment twice).
         _prev_end=max([b for a,b in used_source_intervals
                        if b<=first] or [0])
-        lo=max(0,_prev_end,first-frame(pre_seconds))
-        # Finale long tail (janetto analysis: ~6s linger after the
-        # climax): the final group may run up to FINALE_POST_SECONDS
-        # past its last kill when the recording and the music section
-        # allow it; shorter material simply gives a shorter tail.
-        # (post_cap already carries the finale tail / importance
-        # scaling from importance_lengths above.)
-        # Never plan past the verified sync anchors: filming
-        # validation rejects shots outside them, and a finale tail
-        # must not turn the last shot unfilmable.
+        # Standard pre/post caps plus the beat-quantisation
+        # allowance, so a beat cut can reach 1.5s/1.2s instead
+        # of always rounding down.  Neighbouring source ranges
+        # and the sync anchors still bound the shot hard.
+        lo=max(0,_prev_end,first-frame(
+            pre_seconds+BEAT_QUANTIZATION_ALLOWANCE_SECONDS))
         _next_start=min([a for a,b in used_source_intervals
                          if a>=last] or [video_frames])
-        hi=min(video_frames,frame(sync.video1),last+frame(post_cap),
+        hi=min(video_frames,frame(sync.video1),
+               last+frame(post_cap
+                          +BEAT_QUANTIZATION_ALLOWANCE_SECONDS),
                _next_start)
         if i in split_hi_caps:
             hi=min(hi,split_hi_caps[i])
@@ -1276,22 +1595,24 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # music energy at the approximate anchor + cycle).
         if energy_at is not None and not callable(energy_at):
             raise PlanError("楽曲エネルギー関数が不正です")
-        _hint = number(energy_at((cursor+frame(3.0))/FPS),
+        _hint = number(energy_at((cursor+frame(STANDARD_PRE_SECONDS))/FPS),
                        "music energy") if energy_at else .5
         _hint = max(0., min(1., _hint))
         _roles = [e.role for e in group]
         _target = frame(target_shot_seconds(
             _roles, _hint, i, is_finale=is_last_group))
-        _kills = _roles.count("kill")
-        _post_want = frame(FINALE_POST_SECONDS if is_last_group
-                           else 1.2 if _kills >= 2
-                           else 1.0 if _kills == 1 else 0.8)
+        # Standard post-roll: the importance cap itself (single
+        # kill 1.2s, finale linger 1.5s, assist-only shorter).
+        _post_want = frame(post_cap)
         _before_want = max(min_before, _target - _post_want)
         if i == 0:
             # First kill within 1.5s: cap the wanted lead-in
-            # (kill-visibility minimum still wins if larger).
-            _before_want = max(min_before,
-                               min(_before_want, frame(1.5)))
+            # before the group's first event (kill-visibility
+            # minimum still wins if larger).
+            _before_want = max(
+                min_before,
+                min(_before_want,
+                    anchor.video_frame - first + frame(1.5)))
         opts=[]
         if len(beats)>=3:
             for b in beats:
@@ -1331,8 +1652,11 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                     # end (linger), waste kept low.  Soft
                     # penalties: beat alignment / kill visibility
                     # still win when material forces a choice.
-                    if i == 0 and b > frame(1.5):
-                        score += 10.0 * (b - frame(1.5))
+                    # Chained opening group: the first kill, not
+                    # the anchor (last kill), must land early.
+                    _first_kill_out = b - (anchor.video_frame - first)
+                    if i == 0 and _first_kill_out > frame(1.5):
+                        score += 10.0 * (_first_kill_out - frame(1.5))
                     if is_last_group and end - b < frame(1.0):
                         score += 3.0 * (frame(1.0) - (end - b))
                     if before>max_before:
@@ -1429,6 +1753,12 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             f"作れませんでした（ビート{len(beats)}個／"
             f"楽曲区間{music_seconds:.1f}秒）。録画の範囲を確認してください")
     warnings=[]
+    if scene_selection["scope"] == "auto" and (
+            scene_selection["assist_groups_added"]
+            or scene_selection["dropped_groups"]
+            or scene_selection["estimated_seconds"]
+            < scene_selection["target_seconds"][0]):
+        warnings.append(scene_selection["reason"])
     if len(beats)<3:
         warnings.append(
             f"楽曲区間{music_seconds:.1f}秒で検出できたビートが{len(beats)}個"
@@ -1520,7 +1850,12 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             # anchor beat actually landed within one beat period of it.
             "climax_frame": climax_frame if use_climax else None,
             "climax_finale": {"used": bool(finale.climax_aligned),
-                              "finale_beat": finale.anchor_output if finale.climax_aligned else None}}
+                              "finale_beat": finale.anchor_output if finale.climax_aligned else None},
+            # fix63: how the shot count was decided from the
+            # 25-30s target (scope, estimate, assist fill /
+            # surplus drop).  Explicit scopes record that every
+            # scene was adopted as before.
+            "scene_selection": scene_selection}
     plan["quality"] = evaluate_plan_quality(plan)
     return plan
 

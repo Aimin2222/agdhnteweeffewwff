@@ -1,6 +1,6 @@
 """fix40: lolnam-analysis proposals.
 
-- FOV-only separate interpolation (all smoothStep, gentler).
+- FOV interpolation (fix63: linear quasi-dense keys, FOV 55-60).
 - Fog/DOF/sun keyframes + per-take finale state.
 - Modest sun direction by default, restore on failure/end.
 - warm/greencut/sun self-made LUT preset generation.
@@ -28,18 +28,19 @@ class FakePlan:
 class FovInterpolationTests(unittest.TestCase):
     SAMPLES = [(100.0, (0.0, 0.0, 0.0)), (102.0, (200.0, 0.0, -100.0))]
 
-    def test_fov_all_smoothstep_position_interior_linear(self):
+    def test_fov_all_linear_in_55_60_band(self):
+        # fix63: every channel blends linear (smoothStep eased
+        # velocity to zero at each key and fought the frame
+        # boundaries); plan FOV 50->60 is clamped to 55-60.
         seq = build_sequence_keyframes(
             self.SAMPLES, FakePlan(), 100.0, 102.0, step=0.1)
-        self.assertTrue(all(k["blend"] == "smoothStep"
-                            for k in seq["fieldOfView"]))
-        pos = [k["blend"] for k in seq["cameraPosition"]]
-        self.assertEqual(pos[0], "smoothStep")
-        self.assertEqual(pos[-1], "smoothStep")
-        self.assertTrue(all(b == "smoothStep" for b in pos))  # fix62 sparse
+        for channel in ("fieldOfView", "cameraPosition",
+                        "cameraRotation"):
+            self.assertTrue(all(k["blend"] == "linear"
+                                for k in seq[channel]), channel)
         values = [k["value"] for k in seq["fieldOfView"]]
         self.assertEqual(values, sorted(values))
-        self.assertAlmostEqual(values[0], 50.0, delta=1.0)
+        self.assertAlmostEqual(values[0], 55.0, delta=1.0)
         self.assertAlmostEqual(values[-1], 60.0, delta=1.0)
 
 

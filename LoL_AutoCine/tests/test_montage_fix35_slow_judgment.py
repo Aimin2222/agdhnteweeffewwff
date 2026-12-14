@@ -15,7 +15,7 @@ from montage_studio.presentation import (
     SLOW_MIN_SCORE, build_presentation, judge_slow_motion,
     speed_breakpoints, validate_presentation)
 
-BASE_STYLE = {"style": "cinematic", "grade": 0.38, "accent": 0.34}
+BASE_STYLE = {"style": "cinematic", "grade": 0.55, "accent": 0.45}  # fix63
 
 
 def _shot(length=360, kills=(240,), start=0):
@@ -59,10 +59,14 @@ class SlowJudgmentTests(unittest.TestCase):
         self.assertLess(judgment["score"], SLOW_MIN_SCORE)
         self.assertTrue(judgment["reason"].startswith("スローなし"))
         self.assertIn("音ハメ", judgment["reason"])
-        # Every other presentation family is kept at normal speed.
-        for key in ("grade", "glow", "callout", "transition",
+        # Every other presentation family is kept at normal
+        # speed (fix59: kill callout abolished, so no callout;
+        # fix63: medium zoom punch kept outside the budget).
+        for key in ("grade", "glow", "beat_motion", "transition",
                     "audio_events"):
             self.assertIn(key, pres)
+        self.assertNotIn("callout", pres)
+        self.assertEqual(pres["beat_motion"]["zoom"], 0.045)
         self.assertEqual(pres["audio_events"][0]["sfx_volume"], 0.0)
         # The recorded judgment survives validation unchanged.
         self.assertEqual(validate_presentation(pres)["slow_judgment"],

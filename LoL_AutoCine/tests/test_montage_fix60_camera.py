@@ -38,11 +38,16 @@ class SolverTests(unittest.TestCase):
         seq = build_sequence_keyframes(
             SAMPLES, Plan(), 0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=40.0, diagnostics=diag)
-        self.assertEqual(seq["cameraPosition"][0]["blend"], "smoothStep")  # fix62 sparse
+        # fix63 quasi-dense linear keys, first key direct-set.
+        self.assertEqual(seq["cameraPosition"][0]["blend"], "linear")
+        self.assertTrue(diag["first_key_direct_set"])
         self.assertGreaterEqual(diag["first_key_pitch_deg"], 40.0)
         self.assertLessEqual(diag["first_key_pitch_deg"], 60.0)
-        self.assertGreaterEqual(diag["first_key_occupancy"], 0.14)
-        self.assertLessEqual(diag["first_key_occupancy"], 0.26)
+        # fix63 normal occupancy band 8-14% (plan FOV 45 is
+        # clamped to 55; the far desired offset stays far --
+        # no ceiling pulls it in).
+        self.assertGreaterEqual(diag["first_key_occupancy"], 0.08)
+        self.assertLessEqual(diag["first_key_occupancy"], 0.14)
         # rotation analytic, not stale plan rotation
         self.assertNotEqual(seq["cameraRotation"][0]["value"]["x"], 179.0)
         self.assertEqual(diag["rotation_recompute_fallbacks"], 0)
@@ -54,8 +59,9 @@ class SolverTests(unittest.TestCase):
         build_sequence_keyframes(
             SAMPLES, Plan((0.0, 900.0, -900.0)), 0.0, 4.0,
             kill_times=[2.0], diagnostics=diag)
-        self.assertGreaterEqual(diag["kill_occupancy"], 0.23)
-        self.assertLessEqual(diag["kill_occupancy"], 0.43)
+        # fix63 kill occupancy band 12-20%.
+        self.assertGreaterEqual(diag["kill_occupancy"], 0.12)
+        self.assertLessEqual(diag["kill_occupancy"], 0.20)
 
     def test_pitch_never_horizon_or_topdown(self):
         for offset in [(0.0, 10.0, -900.0), (0.0, 2000.0, -100.0)]:
@@ -69,12 +75,17 @@ class SolverTests(unittest.TestCase):
 
     def test_qa_gate_flags_violations(self):
         rows = [{"time": 0.0, "yaw_deg": 0, "pitch_deg": 10,
-                 "distance": 2000, "occupancy": 0.05,
-                 "centre_offset": 0.5, "kill_weight": 0,
+                 "distance": 500, "occupancy": 0.30,
+                 "centre_offset": 0.6, "kill_weight": 0,
                  "angular_velocity_deg_s": 90}]
         gate = camera_qa_gate(rows, dark_ratio=0.5)
         self.assertFalse(gate["passed"])
         self.assertGreaterEqual(gate["violation_count"], 4)
+        # fix63: below-band occupancy alone is NOT a
+        # violation (framing pull-back outranks subject size).
+        low = [dict(rows[0], pitch_deg=45, occupancy=0.05,
+                    centre_offset=0.0, angular_velocity_deg_s=0)]
+        self.assertTrue(camera_qa_gate(low)["passed"])
 
     def test_smooth_yaw_rate_cap(self):
         class Spin(Plan):
@@ -125,22 +136,25 @@ class SolverTests(unittest.TestCase):
         self.assertLess(max(abs(b - a) for a, b in
                             zip(yaws, yaws[1:])), 10.0)
 
-    def test_segment_start_anchor_keyframes(self):
-        # fix62: sparse lolnam keys replace the dense anchor
-        # pair; first key is the direct-set solved pose and
-        # key count is a handful, recorded in diagnostics.
+    def test_quasi_dense_linear_keyframes(self):
+        # fix63: quasi-dense linear keys (0.10-0.25s) replace
+        # fix62 sparse smoothStep; no segment-start anchor
+        # delay, first key is the direct-set solved pose.
         diag = {}
         seq = build_sequence_keyframes(
             SAMPLES, Plan(), 0.0, 4.0, kill_times=[2.0],
             diagnostics=diag)
         pos = seq["cameraPosition"]
-        self.assertEqual(diag["key_mode"], "sparse_lolnam_fix62")
-        self.assertEqual(diag["sparse_key_count"], len(pos))
-        self.assertLessEqual(len(pos), 14)
+        self.assertEqual(diag["key_mode"],
+                         "quasi_dense_linear_fix63")
+        self.assertEqual(diag["key_count"], len(pos))
+        self.assertTrue(20 <= len(pos) <= 35, len(pos))
         self.assertEqual(pos[0]["time"], 0.0)
         self.assertEqual(pos[-1]["time"], 4.0)
-        self.assertTrue(all(k["blend"] == "smoothStep"
-                            for k in pos))
+        self.assertTrue(all(k["blend"] == "linear" for k in pos))
+        interval = diag["key_interval_seconds"]
+        self.assertGreaterEqual(interval["min"], 0.10 - 1e-9)
+        self.assertLessEqual(interval["max"], 0.25 + 1e-9)
 
     def test_keyframe_density_30hz(self):
         self.assertAlmostEqual(KEY_STEP_SECONDS, 1.0 / 60.0)  # fix61

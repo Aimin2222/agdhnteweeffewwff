@@ -185,6 +185,80 @@ def _anchor_fields(values):
             for k in ("match0","video0","match1","video1")}
 
 
+# fix63 場面の選び方 (scene scope): "auto" (おまかせ, the GUI
+# default -- kills first, assist scenes only fill a short
+# montage), "kill" (キルだけ) and "kill_assist"
+# (キル＋アシスト).  Explicit kill / kill+assist choices are
+# always respected; only the untouched default became auto.
+SCENE_SCOPES=("auto","kill","kill_assist")
+SCENE_SCOPE_STATUS={
+    "auto":"現在：おまかせ（キル優先、足りなければアシスト場面を追加）",
+    "kill":"現在：キルだけ",
+    "kill_assist":"⚠ 現在：キル＋アシスト（アシスト場面も入ります）"}
+SCENE_SCOPE_LOG={
+    "auto":"場面の選び方：おまかせ（キル優先、25〜30秒に足りなければ"
+           "アシスト場面を追加します）",
+    "kill":"場面の選び方：キルだけ",
+    "kill_assist":"場面の選び方：キル＋アシスト（アシスト場面も入ります）"}
+
+
+def _scene_scope_of(values):
+    """Validated scene_scope from GUI/preset values, or None.
+
+    None means the caller never chose (legacy include_assists
+    behaviour).  A present-but-invalid value fails loudly.
+    """
+    scope=values.get("scene_scope")
+    if scope is None:
+        return None
+    if scope not in SCENE_SCOPES:
+        raise ValueError(
+            "場面の選び方は auto（おまかせ）/ kill（キルだけ）/ "
+            "kill_assist（キル＋アシスト）のいずれかです")
+    return scope
+
+
+def _save_preset_file(path,values):
+    """save_preset() plus the fix63 scene_scope.
+
+    oneclick.validate_preset_values() ignores unknown keys
+    (forward compatibility) and does not know scene_scope
+    yet, so the choice is written into the saved JSON here
+    and read back by _load_preset_file().  When oneclick
+    learns the key, both helpers collapse to plain calls.
+    """
+    saved=save_preset(path,values)
+    scope=values.get("scene_scope")
+    if scope in SCENE_SCOPES:
+        data=json.loads(Path(saved).read_text(encoding="utf-8"))
+        if isinstance(data,dict) \
+                and isinstance(data.get("values"),dict):
+            data["values"]["scene_scope"]=scope
+            tmp=Path(saved).with_name(Path(saved).name+".tmp")
+            with tmp.open("w",encoding="utf-8") as f:
+                json.dump(data,f,ensure_ascii=False,
+                          allow_nan=False,indent=2)
+                f.write("\n")
+            os.replace(tmp,saved)
+    return saved
+
+
+def _load_preset_file(path):
+    """load_preset() plus the fix63 scene_scope (see above)."""
+    values=load_preset(path)
+    try:
+        data=json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    except (OSError,ValueError):
+        data=None
+    scope=None
+    if isinstance(data,dict) and isinstance(data.get("values"),dict):
+        scope=data["values"].get("scene_scope")
+    if scope in SCENE_SCOPES:
+        values=dict(values)
+        values["scene_scope"]=scope
+    return values
+
+
 def project_from_fields(values):
     """Pure UI boundary; snapshot only on the Tk main thread."""
     input_mode=values.get("input_mode","both")
@@ -204,12 +278,23 @@ def project_from_fields(values):
         message="録画・楽曲・イベントJSON・対象名が必要です"
     if any(not values.get(k,"").strip() for k in required):
         raise ValueError(message)
+    # fix63: scene_scope travels into preferences so the
+    # planner's auto/kill/kill_assist selection actually fires
+    # from the GUI.  The legacy include_assists boolean means
+    # "adopt every assist scene", so it is True only for an
+    # explicit kill_assist; in auto the planner decides.
+    scene_scope=_scene_scope_of(values)
+    preferences={"include_deaths":bool(values.get("include_deaths",False)),
+                 "include_assists":(
+                     scene_scope=="kill_assist" if scene_scope
+                     else bool(values.get("include_assists",False)))}
+    if scene_scope:
+        preferences["scene_scope"]=scene_scope
     project={"schema":"AC_MONTAGE_PROJECT_V1",
         **{k:values.get(k,"").strip() for k in ("recording","music","events_json")},
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
         "music_start":float(values.get("music_start") or 0),
-        "preferences":{"include_deaths":bool(values.get("include_deaths",False)),
-                       "include_assists":bool(values.get("include_assists",False))},
+        "preferences":preferences,
         "input_mode":input_mode}
     if input_mode in ("recording_only","replay_only"):
         # No sync keys in either new mode: prepare() builds the identity
@@ -418,14 +503,24 @@ class Studio:
         self._replay_loading=False
         self.simple_status=tk.StringVar(value="")
         self.simple_scan_status=tk.StringVar(value="まだスキャンしていません")
-        self.simple_include_assists=tk.BooleanVar(value=False)
-        # Scene scope radio (kill only / kill+assist), always visible
-        # on the simple screen; kept in sync with the checkbox above.
-        self.simple_scene_scope=tk.StringVar(value="kill")
-        # Always-visible current scene scope, so kill+assist is
-        # obvious before production starts (never a silent state
-        # inherited from a preset).
-        self.simple_scene_status=tk.StringVar(value="現在：キルだけ")
+        # fix63: the scene-scope default is おまかせ (auto).
+        # The legacy checkbox mirrors "assists are listed"
+        # (auto / kill+assist), so it starts checked; toggling
+        # it is an explicit kill+assist / kill-only choice.
+        self.simple_include_assists=tk.BooleanVar(value=True)
+        # Scene scope radio (おまかせ / キルだけ / キル＋アシスト),
+        # always visible on the simple screen; kept in sync
+        # with the checkbox above.
+        self.simple_scene_scope=tk.StringVar(value="auto")
+        # Always-visible current scene scope, so the choice is
+        # obvious before production starts (never a silent
+        # state inherited from a preset).
+        self.simple_scene_status=tk.StringVar(
+            value=SCENE_SCOPE_STATUS["auto"])
+        # Assist scenes are listed (and uncheckable) from the
+        # start in auto, in both material flows.
+        self.replay_flow.set_scene_scope("auto")
+        self.dor_flow.set_scene_scope("auto")
         self._simple_kills=[]
         self._simple_recent_paths={}
         self.sync_status=tk.StringVar(value="")
@@ -1050,7 +1145,8 @@ class Studio:
         row=ttk.Frame(parent)
         row.pack(fill="x",pady=(4,0))
         ttk.Label(row,text="場面の選び方").pack(side="left")
-        for value,label in (("kill","キルだけ（おすすめ）"),
+        for value,label in (("auto","おまかせ（おすすめ）"),
+                            ("kill","キルだけ"),
                             ("kill_assist","キル＋アシスト")):
             ttk.Radiobutton(row,text=label,
                             variable=self.simple_scene_scope,value=value,
@@ -1796,26 +1892,36 @@ class Studio:
         except PlanError:
             pass
 
-    def _on_simple_scene_scope(self):
-        # Radio pair -> the shared checkbox variable, then the
-        # common handler (flows, kill lists, preview staleness).
-        self.simple_include_assists.set(
-            self.simple_scene_scope.get()=="kill_assist")
-        self._on_simple_include_assists()
+    def _apply_scene_scope(self,scope):
+        """Apply a scene-scope choice to vars, flows and lists.
 
-    def _on_simple_include_assists(self):
-        # One checkbox variable, two widgets (replay/dor groups):
-        # both flows follow it so switching materials keeps the choice.
-        include=self.simple_include_assists.get()
-        self.simple_scene_scope.set(
-            "kill_assist" if include else "kill")
-        self.simple_scene_status.set(
-            "⚠ 現在：キル＋アシスト（アシスト場面も入ります）"
-            if include else "現在：キルだけ")
-        self.replay_flow.set_include_assists(include)
-        self.dor_flow.set_include_assists(include)
+        fix63: "auto" (おまかせ) lists assist scenes in both
+        flows so they can be unchecked/excluded, while the
+        planner adopts them only when the kills fall short of
+        the target length.  Explicit "kill" / "kill_assist"
+        keep their exact old meaning.  The legacy checkbox
+        mirrors "assists are listed" (auto / kill+assist).
+        """
+        if scope not in SCENE_SCOPES:
+            scope="auto"
+        self.simple_scene_scope.set(scope)
+        self.simple_include_assists.set(scope!="kill")
+        self.simple_scene_status.set(SCENE_SCOPE_STATUS[scope])
+        self.replay_flow.set_scene_scope(scope)
+        self.dor_flow.set_scene_scope(scope)
         self._refresh_simple_kill_list()
         self._mark_preview_stale()
+
+    def _on_simple_scene_scope(self):
+        self._apply_scene_scope(self.simple_scene_scope.get())
+
+    def _on_simple_include_assists(self):
+        # The legacy checkbox is an explicit choice: on =
+        # キル＋アシスト (all assist scenes), off = キルだけ.
+        # おまかせ is chosen with the radio above.
+        self._apply_scene_scope(
+            "kill_assist" if self.simple_include_assists.get()
+            else "kill")
 
     def _refresh_simple_kill_list(self):
         """Refresh both materials' kill lists (hidden one included).
@@ -1855,7 +1961,12 @@ class Studio:
             role="⚔ キル" if k.role=="kill" else "＋ アシスト"
             self._simple_kill_list.insert("end",
                 f"{mark}  {int(k.time//60):02d}:{k.time%60:04.1f}  [{role}] {k.killer} → {k.victim}{multi}")
-        self.simple_scan_status.set(f"キル {len(kills)}件（対象：{self.replay_flow.selected.name}）")
+        assist_count=sum(1 for k in kills if k.role=="assist")
+        status=f"キル {len(kills)-assist_count}件"
+        if assist_count:
+            status+=f"／アシスト {assist_count}件（チェックを外すと除外）"
+        self.simple_scan_status.set(
+            f"{status}（対象：{self.replay_flow.selected.name}）")
 
     def _kill_list_click(self, event, flow, listbox, kills):
         """Only a click inside the checkbox column toggles it.
@@ -1909,11 +2020,11 @@ class Studio:
             return
         self._dor_loading=True
         self.dor_status.set(f"dor.ggフォルダを読み込み中…：{folder.name}")
-        include_assists=self.simple_include_assists.get()
+        scene_scope=self.simple_scene_scope.get()
         def worker():
             try:
                 flow=DorFlow()
-                flow.set_include_assists(include_assists)
+                flow.set_scene_scope(scene_scope)
                 flow.load_folder(
                     folder,
                     lambda p: self._probe_recording_duration(p))
@@ -1996,11 +2107,11 @@ class Studio:
         self.dor_status.set(f"dor.gg録画とJSONを読み込み中…：{recording.name}")
         # Snapshot Tk state on the main thread: worker threads must
         # never read Tk variables.
-        include_assists=self.simple_include_assists.get()
+        scene_scope=self.simple_scene_scope.get()
         def worker():
             try:
                 flow=DorFlow()
-                flow.set_include_assists(include_assists)
+                flow.set_scene_scope(scene_scope)
                 dur=duration if duration is not None else \
                     self._probe_recording_duration(recording)
                 flow.load(recording,total_path,clip_path,dur)
@@ -2150,7 +2261,12 @@ class Studio:
                 "end",
                 f"{mark}  {int(k.time//60):02d}:{k.time%60:04.1f}  "
                 f"[{role}] {k.killer} → {k.victim}{multi}{suffix}")
-        status=f"キル {len(kills)}件（対象：{flow.selected.name}）"
+        assist_count=sum(1 for k in kills if k.role=="assist")
+        status=f"キル {len(kills)-assist_count}件"
+        if assist_count:
+            status+=(f"／アシスト {assist_count}件"
+                     "（チェックを外すと除外）")
+        status+=f"（対象：{flow.selected.name}）"
         if outside:
             status+=f"／素材なし・録画範囲外 {outside}件は入りません"
         self.dor_scan_status.set(status)
@@ -3209,7 +3325,9 @@ class Studio:
             return
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
-        values["include_assists"]=self.simple_include_assists.get()
+        values["scene_scope"]=self.simple_scene_scope.get()
+        values["include_assists"]=(
+            self.simple_scene_scope.get()=="kill_assist")
         values["auto_clock"]=self.auto_clock.get()
         values["auto_sync"]=self.auto_sync.get()
         values["same_match"]=self.same_match.get()
@@ -3323,10 +3441,9 @@ class Studio:
                                           self._is_simple_mode())
         # State the scene scope in the log before launching, so it
         # is visible before production starts, not only inside it.
-        self.append(
-            "場面の選び方：キル＋アシスト（アシスト場面も入ります）"
-            if self.simple_include_assists.get()
-            else "場面の選び方：キルだけ")
+        self.append(SCENE_SCOPE_LOG.get(
+            self.simple_scene_scope.get(),
+            SCENE_SCOPE_LOG["auto"]))
         # Snapshot effects on the main thread: the lambda body is
         # evaluated in the worker thread, where reading the mutable
         # effects_state would race the GUI.  (instruction / preset /
@@ -3447,7 +3564,12 @@ class Studio:
             "dor_total_json":self.dor_flow.total_events_path or "",
             "dor_clip_json":self.dor_flow.clip_events_path or "",
             "target_riot_id":target.riot_id if target is not None else "",
-            "include_assists":self.simple_include_assists.get(),
+            # fix63: scene_scope is the saved choice;
+            # include_assists keeps its legacy meaning (all
+            # assist scenes) for older preset readers.
+            "scene_scope":self.simple_scene_scope.get(),
+            "include_assists":(
+                self.simple_scene_scope.get()=="kill_assist"),
             "excluded_event_ids":excluded,
             "include_deaths":self.deaths.get(),"auto_clock":self.auto_clock.get(),
             # Same-match confirmation is never saved (step 5).
@@ -3489,23 +3611,34 @@ class Studio:
         # same-match confirmation and filming approvals are re-taken.
         self.same_match.set(False)
         self.replay_flow.same_match_confirmed=False
-        # Scene scope is never restored from a preset: the default
-        # is kill scenes only, and a preset saved with assists must
-        # not silently bring assist scenes back (2026-12-11: the
-        # exported montage was all assist scenes).  The user can
-        # re-select キル＋アシスト explicitly on the main screen,
-        # where the current scope is always displayed.
+        # fix63 scene scope in presets: a preset that saved an
+        # explicit scene_scope restores exactly that choice
+        # (キルだけ / キル＋アシスト included), always shown in
+        # the status line and logged.  An old preset without
+        # scene_scope cannot tell an untouched default from an
+        # explicit キルだけ, so it resets to the new default
+        # おまかせ -- never silently to all-assist (2026-12-11:
+        # the exported montage was all assist scenes).
+        preset_scope=values.get("scene_scope")
         preset_assists=bool(values.get("include_assists",False))
-        self.simple_include_assists.set(False)
-        self.simple_scene_scope.set("kill")
-        self.simple_scene_status.set("現在：キルだけ")
-        self.dor_flow.set_include_assists(False)
-        self.replay_flow.set_include_assists(False)
-        if preset_assists and hasattr(self,"log"):
-            self.append(
-                "プリセットは「キル＋アシスト」でしたが、既定の"
-                "「キルだけ」に戻しました。アシスト場面も入れる場合は"
-                "「場面の選び方」で選んでください")
+        scope=(preset_scope if preset_scope in SCENE_SCOPES
+               else "auto")
+        self.simple_scene_scope.set(scope)
+        self.simple_include_assists.set(scope!="kill")
+        self.simple_scene_status.set(SCENE_SCOPE_STATUS[scope])
+        self.dor_flow.set_scene_scope(scope)
+        self.replay_flow.set_scene_scope(scope)
+        if hasattr(self,"log"):
+            if preset_scope in SCENE_SCOPES:
+                self.append(
+                    "プリセットの場面の選び方を復元しました："
+                    +SCENE_SCOPE_STATUS[scope].removeprefix("現在：")
+                    .removeprefix("⚠ "))
+            elif preset_assists:
+                self.append(
+                    "プリセットは「キル＋アシスト」でしたが、既定の"
+                    "「おまかせ」に戻しました。全アシスト場面を入れる"
+                    "場合は「場面の選び方」で選んでください")
         self.input_mode.set(values["input_mode"])
         self.climax_align.set(values["climax_align"])
         self.climax_override.set(values["climax_override"])
@@ -3681,8 +3814,8 @@ class Studio:
 
     def _clear_dor_state_for_preset(self):
         self.dor_flow=DorFlow()
-        self.dor_flow.set_include_assists(
-            self.simple_include_assists.get())
+        self.dor_flow.set_scene_scope(
+            self.simple_scene_scope.get())
         self._dor_export_path=None
         self._dor_offset_confirmed=False
         self._dor_kills=[]
@@ -3832,8 +3965,9 @@ class Studio:
         _last.json, so one-click production can reuse them. A save
         failure is logged, never blocks the production itself."""
         try:
-            save_preset(self.projects_dir/(LAST_PRESET_NAME+".json"),
-                        self._collect_preset_values(output))
+            _save_preset_file(
+                self.projects_dir/(LAST_PRESET_NAME+".json"),
+                self._collect_preset_values(output))
             self._refresh_oneclick_button()
         except (ValueError,OSError) as e:
             self.append(f"前回設定の保存に失敗しました：{e}")
@@ -3865,7 +3999,7 @@ class Studio:
         name=self.preset_name.get()
         try:
             path=preset_path(self.projects_dir,name)
-            save_preset(path,self._collect_preset_values())
+            _save_preset_file(path,self._collect_preset_values())
         except (ValueError,OSError) as e:
             messagebox.showwarning("プリセット保存",str(e));return
         self.selected_preset.set(path.stem)
@@ -3880,7 +4014,8 @@ class Studio:
         if not name:
             messagebox.showwarning("プリセット読込","読込むプリセットを選んでください");return
         try:
-            values=load_preset(preset_path(self.projects_dir,name))
+            values=_load_preset_file(
+                preset_path(self.projects_dir,name))
         except FileNotFoundError:
             messagebox.showwarning("プリセット読込",f"プリセット「{name}」が見つかりません");return
         except (ValueError,OSError) as e:
@@ -3910,7 +4045,7 @@ class Studio:
         if source is None:
             messagebox.showwarning("ワンクリック制作","前回の設定がありません。先に通常の制作を行ってください");return
         try:
-            values=load_preset(source)
+            values=_load_preset_file(source)
         except (ValueError,OSError) as e:
             messagebox.showwarning("ワンクリック制作",str(e));return
         values,missing=restore_values(values)
@@ -3974,7 +4109,9 @@ class Studio:
             return None
         values = {k: v.get() for k, v in self.fields.items()}
         values["include_deaths"] = self.deaths.get()
-        values["include_assists"] = self.simple_include_assists.get()
+        values["scene_scope"] = self.simple_scene_scope.get()
+        values["include_assists"] = (
+            self.simple_scene_scope.get() == "kill_assist")
         values["auto_clock"] = self.auto_clock.get()
         values["auto_sync"] = self.auto_sync.get()
         values["same_match"] = self.same_match.get()

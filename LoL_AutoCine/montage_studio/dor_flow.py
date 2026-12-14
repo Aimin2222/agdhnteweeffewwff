@@ -535,6 +535,10 @@ class DorFlow:
         self.selected = None
         self.auto_selected = False
         self.include_assists = False
+        # fix63 scene scope: "auto" (おまかせ) / "kill" /
+        # "kill_assist".  Standalone default stays the
+        # legacy kill-only; the GUI sets "auto" at startup.
+        self.scene_scope = "kill"
         self.events = []            # all normalized ChampionKill rows
         self.export = None
         self.sync = None
@@ -928,7 +932,27 @@ class DorFlow:
         return "BLUE" if self.selected.team == "ORDER" else "RED"
 
     def set_include_assists(self, include):
+        # Legacy explicit toggle: on = kill+assist, off =
+        # kill only.  The GUI's おまかせ goes through
+        # set_scene_scope() instead.
         self.include_assists = bool(include)
+        self.scene_scope = "kill_assist" if include else "kill"
+
+    def set_scene_scope(self, scope):
+        """fix63 場面の選び方 for the kill list.
+
+        "auto" (おまかせ) lists assist scenes too so they can
+        be unchecked/excluded; whether an assist scene is
+        actually adopted is the planner's target-duration
+        decision.  "kill" hides assists; "kill_assist" lists
+        (and adopts) them all.
+        """
+        if scope not in ("auto", "kill", "kill_assist"):
+            raise PlanError(
+                "場面の選び方は auto（おまかせ）/ kill（キルだけ）/ "
+                "kill_assist（キル＋アシスト）のいずれかです")
+        self.scene_scope = scope
+        self.include_assists = scope != "kill"
 
     def filtered_kills(self):
         """The selected player's kills (and assists when enabled).

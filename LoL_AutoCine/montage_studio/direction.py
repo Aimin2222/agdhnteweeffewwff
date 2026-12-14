@@ -38,7 +38,17 @@ EFFECT_DEFAULTS = {"motion_camera": 0.35, "radial_blur": 0.25, "zoom_blur": 0.25
                    "glitch": 0.0, "chroma_leak": 0.35, "flash": 0.55,
                    "focus_blur": 0.20, "vignette_fx": 0.20, "glint": 0.25,
                    "vr_light_leak": 0.25, "spin_motion": 0.20, "wiggle": 0.15,
-                   "film_burn": 0.20, "grain": 0.0, "bars": 0.06}
+                   "film_burn": 0.20, "grain": 0.0,
+                   # fix63 janetto letterbox: the renderer draws
+                   # ih*0.12*k per bar, so the old 0.06 default
+                   # was a 0.7% sliver (invisible).  Measured on
+                   # the LTK FINALE reference: ~6% top and
+                   # bottom, i.e. k=0.50.  This is the manual
+                   # slider default / auto cap only -- auto mode
+                   # never emits bars (auto_judgment menu), and
+                   # the desktop シネマ強め preset still carries
+                   # its own 0.06.
+                   "bars": 0.50}
 DIRECTION_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {"style": {"type": "string", "enum": list(STYLES)},
@@ -188,8 +198,17 @@ def rules(instruction="", preset="auto"):
             preset = "impact"
         else:
             preset = "cinematic"
-    return validate_style({"style": preset, "grade": {"clean": .18, "cinematic": .38, "impact": .48}[preset],
-                           "accent": {"clean": 0, "cinematic": .34, "impact": .72}[preset]})
+    # fix63 janetto colour emphasis, inside the existing
+    # renderer contract: "grade" nudges contrast
+    # (1.06+0.04*grade) and "accent" is the triangular
+    # brightness pulse on the kill anchor (0.045*accent,
+    # +-0.16s, continuous -- no frame step).  Global
+    # saturation stays where fix56 measured it (the
+    # reference R/B 1.16 / sat median 0.345 is carried by
+    # warmth + contrast + skill glow, not a saturation
+    # boost, which was the fix50 orange failure).
+    return validate_style({"style": preset, "grade": {"clean": .18, "cinematic": .55, "impact": .65}[preset],
+                           "accent": {"clean": 0, "cinematic": .45, "impact": .80}[preset]})
 
 
 def _request(method, path, body=None, timeout=5):

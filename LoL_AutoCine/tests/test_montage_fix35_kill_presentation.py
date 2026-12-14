@@ -13,8 +13,9 @@ Pins, with synthetic data only:
   menu (fix44), flash on at most one shot in three (finale
   excepted), chroma only as that single punctuation;
 - fix44 accent budget: ordinary kills keep one main accent
-  (usually the slow dip), so duck/zoom/callout are pruned
-  unless they win; the finale stop is never pruned;
+  (usually the slow dip), so duck/callout are pruned unless
+  they win; fix63 keeps the zoom punch outside the budget on
+  medium/hot/highlight shots; the finale stop is never pruned;
 - scene-boundary stillness from the speed profile edges;
 - kill SFX never: sfx_volume is always 0.
 """
@@ -240,37 +241,44 @@ class MusicDuckTests(unittest.TestCase):
 class ZoomSyncTests(unittest.TestCase):
     def test_zoom_peak_on_slow_minimum(self):
         # fix44: on the finale the slow dip + music stop are the
-        # two main accents; the beat zoom (whose peak was phased
-        # onto the slow minimum) is pruned, not stacked.
+        # two main accents.  fix63: the zoom punch is base
+        # vocabulary on highlight shots, kept outside the
+        # budget alongside the fix50 skill glow boost.
         # fix59: kill callout abolished.
         pres = _pres(is_final=True, shot=_shot(510, (240,)))
-        # fix50: skill glow boost kept outside the budget too.
         self.assertEqual(pres["selection"]["chosen"],
-                         ["slow", "duck", "glow_boost"])  # fix59
-        self.assertIn("zoom", pres["selection"]["dropped"])
-        self.assertNotIn("beat_motion", pres)
-        # The validator still caps any hand-written beat motion:
-        # zoom <= 0.035 (fix50 push-in) and shake forced to 0.
+                         ["slow", "duck", "glow_boost", "zoom"])
+        self.assertNotIn("zoom", pres["selection"]["dropped"])
+        self.assertIn("beat_motion", pres)
+        self.assertEqual(pres["beat_motion"]["zoom"], 0.05)
+        self.assertEqual(pres["glow"]["kill_boost"], 0.11)
+        # The validator still caps any hand-written beat motion
+        # at the renderer ceiling and forces shake to 0.
         out = validate_presentation({"beat_motion": {
             "period": 60 / 140, "phase": ((240 + 12) / FPS)
             % (60 / 140), "zoom": 0.035, "shake_px": 5.0}})
         self.assertEqual(out["beat_motion"]["zoom"], 0.035)
         self.assertEqual(out["beat_motion"]["shake_px"], 0.0)
 
-    def test_zoom_lands_on_every_kill_fix54(self):
-        # fix54 kill landing: hot shots keep slow as the main
-        # accent (zoom dropped, not stacked); quiet shots now
-        # carry the small beat zoom punch on the kill frame.
-        self.assertNotIn("beat_motion", _pres(tier="hot"))
+    def test_zoom_lands_on_every_kill_fix63(self):
+        # fix63 kill landing: hot/medium shots keep slow as the
+        # main accent and the zoom punch outside the budget;
+        # quiet shots carry the small punch when it wins.
+        hot = _pres(tier="hot")
+        self.assertIn("beat_motion", hot)
+        self.assertEqual(hot["beat_motion"]["zoom"], 0.05)
+        self.assertIn("zoom", hot["selection"]["chosen"])
         quiet = _pres(tier="quiet")
         self.assertIn("beat_motion", quiet)
-        self.assertLessEqual(quiet["beat_motion"]["zoom"], 0.05)
+        self.assertEqual(quiet["beat_motion"]["zoom"], 0.03)
         self.assertEqual(quiet["beat_motion"]["shake_px"], 0.0)
-        # Even at a drop boundary the zoom must win an accent
-        # slot; here slow/duck outrank it and it is dropped.
+        # At a drop boundary on medium, slow/duck may outrank
+        # the punch for the main slot, but fix63 retention
+        # keeps it as base vocabulary.
         drop = _pres(tier="medium", climax_aligned=True)
-        self.assertNotIn("beat_motion", drop)
-        self.assertIn("zoom", drop["selection"]["dropped"])
+        self.assertIn("beat_motion", drop)
+        self.assertEqual(drop["beat_motion"]["zoom"], 0.045)
+        self.assertNotIn("zoom", drop["selection"]["dropped"])
 
 
 class FlashSuppressionTests(unittest.TestCase):

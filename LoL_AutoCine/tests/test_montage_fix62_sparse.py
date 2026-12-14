@@ -1,10 +1,15 @@
-"""fix62: sparse lolnam keys, mandatory flicker gate, FX off."""
+"""fix62: mandatory flicker gate, FX off.
+
+fix63 replaced fix62 sparse smoothStep keys with quasi-dense
+linear keys (0.10-0.25s); the sparse tests below were
+rewritten to that spec (sparse helper deleted)."""
 import pathlib
 import unittest
 
 from montage_studio.camera_diagnostics import analyze_frame_flicker
 from montage_studio.render_fx import modest_fx_values
-from montage_studio.sequence_capture import _sparse_key_indices
+from montage_studio.sequence_capture import (
+    KEY_BLEND, _quasi_dense_key_indices)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -18,36 +23,34 @@ def dense_curve(n=221, seconds=3.67):
     return times, positions, rotations
 
 
-class Fix62Sparse(unittest.TestCase):
-    def test_sparse_keys_few_and_bounded_error(self):
-        times, positions, rotations = dense_curve()
-        idx, err = _sparse_key_indices(
-            times, positions, rotations, kill_times=[2.0])
-        self.assertLessEqual(len(idx), 12)
+class Fix63QuasiDense(unittest.TestCase):
+    # fix62 sparse keys (gaps to 0.75s, smoothStep) were
+    # deleted in fix63: smoothStep eased velocity to zero at
+    # every key and sparse gaps could not track the subject.
+    def test_quasi_dense_keys_bounded_gaps(self):
+        times, _positions, _rotations = dense_curve()
+        idx, stats = _quasi_dense_key_indices(
+            times, kill_times=[2.0])
         self.assertEqual(idx[0], 0)
         self.assertEqual(idx[-1], len(times) - 1)
-        self.assertLessEqual(err, 120.0)
         gaps = [times[b] - times[a]
                 for a, b in zip(idx, idx[1:])]
-        self.assertLessEqual(max(gaps), 0.76)
+        self.assertGreaterEqual(min(gaps), 0.10 - 1e-9)
+        self.assertLessEqual(max(gaps), 0.25 + 1e-9)
+        self.assertTrue(0.10 <= stats["mean"] <= 0.25)
+        # ~0.15s grid over 3.67s: far denser than sparse,
+        # far sparser than the 60Hz dense solve.
+        self.assertTrue(18 <= len(idx) <= 32, len(idx))
+        self.assertEqual(KEY_BLEND, "linear")
 
-    def test_kill_anchor_keys_present(self):
-        times, positions, rotations = dense_curve()
-        idx, _ = _sparse_key_indices(
-            times, positions, rotations, kill_times=[2.0])
+    def test_kill_anchor_key_present(self):
+        times, _positions, _rotations = dense_curve()
+        idx, _stats = _quasi_dense_key_indices(
+            times, kill_times=[2.0])
         key_times = [times[i] for i in idx]
-        for want in (1.5, 2.0, 2.4):
-            self.assertTrue(
-                any(abs(t - want) < 0.05 for t in key_times),
-                (want, key_times))
-
-    def test_direction_change_adds_keys(self):
-        times, positions, rotations = dense_curve()
-        bent = [(x, y, z + 400.0 * max(0.0, min(1.0, (t - 1.6) / 0.4)))
-                for (x, y, z), t in zip(positions, times)]
-        idx, err = _sparse_key_indices(
-            times, bent, rotations, kill_times=[2.0])
-        self.assertLessEqual(err, 160.0)
+        self.assertTrue(
+            any(abs(t - 2.0) < 0.02 for t in key_times),
+            key_times)
 
 
 class Fix62FlickerGate(unittest.TestCase):
@@ -73,9 +76,14 @@ class Fix62FlickerGate(unittest.TestCase):
     def test_gate_wired_and_recorded(self):
         live = (ROOT / "montage_studio/live_capture.py").read_text(
             encoding="utf-8")
-        # Both game-side and conventional validation gate.
-        self.assertGreaterEqual(live.count("measure_frame_flicker("), 2)
-        self.assertIn("チラつき検査が測れなかった", live)
+        # fix63: one combined QA decode (duplicate/dark/
+        # flicker/glitch) gates both game-side and
+        # conventional validation via _qa_and_repair_take;
+        # single-frame glitches are repaired, never retaken.
+        self.assertGreaterEqual(live.count("_qa_and_repair_take("), 3)
+        self.assertGreaterEqual(live.count("measure_take_qa("), 2)
+        self.assertIn("repair_single_frame_glitches", live)
+        self.assertIn("チラつき検出", live)
         diag = (ROOT / "montage_studio/camera_diagnostics.py"
                 ).read_text(encoding="utf-8")
         self.assertIn('"flicker_qa": qa.get("flicker_qa")', diag)

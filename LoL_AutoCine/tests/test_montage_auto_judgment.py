@@ -14,6 +14,7 @@ New tests only; existing test files are untouched.  Covers:
 """
 import copy
 import json
+import os
 import tempfile
 import tkinter as tk
 import unittest
@@ -33,7 +34,7 @@ from montage_studio.music import MusicAnalysis
 from montage_studio.oneclick import validate_preset_values
 from montage_studio.planner import PlanError, Preferences
 
-BASE_STYLE = {"style": "cinematic", "grade": 0.38, "accent": 0.34}
+BASE_STYLE = {"style": "cinematic", "grade": 0.55, "accent": 0.45}  # fix63
 
 
 def _shot(index, anchor_frame, roles, climax_aligned=False):
@@ -250,10 +251,11 @@ class DefaultsTestCase(unittest.TestCase):
         self.assertEqual(old["effects_preset"], "既定")
         self.assertFalse(old["music_section_auto"])
 
-    def test_post_kill_tail_default_is_one_second(self):
-        # Short post-kill tail (2026-12-12): 1.0s, not 1.6s;
-        # only the finale keeps its long linger cap.
-        self.assertEqual(Preferences().post, 1.0)
+    def test_post_kill_tail_default_standard_fix63(self):
+        # fix63 standard take: pre 1.5s / post 1.2s; only the
+        # finale keeps its longer linger cap.
+        self.assertEqual(Preferences().pre, 1.5)
+        self.assertEqual(Preferences().post, 1.2)
 
     def test_music_auto_summary_text(self):
         result = ClimaxResult(method="ENERGY_RISE_PLATEAU",
@@ -320,6 +322,8 @@ class PrepareAutoJudgmentTestCase(unittest.TestCase):
                          "AUTO")
 
 
+@unittest.skipUnless(os.environ.get("DISPLAY"),
+                     "GUI defaults need a display")
 class GuiDefaultsTestCase(unittest.TestCase):
     def setUp(self):
         self.root = tk.Tk()

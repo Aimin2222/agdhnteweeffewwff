@@ -338,10 +338,14 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
     render layer).  Occupancy /
     HUD / beat / colour are NOT measured here and are recorded
     as not_measured instead of being guessed.  ``passed`` is
-    the gate verdict; ``regenerate_recommended`` is only true
-    for a measured quality miss a retake could plausibly fix
-    (duplicate frames), never for systematic probe failures
-    (the circuit breaker owns those)."""
+    the gate verdict.  fix63: ``regenerate_recommended`` is
+    always False -- duplicate frames and the other measured
+    defects are deterministic for the same shot/camera, so a
+    retake reproduces them (1842); the take is repaired
+    (single-frame glitches), accepted with the verdict
+    recorded, or the caller switches to conventional filming.
+    The key is kept so existing diagnostics readers do not
+    break."""
     checks = []
 
     def check(name, measured, target, passed, weight):
@@ -400,8 +404,7 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
         "failures": failures,
         "duplicate_target_ratio": DUPLICATE_TARGET_RATIO,
         "retime_applied": bool(retime_applied),
-        "regenerate_recommended": (
-            not passed and "duplicate_ratio" in failures),
+        "regenerate_recommended": False,  # fix63: no retakes
         "not_measured": ["occupancy", "hud_cursor_residue",
                          "beat_offset", "colour_luma_saturation",
                          "kill_visibility"],

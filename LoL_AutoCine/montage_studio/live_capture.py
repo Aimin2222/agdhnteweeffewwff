@@ -58,65 +58,128 @@ class CaptureSyncOffsetError(PlanError):
 EVENT_SYNC_TOLERANCE=0.10
 EVENT_SYNC_CORRECTION_MAX=1.0
 
-# fix59 E dark/buried-frame gate retake: one retake per shot
-# with safer camera params (elevation +8deg, distance x1.15)
-# when the converted take's sampled mean luma stays under the
-# camera_diagnostics threshold for >=2 consecutive samples.
-DARK_RETAKE_ELEVATION_BONUS_DEG=8.0
-DARK_RETAKE_DISTANCE_SCALE=1.15
+# fix63: dark / duplicate / flicker / single-frame-glitch
+# defects are deterministic for the same shot and camera
+# (1842: identical glitch timestamps in both takes), so they
+# NEVER retake the same shot.  Glitches are repaired in place
+# by count, dark game-side takes switch to conventional
+# filming, and everything else is accepted with the verdict
+# recorded.  The only remaining retake is an event-sync offset
+# head-seek correction cannot fix (recorder overhead, not a
+# deterministic picture defect), once per shot.
 
 
-def _is_dark_take(info):
-    """True when take QA measured a buried/dark take (fix59 E)."""
-    qa=(info or {}).get("dark_qa") if isinstance(info,dict) else None
-    return bool(isinstance(qa,dict) and qa.get("buried_dark"))
+def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
+                        kill_frames,progress,label,
+                        reject_dark=False):
+    """Combined take QA + single-frame glitch repair (fix63).
+
+    One cheap whole-window decode measures duplicate / dark /
+    glitch counts and kill-localised flicker.  Detected
+    glitches are repaired in place (prev/next blend) and the
+    take is re-measured; acceptance is by remaining COUNT
+    (must be 0).  Raises PlanError when QA cannot be measured,
+    flicker remains after repair, glitches are unrepairable /
+    remain, or (game-side only) the take is buried-dark -- the
+    caller then switches filming mode, never retakes the same
+    mode.  Returns the QA dict plus phase timings."""
+    from .camera_diagnostics import (measure_take_qa,
+                                     repair_single_frame_glitches)
+    timings={}
+    qa=measure_take_qa(raw,ffmpeg,start_frame=start_frame,
+                       frame_count=frame_count,
+                       kill_frames=kill_frames)
+    if qa is None:
+        raise PlanError(
+            f"{label}テイク検査（重複/暗フレーム/チラつき/"
+            "ゴミフレーム）が測れなかったためこのテイクは"
+            "採用しません")
+    timings["qa_measure_seconds"]=qa.pop("qa_measure_seconds",None)
+    if reject_dark and (qa.get("dark_qa") or {}).get("buried_dark"):
+        raise PlanError(
+            f"{label}暗フレーム検出（カメラが地形に埋まった疑い、"
+            f"最大{qa['dark_qa'].get('max_consecutive_dark')}"
+            "サンプル連続）。決定的欠陥のため撮り直さず"
+            "従来方式へ切り替えます")
+    glitch=qa["glitch_qa"]
+    if glitch.get("detected_count"):
+        if not glitch.get("repairable"):
+            raise PlanError(
+                f"{label}単発ゴミフレームが"
+                f"{glitch['detected_count']}枚と多すぎて修復では"
+                "隠せません（カメラ競合の疑い）")
+        absolute=[i+glitch["window_start_frame"]
+                  for i in glitch["glitch_frame_indices"]]
+        try:
+            repair=repair_single_frame_glitches(
+                raw,ffmpeg,absolute,mode="blend",verify=False)
+        except Exception as exc:
+            raise PlanError(
+                f"{label}ゴミフレーム修復に失敗しました（{exc}）")
+        timings["glitch_repair_seconds"]=repair.get(
+            "repair_seconds")
+        progress(
+            f"{label}単発ゴミフレーム{glitch['detected_count']}枚を"
+            "前後ブレンドで修復しました（撮り直しでは直らない"
+            "決定的な現象のため）")
+        qa2=measure_take_qa(raw,ffmpeg,start_frame=start_frame,
+                            frame_count=frame_count,
+                            kill_frames=kill_frames)
+        if qa2 is None:
+            raise PlanError(
+                f"{label}ゴミフレーム修復後の再検査が測れなかった"
+                "ためこのテイクは採用しません")
+        timings["qa_remeasure_seconds"]=qa2.pop(
+            "qa_measure_seconds",None)
+        remaining=qa2["glitch_qa"]["detected_count"]
+        qa=qa2
+        qa["glitch_qa"]={**glitch,
+                         "repaired_count":repair["repaired_count"],
+                         "remaining_count":remaining,
+                         "mode":"blend",
+                         "repair_seconds":repair.get(
+                             "repair_seconds")}
+        if remaining:
+            raise PlanError(
+                f"{label}ゴミフレーム修復後も{remaining}枚"
+                "残っています")
+    else:
+        qa["glitch_qa"]={**glitch,"repaired_count":0,
+                         "remaining_count":0,"mode":"blend"}
+    flicker=qa.get("flicker_qa") or {}
+    if flicker.get("flicker"):
+        raise PlanError(
+            f"{label}チラつき検出（カメラ跳ね）"
+            f"diff1中央値{flicker.get('diff1_median')}／"
+            f"跳ねフレーム率{flicker.get('jump_frame_ratio')}")
+    qa["phase_timings"]=timings
+    return qa
 
 
-def _apply_dark_retake_params(tpl):
-    """Safer camera params for the dark retake, on the template.
+def _accept_defect_warnings(info,shot_id,progress):
+    """Accept deterministic defects with a warning (fix63).
 
-    Elevation +8deg (third_elev and any directional
-    elev_start/elev_end) and distance x1.15 (third_dist), so
-    both the sequence path and the conventional fallback film
-    the retake safer; _build_take_sequence additionally raises
-    the elevation floor by the same bonus.  Returns the record
-    stored in dark_qa.  Never raises: a template without a
-    numeric field simply keeps that field."""
-    record={"elevation_bonus_deg":DARK_RETAKE_ELEVATION_BONUS_DEG,
-            "distance_scale":DARK_RETAKE_DISTANCE_SCALE}
-    for attr in ("third_elev","elev_start","elev_end"):
-        value=getattr(tpl,attr,None)
-        if isinstance(value,(int,float)) and not isinstance(value,bool):
-            record[attr+"_before"]=float(value)
-            setattr(tpl,attr,float(value)
-                    +DARK_RETAKE_ELEVATION_BONUS_DEG)
-            record[attr+"_after"]=float(getattr(tpl,attr))
-    value=getattr(tpl,"third_dist",None)
-    if isinstance(value,(int,float)) and not isinstance(value,bool):
-        record["third_dist_before"]=float(value)
-        tpl.third_dist=float(value)*DARK_RETAKE_DISTANCE_SCALE
-        record["third_dist_after"]=float(tpl.third_dist)
-    return record
-
-
-def _annotate_dark_retake(info,first_dark_qa,kept_attempt,safer,
-                          second_failure=None):
-    """Record the dark-retake outcome in the kept take's QA."""
-    if not isinstance(info,dict):
-        return info
-    qa=info.get("dark_qa")
-    if not isinstance(qa,dict):
-        qa={}
-        info["dark_qa"]=qa
-    record={"attempts":2,"kept_attempt":kept_attempt,
-            "first_dark_qa":first_dark_qa,
-            "safer_params":safer}
-    if second_failure is not None:
-        record["second_failure"]=str(second_failure)
-    qa["retake"]=record
-    if qa.get("buried_dark"):
-        qa["accepted_over_limit"]=True
-    return info
+    Duplicate/dark verdicts are recorded as accepted_over_limit
+    instead of retaking the same shot; the renderer already
+    dedupes/blends duplicate frames."""
+    dup_qa=info.get("duplicate_qa") or {}
+    dup=dup_qa.get("duplicate_ratio")
+    if dup is not None and dup>0.05:
+        eff=dup_qa.get("effective_fps")
+        dup_qa["accepted_over_limit"]=True
+        if eff is not None and eff<30:
+            dup_qa["below_30fps"]=True
+        progress(
+            f"警告：{shot_id}の重複フレームが{dup:.0%}あります"
+            f"（実効約{eff}fps）。決定的欠陥のため撮り直さず、"
+            "描画時の重複除去＋ブレンドで使います")
+    dark_qa=info.get("dark_qa") or {}
+    if dark_qa.get("buried_dark"):
+        dark_qa["accepted_over_limit"]=True
+        progress(
+            f"警告：{shot_id}に暗いフレームが連続しています"
+            "（カメラが地形に埋まった疑い）。決定的欠陥のため"
+            "撮り直さずこのまま使います")
 
 
 def take_overhead_allowance(expected_seconds):
@@ -548,37 +611,19 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
         rate=reader.getframerate()
         if reader.getnchannels()<1 or reader.getsampwidth()<1:raise PlanError("ネイティブWAV不正")
         if not 0<=off<=3 or audio_seconds<off+d-.10:raise PlanError("LoL専用音声の収録時間不足")
-    # fix48: duplicate-frame content QA (frame count alone passed
-    # 1610's 35-46% duplicates).  Measured over the planned window
-    # after head-seek correction; caller retakes once over 5%.
-    from .camera_diagnostics import (measure_dark_frames,
-                                     measure_duplicate_ratio)
-    duplicate_qa=measure_duplicate_ratio(
+    # fix63 combined QA: one cheap decode for duplicate /
+    # dark / kill-localised flicker / whole-window glitch
+    # count, glitches repaired in place by count.  No retake
+    # for these deterministic defects, and no separate full
+    # decode check (the QA decode covers the used window).
+    kill_frames=[int(round((float(k.time)-float(request.start))
+                           *FPS)) for k in request.kills]
+    qa=_qa_and_repair_take(
         raw,ffmpeg,start_frame=int(round(correction*FPS)),
-        frame_count=n)
-    # fix59 E: dark/buried-frame gate over the same planned
-    # window; caller retakes once with safer params.
-    dark_qa=measure_dark_frames(
-        raw,ffmpeg,start_seconds=correction,
-        duration_seconds=n/FPS)
-    # fix62: flicker gate on conventional takes too -- the
-    # fallback must be verified, not assumed clean.
-    from .camera_diagnostics import measure_frame_flicker
-    flicker_qa=measure_frame_flicker(
-        raw,ffmpeg,frame_count=n,
-        start_frame=int(round(correction*FPS)))
-    if not flicker_qa:
-        raise PlanError(
-            "従来撮影チラつき検査が測れなかったため"
-            "このテイクは採用しません")
-    if flicker_qa.get("flicker"):
-        raise PlanError(
-            "従来撮影チラつき検出（カメラ跳ね）"
-            f"diff1中央値{flicker_qa.get('diff1_median')}／"
-            f"跳ねフレーム率{flicker_qa.get('jump_frame_ratio')}")
-    # Decode raw picture before accepting it as an input to the renderer.
-    media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin","-protocol_whitelist","file,pipe",
-                "-i",raw,"-map","0:v:0","-an","-f","null","-"],timeout=1200)
+        frame_count=n,kill_frames=kill_frames,
+        progress=progress,label="")
+    duplicate_qa=qa["duplicate_qa"];dark_qa=qa["dark_qa"]
+    flicker_qa=qa["flicker_qa"];glitch_qa=qa["glitch_qa"]
     return {"status":"PASS_CAPTURE_MEASUREMENT_ONLY","frames":frames,"fps":fps,
             "expected_frames":n,"event_offset_seconds":deltas,
             "event_sync_correction_seconds":round(correction,6),
@@ -597,7 +642,9 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
             "camera_diagnostics":_take_camera_diagnostics(take),
             "duplicate_qa":duplicate_qa,
             "dark_qa":dark_qa,
-            "flicker_qa":flicker_qa}
+            "flicker_qa":flicker_qa,
+            "glitch_qa":glitch_qa,
+            "phase_timings":qa["phase_timings"]}
 
 
 @dataclass(frozen=True)
@@ -813,48 +860,51 @@ def _kill_event_position(kill):
 
 def _build_take_sequence(api,player,tpl,req,stop,progress,
                          trajectory_cache=None,finale=False,
-                         players=None,kill_distance_floor=None,
-                         elevation_bonus_deg=0.0):
-    """Sample trajectory and build sequence keyframes (fix51).
+                         players=None,kill_distance_floor=None):
+    """Sample trajectory and build sequence keyframes.
 
-    Shared by the conventional sequence filming and the
-    game-side recording path, so both use identical camera
-    work.  Raises on failure; callers decide the fallback.
+    Shared by conventional sequence filming and game-side
+    recording, so both use identical camera work.  fix63
+    complete caching: the target trajectory, every victim
+    track, and the built sequence itself are cached per shot
+    window in ``trajectory_cache`` -- a retry, a mode switch,
+    or another angle of the same shot never re-runs the
+    realtime sampling pass or the keyframe solve for identical
+    parameters.  Phase timings are recorded in the info.
+    Raises on failure; callers decide the fallback.
     Returns (sequence, info_partial)."""
     from .sequence_capture import (
         CAMERA_CURVE_PRESETS,
+        SEQUENCE_FOV_MAX_DEG, SEQUENCE_FOV_MIN_DEG,
         SEQUENCE_UNVERIFIED_NOTE_JA,
         build_sequence_keyframes, choose_camera_curve_preset,
         keyframe_smoothness, make_camera_plan,
         sample_target_trajectory,
         victim_framing_stats, KILL_DISTANCE_FLOOR,
-        MIN_ELEVATION_DEG, NARROW_FOV_DEG)
-    victim_fallback=None
+        MIN_ELEVATION_DEG)
+    started=time.monotonic()
+    cache=trajectory_cache if trajectory_cache is not None else {}
     cache_key=(req.shot_id,round(req.start,6),round(req.end,6))
-    cached=(trajectory_cache or {}).get(cache_key)
-    trajectory_shared=cached is not None
-    if cached is not None:
-        samples,initial_offset,victim_tracks=cached
+    entry=cache.get(cache_key)
+    trajectory_shared=entry is not None
+    sampling_seconds=0.0
+    if entry is not None:
+        samples=entry["samples"]
+        initial_offset=entry["initial_offset"]
+        victim_tracks=entry["victim_tracks"]
+        victim_fallback=entry["victim_fallback"]
         progress(f"{req.shot_id}：対象の軌道は撮影済みテイクと"
                  "共有します（再サンプリングしません）")
-        # Hand the backend the manual top camera its
-        # baseline acquisition expects, as after sampling.
         _restore_manual_camera(api,player,progress)
-        plan=make_camera_plan(tpl,player,list(req.kills),req.start,
-                              req.end,initial_offset=initial_offset)
     else:
         progress(f"{req.shot_id}：キーフレーム撮影のため対象の軌道を"
                  "事前に読み取ります（2パス撮影）")
+        victim_fallback=None
+        sample_started=time.monotonic()
         try:
             initial_offset=_attach_for_sampling(api,player)
-            plan=make_camera_plan(tpl,player,list(req.kills),
-                                  req.start,req.end,
-                                  initial_offset=initial_offset)
             samples=sample_target_trajectory(
                 api,req.start,req.end,stop=stop,progress=progress)
-            # fix48: sample each victim around their kill so
-            # the camera can ease to the midpoint.  Failure
-            # only loses victim framing, never filming.
             victim_tracks=[]
             seen_victims=set()
             for kill in req.kills:
@@ -864,14 +914,21 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
                 if norm(victim_name) in seen_victims:
                     continue
                 seen_victims.add(norm(victim_name))
+                lo=max(req.start,float(kill.time)-2.0)
+                hi=min(req.end,float(kill.time)+2.5)
+                # Victim tracks are cached by victim+window too:
+                # another shot/angle covering the same kill
+                # window reuses the sampled track.
+                victim_key=("victim",norm(victim_name),
+                            round(lo,6),round(hi,6))
+                if victim_key in cache:
+                    victim_tracks.append(
+                        (float(kill.time),cache[victim_key]))
+                    continue
                 vplayer=_victim_player(players,victim_name)
                 if vplayer is None:
-                    # fix59: event-coordinate fallback, else
-                    # widen so the pair is likelier in frame.
                     pos=_kill_event_position(kill)
                     if pos is not None:
-                        lo=max(req.start,float(kill.time)-2.0)
-                        hi=min(req.end,float(kill.time)+2.5)
                         victim_tracks.append(
                             (float(kill.time),
                              [(lo,pos),(hi,pos)]))
@@ -884,11 +941,10 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
                     continue
                 try:
                     _attach_for_sampling(api,vplayer)
-                    lo=max(req.start,float(kill.time)-2.0)
-                    hi=min(req.end,float(kill.time)+2.5)
                     track=sample_target_trajectory(
                         api,lo,hi,stop=stop,
                         progress=lambda *_:None)
+                    cache[victim_key]=track
                     victim_tracks.append((float(kill.time),track))
                     progress(f"{req.shot_id}：被害者"
                              f"（{victim_name}）の位置を読みました。"
@@ -899,8 +955,6 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
                         raise
                     pos=_kill_event_position(kill)
                     if pos is not None:
-                        lo=max(req.start,float(kill.time)-2.0)
-                        hi=min(req.end,float(kill.time)+2.5)
                         victim_tracks.append(
                             (float(kill.time),
                              [(lo,pos),(hi,pos)]))
@@ -910,42 +964,63 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
                     progress(f"{req.shot_id}：被害者位置の読み取りに"
                              f"失敗（{exc}）。対象中心で撮影します")
         finally:
-            # Whatever happened, hand the backend the manual top
-            # camera its baseline acquisition expects.
             _restore_manual_camera(api,player,progress)
-        if trajectory_cache is not None:
-            trajectory_cache[cache_key]=(samples,initial_offset,
-                                         victim_tracks)
-    # fix41: camera curve preset auto-judged per shot
-    # (finale=linger/余韻長め, multi-kill=push_in/寄り強め,
-    # otherwise standard=従来パラメータ).  Tier/energy are
-    # not carried on the capture request, so the live path
-    # judges from finale + kill count only.
+        sampling_seconds=round(time.monotonic()-sample_started,3)
+        entry={"samples":samples,
+               "initial_offset":initial_offset,
+               "victim_tracks":victim_tracks,
+               "victim_fallback":victim_fallback,
+               "sequences":{}}
+        cache[cache_key]=entry
     curve_preset=choose_camera_curve_preset(
         finale=finale,kill_count=len(req.kills))
-    framing=victim_framing_stats(samples,victim_tracks)
-    # Foreground floor only for normal-height takes; an
-    # explicit low-angle take keeps its low elevation.
     min_elev=(MIN_ELEVATION_DEG
               if float(getattr(tpl,"third_elev",38.) or 38.)>=30.
               else None)
-    # fix59 E dark retake: raise the floor by the safer bonus
-    # even for a low-angle take (it just proved it can bury).
-    if elevation_bonus_deg:
-        min_elev=(min_elev if min_elev is not None
-                  else MIN_ELEVATION_DEG)+float(elevation_bonus_deg)
-    # fix59 A2: kill-time distance floor (720 normal, 700 for
-    # replay-only entries, passed by the capture loop).
     floor=(KILL_DISTANCE_FLOOR if kill_distance_floor is None
            else kill_distance_floor)
-    # fix59 victim-sampling fallback: no victim track and no
-    # event coordinates -> pull back and raise the floor so
-    # killer+victim are likelier both in frame.
-    distance_scale=1.0
+    # Victim position unknown: raise the kill distance floor
+    # (one place, in the solver) so killer+victim are likelier
+    # both in frame, instead of a distance multiplier.
     if victim_fallback=="widen_distance" and not victim_tracks:
-        distance_scale=1.25
+        floor=max(float(floor),1050.0)
         if min_elev is not None:
             min_elev=max(min_elev,44.0)
+    # Built-sequence cache: identical shot+camera parameters
+    # (retry / mode switch) reuse the solve verbatim.
+    seq_key=(curve_preset,min_elev,float(floor),
+             getattr(tpl,"style",None),
+             getattr(tpl,"third_dist",None),
+             getattr(tpl,"third_elev",None),
+             getattr(tpl,"third_yaw",None),
+             getattr(tpl,"motion_arc",None),
+             getattr(tpl,"motion_dolly",None),
+             getattr(tpl,"motion_profile",None),
+             getattr(tpl,"intensity",None),
+             repr(getattr(tpl,"scene_keyframes",None)),
+             getattr(tpl,"smart_composition",None),
+             getattr(tpl,"yaw_sweep",None),
+             getattr(tpl,"elev_start",None),
+             getattr(tpl,"elev_end",None),
+             bool(finale))
+    cached_seq=entry["sequences"].get(seq_key)
+    if cached_seq is not None:
+        sequence,info=cached_seq
+        info=dict(info)
+        info["trajectory_shared"]=True
+        info["sequence_cache_hit"]=True
+        info["phase_timings"]={
+            "trajectory_sampling_seconds":0.0,
+            "keyframe_build_seconds":0.0,
+            "sequence_build_total_seconds":round(
+                time.monotonic()-started,3)}
+        progress(f"{req.shot_id}：キーフレームは作成済みのものを"
+                 "再利用します（再計算しません）")
+        return sequence,info
+    plan=make_camera_plan(tpl,player,list(req.kills),req.start,
+                          req.end,initial_offset=initial_offset)
+    framing=victim_framing_stats(samples,victim_tracks)
+    build_started=time.monotonic()
     distance_diag={}
     sequence=build_sequence_keyframes(
         samples,plan,req.start,req.end,preset=curve_preset,
@@ -954,19 +1029,22 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
         kill_times=[float(k.time) for k in req.kills
                     if getattr(k,"role",None)=="kill"] or None,
         diagnostics=distance_diag,
-        kill_distance_floor=floor,
-        narrow_fov_deg=NARROW_FOV_DEG,
-        distance_scale=distance_scale)
+        kill_distance_floor=floor)
+    build_seconds=round(time.monotonic()-build_started,3)
     if distance_diag.get("qa_failed"):
         progress(f"警告：{req.shot_id}カメラQAゲート不合格"
                  f"（違反{distance_diag['qa_gate']['violation_count']}件、"
                  "再解決済み・診断に記録）。撮影は続行します")
+    eff=distance_diag.get("effective_distance") or {}
+    occ=distance_diag.get("effective_occupancy") or {}
     progress(f"{req.shot_id}：キーフレームを準備しました"
              f"（位置{len(sequence.get('cameraPosition') or [])}点、"
              f"カメラ曲線："
              f"{CAMERA_CURVE_PRESETS[curve_preset]['label_ja']}、"
-             "撮影開始時に送信します）。"
-             f"{SEQUENCE_UNVERIFIED_NOTE_JA}")
+             f"実効距離{eff.get('min',0):.0f}〜"
+             f"{eff.get('max',0):.0f}（平均{eff.get('mean',0):.0f}）、"
+             f"占有率{occ.get('min',0):.0%}〜{occ.get('max',0):.0%}、"
+             "撮影開始時に1回だけ送信します）。")
     info={"unverified":True,
           "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
           "trajectory_samples":len(samples),
@@ -977,29 +1055,34 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
           "keyframe_smoothness":keyframe_smoothness(sequence),
           "camera_curve_preset":curve_preset,
           "trajectory_shared":trajectory_shared,
+          "sequence_cache_hit":False,
           "victim_framing":framing,
           "min_elevation_deg":min_elev,
           "kill_distance_floor":floor,
-          "narrow_fov_deg":NARROW_FOV_DEG,
+          "fov_band_deg":[SEQUENCE_FOV_MIN_DEG,
+                          SEQUENCE_FOV_MAX_DEG],
           "victim_sampling_fallback":victim_fallback,
-          "elevation_bonus_deg":float(elevation_bonus_deg or 0.0),
-          "effective_distance":distance_diag}
+          "effective_distance":distance_diag,
+          "phase_timings":{
+              "trajectory_sampling_seconds":sampling_seconds,
+              "keyframe_build_seconds":build_seconds,
+              "sequence_build_total_seconds":round(
+                  time.monotonic()-started,3)}}
+    entry["sequences"][seq_key]=(sequence,info)
     return sequence,info
 
 
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                           progress,trajectory_cache=None,finale=False,
-                          players=None,kill_distance_floor=None,
-                          elevation_bonus_deg=0.0):
+                          players=None,kill_distance_floor=None):
     """Film one shot, preferring keyframe (sequence) camera.
 
-    Sampling/keyframe building is shared with the game-side
-    recording path (_build_take_sequence).  Filming goes
-    through a proxy that POSTs the sequence only when the
-    director's first pose write arrives while playing and
-    drops later pose writes -- interpolation happens
-    game-side.  Any failure falls back to conventional
-    per-frame filming; production never stops for this.
+    The proxy clears the selection and POSTs the sequence
+    exactly once at shot start (first director pose write),
+    never clears/re-posts it mid-shot, and drops pose writes
+    for the whole shot.  Afterwards the sequence is cleared
+    and the saved selection restored.  Any failure falls back
+    to conventional per-frame filming.
     Returns (take, sequence_info)."""
     from .sequence_capture import (
         SEQUENCE_UNVERIFIED_NOTE_JA, SequenceApiProxy,
@@ -1008,7 +1091,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         # Conventional camera cannot aim at the midpoint; widen
         # so killer+victim are likelier both in frame (fix48).
         if any(getattr(k,"role",None)=="kill" for k in req.kills):
-            tpl.third_dist=max(float(getattr(tpl,"third_dist",1080.)),1250.)
+            tpl.third_dist=max(float(getattr(tpl,"third_dist",1400.)),1500.)
             tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         take=backend.record(api,source,player,tpl,req.start,req.end,
                             list(req.kills),raw,stop,progress,
@@ -1021,9 +1104,9 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
             api,player,tpl,req,stop,progress,
             trajectory_cache=trajectory_cache,finale=finale,
             players=players,
-            kill_distance_floor=kill_distance_floor,
-            elevation_bonus_deg=elevation_bonus_deg)
+            kill_distance_floor=kill_distance_floor)
         proxy=SequenceApiProxy(api,sequence)
+        record_started=time.monotonic()
         try:
             take=backend.record(proxy,source,player,tpl,req.start,
                                 req.end,list(req.kills),raw,stop,
@@ -1033,6 +1116,26 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                 clear_sequence(api)
             except Exception:
                 pass
+            try:
+                if not proxy.restore_selection():
+                    _restore_manual_camera(api,player,progress)
+            except Exception:
+                _restore_manual_camera(api,player,progress)
+        if proxy.sequence_posts!=1:
+            # The director never wrote a pose while playing,
+            # so the sequence was never POSTed and this take
+            # is not sequence footage.  Do not label it
+            # mode="sequence": raise into the conventional
+            # fallback below, which re-films and records
+            # mode="conventional_fallback" with this reason.
+            raise RuntimeError(
+                "sequenceがPOSTされませんでした"
+                f"（sequence_posts={proxy.sequence_posts}）")
+        info=dict(info)
+        timings=dict(info.get("phase_timings") or {})
+        timings["recording_seconds"]=round(
+            time.monotonic()-record_started,3)
+        info["phase_timings"]=timings
         sequence_info={"mode":"sequence",**info,
                        "suppressed_pose_writes":proxy.suppressed_writes,
                        "sequence_posts":proxy.sequence_posts}
@@ -1052,7 +1155,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
             except FileNotFoundError:
                 pass
         if any(getattr(k,"role",None)=="kill" for k in req.kills):
-            tpl.third_dist=max(float(getattr(tpl,"third_dist",1080.)),1250.)
+            tpl.third_dist=max(float(getattr(tpl,"third_dist",1400.)),1500.)
             tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         progress(f"{req.shot_id}：キーフレーム撮影が使えなかったため"
                  f"従来方式で撮影します（理由：{exc}）")
@@ -1130,34 +1233,16 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             f"ゲーム側録画フレーム数/速度HOLD：実測{frames}フレーム／"
             f"期待{n}フレーム前後、{fps:.3f}fps（期待60fps）、"
             f"コーデック{v.get('codec_name')}（期待h264）")
-    from .camera_diagnostics import (measure_dark_frames,
-                                     measure_duplicate_ratio)
-    duplicate_qa=measure_duplicate_ratio(
-        raw,ffmpeg,start_frame=0,frame_count=min(n,frames))
-    # fix59 E: dark/buried-frame gate on the converted take.
-    dark_qa=measure_dark_frames(
-        raw,ffmpeg,start_seconds=0.0,
-        duration_seconds=min(n,frames)/FPS)
-    # fix61: alternating-camera flicker gate.  A flickering
-    # take is rejected so the caller falls back to
-    # conventional filming instead of shipping チラチラ.
-    from .camera_diagnostics import measure_frame_flicker
-    flicker_qa=measure_frame_flicker(
-        raw,ffmpeg,frame_count=min(n,frames))
-    if not flicker_qa:
-        raise PlanError(
-            "ゲーム側録画チラつき検査が測れなかったため"
-            "このテイクは採用しません（従来撮影へ）")
-    if flicker_qa.get("flicker"):
-        raise PlanError(
-            "ゲーム側録画チラつき検出（カメラ跳ね）"
-            f"diff1中央値{flicker_qa.get('diff1_median')}／"
-            f"diff2中央値{flicker_qa.get('diff2_median')}／"
-            f"跳ねフレーム率{flicker_qa.get('jump_frame_ratio')}")
-    media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin",
-                "-protocol_whitelist","file,pipe",
-                "-i",raw,"-map","0:v:0","-an","-f","null","-"],
-               timeout=1200)
+    # fix63 combined QA + glitch repair by count; buried-dark
+    # rejects to conventional filming (mode switch, no retake).
+    kill_frames=[int(round((float(k.time)-float(req.start))*FPS))
+                 for k in req.kills]
+    qa=_qa_and_repair_take(
+        raw,ffmpeg,start_frame=0,frame_count=min(n,frames),
+        kill_frames=kill_frames,progress=progress,
+        label="ゲーム側録画",reject_dark=True)
+    duplicate_qa=qa["duplicate_qa"];dark_qa=qa["dark_qa"]
+    flicker_qa=qa["flicker_qa"];glitch_qa=qa["glitch_qa"]
     wav=raw.with_suffix(".wav")
     with wave.open(str(wav),"rb") as reader:
         audio_seconds=reader.getnframes()/reader.getframerate()
@@ -1177,8 +1262,6 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
         retime_applied=bool((probe_evidence or {}).get(
             "retime_required")) if isinstance(
                 probe_evidence,dict) else False)
-    kill_frames=[int(round((float(k.time)-float(req.start))*FPS))
-                 for k in req.kills]
     if isinstance(duplicate_qa,dict):
         duplicate_qa=dict(duplicate_qa)
         duplicate_qa["duplicate_target_ratio"]=DUPLICATE_TARGET_RATIO
@@ -1204,6 +1287,8 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "duplicate_qa":duplicate_qa,
             "dark_qa":dark_qa,
             "flicker_qa":flicker_qa,
+            "glitch_qa":glitch_qa,
+            "phase_timings":qa["phase_timings"],
             "duplicate_target_ratio":DUPLICATE_TARGET_RATIO,
             "duplicate_within_target":(
                 dup_ratio is not None
@@ -1216,8 +1301,7 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
 def _record_game_side(api,player,tpl,req,raw,stop,progress,
                       ffmpeg,ffprobe,trajectory_cache=None,
                       finale=False,players=None,recording=None,
-                      sync=None,kill_distance_floor=None,
-                      elevation_bonus_deg=0.0):
+                      sync=None,kill_distance_floor=None):
     """Film one take game-side (lolnam方式, fix51 primary).
 
     Sequence keyframes (same camera work as conventional
@@ -1234,56 +1318,89 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
                                  preserve_failed_webm,
                                  probe_game_recording,
                                  record_game_take)
-    from .sequence_capture import (clear_sequence, post_sequence,
+    from .sequence_capture import (clear_camera_selection,
+                                   clear_sequence, post_sequence,
+                                   restore_camera_selection,
                                    sequence_enabled)
     if not sequence_enabled():
         raise PlanError(
             "キーフレーム撮影が無効なためゲーム側録画の"
             "カメラが成立しません")
+    total_started=time.monotonic()
     sequence,seq_info=_build_take_sequence(
         api,player,tpl,req,stop,progress,
         trajectory_cache=trajectory_cache,finale=finale,
-        players=players,kill_distance_floor=kill_distance_floor,
-        elevation_bonus_deg=elevation_bonus_deg)
+        players=players,kill_distance_floor=kill_distance_floor)
     webm=raw.with_name(raw.stem+"-game.webm")
     for partial in (webm,raw,raw.with_suffix(".wav")):
         try:partial.unlink()
         except FileNotFoundError:pass
     diag=None;evidence=None;expected=req.expected_frames/FPS
+    timings=dict(seq_info.get("phase_timings") or {})
+    convert_diag={}
     try:
+        saved_selection=None
+        record_started=time.monotonic()
         try:
-            # fix61: detach the manual follow camera before
-            # sequence recording.  1620 frames alternated
-            # between two cameras every frame (luma 85/29,
-            # diff median >50): the attached top camera and
-            # the sequence were fighting per frame.
-            try:
-                api.set_render(cameraAttached=False)
-            except Exception:
-                pass
+            # fix63: clear the selection entirely before
+            # recording (selectionName="", cameraAttached=
+            # False, cameraMode="fps" -- no top+selection left
+            # to fight the sequence), POST the sequence exactly
+            # once, and never clear/re-post it mid-shot.  A
+            # failed clear raises into the conventional
+            # fallback instead of filming a known conflict.
+            saved_selection=clear_camera_selection(api)
             post_sequence(api,sequence)
-            diag=record_game_take(api,str(webm),req.start,req.end,  # fix53: Path rejected every take
+            diag=record_game_take(api,str(webm),req.start,req.end,
                                   stop=stop,progress=progress)
         finally:
+            timings["recording_seconds"]=round(
+                time.monotonic()-record_started,3)
             try:
                 clear_sequence(api)
             except Exception:
                 pass
-            _restore_manual_camera(api,player,progress)
+            try:
+                if not restore_camera_selection(
+                        api,saved_selection):
+                    _restore_manual_camera(api,player,progress)
+            except Exception:
+                _restore_manual_camera(api,player,progress)
         _cancel(stop)
+        probe_started=time.monotonic()
         evidence=probe_game_recording(
             webm,ffprobe,expected_seconds=expected)
-        # fix56: retime rescue only when probe measured
-        # frames-within-2% + stretched duration.
+        timings["probe_seconds"]=round(
+            time.monotonic()-probe_started,3)
         retime=bool(evidence.get("retime_required"))
-        convert_game_recording(
-            ffmpeg,webm,raw,
-            **({"retime":True} if retime else {}))
-        audio_info=_write_game_take_wav(
-            raw.with_suffix(".wav"),expected,ffmpeg,recording,sync,
-            req.start,progress)
+        # fix63 pipeline: conversion and the audio WAV are
+        # independent, so they run in parallel; validation
+        # (which needs both) follows.
+        from concurrent.futures import ThreadPoolExecutor
+        convert_started=time.monotonic()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            convert_future=pool.submit(
+                convert_game_recording,ffmpeg,webm,raw,
+                retime=retime,diagnostics=convert_diag)
+            audio_future=pool.submit(
+                _write_game_take_wav,raw.with_suffix(".wav"),
+                expected,ffmpeg,recording,sync,req.start,
+                progress)
+            convert_future.result()
+            audio_info=audio_future.result()
+        timings["convert_audio_parallel_seconds"]=round(
+            time.monotonic()-convert_started,3)
+        timings["convert_seconds"]=convert_diag.get(
+            "convert_seconds")
+        validate_started=time.monotonic()
         info=_validate_game_take(raw,req,ffmpeg,ffprobe,evidence,
                                  audio_info,progress)
+        timings["validate_seconds"]=round(
+            time.monotonic()-validate_started,3)
+        timings.update(info.get("phase_timings") or {})
+        timings["take_total_seconds"]=round(
+            time.monotonic()-total_started,3)
+        info["phase_timings"]=timings
     except Exception as exc:
         # fix56: never discard evidence.  Keep one failed
         # webm (*-game-failed.webm, never overwritten) and
@@ -1337,7 +1454,9 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
                     "duplicate_ratio"),
                 self_score=info.get("self_score"),
                 kill_frames_in_take=info.get("kill_frames_in_take"),
-                audio_fallback=audio_info.get("source"))
+                audio_fallback=audio_info.get("source"),
+                convert=convert_diag,
+                phase_timings=info.get("phase_timings"))
     info["game_recording"]=diag
     try:
         webm.unlink()
@@ -1354,117 +1473,6 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
              f"（{evidence['frames']}フレーム、"
              f"重複フレーム{dup:.0%}）" if dup is not None else
              f"{req.shot_id}：ゲーム側録画で撮影しました")
-    return info
-
-
-def _record_game_side_scored(api,player,tpl,req,raw,stop,progress,
-                             ffmpeg,ffprobe,trajectory_cache=None,
-                             finale=False,players=None,recording=None,
-                             sync=None,breaker=None,
-                             regen_state=None,
-                             kill_distance_floor=None,
-                             elevation_bonus_deg=0.0):
-    """Game-side take + bounded self-score regeneration.
-
-    fix56 (Claude perfect-10 self-scorer, safety-scoped): if
-    the measured self-score fails only on duplicate frames
-    (>=0.5%), retake this shot game-side at most ONCE, at
-    most 3 regenerations per session, never while the
-    circuit breaker is open, and always keep the better of
-    the two takes (first take is backed up and restored if
-    the retake is worse or fails).  No unbounded loop, no
-    systematic-failure retry: probe failures still go
-    straight to the breaker/fallback path."""
-    kwargs=dict(trajectory_cache=trajectory_cache,finale=finale,
-                players=players,recording=recording,sync=sync,
-                kill_distance_floor=kill_distance_floor,
-                elevation_bonus_deg=elevation_bonus_deg)
-    info=_record_game_side(api,player,tpl,req,raw,stop,progress,
-                           ffmpeg,ffprobe,**kwargs)
-    score=info.get("self_score") or {}
-    regen={"attempts":1,"kept_attempt":1,
-           "first_score":score.get("score_out_of_10"),
-           "regenerated":False}
-    if isinstance(info.get("game_recording"),dict):
-        info["game_recording"]["regeneration"]=regen
-    if not score.get("regenerate_recommended"):
-        return info
-    if breaker is not None and breaker.open:
-        regen["skipped_reason"]="circuit_breaker_open"
-        return info
-    if stop is not None and stop.is_set():
-        regen["skipped_reason"]="cancelled"
-        return info
-    state=regen_state if isinstance(regen_state,dict) else {}
-    if int(state.get("regenerations",0))>=int(state.get("max",3)):
-        regen["skipped_reason"]="session_regeneration_cap"
-        return info
-    state["regenerations"]=int(state.get("regenerations",0))+1
-    if isinstance(regen_state,dict):
-        regen_state.update(state)
-    backup=raw.with_name(raw.stem+"-game-attempt1.mp4")
-    backup_wav=backup.with_suffix(".wav")
-    for src,dst in ((raw,backup),
-                    (raw.with_suffix(".wav"),backup_wav)):
-        try:dst.unlink()
-        except OSError:pass
-        try:src.replace(dst)
-        except OSError:pass
-    progress(f"{req.shot_id}：ゲーム側録画の自己採点が"
-             f"{score.get('score_out_of_10')}/10"
-             f"（重複フレーム目標0.5%未満に未達）のため、"
-             "このショットだけ1回撮り直します")
-    try:
-        info2=_record_game_side(api,player,tpl,req,raw,stop,
-                                progress,ffmpeg,ffprobe,**kwargs)
-    except Exception as exc:
-        # Restore the first (usable) take; never lose it.
-        for src,dst in ((backup,raw),
-                        (backup_wav,raw.with_suffix(".wav"))):
-            try:dst.unlink()
-            except OSError:pass
-            try:src.replace(dst)
-            except OSError:pass
-        regen.update(attempts=2,regenerated=True,kept_attempt=1,
-                     second_failure=str(exc))
-        if isinstance(info.get("game_recording"),dict):
-            info["game_recording"]["regeneration"]=regen
-        if str(exc)=="CANCELLED_NO_RETRY" or (
-                stop is not None and stop.is_set()):
-            raise
-        progress(f"{req.shot_id}：撮り直しが使えなかったため"
-                 f"最初のゲーム側録画を使います（理由：{exc}）")
-        return info
-    score2=info2.get("self_score") or {}
-    regen.update(attempts=2,regenerated=True,
-                 second_score=score2.get("score_out_of_10"))
-    first_dup=(info.get("duplicate_qa") or {}).get(
-        "duplicate_ratio")
-    second_dup=(info2.get("duplicate_qa") or {}).get(
-        "duplicate_ratio")
-    better=(score2.get("score_out_of_10",0)
-            >score.get("score_out_of_10",0) or (
-                score2.get("score_out_of_10",0)
-                ==score.get("score_out_of_10",0)
-                and second_dup is not None
-                and (first_dup is None or second_dup<first_dup)))
-    if better:
-        regen["kept_attempt"]=2
-        for path in (backup,backup_wav):
-            try:path.unlink()
-            except OSError:pass
-        if isinstance(info2.get("game_recording"),dict):
-            info2["game_recording"]["regeneration"]=regen
-        return info2
-    regen["kept_attempt"]=1
-    for src,dst in ((backup,raw),
-                    (backup_wav,raw.with_suffix(".wav"))):
-        try:dst.unlink()
-        except OSError:pass
-        try:src.replace(dst)
-        except OSError:pass
-    if isinstance(info.get("game_recording"),dict):
-        info["game_recording"]["regeneration"]=regen
     return info
 
 
@@ -1626,8 +1634,14 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     from the in-game replay alone) additionally films every
     shot the normal selection does NOT film, in this same
     session, as a tolerant "-replayonly" take with the
-    scene-chosen camera.  Selected shots reuse their normal
-    take, so together every shot has a 3D take.  A shot whose
+    scene-chosen camera.  fix63 take merging: a shot that
+    already has a normal take filmed in this session gets NO
+    dedicated replay-only take -- the normal take is shared
+    (session_info["replayonly_shots"][sid]["source"] is
+    "normal_take_shared", and capture_shots_with_multiangle()
+    hands the normal record over as that shot's replay-only
+    take).  4 shots: 14 -> 10 takes.  Together every shot
+    still has a 3D take.  A shot whose
     capture proposal is on HOLD, or whose take fails, is
     recorded in ``replayonly_failures`` and skipped -- the
     replay-only version then fills that shot with recording
@@ -1685,8 +1699,6 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     # fix56: 3 same-reason failures open the breaker for the
     # rest of this session (0153 wasted 16 takes).
     game_breaker=GameRecordingCircuitBreaker(threshold=3)
-    # fix56: bounded self-score regeneration budget/session.
-    game_regen_state={"regenerations":0,"max":3}
     if session_info is not None:
         session_info["game_recording"]={
             "enabled":game_primary,"primary":game_primary,
@@ -1806,12 +1818,20 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 session_info.setdefault("angle_meta",{})
                 session_info.setdefault("replayonly_meta",{})
                 session_info.setdefault("replayonly_shots",{})
-            # Replay-only takes: every shot gets one tolerant
-            # closer scene-camera take (fix38), so the
-            # replay-only version is all-3D and closer than
-            # the normal takes.
+            # Replay-only takes (fix63 take merging): only a
+            # shot the normal selection does NOT film in this
+            # session gets a tolerant dedicated "-replayonly"
+            # take.  A normally-filmed shot shares its normal
+            # take with the replay-only version (the fix38
+            # dedicated closer take for every shot is gone:
+            # 4 shots went 14 -> 10 takes).  A normal-take
+            # failure truncates/stops the plan, so a shared
+            # shot never silently loses its 3D take either.
             replayonly_requests={}
+            replayonly_shared={}
             if unified_replayonly:
+                normal_styles={req.shot_id:req.style
+                               for req,_entry in requests}
                 status={}
                 for row in handoff.get("shots") or []:
                     if isinstance(row,dict) \
@@ -1819,17 +1839,22 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         status[row["shot_id"]]=row
                 for shot in shots:
                     sid=shot["shot_id"]
-                    # fix38: a dedicated closer take for EVERY
-                    # shot, selected ones included (19:00
-                    # replay-only camera was too far, target a
-                    # few % of frame height).  The normal take
-                    # stays the fallback if this take fails.
-                    # Camera work carries the replay-only
-                    # version (Aimin 2026-12-12; camera-
-                    # direction / janetto research): every
-                    # shot descends while pushing in, orbiting
-                    # slowly in the same direction as the
-                    # normal takes (positive arc, angular-
+                    if sid in normal_styles:
+                        # fix63: share the normal take; do not
+                        # film a dedicated replay-only take.
+                        replayonly_shared[sid]=normal_styles[sid]
+                        if session_info is not None:
+                            session_info["replayonly_shots"][sid]={
+                                "source":"normal_take_shared",
+                                "style":normal_styles[sid]}
+                        continue
+                    # Dedicated take for a shot with no normal
+                    # take.  Camera work carries the
+                    # replay-only version (Aimin 2026-12-12;
+                    # camera-direction / janetto research):
+                    # every shot descends while pushing in,
+                    # orbiting slowly in the same direction as
+                    # the normal takes (positive arc, angular-
                     # speed cap in bind), on lolnam cinema
                     # when approved.
                     camera_params={
@@ -1838,18 +1863,16 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         "intensity":"natural",
                         # fix59: 38 -> 40 (anti-bury floor)
                         "third_elev":40.0,
-                        # fix38: 0.75x distance (third_dist
-                        # 1300 -> 975; descent/dolly factors
-                        # unchanged, so start ~1316 / end ~878
-                        # units).  Target ~15-25% of frame
-                        # height around the kill.
-                        "third_dist":900.0,  # fix49: back to pre-fix46 distance (750 filled ~48% frame height, hair cut off)
+                        # fix63: replay-only also pulled back
+                        # (900 -> 1400, kill floor 800, occupancy
+                        # kill 12-20%): 1842 was too close.
+                        "third_dist":1400.0,
                         # fix59: elev_end 34 -> 40 (was below
                         # the anti-bury elevation floor)
                         "elev_start":44.0,"elev_end":40.0,
-                        # fix58: was 1.25->0.82 (double descent
-                        # stacked on core descent, PC 1013 zoom jump)
-                        "dist_start":1.05,"dist_end":0.92}
+                        # fix63: no directional distance
+                        # multipliers (寄り倍率集約・等倍基本).
+                        }
                     entry={"shot_id":sid,"suffix":"-replayonly",
                            "tolerant":True,"key":"replayonly",
                            "label":"リプレイのみ","style":None,
@@ -1890,8 +1913,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             "source":"replayonly_take",
                             "style":req.style}
             # Film in plan order: each selected shot's normal
-            # take, its direction takes, then its replay-only
-            # take; unselected shots film replay-only only.
+            # take and its direction takes (the normal take
+            # doubles as its replay-only take, fix63);
+            # unselected shots film their dedicated
+            # replay-only take only.
             # One trajectory sampling per shot window is shared
             # by all of that shot's takes either way.
             normal_requests={req.shot_id:(req,entry)
@@ -1945,8 +1970,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             if unified_multiangle:
                 parts.append(f"方向視点{angle_total}テイク")
             if unified_replayonly:
-                parts.append("リプレイのみ用"
-                             f"{len(replayonly_requests)}テイク")
+                parts.append(
+                    "リプレイのみ用専用"
+                    f"{len(replayonly_requests)}テイク"
+                    f"＋通常共有{len(replayonly_shared)}テイク")
             progress("1回スキャンで全カメラ撮影："
                      +"＋".join(parts)
                      +"を同じセッションで撮影します"
@@ -2030,11 +2057,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # files are removed so the retake writes the same
                 # output path (no overwrite of a kept take).
                 retaken=False
-                duplicate_retaken=False
-                duplicate_first_ratio=None
-                # fix59 E: one dark/buried retake per shot with
-                # safer params; A2 floor is 700 for replay-only
-                # entries, 720 otherwise.
+                # fix63 kill distance floor 800 (replay-only
+                # also 800); no dark/duplicate retake state.
                 from .sequence_capture import (
                     KILL_DISTANCE_FLOOR,
                     REPLAYONLY_KILL_DISTANCE_FLOOR)
@@ -2042,10 +2066,6 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                     REPLAYONLY_KILL_DISTANCE_FLOOR
                     if entry.get("key")=="replayonly"
                     else KILL_DISTANCE_FLOOR)
-                dark_retaken=False
-                dark_first_qa=None
-                dark_safer_params=None
-                dark_elevation_bonus=0.0
                 force_conventional=False
                 sequence_fallback_reason=None
                 sequence_info={}
@@ -2066,173 +2086,27 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                     progress(f"{req.shot_id}：{game_fallback['reason']}")
                 elif game_primary:
                     try:
-                        info=_record_game_side_scored(
+                        info=_record_game_side(
                             api,player,tpl,req,raw,stop,progress,
                             ffmpeg,ffprobe,
                             trajectory_cache=trajectory_cache,
                             finale=(req.shot_id==last_shot_id),
                             players=roster_players,
                             recording=project.get("recording"),
-                            sync=sync,breaker=game_breaker,
-                            regen_state=game_regen_state,
-                            kill_distance_floor=kill_distance_floor,
-                            elevation_bonus_deg=dark_elevation_bonus)
-                        regen=(info.get("game_recording") or {}).get(
-                            "regeneration") or {}
-                        if regen.get("second_failure"):
-                            game_breaker.record_failure(
-                                regen["second_failure"])
-                        else:
-                            game_breaker.record_success()
+                            sync=sync,
+                            kill_distance_floor=kill_distance_floor)
+                        game_breaker.record_success()
                         if isinstance(info.get("game_recording"),dict):
                             info["game_recording"][
                                 "circuit_breaker"]=\
                                 game_breaker.diagnostics
                         _cancel(stop)
-                        dup=(info.get("duplicate_qa") or {}).get(
-                            "duplicate_ratio")
-                        if dup is not None and dup>0.05:
-                            eff=(info.get("duplicate_qa") or {}).get(
-                                "effective_fps")
-                            progress(
-                                f"警告：{req.shot_id}のゲーム側録画でも"
-                                f"重複フレームが{dup:.0%}あります"
-                                f"（実効約{eff}fps）。このまま使います")
-                            info["duplicate_qa"][
-                                "accepted_over_limit"]=True
-                        # fix59 E dark/buried gate (game-side):
-                        # one safer retake, counted against the
-                        # session regeneration budget, keeping
-                        # the brighter of the two takes.
-                        if _is_dark_take(info) and not dark_retaken:
-                            if stop is not None and stop.is_set():
-                                info["dark_qa"][
-                                    "accepted_over_limit"]=True
-                                info["dark_qa"][
-                                    "retake_skipped_reason"]="cancelled"
-                            elif int(game_regen_state.get(
-                                    "regenerations",0))>=int(
-                                    game_regen_state.get("max",3)):
-                                info["dark_qa"][
-                                    "accepted_over_limit"]=True
-                                info["dark_qa"][
-                                    "retake_skipped_reason"]=(
-                                    "session_regeneration_cap")
-                                progress(
-                                    f"{req.shot_id}：暗いフレームが"
-                                    "連続していますが、撮り直し予算"
-                                    "上限のためこのまま使います")
-                            else:
-                                dark_retaken=True
-                                dark_first_qa=dict(info["dark_qa"])
-                                game_regen_state["regenerations"]=int(
-                                    game_regen_state.get(
-                                        "regenerations",0))+1
-                                dark_safer_params=(
-                                    _apply_dark_retake_params(tpl))
-                                dark_elevation_bonus=(
-                                    DARK_RETAKE_ELEVATION_BONUS_DEG)
-                                progress(
-                                    f"{req.shot_id}：暗いフレームが"
-                                    "連続しています（カメラが地形に"
-                                    "埋まった疑い）。仰角+8度・距離"
-                                    "x1.15の安全側で1回撮り直します")
-                                backup=raw.with_name(
-                                    raw.stem+"-dark-attempt1.mp4")
-                                backup_wav=backup.with_suffix(".wav")
-                                for src,dst in (
-                                        (raw,backup),
-                                        (raw.with_suffix(".wav"),
-                                         backup_wav)):
-                                    try:dst.unlink()
-                                    except OSError:pass
-                                    try:src.replace(dst)
-                                    except OSError:pass
-                                try:
-                                    info2=_record_game_side_scored(
-                                        api,player,tpl,req,raw,stop,
-                                        progress,ffmpeg,ffprobe,
-                                        trajectory_cache=(
-                                            trajectory_cache),
-                                        finale=(
-                                            req.shot_id
-                                            ==last_shot_id),
-                                        players=roster_players,
-                                        recording=project.get(
-                                            "recording"),
-                                        sync=sync,
-                                        breaker=game_breaker,
-                                        regen_state=game_regen_state,
-                                        kill_distance_floor=(
-                                            kill_distance_floor),
-                                        elevation_bonus_deg=(
-                                            dark_elevation_bonus))
-                                except Exception as exc2:
-                                    for src,dst in (
-                                            (backup,raw),
-                                            (backup_wav,
-                                             raw.with_suffix(
-                                                 ".wav"))):
-                                        try:dst.unlink()
-                                        except OSError:pass
-                                        try:src.replace(dst)
-                                        except OSError:pass
-                                    _annotate_dark_retake(
-                                        info,dark_first_qa,1,
-                                        dark_safer_params,
-                                        second_failure=exc2)
-                                    if str(exc2)=="CANCELLED_NO_RETRY" or (
-                                            stop is not None
-                                            and stop.is_set()):
-                                        raise
-                                    progress(
-                                        f"{req.shot_id}：暗フレーム"
-                                        "撮り直しが使えなかったため"
-                                        "最初のテイクを使います"
-                                        f"（理由：{exc2}）")
-                                else:
-                                    qa2=info2.get("dark_qa") or {}
-                                    brighter=(
-                                        not qa2.get("buried_dark")
-                                        or (qa2.get(
-                                                "max_consecutive_dark",
-                                                99)
-                                            <dark_first_qa.get(
-                                                "max_consecutive_dark",
-                                                99))
-                                        or (qa2.get(
-                                                "max_consecutive_dark",
-                                                99)
-                                            ==dark_first_qa.get(
-                                                "max_consecutive_dark",
-                                                99)
-                                            and (qa2.get(
-                                                    "min_mean_luma")
-                                                 or 0)
-                                            >(dark_first_qa.get(
-                                                "min_mean_luma")
-                                              or 0)))
-                                    if brighter:
-                                        for path in (backup,
-                                                     backup_wav):
-                                            try:path.unlink()
-                                            except OSError:pass
-                                        info=_annotate_dark_retake(
-                                            info2,dark_first_qa,2,
-                                            dark_safer_params)
-                                    else:
-                                        for src,dst in (
-                                                (backup,raw),
-                                                (backup_wav,
-                                                 raw.with_suffix(
-                                                     ".wav"))):
-                                            try:dst.unlink()
-                                            except OSError:pass
-                                            try:src.replace(dst)
-                                            except OSError:pass
-                                        info=_annotate_dark_retake(
-                                            info,dark_first_qa,1,
-                                            dark_safer_params)
+                        # fix63: duplicate/dark are deterministic
+                        # -- accept with verdict recorded, never
+                        # retake (dark game takes already switched
+                        # to conventional inside validation).
+                        _accept_defect_warnings(
+                            info,req.shot_id,progress)
                     except Exception as exc:
                         if str(exc)=="CANCELLED_NO_RETRY" or (
                                 stop is not None and stop.is_set()):
@@ -2290,85 +2164,19 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                 trajectory_cache=trajectory_cache,
                                 finale=(req.shot_id==last_shot_id),
                                 players=roster_players,
-                                kill_distance_floor=kill_distance_floor,
-                                elevation_bonus_deg=dark_elevation_bonus)
+                                kill_distance_floor=kill_distance_floor)
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
                         info["sequence_camera"]=sequence_info
-                        # fix59 E dark/buried gate (conventional):
-                        # one safer retake in this same loop,
-                        # checked before the duplicate retake so
-                        # the safer params get their chance first.
-                        if _is_dark_take(info) and not dark_retaken:
-                            if stop is not None and stop.is_set():
-                                info["dark_qa"][
-                                    "accepted_over_limit"]=True
-                                info["dark_qa"][
-                                    "retake_skipped_reason"]="cancelled"
-                            else:
-                                dark_retaken=True
-                                dark_first_qa=dict(info["dark_qa"])
-                                dark_safer_params=(
-                                    _apply_dark_retake_params(tpl))
-                                dark_elevation_bonus=(
-                                    DARK_RETAKE_ELEVATION_BONUS_DEG)
-                                progress(
-                                    f"{req.shot_id}：暗いフレームが"
-                                    "連続しています（カメラが地形に"
-                                    "埋まった疑い）。仰角+8度・距離"
-                                    "x1.15の安全側で1回撮り直します")
-                                for failed in (raw,
-                                               raw.with_suffix(".wav")):
-                                    try:failed.unlink()
-                                    except FileNotFoundError:pass
-                                info=None  # dark retake loop guard
-                                continue
-                        if dark_retaken and dark_first_qa is not None \
-                                and isinstance(info.get("dark_qa"),dict) \
-                                and "retake" not in info["dark_qa"]:
-                            _annotate_dark_retake(
-                                info,dark_first_qa,2,
-                                dark_safer_params)
-                        dup=(info.get("duplicate_qa") or {}).get(
-                            "duplicate_ratio")
-                        if dup is not None and dup>0.05:
-                            if not duplicate_retaken and not (
-                                    stop is not None
-                                    and stop.is_set()):
-                                duplicate_retaken=True
-                                duplicate_first_ratio=dup
-                                progress(
-                                    f"{req.shot_id}の重複フレームが"
-                                    f"{dup:.0%}（目安5%未満）のため、"
-                                    "このショットだけ1回撮り直します")
-                                for failed in (raw,
-                                               raw.with_suffix(".wav")):
-                                    try:failed.unlink()
-                                    except FileNotFoundError:pass
-                                info=None  # fix51: retake loop guard
-                                continue
-                            eff=(info.get("duplicate_qa") or {}).get(
-                                "effective_fps")
-                            progress(
-                                f"警告：{req.shot_id}の重複フレームは"
-                                f"{dup:.0%}のままです（実効約{eff}fps、"
-                                "撮り直し後も改善せず）。"
-                                + ("実効30fps未満のため滑らかさは"
-                                   "大きく落ちます。撮影負荷"
-                                   "（解像度／他アプリ）を確認して"
-                                   "ください。" if eff is not None
-                                   and eff < 30 else
-                                   "このまま使います。"))
-                            info["duplicate_qa"]["accepted_over_limit"]=True
-                            if eff is not None and eff < 30:
-                                info["duplicate_qa"][
-                                    "below_30fps"]=True
-                        if duplicate_retaken and isinstance(
-                                info.get("duplicate_qa"),dict):
-                            info["duplicate_qa"]["retaken"]=True
-                            info["duplicate_qa"][
-                                "first_duplicate_ratio"]=(
-                                duplicate_first_ratio)
+                        # fix63: accept deterministic defects
+                        # with warnings; no dark/duplicate retake.
+                        _accept_defect_warnings(
+                            info,req.shot_id,progress)
+                        timings=dict(info.get("phase_timings") or {})
+                        seq_timings=(sequence_info.get(
+                            "phase_timings") or {})
+                        timings.update(seq_timings)
+                        info["phase_timings"]=timings
                         break
                     except CaptureSyncOffsetError as exc:
                         if retaken or (stop is not None and stop.is_set()):
@@ -2460,8 +2268,6 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                     info.get("game_recording")
                 session_info["game_recording"][
                     "circuit_breaker"]=game_breaker.diagnostics
-                session_info["game_recording"][
-                    "regeneration_state"]=dict(game_regen_state)
             info["camera_style"]=req.style
             info["camera_reason"]=req.camera_reason
             if entry.get("label"):
@@ -2472,6 +2278,16 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # Shared dict: restore() in finally updates the
                 # outcome in place, so the manifest QA shows it.
                 info["render_fx"]=fx_session.diagnostics
+            # fix63 phase timing log (担当範囲): where this
+            # take's wall-clock went, in the log + diagnostics.
+            _timings=info.get("phase_timings") or {}
+            if _timings:
+                progress(
+                    f"{req.shot_id}{suffix}工程時間："
+                    +"／".join(
+                        f"{k.replace('_seconds','')}={v:.1f}s"
+                        for k,v in _timings.items()
+                        if isinstance(v,(int,float))))
             results[req.shot_id+suffix]={"video":raw.name,"audio":raw.with_suffix(".wav").name,"qa":info}
     finally:
         try:
@@ -2660,9 +2476,13 @@ def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
     every shot the normal selection does not film, in the
     same session, and returns it under "replayonly":
     {"takes": {shot_id: record}, "failures": [...],
-    "shots": {shot_id: {"source": ...}}} -- selected shots
-    reuse their normal take, so normal + replayonly takes
-    cover every shot in 3D.  A failed replay-only take is
+    "shots": {shot_id: {"source": ...}}}.  fix63 take
+    merging: a normally-filmed shot is NOT filmed again --
+    its normal record is handed over as its replay-only take
+    (same video/audio files, "shots" source
+    "normal_take_shared"), so normal + replayonly takes
+    cover every shot in 3D with fewer takes (4 shots:
+    14 -> 10).  A failed dedicated replay-only take is
     recorded and skipped, never fatal."""
     opts=validate_capture_options(options)
     empty={"takes":{},"failures":[],"shots":{}}
@@ -2701,9 +2521,24 @@ def capture_shots_with_multiangle(project,plan,options,root,ffmpeg,ffprobe,*,
         progress(f"複数視点：方向視点{filmed}テイク撮影できました"
                  "（通常テイクと同じ1回のスキャンで撮影）")
     if replayonly:
-        progress("リプレイのみ版：通常ショット"
-                 f"{len(replayonly_takes)}テイク撮影できました"
-                 "（通常テイクと同じ1回のスキャンで撮影）")
+        # fix63: hand the normal record over as the
+        # replay-only take of every shared shot that was
+        # actually filmed (a truncated/failed normal take
+        # leaves no record, so nothing is shared for it).
+        replayonly_shots=session_info.get("replayonly_shots") or {}
+        shared=0
+        for sid,row in replayonly_shots.items():
+            if (isinstance(row,dict)
+                    and row.get("source")=="normal_take_shared"
+                    and sid in normal
+                    and sid not in replayonly_takes):
+                replayonly_takes[sid]=dict(normal[sid])
+                shared+=1
+        dedicated=len(replayonly_takes)-shared
+        progress("リプレイのみ版：専用"
+                 f"{dedicated}テイク撮影＋通常テイク共有"
+                 f"{shared}テイク（通常テイクと同じ1回の"
+                 "スキャンで撮影）")
     return {"normal":normal,
             "multiangle":{"takes":takes,"failures":failures,
                           "shots":session_info.get("shots") or {}},

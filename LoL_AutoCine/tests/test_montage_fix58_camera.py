@@ -44,11 +44,17 @@ class LimiterTest(unittest.TestCase):
         dist = [1650.0 if i / 30 < 2.0 else 957.0
                 for i in range(121)]
         times, limited, rows = _solve_distances(dist, [3.0])
-        self.assertLessEqual(_max_log_rate(times, limited),
-                             DIST_LOG_RATE_MAX + 0.01)
-        # Kill framing: occupancy ceiling (25% at FOV 60).
-        self.assertLessEqual(limited[90], 700.0)  # fix61 calm rate
-        self.assertGreaterEqual(rows[90]["occupancy"], 0.20)
+        # Hard band/floor is re-applied after the rate cap
+        # (framing/floor wins by design), so the band-top
+        # transition may exceed DIST_LOG_RATE_MAX; it must
+        # still be a bounded ramp, never a jump.
+        self.assertLessEqual(_max_log_rate(times, limited), 0.60)
+        # fix63 kill framing: occupancy band 12-20% and the
+        # 800 kill distance floor (the old 25% ceiling /
+        # sub-700 kill distance was the too-close framing).
+        self.assertGreaterEqual(limited[90], 800.0)
+        self.assertTrue(0.12 <= rows[90]["occupancy"] <= 0.20,
+                        rows[90])
         self.assertLess(limited[0], 1650.0)
 
     def test_steep_curve_rate_capped_kill_in_band(self):
@@ -58,15 +64,21 @@ class LimiterTest(unittest.TestCase):
         times, limited, rows = _solve_distances(dist, [4.0])
         self.assertLessEqual(_max_log_rate(times, limited),
                              DIST_LOG_RATE_MAX + 0.01)
-        self.assertGreaterEqual(rows[-1]["occupancy"], 0.20)  # fix61 calm rate
+        # fix63 kill occupancy band is 12-20%.
+        self.assertTrue(0.12 <= rows[-1]["occupancy"] <= 0.20,
+                        rows[-1])
 
     def test_gentle_curve_start_unchanged(self):
         dist = [1000.0 * math.exp(-0.05 * (i / 30))
                 for i in range(121)]
         times, limited, _rows = _solve_distances(dist, [4.0])
-        self.assertAlmostEqual(limited[0], 1000.0, delta=10.0)
+        # fix63: desired 1000 at FOV60 is 15.6% occupancy,
+        # above the normal band top (14%), so the start is
+        # pushed to the band-top distance ~1114, then the
+        # gentle curve is followed without a jump.
+        self.assertAlmostEqual(limited[0], 1113.5, delta=10.0)
         self.assertLessEqual(_max_log_rate(times, limited),
-                             DIST_LOG_RATE_MAX + 0.01)
+                             0.60)  # hard band wins over rate cap
 
     def test_diagnostics_keys(self):
         samples = [(float(i), (0.0, 0.0, 0.0)) for i in range(5)]
@@ -78,10 +90,18 @@ class LimiterTest(unittest.TestCase):
         for key in ("effective_distance_start",
                     "effective_distance_kill",
                     "effective_distance_min",
+                    "effective_occupancy_min",
+                    "effective_occupancy_mean",
+                    "effective_occupancy_max",
                     "solver", "qa_gate", "qa_gate_csv",
-                    "segment_start_anchor"):
+                    "key_mode", "key_interval_seconds"):
             self.assertIn(key, diag)
-        self.assertEqual(diag["solver"], "spherical_fix61")
+        self.assertEqual(diag["solver"], "spherical_fix63")
+        self.assertEqual(diag["key_mode"],
+                         "quasi_dense_linear_fix63")
+        # fix63: no segment-start anchor delay.
+        self.assertNotIn("segment_start_anchor", diag)
+        self.assertTrue(diag["first_key_direct_set"])
 
 
 class _Plan:
@@ -172,7 +192,11 @@ class ConstantsTest(unittest.TestCase):
         self.assertEqual(kill_weight(0.0, [3.0]), 0.0)
 
     def test_sequence_fov_bonus_scoped(self):
-        self.assertEqual(sc.SEQUENCE_FOV_BONUS, 2.0)
+        # fix63: no FOV bonus; plan FOV is clamped to 55-60
+        # and the solver sees the real FOV.
+        self.assertEqual(sc.SEQUENCE_FOV_BONUS, 0.0)
+        self.assertEqual(sc.SEQUENCE_FOV_MIN_DEG, 55.0)
+        self.assertEqual(sc.SEQUENCE_FOV_MAX_DEG, 60.0)
         self.assertEqual(FIXED_AUTO_FOV_BONUS, 8.0)
 
 

@@ -224,10 +224,12 @@ class ContrastTests(unittest.TestCase):
         self.assertEqual(max(scores), scores[-1])
 
     def test_shot_length_density(self):
+        # fix63 standard single-kill shot: about 2.4-3.0s
+        # (pre 1.5 + post 1.2, varied by energy/index cycle).
         for index in range(8):
             for energy in (0.0, 0.5, 1.0):
                 value = target_shot_seconds(["kill"], energy, index)
-                self.assertTrue(3.2 <= value <= 3.8, value)
+                self.assertTrue(2.4 <= value <= 3.0, value)
         self.assertGreater(
             target_shot_seconds(["kill", "kill"], 0.5, 1),
             target_shot_seconds(["kill"], 0.5, 1))

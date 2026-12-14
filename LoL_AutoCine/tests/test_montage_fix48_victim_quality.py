@@ -55,13 +55,18 @@ class VictimFramingTests(unittest.TestCase):
                for k in seq["cameraPosition"]}
         # Away from kill: target-centred.
         self.assertAlmostEqual(pos[2]["x"], 0.0, delta=30)
-        # At kill: midpoint x=600, pulled back (offset scaled).
-        self.assertLess(pos[10]["x"], 400.0)  # fix61 centre clamp, subject priority
+        # At kill: focus is the killer/victim midpoint x=600.
+        # fix63 removed the centre clamp that dragged focus
+        # back toward the subject (it invalidated the framing
+        # distance and pushed the victim out of frame).
+        self.assertAlmostEqual(pos[10]["x"], 600.0, delta=30)
         dist = math.sqrt(pos[10]["y"] ** 2
                          + (pos[10]["z"]) ** 2)
-        # fix60 framing pull-back, capped by occupancy band:
-        # pulled past the plain 1000 plan distance, not 1.5x.
-        self.assertLessEqual(dist, 1100.0)  # fix61 occupancy cap
+        # fix63 framing pull-back is uncapped (no distance
+        # ceiling / occupancy lower bound): the camera goes
+        # at least the plain 1000 plan distance so both
+        # champions stay inside the screen margin.
+        self.assertGreaterEqual(dist, 950.0)
         # Elevation floor 40deg.
         elev = math.degrees(math.atan2(
             pos[10]["y"], abs(pos[10]["z"])))

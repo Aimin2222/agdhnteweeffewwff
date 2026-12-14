@@ -79,12 +79,16 @@ MODEST_FX = {
     "depthFogStart": 2800.0,
     "depthFogEnd": 6500.0,
     "depthFogIntensity": 0.08,  # fix46: fog/haze/glow triple-stack cut
-    "depthFogColor": {"r": 0.58, "g": 0.66, "b": 0.70, "a": 1.0},
+    # fix63 janetto warmth: fog colour was blue-grey
+    # (b>r), the exact cast the grade work kept fighting;
+    # the LTK FINALE reference measures R/B 1.16 with warm
+    # haze.  Same intensity, warm-neutral colour only.
+    "depthFogColor": {"r": 0.72, "g": 0.65, "b": 0.55, "a": 1.0},
     "heightFogEnabled": False,  # fix46: one fog layer cut
     "heightFogStart": 100.0,
     "heightFogEnd": 1400.0,
     "heightFogIntensity": 0.0,  # fix46 layer cut
-    "heightFogColor": {"r": 0.56, "g": 0.63, "b": 0.67, "a": 1.0},
+    "heightFogColor": {"r": 0.70, "g": 0.63, "b": 0.54, "a": 1.0},
     "depthOfFieldEnabled": True,
     "depthOfFieldDebug": False,
     "depthOfFieldCircle": 2.5,  # fix46: was 6.0, edges melted

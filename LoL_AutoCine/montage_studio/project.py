@@ -385,13 +385,27 @@ def _select_music_section(project, selected, prefs, music, music_info, ffmpeg, p
         if not 0 <= t < file_duration:
             raise PlanError("クライマックス時刻は楽曲の範囲内で入力してください")
         result = replace(result, method="ENERGY_RISE_PLATEAU", drop_time=t)
-    start, sec = choose_music_section(file_duration, result, want)
+    # fix63: pass the whole-file energy curve so the
+    # no-clear-climax fallback picks the highest-energy
+    # window instead of always the (often quiet) head of
+    # the song.  energy_curve() bins are 0.5s, matching
+    # choose_music_section's default energy_step.
+    start, sec = choose_music_section(
+        file_duration, result, want, energy=energy)
     fallback = result.method != "ENERGY_RISE_PLATEAU"
     if fallback:
+        # The reason names the section actually chosen: the
+        # head only when the loudest window really is there
+        # (e.g. a flat song ties to the earliest window).
+        section_text = (
+            "先頭からの区間" if start <= 0.01 else
+            f"一番音量の高い区間（楽曲 {_mmss(start)}〜"
+            f"{_mmss(start + sec)}）")
         if result.method == "TOO_SHORT":
-            reason = "楽曲が短いため、先頭からの区間を使いました"
+            reason = f"楽曲が短いため、{section_text}を使いました"
         else:
-            reason = "はっきりした盛り上がりが見つからなかったため、先頭からの区間を使いました"
+            reason = ("はっきりした盛り上がりが見つからなかった"
+                      f"ため、{section_text}を使いました")
     else:
         target = result.drop_time if result.drop_time is not None else result.climax_start
         reason = (f"楽曲 {_mmss(start)}〜{_mmss(start + sec)}"
@@ -624,8 +638,17 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
             # Only adapt coarse shot pacing, not the reference's frames or style identity.
             if stats.median_candidate_interval and "pre" not in overrides and "post" not in overrides:
                 pace=max(.80,min(1.30,stats.median_candidate_interval/(prefs.pre+prefs.post)))
-                prefs=replace(prefs,pre=round(min(5.0,prefs.pre*pace),3),post=round(min(1.0,prefs.post*pace),3))
+                # fix63: the old post cap (1.0s) predates the
+                # 1.2s standard post-roll and crushed it even
+                # at pace 1.0 whenever a reference was
+                # registered.  Scale both rolls by the same
+                # pace, capped only by the Preferences ranges
+                # (pre <= 5, post <= 3); importance_lengths()
+                # still caps the per-scene post at 3.0.
+                prefs=replace(prefs,pre=round(min(5.0,prefs.pre*pace),3),post=round(min(3.0,prefs.post*pace),3))
                 reference_report["pace_scale"]=round(pace,3)
+                reference_report["pace_pre_seconds"]=prefs.pre
+                reference_report["pace_post_seconds"]=prefs.post
     start, sec, section_result=_select_music_section(
         project,selected,prefs,music,music_info,ffmpeg,progress)
     # fix39: a section outside the file (stale preset values, a

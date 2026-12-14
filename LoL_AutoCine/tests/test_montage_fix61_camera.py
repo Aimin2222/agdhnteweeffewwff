@@ -34,17 +34,26 @@ def solve(victim_far=True, dash=False):
 
 
 class Fix61(unittest.TestCase):
-    def test_occupancy_hard_cap_despite_far_victim(self):
+    def test_framing_pullback_despite_occupancy_band(self):
+        # fix63 reverses the fix61 hard cap: victim framing
+        # is the hard constraint and occupancy is an upper
+        # bound only, so a far victim pulls the camera back
+        # below the band instead of leaving the frame.
         _, _, rows, diag = solve()
         self.assertGreater(diag["framing_required_distance_max"], 1500)
+        self.assertIsNone(diag["distance_ceiling"])
         for row in rows:
             w = row["kill_weight"]
-            lo = 0.15 + w * 0.10
-            self.assertGreaterEqual(row["occupancy"], lo * 0.85, row)
+            hi = 0.14 + w * 0.06
+            self.assertLessEqual(row["occupancy"], hi + 0.01, row)
 
-    def test_centre_offset_clamped(self):
+    def test_centre_offset_within_framing_margin(self):
+        # fix63: focus is the killer/victim blend exactly
+        # (no centre clamp dragging it back); the subject
+        # stays inside the 15% screen margin, i.e. centre
+        # offset <= 0.70 of the half-frame.
         _, _, rows, _ = solve()
-        self.assertLessEqual(max(r["centre_offset"] for r in rows), 0.21)
+        self.assertLessEqual(max(r["centre_offset"] for r in rows), 0.70)
 
     def test_occlusion_offset_capped(self):
         off, scores = choose_occlusion_yaw_offset(
@@ -115,6 +124,17 @@ class Fix61Flicker(unittest.TestCase):
         self.assertFalse(analyze_frame_flicker(frames)["flicker"])
 
     def test_detach_before_recording(self):
-        text = (ROOT / "montage_studio" / "live_capture.py").read_text(
-            encoding="utf-8")
-        self.assertIn("cameraAttached=False", text)
+        # fix63: selection is cleared entirely (selectionName
+        # "", cameraAttached=False, cameraMode="fps") before
+        # the one sequence POST, in sequence_capture; the
+        # live_capture paths wire it in and restore after.
+        seq = (ROOT / "montage_studio"
+               / "sequence_capture.py").read_text(encoding="utf-8")
+        self.assertIn("cameraAttached=False", seq)
+        self.assertIn('selectionName=""', seq)
+        self.assertIn('cameraMode="fps"', seq)
+        live = (ROOT / "montage_studio"
+                / "live_capture.py").read_text(encoding="utf-8")
+        self.assertIn("clear_camera_selection(api)", live)
+        self.assertIn("SequenceApiProxy(api,sequence)", live)
+        self.assertIn("restore_camera_selection", live)

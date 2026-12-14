@@ -68,8 +68,9 @@ def _strafing_samples(seed=11, seconds=8.0):
 
 class SequenceSmoothnessTests(unittest.TestCase):
     def test_default_key_step_is_dense(self):
-        # fix62: dense solve internally, sparse keys POSTed
-        # (lolnam style); 8s shot is a handful of keys.
+        # fix63: dense solve internally, quasi-dense linear
+        # keys POSTed (0.10-0.25s grid, ~0.15s target); an 8s
+        # shot is ~54 keys, not 60Hz and not fix62 sparse.
         self.assertLessEqual(KEY_STEP_SECONDS, 1.0 / 30.0 + 1e-9)
         samples, _ = _strafing_samples()
         diag = {}
@@ -77,9 +78,15 @@ class SequenceSmoothnessTests(unittest.TestCase):
                                        100.0, 108.0,
                                        diagnostics=diag)
         self.assertGreater(diag["dense_key_count"], 200)
-        self.assertLess(len(seq["cameraPosition"]), 30)
-        self.assertEqual(diag["sparse_key_count"],
+        self.assertTrue(40 < len(seq["cameraPosition"]) < 70,
+                        len(seq["cameraPosition"]))
+        self.assertEqual(diag["key_count"],
                          len(seq["cameraPosition"]))
+        self.assertEqual(diag["key_mode"],
+                         "quasi_dense_linear_fix63")
+        interval = diag["key_interval_seconds"]
+        self.assertGreaterEqual(interval["min"], 0.10 - 1e-9)
+        self.assertLessEqual(interval["max"], 0.25 + 1e-9)
 
     def test_dense_keys_cut_velocity_steps(self):
         # fix62: sparse smoothStep keys; velocity steps are
@@ -94,14 +101,19 @@ class SequenceSmoothnessTests(unittest.TestCase):
         # camera deviation from target+offset stays a few % of
         # the ~950-unit framing distance even through a dash.
         samples, truth = _strafing_samples()
-        seq = build_sequence_keyframes(samples, FakePlan(),
-                                       100.0, 108.0)
+        # fix63 occupancy band: at FOV60 the normal band top
+        # (14%) needs distance >= ~1114, so the desired offset
+        # is scaled to that distance; a closer desired offset
+        # is pulled back by design, not a centre deviation.
+        seq = build_sequence_keyframes(
+            samples, FakePlan(offset=(0.0, 700.0, -875.0)),
+            100.0, 108.0)
         deviations = []
         for key in seq["cameraPosition"]:
             px, pz = truth(key["time"] - 100.0)
             deviations.append(math.hypot(
                 key["value"]["x"] - px,
-                key["value"]["z"] - pz + 750.0))
+                key["value"]["z"] - pz + 875.0))
         rms = math.sqrt(sum(d * d for d in deviations)
                         / len(deviations))
         self.assertLess(rms, 40.0)  # fix61 stronger smoothing
@@ -144,10 +156,11 @@ class SequenceSmoothnessTests(unittest.TestCase):
         samples, _ = _strafing_samples()
         stats = keyframe_smoothness(build_sequence_keyframes(
             samples, FakePlan(), 100.0, 108.0))
-        self.assertLess(stats["position_keyframes"], 30)  # fix62 sparse
-        # fix62 sparse: mean key step is sub-second, not 60Hz.
-        self.assertGreater(stats["key_step_seconds"], 0.1)
-        self.assertLessEqual(stats["key_step_seconds"], 0.76)
+        # fix63 quasi-dense: ~54 keys for 8s, mean step in
+        # the 0.10-0.25s band (not 60Hz, not fix62 sparse).
+        self.assertTrue(40 < stats["position_keyframes"] < 70)
+        self.assertGreaterEqual(stats["key_step_seconds"], 0.10)
+        self.assertLessEqual(stats["key_step_seconds"], 0.25)
         self.assertEqual(keyframe_smoothness({}),
                          {"position_keyframes": 0})
 

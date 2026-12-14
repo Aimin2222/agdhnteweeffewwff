@@ -1,6 +1,7 @@
 """Local FFmpeg render and objective QA. No changes to existing AutoCine recorder."""
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -1374,15 +1375,60 @@ def cached_nvenc_profile_name(ffmpeg):
     return profile[0] if cached.get("ok") and profile else None
 
 
+# fix63 common-processing cache: the two versions (and the
+# plan check before them) probe the same music/recording and
+# decode the same music for beat analysis.  Results are
+# cached by file identity (path + size + mtime_ns), so a
+# changed file always misses; production inputs are
+# immutable while a job runs.  Bounded and lock-guarded
+# (segment renders probe from worker threads).
+_PROBE_CACHE={}
+_DECODE_CACHE={}
+_CACHE_LOCK=threading.Lock()
+_CACHE_MAX=16
+
+
+def _file_identity(path):
+    try:
+        stat=Path(path).stat()
+    except OSError:
+        return None
+    return (str(Path(path).resolve()),stat.st_size,stat.st_mtime_ns)
+
+
+def _cache_get(cache,key):
+    if key is None:
+        return None
+    with _CACHE_LOCK:
+        return cache.get(key)
+
+
+def _cache_put(cache,key,value):
+    if key is None:
+        return
+    with _CACHE_LOCK:
+        if len(cache)>=_CACHE_MAX:
+            cache.pop(next(iter(cache)))
+        cache[key]=value
+
+
 def probe(path, ffprobe, count=False):
     if path is None or (isinstance(path,str) and not path.strip()):
         raise MediaError("調べるファイルのパスが空です")
     if not ffprobe or (isinstance(ffprobe,str) and not ffprobe.strip()):
         raise MediaError("ffprobe が指定されていません")
+    identity=_file_identity(path)
+    key=(identity,str(ffprobe),bool(count)) if identity else None
+    cached=_cache_get(_PROBE_CACHE,key)
+    if cached is not None:
+        # Deep-copy via JSON round-trip: callers may mutate.
+        return json.loads(json.dumps(cached))
     cmd=[ffprobe,"-v","error","-protocol_whitelist","file,pipe","-show_streams","-show_format","-of","json"]
     if count:cmd+=["-count_frames"]
     p=call(cmd+[str(path)],timeout=1200 if count else 60)
-    return json.loads(p.stdout)
+    result=json.loads(p.stdout)
+    _cache_put(_PROBE_CACHE,key,result)
+    return json.loads(json.dumps(result))
 
 
 def stream(data,kind):
@@ -1419,21 +1465,35 @@ def decode_pcm(path, ffmpeg, seconds, start=0.):
     start=_finite_number(start,"PCMデコード開始位置")
     if not 0.5 <= seconds <= 900 or start < 0:
         raise MediaError("PCMデコード範囲は0.5〜900秒です")
+    identity=_file_identity(path)
+    key=("pcm",identity,str(ffmpeg),seconds,start) if identity else None
+    cached=_cache_get(_DECODE_CACHE,key)
+    if cached is not None:
+        return cached.copy()
     p = call([ffmpeg, "-hide_banner", "-v", "error", "-nostdin", "-ss", f"{start:.9f}", "-protocol_whitelist", "file,pipe", "-i", path,
               "-t", f"{seconds:.9f}", "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "11025",
               "-f", "f32le", "-"], timeout=180)
-    return np.frombuffer(p.stdout, dtype="<f4")
+    pcm=np.frombuffer(p.stdout, dtype="<f4")
+    _cache_put(_DECODE_CACHE,key,pcm)
+    return pcm.copy()
 
 
 def decode_music(path,ffmpeg,seconds,start=0.):
     seconds=_finite_number(seconds,"楽曲分析秒数")
     start=_finite_number(start,"楽曲分析開始位置")
     if not 4<=seconds<=900 or start<0:raise MediaError("楽曲分析範囲は4〜900秒です")
-    p=call([ffmpeg,"-hide_banner","-v","error","-nostdin","-ss",f"{start:.9f}","-protocol_whitelist","file,pipe","-i",path,
-            "-t",f"{seconds:.9f}","-map","0:a:0","-vn","-ac","1","-ar","11025",
-            "-f","f32le","-"],timeout=180)
-    pcm=np.frombuffer(p.stdout,dtype="<f4")
-    return analyze_pcm(pcm)
+    # fix63: one decode path (decode_pcm, cached) plus a
+    # cached beat analysis -- both versions and any re-plan
+    # of the same track reuse them instead of re-decoding
+    # and re-analysing the whole song.
+    identity=_file_identity(path)
+    key=("music",identity,str(ffmpeg),seconds,start) if identity else None
+    cached=_cache_get(_DECODE_CACHE,key)
+    if cached is not None:
+        return copy.deepcopy(cached)
+    result=analyze_pcm(decode_pcm(path,ffmpeg,seconds,start))
+    _cache_put(_DECODE_CACHE,key,result)
+    return copy.deepcopy(result)
 
 
 def _sec(n):return f"{n/FPS:.9f}"
@@ -1540,7 +1600,11 @@ def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
         "duration":abs(vd-exp)<=.05,"av_duration":abs(ad-vd)<=.08,
         "aac_stereo":a.get("codec_name")=="aac" and a.get("channels")==2 and a.get("sample_rate")=="48000"}
     # Decode both tracks with -xerror, and measure audio peak/mean.
-    q=call([ffmpeg,"-hide_banner","-v","info","-xerror","-nostdin","-protocol_whitelist","file,pipe","-i",path,"-map","0:v:0","-map","0:a:0","-af","volumedetect","-f","null","-"],timeout=1200)
+    # fix63: loudnorm analysis rides the same decode pass
+    # (volumedetect first, so peak/mean describe the file as
+    # written), so correct_loudness no longer needs its own
+    # full-file measurement pass afterwards.
+    q=call([ffmpeg,"-hide_banner","-v","info","-xerror","-nostdin","-protocol_whitelist","file,pipe","-i",path,"-map","0:v:0","-map","0:a:0","-af","volumedetect,loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json","-f","null","-"],timeout=1200)
     log=q.stderr.decode("utf-8","replace")
     peak=re.findall(r"max_volume:\s*(-?(?:\d+(?:\.\d+)?|inf)) dB",log)
     mean=re.findall(r"mean_volume:\s*(-?(?:\d+(?:\.\d+)?|inf)) dB",log)
@@ -1550,7 +1614,16 @@ def verify_output(path,expected_frames,ffmpeg,ffprobe,aspect="16:9"):
     if not all(checks.values()):raise MediaError("output QA HOLD: "+json.dumps(checks))
     return {"status":"PASS_OBJECTIVE_MEDIA_QA","checks":checks,"frames":frames,
             "fps":fps,"video_seconds":vd,"audio_seconds":ad,"audio_peak_db":peak_db,
-            "audio_mean_db":mean_db,"aspect":aspect,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
+            "audio_mean_db":mean_db,"loudness_lufs":_loudnorm_input_i(log),
+            "aspect":aspect,"visual_quality":"NOT_RUN_REAL_LOL","game_audio_isolation":"NOT_RUN"}
+
+
+def _loudnorm_input_i(log):
+    found=re.findall(r'"input_i"\s*:\s*"(-?[0-9]+(?:\.[0-9]+)?)"',log)
+    if not found:
+        return None
+    value=float(found[-1])
+    return value if np.isfinite(value) and -70.0<value<0.0 else None
 
 # fix43 loudness second pass (0026 measured -12.7 LUFS against
 # the -14 single-pass loudnorm target; 2301 -12.5): single-pass
@@ -1570,21 +1643,20 @@ def measure_loudness_lufs(path,ffmpeg):
                 "-map","0:a:0","-af",
                 "loudnorm=I=-14:TP=-1.0:LRA=11:print_format=json",
                 "-f","null","-"],timeout=600)
-        log=q.stderr.decode("utf-8","replace")
-        found=re.findall(r'"input_i"\s*:\s*"(-?[0-9]+(?:\.[0-9]+)?)"',log)
-        if not found:
-            return None
-        value=float(found[-1])
-        return value if np.isfinite(value) and -70.0<value<0.0 else None
+        return _loudnorm_input_i(q.stderr.decode("utf-8","replace"))
     except Exception:
         return None
 
-def correct_loudness(path,ffmpeg,target=AUDIO_TARGET_LUFS):
+def correct_loudness(path,ffmpeg,target=AUDIO_TARGET_LUFS,measured=None):
     """Measure + linear-gain correct candidate in place.
 
     Returns a QA dict; never raises.  Correction is clamped to
-    +-6dB and skipped within 0.3dB of target."""
-    measured=measure_loudness_lufs(path,ffmpeg)
+    +-6dB and skipped within 0.3dB of target.  `measured`
+    (fix63) is a loudness value already taken from this exact
+    file by verify_output's decode pass; when given, the
+    separate measurement pass is skipped."""
+    if measured is None:
+        measured=measure_loudness_lufs(path,ffmpeg)
     if measured is None:
         return {"loudness_lufs":None,"loudness_correction_db":0.0,
                 "loudness_status":"measure_failed"}

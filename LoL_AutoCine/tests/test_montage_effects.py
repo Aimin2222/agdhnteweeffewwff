@@ -186,7 +186,7 @@ class EffectFilterTests(unittest.TestCase):
             "glint": "unsharp=lx=5:ly=5:la=0.350",
             "vr_light_leak": "colorize=hue=28:saturation=0.85"
                              ":lightness=0.62:mix=0.048",
-            "bars": "drawbox=x=0:y=0:w=iw:h=ih*0.007",
+            "bars": "drawbox=x=0:y=0:w=iw:h=ih*0.060",  # fix63 default 0.50
         }
         for name, fragment in cases.items():
             with self.subTest(effect=name):

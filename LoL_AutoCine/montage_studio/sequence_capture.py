@@ -18,11 +18,15 @@ sequence のカメラは絶対座標のみで対象追従できないため、�
    でキーフレーム列を作る。ここではまだ POST しない（撮影本体の
    基準座標取得を sequence が壊すため。PC 2026-12-12）。
 2. 撮影本体へは実 api の代わりに ``SequenceApiProxy(api, sequence)``
-   を渡す。プロキシは再生中の最初の姿勢書込みで sequence を POST し、
-   以後の姿勢 set_render を落とすので、sequence の補間と 60Hz 書込みが
-   競合しない。HUD 等の書込みはそのまま通る。一時停止で解除する。
-3. 撮影終了後（成功・失敗とも）に ``clear_sequence`` で解除する。
-   どこかで例外が出たら中央が従来方式へフォールバックする。
+   を渡す。プロキシは再生中の最初の姿勢書込み（＝基準取得完了）の
+   時点で、まず選択を外し（selectionName 空・cameraAttached=False・
+   cameraMode="fps"）てから sequence をちょうど 1 回 POST し、以後は
+   一時停止・再開を挟んでも解除も再 POST もせず、姿勢 set_render を
+   落とし続ける（1842: top+選択が残って sequence と競合し、同じ時刻に
+   単発ゴミフレームが出た）。HUD 等の書込みはそのまま通る。
+3. 撮影終了後（成功・失敗とも）に ``clear_sequence`` で解除し、
+   プロキシが保存した選択状態を復元する。どこかで例外が出たら
+   中央が従来方式へフォールバックする。
 """
 from __future__ import annotations
 
@@ -46,7 +50,9 @@ __all__ = [
     "SequenceApiProxy",
     "build_sequence_keyframes",
     "choose_camera_curve_preset",
+    "clear_camera_selection",
     "clear_sequence",
+    "restore_camera_selection",
     "keyframe_smoothness",
     "make_camera_plan",
     "post_sequence",
@@ -182,18 +188,16 @@ _GRID_STEP_SECONDS = 0.02
 #: * ``smooth`` （滑らか）: stronger zero-phase smoothing on
 #:   every channel; for quiet scenes where any velocity step
 #:   is visible because nothing else moves fast.
-#: * ``push_in`` （寄り強め）: distance eases to 88% and the
-#:   FOV swing is amplified 1.25x around its mean, with
-#:   lighter FOV smoothing so the push reads; for hot /
-#:   multi-kill scenes.
+#: * ``push_in`` （寄り強め）: lighter FOV smoothing only.
+#:   fix63 removed its distance/FOV push shaping (0.88x /
+#:   1.25x): stacked push multipliers were a root cause of
+#:   the too-close 1842 framing, so distance is now decided
+#:   in exactly one place -- the solver occupancy band.
 #: * ``linger`` （余韻長め）: finale-strength target smoothing
-#:   (0.17s, the fix38 finale value), distance eases out to
-#:   106% and the FOV swing is damped to 0.85x, so the last
-#:   shot settles instead of still travelling at the cut.
+#:   so the last shot settles instead of still travelling.
 #:
-#: ``dist_end`` is the distance factor at the shot end (1.0 at
-#: the start, quintic-eased, so no velocity step at either
-#: boundary).  ``fov_gain`` scales (fov - mean_fov).
+#: Presets carry smoothing only (fix63): no distance or FOV
+#: shaping multipliers anywhere in the sequence path.
 CAMERA_CURVE_PRESETS = {
     "standard": {
         "label_ja": "標準",
@@ -201,8 +205,6 @@ CAMERA_CURVE_PRESETS = {
         "position_sigma": 0.04,
         "rotation_sigma": 0.05,
         "fov_sigma": 0.10,
-        "dist_end": 1.0,
-        "fov_gain": 1.0,
     },
     "smooth": {
         "label_ja": "滑らか",
@@ -210,8 +212,6 @@ CAMERA_CURVE_PRESETS = {
         "position_sigma": 0.07,
         "rotation_sigma": 0.08,
         "fov_sigma": 0.14,
-        "dist_end": 1.0,
-        "fov_gain": 0.9,
     },
     "push_in": {
         "label_ja": "寄り強め",
@@ -219,8 +219,6 @@ CAMERA_CURVE_PRESETS = {
         "position_sigma": 0.04,
         "rotation_sigma": 0.05,
         "fov_sigma": 0.06,
-        "dist_end": 0.88,
-        "fov_gain": 1.25,
     },
     "linger": {
         "label_ja": "余韻長め",
@@ -228,8 +226,6 @@ CAMERA_CURVE_PRESETS = {
         "position_sigma": 0.09,
         "rotation_sigma": 0.10,
         "fov_sigma": 0.18,
-        "dist_end": 1.03,
-        "fov_gain": 0.85,
     },
 }
 
@@ -540,11 +536,16 @@ VICTIM_MAX_FOCUS_WEIGHT = VICTIM_FOCUS_WEIGHT_NEAR
 # low elevation; 1055: camera buried in tree/wall, subject lost):
 # normal/replay-only takes never go below this.
 MIN_ELEVATION_DEG = 40.0
-NARROW_FOV_DEG = 45.0
-# fix58 sequence-only FOV bonus (conventional path keeps +8);
-# fix60 rewrite dropped the constant but make_camera_plan
-# still referenced it (NameError on every plan build).
-SEQUENCE_FOV_BONUS = 2.0
+# fix63 FOV band 55-60 (1842 reviews).  The old 45deg narrow
+# FOV forced distance down for the same occupancy and was a
+# direct cause of the too-close framing.  Plan FOV is clamped
+# into this band in build_sequence_keyframes; no bonus, no
+# offset rescaling -- the solver sees the real FOV.
+SEQUENCE_FOV_MIN_DEG = 55.0
+SEQUENCE_FOV_MAX_DEG = 60.0
+# Back-compat name for importers; now the band floor.
+NARROW_FOV_DEG = SEQUENCE_FOV_MIN_DEG
+SEQUENCE_FOV_BONUS = 0.0
 
 
 def _ease01(u):
@@ -642,115 +643,83 @@ def filter_trajectory_outliers(samples, spike_distance=500.0):
     return out
 
 
-# fix62: lolnam-style sparse keys.  The dense 60Hz key list
-# (fix61) is suspected of fighting enforceFrameRate game
-# recording: 1620/1725 takes jump between cameras frame to
-# frame.  lolnam passes a handful of keys once and lets the
-# game interpolate.  We still solve dense internally (QA
-# gate, occupancy), then decimate to sparse keys whose
-# smoothStep interpolation stays within a bounded error of
-# the dense solved curve, so subject tracking is preserved
-# by construction rather than by key density.
-SPARSE_MAX_GAP_SECONDS = 0.75
-SPARSE_MIN_GAP_SECONDS = 0.15
-SPARSE_POSITION_TOLERANCE = 60.0   # game units
-SPARSE_ANGLE_TOLERANCE_DEG = 3.0
+# fix63 quasi-dense linear keys.  fix62's sparse keys (gaps
+# up to 0.75s) with smoothStep blend were rejected by all
+# three 1842 reviews: smoothStep eases velocity to zero at
+# every key, which fights enforceFrameRate frame boundaries
+# (velocity steps at key times), and 0.75s gaps cannot track
+# a moving subject.  Instead the dense internal solve is
+# decimated to a regular 0.15s grid (inside the 0.1-0.25s
+# band Gemini/Qwen converged on) plus exact kill anchors,
+# and every channel blends "linear": game-side interpolation
+# then reproduces the solved curve with small, uniform
+# velocity steps instead of ease-in/ease-out pulses.
+KEY_INTERVAL_TARGET_SECONDS = 0.15
+KEY_INTERVAL_MIN_SECONDS = 0.10
+KEY_INTERVAL_MAX_SECONDS = 0.25
+KEY_BLEND = "linear"
 
 
-def _sparse_key_indices(key_times, positions_xyz, rotations,
-                        kill_times=None):
-    """Indices of sparse keys approximating the dense curve.
+def _quasi_dense_key_indices(key_times, kill_times=None):
+    """Indices on a ~0.15s grid plus kill anchors.
 
-    Mandatory: first, last, and around each kill
-    (kill-0.5s / kill / kill+0.4s nearest dense keys).
-    Between mandatory anchors, Ramer-Douglas-Peucker on
-    position (60u) + yaw/pitch (3deg) keeps interpolation
-    error bounded; gaps are capped at 0.75s and non-
-    mandatory keys closer than 0.15s are dropped.
-    Returns (indices, max_position_error_units)."""
+    First/last and the nearest key to each kill are mandatory.
+    Non-mandatory keys that would make a gap under 0.10s are
+    dropped; gaps over 0.25s are split with dense midpoints.
+    Returns (indices, interval stats dict)."""
     n = len(key_times)
     if n <= 3:
-        return list(range(n)), 0.0
-    yaw = _unwrap_degrees([r["x"] for r in rotations])
+        return list(range(n)), {"min": None, "mean": None,
+                                "max": None}
     mandatory = {0, n - 1}
     for kt in kill_times or ():
-        for off in (-0.5, 0.0, 0.4):
-            mandatory.add(min(range(n),
-                              key=lambda i: abs(key_times[i]
-                                                - (kt + off))))
+        mandatory.add(min(range(n),
+                          key=lambda i: abs(key_times[i] - kt)))
     keep = set(mandatory)
-
-    def deviation(i, a, b):
-        if b <= a:
-            return 0.0
-        u = (key_times[i] - key_times[a]) / \
-            max(1e-9, key_times[b] - key_times[a])
-        pos = math.sqrt(sum(
-            (positions_xyz[i][c] - (positions_xyz[a][c]
-             + u * (positions_xyz[b][c]
-                    - positions_xyz[a][c]))) ** 2
-            for c in range(3))) / SPARSE_POSITION_TOLERANCE
-        ang = max(
-            abs(yaw[i] - (yaw[a] + u * (yaw[b] - yaw[a]))),
-            abs(rotations[i]["y"] - (rotations[a]["y"]
-                + u * (rotations[b]["y"]
-                       - rotations[a]["y"])))
-        ) / SPARSE_ANGLE_TOLERANCE_DEG
-        return max(pos, ang)
-
-    stack = [(a, b) for a, b in zip(sorted(mandatory),
-                                    sorted(mandatory)[1:])]
-    while stack:
-        a, b = stack.pop()
-        if b - a < 2:
-            continue
-        worst, worst_dev = None, 1.0
-        for i in range(a + 1, b):
-            dev = deviation(i, a, b)
-            if dev > worst_dev:
-                worst, worst_dev = i, dev
-        if worst is not None:
-            keep.add(worst)
-            stack.append((a, worst))
-            stack.append((worst, b))
+    t = key_times[0] + KEY_INTERVAL_TARGET_SECONDS
+    while t < key_times[-1]:
+        keep.add(min(range(n), key=lambda i: abs(key_times[i] - t)))
+        t += KEY_INTERVAL_TARGET_SECONDS
     indices = sorted(keep)
-    # Cap the gap: insert dense midpoints where needed.
+    # Split over-long gaps with dense midpoints.
     capped = [indices[0]]
     for idx in indices[1:]:
         while (key_times[idx] - key_times[capped[-1]]
-               > SPARSE_MAX_GAP_SECONDS
+               > KEY_INTERVAL_MAX_SECONDS
                and idx - capped[-1] > 1):
             mid = min(range(capped[-1] + 1, idx),
                       key=lambda i: abs(
                           key_times[i] - (key_times[capped[-1]]
-                                          + SPARSE_MAX_GAP_SECONDS)))
+                                          + KEY_INTERVAL_TARGET_SECONDS)))
             if mid <= capped[-1]:
                 break
             capped.append(mid)
         capped.append(idx)
+    # Drop non-mandatory keys too close to a mandatory anchor
+    # (e.g. grid key 0.05s before the exact kill key).
+    capped = [idx for idx in capped
+              if idx in mandatory or all(
+                  abs(key_times[idx] - key_times[m])
+                  >= KEY_INTERVAL_MIN_SECONDS
+                  for m in mandatory)]
     # Drop non-mandatory keys violating the minimum gap.
     pruned = [capped[0]]
     for idx in capped[1:]:
         if (idx not in mandatory
                 and key_times[idx] - key_times[pruned[-1]]
-                < SPARSE_MIN_GAP_SECONDS):
+                < KEY_INTERVAL_MIN_SECONDS):
             continue
         pruned.append(idx)
     if pruned[-1] != n - 1:
         pruned.append(n - 1)
-    # Measured worst interpolation error vs the dense curve.
-    max_err = 0.0
-    for a, b in zip(pruned, pruned[1:]):
-        for i in range(a + 1, b):
-            u = (key_times[i] - key_times[a]) / max(
-                1e-9, key_times[b] - key_times[a])
-            err = math.sqrt(sum(
-                (positions_xyz[i][c] - (positions_xyz[a][c]
-                 + u * (positions_xyz[b][c]
-                        - positions_xyz[a][c]))) ** 2
-                for c in range(3)))
-            max_err = max(max_err, err)
-    return pruned, round(max_err, 1)
+    gaps = [key_times[b] - key_times[a]
+            for a, b in zip(pruned, pruned[1:])]
+    stats = ({"min": round(min(gaps), 4),
+              "mean": round(sum(gaps) / len(gaps), 4),
+              "max": round(max(gaps), 4)} if gaps else
+             {"min": None, "mean": None, "max": None})
+    return pruned, stats
+
 
 def build_sequence_keyframes(samples, plan, start, end,
                              step=KEY_STEP_SECONDS,
@@ -760,19 +729,20 @@ def build_sequence_keyframes(samples, plan, start, end,
                              min_elevation_deg=None,
                              kill_times=None,
                              diagnostics=None,
-                             kill_distance_floor=KILL_DISTANCE_FLOOR,
-                             narrow_fov_deg=None,
-                             distance_scale=1.0) -> dict:
-    """fix60: subject-relative spherical solver (camera_solver).
+                             kill_distance_floor=KILL_DISTANCE_FLOOR
+                             ) -> dict:
+    """Build quasi-dense linear sequence keys (fix63).
 
-    Desired offsets come from the plan; the solver clamps
-    pitch/occupancy/margin, smooths yaw/pitch/log-distance with
-    rate caps, and computes rotation analytically look-at chest
-    height every key.  First key is the solved pose direct-set
-    (blend linear, no ease from a previous cut pose).  QA gate
-    failure triggers one re-solve with safer params (pitch +8,
-    next occlusion yaw candidate); the better result is kept and
-    violations are recorded, never silently passed."""
+    Desired offsets come from the plan at unit scale (no
+    dist_scale / preset push multipliers -- distance is
+    decided once, by the solver occupancy band + framing +
+    floors).  Plan FOV is clamped to 55-60deg.  The dense
+    internal solve is decimated to ~0.15s linear keys plus
+    kill anchors.  QA gate failure triggers re-solves with
+    safer params; the better result is kept and violations
+    are recorded, never silently passed.  Diagnostics carry
+    effective distance / occupancy min-mean-max (overall,
+    normal, kill) so the pull-back is provable from the log."""
     from .camera_solver import camera_qa_gate, solve_camera
     start = _finite_float(start, "start")
     end = _finite_float(end, "end")
@@ -801,23 +771,12 @@ def build_sequence_keyframes(samples, plan, start, end,
         key_times[-1] = end
     targets, focus_points, offsets, fovs = [], [], [], []
     framing_points, victim_points = [], []
-    dist_end = curve_preset["dist_end"]
     for t in key_times:
         target = curve.at(t)
         offset = _finite_vec3(plan.offset_at(t), f"offset_at({t})")
-        fov = _finite_float(plan.fov_at(t), f"fov_at({t})")
-        if distance_scale and float(distance_scale) != 1.0:
-            offset = tuple(v * float(distance_scale) for v in offset)
-        if narrow_fov_deg and fov > float(narrow_fov_deg):
-            scale = (math.tan(math.radians(fov) / 2.0)
-                     / math.tan(math.radians(
-                         float(narrow_fov_deg)) / 2.0))
-            offset = tuple(v * scale for v in offset)
-            fov = float(narrow_fov_deg)
-        if dist_end != 1.0:
-            u = (t - start) / (end - start)
-            factor = 1.0 + (dist_end - 1.0) * _ease5(u)
-            offset = tuple(v * factor for v in offset)
+        fov = min(SEQUENCE_FOV_MAX_DEG, max(
+            SEQUENCE_FOV_MIN_DEG,
+            _finite_float(plan.fov_at(t), f"fov_at({t})")))
         focus = target
         points = [target]
         victim_point = None
@@ -838,29 +797,19 @@ def build_sequence_keyframes(samples, plan, start, end,
         fovs.append(fov)
         framing_points.append(points)
         victim_points.append(victim_point)
-    # FOV: gentle zero-phase smoothing, preset swing scaling.
-    fov_gain = curve_preset["fov_gain"]
-    if fov_gain != 1.0 and fovs:
-        mean_fov = sum(fovs) / len(fovs)
-        fovs = [mean_fov + (v - mean_fov) * fov_gain for v in fovs]
+    # FOV: gentle zero-phase smoothing, then re-clamp to the
+    # 55-60 band (smoothing must not leave the band).
     fov_rows = _smooth_key_channel(
         [(v, 0.0, 0.0) for v in fovs], key_times,
         curve_preset["fov_sigma"])
-    fovs = [row[0] for row in fov_rows]
-    if narrow_fov_deg:
-        fovs = [min(v, float(narrow_fov_deg)) for v in fovs]
-
-    # Anchor delay (below) shifts the displayed curve one
-    # key later; solve with kill times one step earlier so
-    # stillness/occupancy windows align on screen.
-    solver_kill_times = (
-        [k - step for k in kill_times]
-        if kill_times and step <= 0.05 else kill_times)
+    fovs = [min(SEQUENCE_FOV_MAX_DEG,
+                max(SEQUENCE_FOV_MIN_DEG, row[0]))
+            for row in fov_rows]
 
     def attempt(pitch_bonus, yaw_offset):
         return solve_camera(
             key_times, targets, focus_points, offsets, fovs,
-            kill_times=solver_kill_times,
+            kill_times=kill_times,
             min_pitch_deg=min_elevation_deg,
             kill_distance_floor=kill_distance_floor,
             framing_points=framing_points,
@@ -895,19 +844,11 @@ def build_sequence_keyframes(samples, plan, start, end,
     positions_xyz = [
         tuple(focus_points[i][a] + solved_offsets[i][a]
               for a in range(3)) for i in range(len(key_times))]
-    # Segment-start anchor (Gemini source review): hold the
-    # direct-set first pose for one 30Hz key interval
-    # (t and t+0.033s same pose) so game-side interpolation
-    # cannot ease in from a previous cut pose.
-    anchor_applied = False
-    if len(key_times) >= 3 and step <= 0.05:
-        # Delay the solved curve by one key instead of only
-        # duplicating key 1: duplicating alone doubles the
-        # velocity of the following interval (measured yaw
-        # rate 50deg/s vs cap 25 on a fast orbit).
-        positions_xyz = [positions_xyz[0]] + positions_xyz[:-1]
-        rotations = [dict(rotations[0])] + rotations[:-1]
-        anchor_applied = True
+    # fix63: no segment-start anchor delay.  It existed to
+    # stop smoothStep easing in from a previous pose; with
+    # linear keys posted once at shot start (selection
+    # cleared) the first key is direct, and the one-key delay
+    # only shifted kill alignment by a frame.
     if diagnostics is not None:
         diagnostics.update(solver_diag)
         diagnostics.update({
@@ -918,10 +859,23 @@ def build_sequence_keyframes(samples, plan, start, end,
             "qa_attempts": attempts,
             "qa_failed": not gate["passed"],
             "effective_distance_start": rows[0]["distance"],
-            "effective_distance_min": min(r["distance"] for r in rows),
+            "effective_distance_min":
+                solver_diag["effective_distance"]["min"],
+            "effective_distance_mean":
+                solver_diag["effective_distance"]["mean"],
+            "effective_distance_max":
+                solver_diag["effective_distance"]["max"],
+            "effective_occupancy_min":
+                solver_diag["effective_occupancy"]["min"],
+            "effective_occupancy_mean":
+                solver_diag["effective_occupancy"]["mean"],
+            "effective_occupancy_max":
+                solver_diag["effective_occupancy"]["max"],
+            "fov_deg": {"min": round(min(fovs), 2),
+                        "mean": round(sum(fovs) / len(fovs), 2),
+                        "max": round(max(fovs), 2)},
             "subject_occupancy_estimate": rows[len(rows) // 2]["occupancy"],
             "first_key_direct_set": True,
-            "segment_start_anchor": anchor_applied,
             "first_key_pitch_deg": rows[0]["pitch_deg"],
             "first_key_distance": rows[0]["distance"],
             "first_key_occupancy": rows[0]["occupancy"],
@@ -931,46 +885,44 @@ def build_sequence_keyframes(samples, plan, start, end,
                            key=lambda i: abs(key_times[i] - kill_times[0]))
             diagnostics["effective_distance_kill"] = rows[kill_key]["distance"]
             diagnostics["kill_occupancy"] = rows[kill_key]["occupancy"]
-    # fix62: sparse lolnam-style keys, smoothStep blend,
-    # game-side interpolation.  Dense solve above is only
-    # for QA/occupancy; what is POSTed is a handful of keys.
-    sparse_idx, sparse_err = _sparse_key_indices(
-        key_times, positions_xyz, rotations,
-        kill_times=kill_times)
+    # fix63 quasi-dense linear keys (see _quasi_dense_key_indices).
+    key_idx, interval_stats = _quasi_dense_key_indices(
+        key_times, kill_times=kill_times)
     if diagnostics is not None:
         diagnostics.update({
-            "key_mode": "sparse_lolnam_fix62",
+            "key_mode": "quasi_dense_linear_fix63",
+            "key_blend": KEY_BLEND,
             "dense_key_count": len(key_times),
-            "sparse_key_count": len(sparse_idx),
-            "sparse_key_times": [round(key_times[i], 3)
-                                 for i in sparse_idx],
-            "sparse_max_interp_error_units": sparse_err,
+            "key_count": len(key_idx),
+            "key_times": [round(key_times[i], 3)
+                          for i in key_idx],
+            "key_interval_seconds": interval_stats,
         })
     positions = [{
         "time": round(key_times[i], 6),
         "value": {"x": positions_xyz[i][0],
                   "y": positions_xyz[i][1],
                   "z": positions_xyz[i][2]},
-        "blend": "smoothStep",
-    } for i in sparse_idx]
+        "blend": KEY_BLEND,
+    } for i in key_idx]
     yaw_column = _unwrap_degrees([r["x"] for r in rotations])
     rotation_keys = [{
         "time": round(key_times[i], 6),
         "value": {"x": yaw_column[i], "y": rotations[i]["y"],
                   "z": rotations[i]["z"]},
-        "blend": "smoothStep",
-    } for i in sparse_idx]
+        "blend": KEY_BLEND,
+    } for i in key_idx]
     fov_keys = [{
         "time": round(key_times[i], 6), "value": fovs[i],
-        "blend": "smoothStep",
-    } for i in sparse_idx]
+        "blend": KEY_BLEND,
+    } for i in key_idx]
     return {
         "cameraPosition": positions,
         "cameraRotation": rotation_keys,
         "fieldOfView": fov_keys,
         "playbackSpeed": [
-            {"time": round(start, 6), "value": 1.0, "blend": "smoothStep"},
-            {"time": round(end, 6), "value": 1.0, "blend": "smoothStep"},
+            {"time": round(start, 6), "value": 1.0, "blend": KEY_BLEND},
+            {"time": round(end, 6), "value": 1.0, "blend": KEY_BLEND},
         ],
     }
 
@@ -1246,7 +1198,11 @@ def make_camera_plan(template, player, kills, start, end,
         intensity=_template_intensity(template),
         kill_time=kill_time,
         kill_times=kill_times,
-        dist_scale=float(getattr(template, "dist_scale", 0.8)),
+        # fix63: unit scale, always.  The template dist_scale
+        # (0.8) stacked with preset/directional push factors
+        # and the occupancy ceiling to make 1842 too close;
+        # distance is decided once by the solver band.
+        dist_scale=1.0,
         rig=RigInfo(mode="fps", third=True, h=_rig_horizontal(initial_offset)),
         # fix59: missing third_elev defaults to the 40deg
         # anti-bury floor (was 28, below the floor); an
@@ -1255,7 +1211,7 @@ def make_camera_plan(template, player, kills, start, end,
         # normal-height takes in build_sequence_keyframes.
         third_elev=float(getattr(template, "third_elev", None)
                          or MIN_ELEVATION_DEG),
-        third_dist=float(getattr(template, "third_dist", 950.0)),
+        third_dist=float(getattr(template, "third_dist", 1400.0)),
         third_yaw=float(getattr(template, "third_yaw", 0.0) or 0.0),
         motion_arc=float(getattr(template, "motion_arc", 0.0)),
         motion_dolly=float(getattr(template, "motion_dolly", 0.0)),
@@ -1265,51 +1221,88 @@ def make_camera_plan(template, player, kills, start, end,
         team=getattr(player, "team", None) or "ORDER",
     )
     plan.camera_control_mode = "fixed_auto"
-    # fix58: sequence-only FOV bonus +2 (was +8 via core
-    # FIXED_AUTO_FOV_BONUS; conventional path keeps +8).
+    # fix63: no FOV bonus; build clamps plan FOV to 55-60.
     plan.fov_bonus = SEQUENCE_FOV_BONUS
+    # Directional distance factors are dropped on purpose
+    # (fix63 multiplier consolidation); yaw/elevation moves
+    # still apply.
     directional = {key: getattr(template, key, None) for key in
-                   ("yaw_sweep", "elev_start", "elev_end",
-                    "dist_start", "dist_end")}
+                   ("yaw_sweep", "elev_start", "elev_end")}
     if any(value is not None for value in directional.values()):
         return DirectionalPlan(plan, start, end, **directional)
     return plan
 
 
+def clear_camera_selection(api):
+    """Detach the engine follow camera before recording (fix63).
+
+    1842 root cause (Claude): the manual top camera stayed
+    attached to the selected champion while the sequence also
+    drove the camera; the two fought and produced single-frame
+    garbage at the same timestamps in every take.  Clearing
+    means selectionName="" (no selection), cameraAttached=
+    False, and cameraMode="fps" -- not "top", because top is
+    the follow-camera mode that re-attaches to a selection;
+    a detached fps camera has nothing to fight the sequence
+    with.  Returns the previous {selectionName, cameraMode,
+    cameraAttached} for restore_camera_selection(), or None
+    when the previous state could not be read (restore then
+    falls back to the caller's manual-camera restore).
+    Raises if the clear write itself fails: filming with a
+    known-competing camera is worse than falling back."""
+    saved = None
+    try:
+        state = api.render()
+        if isinstance(state, dict):
+            saved = {key: state.get(key) for key in
+                     ("selectionName", "cameraMode",
+                      "cameraAttached")}
+    except Exception:
+        saved = None
+    api.set_render(selectionName="", cameraAttached=False,
+                   cameraMode="fps")
+    return saved
+
+
+def restore_camera_selection(api, saved):
+    """Restore the selection state clear_camera_selection saved.
+
+    No-op (returns False) when ``saved`` is None/empty, so the
+    caller can fall back to its manual-camera restore."""
+    if not isinstance(saved, dict) or not saved.get("selectionName"):
+        return False
+    api.set_render(
+        selectionName=saved["selectionName"],
+        cameraMode=saved.get("cameraMode") or "top",
+        cameraAttached=bool(saved.get("cameraAttached")))
+    return True
+
+
 class SequenceApiProxy:
-    """実 api を包み、再生中のカメラ姿勢 set_render だけを落とすプロキシ。
+    """実 api を包み、sequence 撮影中の姿勢書込みだけを落とすプロキシ。
 
-    撮影本体（core/jobs.py）が内部で CameraDirector を作り set_render で
-    姿勢を送り続けるため、sequence 補間と競合しないよう、再生中
-    （set_playback(paused=False) 〜 set_playback(paused=True)）に来た
-    set_render のうちカメラ姿勢キー（selectionOffset / cameraRotation /
-    cameraAttached / cameraMode / selectionName / fieldOfView）だけを
-    落とす。残り（HUD 等）があれば委譲し、無ければ何も送らない。
-    再生前・一時停止後の set_render はそのまま委譲する（初期姿勢や
-    HUD 設定を通すため）。
+    fix63: sequence はショット開始時にちょうど 1 回だけ送信し、
+    途中では解除も再 POST もしない。送信タイミングは再生中の
+    最初の姿勢書込み（撮影本体の基準取得が終わり Director が
+    動き出した時点。基準取得前に POST すると top/fps 読み戻しが
+    sequence 固定カメラを読んで撮影が成立しなかった PC 実測
+    2026-12-12）。送信直前に ``clear_camera_selection`` で選択を
+    外す（top+選択を残さない）。一時停止・再開・一時停止中の
+    render/姿勢書込みでは解除しない（fix62 の pause 時 {} POST と
+    resume 時再 POST が競合の温床だった）。sequence 送信後は
+    再生中・一時停止中を問わず姿勢キーを落とし続け、HUD 等は通す。
+    終了後の解除と選択復元は呼び出し側が
+    ``clear_sequence`` + ``restore_selection()`` で行う。
 
-    ``sequence`` を渡すと送信タイミングもプロキシが管理する。
-    PC 実測（2026-12-12）では、撮影前に sequence を POST しておくと
-    撮影本体の基準座標取得（top/fps の読み戻し）が sequence に
-    固定されたカメラを読んでしまい、対象/モード不一致で手動カメラへ
-    フォールバックして撮影が成立しなかった。そこで sequence は
-    撮影本体が再生中に最初の姿勢書込みを送ってきた時点（＝基準取得が
-    終わり Director が動き出した時点）で初めて POST し、一時停止で
-    解除する。再開時は再生開始前に再 POST する。一時停止中の
-    render 読み戻し・姿勢書込みでも念のため解除してから委譲する。
-
-    ``suppressed_writes`` は姿勢キーを 1 つ以上落とした set_render
-    呼び出しの回数（1 呼び出し = 1 回。キー数ではない）。
-    ``sequence_posts`` は sequence を POST した回数。
-    playback / render / playerlist / events / seek / post / get / close
-    等、その他の属性アクセスは実 api へ委譲する。post("/replay/sequence",
-    ...) も委譲するので、中央はプロキシ経由で解除できる。
+    ``suppressed_writes`` は姿勢キーを落とした set_render の回数、
+    ``sequence_posts`` は sequence を POST した回数（0 か 1）。
+    その他の属性アクセスは実 api へ委譲する。
     """
 
     _OWN_ATTRS = frozenset({
         "_api", "_playing", "suppressed_writes",
-        "_sequence", "_sequence_active", "_sequence_armed",
-        "sequence_posts",
+        "_sequence", "_sequence_active", "sequence_posts",
+        "_saved_selection",
     })
 
     def __init__(self, api, sequence=None):
@@ -1318,8 +1311,8 @@ class SequenceApiProxy:
         object.__setattr__(self, "suppressed_writes", 0)
         object.__setattr__(self, "_sequence", sequence)
         object.__setattr__(self, "_sequence_active", False)
-        object.__setattr__(self, "_sequence_armed", False)
         object.__setattr__(self, "sequence_posts", 0)
+        object.__setattr__(self, "_saved_selection", None)
 
     @property
     def api(self):
@@ -1336,26 +1329,41 @@ class SequenceApiProxy:
         """sequence を POST 済みで未解除の間 True。"""
         return object.__getattribute__(self, "_sequence_active")
 
-    def _post_sequence(self):
+    @property
+    def saved_selection(self):
+        """送信直前に保存した選択状態（復元用）。"""
+        return object.__getattribute__(self, "_saved_selection")
+
+    def _post_sequence_once(self):
+        """POST the sequence once; True when it is active after.
+
+        With no sequence (None/empty) nothing is posted and
+        False is returned, so the caller must NOT suppress
+        pose writes -- suppressing them with no sequence
+        active would freeze the camera at its baseline."""
         sequence = object.__getattribute__(self, "_sequence")
-        if sequence is None or self.sequence_active:
-            return
+        if not sequence:
+            return False
+        if self.sequence_active:
+            return True
+        # Clear the competing follow camera first, then POST
+        # exactly once for this shot.  A failed clear/POST
+        # propagates and the caller falls back to conventional
+        # filming -- never film sequence+selection together.
+        saved = clear_camera_selection(self.api)
+        object.__setattr__(self, "_saved_selection", saved)
         self.api.post("/replay/sequence", sequence)
         object.__setattr__(self, "_sequence_active", True)
-        object.__setattr__(self, "_sequence_armed", True)
         object.__setattr__(
             self, "sequence_posts", self.sequence_posts + 1)
+        return True
 
-    def _clear_sequence(self):
-        if not self.sequence_active:
-            return
-        # Mark inactive first: a failed clear must not wedge the
-        # proxy into retrying on every paused read.
-        object.__setattr__(self, "_sequence_active", False)
-        self.api.post("/replay/sequence", {})
+    def restore_selection(self):
+        """Restore the pre-shot selection state, if saved."""
+        return restore_camera_selection(
+            self.api, self.saved_selection)
 
     def __getattr__(self, name):
-        # 通常の属性探索で見つからなかったものだけがここに来る。
         try:
             api = object.__getattribute__(self, "_api")
         except AttributeError:
@@ -1369,50 +1377,43 @@ class SequenceApiProxy:
             setattr(object.__getattribute__(self, "_api"), name, value)
 
     def set_playback(self, **kw):
-        if kw.get("paused") is False \
-                and object.__getattribute__(self, "_sequence_armed"):
-            # Resume after a pause cleared the sequence: re-post
-            # before playback restarts so interpolation owns the
-            # camera from the first resumed frame.
-            self._post_sequence()
+        # Pause/resume never clears or re-posts the sequence
+        # (fix63): it stays posted for the whole shot.
         result = self.api.set_playback(**kw)
         if kw.get("paused") is False:
             object.__setattr__(self, "_playing", True)
         elif kw.get("paused") is True:
             object.__setattr__(self, "_playing", False)
-            # Baseline reads happen while paused; a live sequence
-            # would pin the camera they read back (PC 2026-12-12).
-            try:
-                self._clear_sequence()
-            except Exception:
-                pass
         return result
 
-    def render(self):
-        if not self.playing and self.sequence_active:
-            try:
-                self._clear_sequence()
-            except Exception:
-                pass
-        return self.api.render()
-
     def set_render(self, **kw):
-        if not self.playing:
-            if self.sequence_active and POSE_RENDER_KEYS & kw.keys():
-                try:
-                    self._clear_sequence()
-                except Exception:
-                    pass
+        if not self.sequence_active:
+            if self.playing and POSE_RENDER_KEYS & kw.keys():
+                # First director pose write while playing:
+                # baseline acquisition is done, so clear the
+                # selection and post the sequence once, then
+                # suppress this and every later pose write.
+                # No sequence to post -> pose writes pass
+                # through untouched (conventional filming);
+                # never swallow them with nothing active.
+                if not self._post_sequence_once():
+                    return self.api.set_render(**kw)
+                object.__setattr__(
+                    self, "suppressed_writes",
+                    self.suppressed_writes + 1)
+                kept = {k: v for k, v in kw.items()
+                        if k not in POSE_RENDER_KEYS}
+                if not kept:
+                    return None
+                return self.api.set_render(**kept)
+            # Pre-shot baseline writes pass through untouched.
             return self.api.set_render(**kw)
-        kept = {k: v for k, v in kw.items() if k not in POSE_RENDER_KEYS}
+        kept = {k: v for k, v in kw.items()
+                if k not in POSE_RENDER_KEYS}
         if len(kept) != len(kw):
-            # First director pose write while playing: baseline
-            # acquisition is done, so the sequence may take over
-            # now.  A failed POST propagates and the caller falls
-            # back to conventional filming.
-            self._post_sequence()
             object.__setattr__(
-                self, "suppressed_writes", self.suppressed_writes + 1)
+                self, "suppressed_writes",
+                self.suppressed_writes + 1)
         if not kept:
             return None
         return self.api.set_render(**kept)

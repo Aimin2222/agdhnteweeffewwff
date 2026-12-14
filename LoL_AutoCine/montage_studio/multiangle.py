@@ -340,9 +340,16 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
         bounds.append(max(bounds[-1] + 1,
                           round(float(window["end"]) * fps)))
     total_frames = bounds[-1]
+    # fix63: one seeked input per window instead of one
+    # input per take.  The old graph decoded every take in
+    # full (4 takes x shot length) although the windows tile
+    # the shot exactly once; input seeking decodes only the
+    # window frames (plus keyframe pre-roll), so composite
+    # decode work drops roughly by the angle count.  FFmpeg
+    # input seeking is frame-accurate (it decodes and
+    # discards up to the timestamp), and the frame count is
+    # still pinned by trim=end_frame below.
     inputs = []
-    for path in paths:
-        inputs += ["-i", str(path)]
     filters = []
     labels = []
     for i, window in enumerate(windows):
@@ -353,11 +360,11 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
         if not math.isfinite(offset) or offset < 0:
             raise PlanError("複数視点のオフセットが不正です")
         start = offset + float(window["start"])
-        end = offset + float(window["end"])
         frames = bounds[i + 1] - bounds[i]
+        inputs += ["-ss", f"{start:.6f}", "-i", str(paths[angle])]
         label = f"v{i}"
         filters.append(
-            f"[{angle}:v]trim=start={start:.6f}:end={end:.6f},"
+            f"[{i}:v]trim=end_frame={frames},"
             f"setpts=PTS-STARTPTS,fps={fps},"
             f"scale={width}:{height}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,"
@@ -376,6 +383,7 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
         raise PlanError(f"複数視点のエンコーダ指定が不正です: {encoder!r}")
     base = [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
             "-protocol_whitelist", "file,pipe", *inputs,
+            "-filter_complex_threads", "2",
             "-filter_complex", ";".join(filters),
             "-map", "[out]", "-an", "-r", str(fps)]
     plan = []  # (encoder name, encode args)

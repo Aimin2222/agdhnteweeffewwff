@@ -26,7 +26,9 @@ from __future__ import annotations
 import json
 import math
 import statistics
+import re
 import subprocess
+import time
 from pathlib import Path
 
 SCHEMA = "AC_MONTAGE_CAMERA_DIAGNOSTICS_V1"
@@ -54,16 +56,32 @@ MOTION_DUPLICATE_RATIO_WARN = 0.10
 # fix48 take-QA acceptance: duplicate ratio under 5% (1610 was
 # 35-46% while frame COUNT looked fine).
 TAKE_DUPLICATE_RATIO_MAX = 0.05
-# fix59 E light quality gate (1055: camera buried in tree/wall,
-# dark frames, subject lost): a converted take whose sampled
-# mean luma stays under this for >=2 consecutive sampled
-# frames is treated as buried/dark and retaken once with safer
-# camera params.  Deliberately no subject detection -- mean
-# luma only, so a legitimately dark scene corner cannot fail
-# it, but a frame-filling tree/wall can.
+# Dark/buried gate (1055: camera buried in tree/wall): a take
+# whose sampled mean luma stays under this for >=2 consecutive
+# sampled frames is buried/dark.  fix63: this is deterministic
+# (same camera, same terrain), so it never retakes the same
+# shot -- the game-side path falls back to conventional filming
+# and a conventional take is accepted with the verdict recorded.
+# Mean luma only, so a legitimately dark scene corner cannot
+# fail it, but a frame-filling tree/wall can.
 DARK_LUMA_THRESHOLD = 40.0        # mean luma, 0-255
 DARK_CONSECUTIVE_SAMPLES_MIN = 2  # consecutive sampled frames
 DARK_SAMPLE_FPS = 10              # sampling rate for the gate
+# fix63 single-frame glitch (1842: ~20 garbage frames in 14.7s,
+# same timestamps in both takes -- deterministic, retakes are
+# useless).  Frame i is a glitch when it jumps away from both
+# neighbours but the neighbours agree with each other:
+#   d(i-1,i) > 15 and d(i,i+1) > 15
+#   and d(i-1,i+1) < 0.5 * min(d(i-1,i), d(i,i+1))
+# (mean abs luma diff, 0-255, small grayscale).  Detected
+# frames are repaired in place (prev/next blend); acceptance
+# is by COUNT after repair (must be 0), never by ratio, and a
+# count so large it cannot be isolated glitches is rejected
+# instead of being masked by repair.
+SINGLE_FRAME_GLITCH_DIFF_MIN = 15.0
+SINGLE_FRAME_GLITCH_SPAN_RATIO = 0.5
+SINGLE_FRAME_GLITCH_REPAIR_MAX_RATIO = 0.08
+SINGLE_FRAME_GLITCH_REPAIR_MAX_COUNT = 90
 
 
 def _num(value):
@@ -422,7 +440,7 @@ def _suspected_causes(shot):
             f"（{dup_qa['duplicate_ratio']:.0%}、最長"
             f"{dup_qa.get('duplicate_longest_run')}フレーム静止、"
             f"実効約{dup_qa.get('effective_fps')}fps"
-            + ("、撮り直し後も改善せず受け入れ"
+            + ("、決定的欠陥のため撮り直さず受け入れ"
                if dup_qa.get("accepted_over_limit") else "")
             + "）。撮影側（ゲーム描画／キャプチャ）の"
             "フレーム供給不足が疑われます。描画時に"
@@ -440,9 +458,18 @@ def _suspected_causes(shot):
             f"最小平均輝度{dark_qa.get('min_mean_luma')}）。"
             "カメラが木・壁などの地形に埋まって被写体が見えて"
             "いない疑いがあります"
-            + ("。安全側パラメータで撮り直しても改善せず"
-               "受け入れています。"
+            + ("。決定的欠陥のため撮り直さず受け入れています。"
                if dark_qa.get("accepted_over_limit") else "。"))
+    glitch_qa = shot.get("glitch_qa") or {}
+    if glitch_qa.get("detected_count"):
+        causes.append(
+            "単発ゴミフレーム（前後と食い違う1フレーム）を"
+            f"{glitch_qa['detected_count']}枚検出し、"
+            f"{glitch_qa.get('repaired_count', 0)}枚を前後ブレンドで"
+            f"修復しました（修復後の残り"
+            f"{glitch_qa.get('remaining_count')}枚）。"
+            "同じ時刻に再現する決定的な現象のため撮り直しでは"
+            "直りません。")
     motion = shot.get("video_motion") or {}
     accel = motion.get("acceleration_px_per_frame2") or {}
     if accel.get("mean", 0) > MOTION_ACCEL_MEAN_WARN or \
@@ -542,6 +569,8 @@ def build_report(plan, captures, motion=None):
             # fix59 E: dark/buried-frame gate outcome per take.
             "dark_qa": qa.get("dark_qa"),
             "flicker_qa": qa.get("flicker_qa"),
+            "glitch_qa": qa.get("glitch_qa"),
+            "phase_timings": qa.get("phase_timings"),
             # fix51: game-side recording outcome per take
             # (used / fallback reason / probe), so the PC test
             # can prove which path filmed each shot.
@@ -651,7 +680,8 @@ def measure_duplicate_ratio(path, ffmpeg, start_frame=0,
     duplicate (same threshold as measure_motion_frames).  Returns
     {duplicate_frames, frames_measured, duplicate_ratio} or None
     on failure -- QA measurement must never crash filming, but a
-    measured ratio over TAKE_DUPLICATE_RATIO_MAX retakes once.
+    measured ratio over TAKE_DUPLICATE_RATIO_MAX is recorded
+    and accepted (fix63: deterministic, no retake).
     """
     import numpy as np
     try:
@@ -734,7 +764,7 @@ def measure_dark_frames(path, ffmpeg, start_seconds=0.0,
     planned window (``start_seconds`` skips head-seek overhead)
     and returns dark_luma_stats plus the sampling parameters,
     or None on any failure -- QA measurement must never crash
-    filming, and an unmeasured take simply gets no dark retake.
+    filming, and an unmeasured take simply has no dark verdict.
     """
     import numpy as np
     try:
@@ -838,3 +868,372 @@ def measure_frame_flicker(path, ffmpeg, frame_count=None,
         return analyze_frame_flicker(frames)
     except Exception:
         return None
+
+
+# ----------------------------------------------------------------
+# fix63 single-frame glitch detection / repair + combined take QA
+# ----------------------------------------------------------------
+
+def _frame_diffs(frames):
+    """Mean-abs-diff arrays d1[i]=d(i,i+1) from gray frames.
+
+    ``frames`` is a list of equal-length bytes or a T x H x W
+    array.  Returns (numpy float64 array, frame count)."""
+    import numpy as np
+    if frames and isinstance(frames[0], (bytes, bytearray)):
+        arr = np.stack([np.frombuffer(f, dtype=np.uint8)
+                        for f in frames])
+    else:
+        arr = np.asarray(frames)
+    arr = arr.reshape(len(arr), -1).astype(np.float64)
+    if len(arr) < 2:
+        return np.zeros(0), len(arr), arr
+    return np.abs(np.diff(arr, axis=0)).mean(axis=1), len(arr), arr
+
+
+def detect_single_frame_glitches(frames):
+    """Indices of single-frame go-and-return glitches (pure).
+
+    Frame i (1..n-2) is a glitch when d(i-1,i) and d(i,i+1)
+    both exceed SINGLE_FRAME_GLITCH_DIFF_MIN while the span
+    d(i-1,i+1) is under half the smaller jump -- the picture
+    leaves and comes back in one frame, which no real camera
+    or subject motion does.  ``frames``: list of equal-length
+    grayscale bytes or a T x H x W array."""
+    import numpy as np
+    d1, n, arr = _frame_diffs(frames)
+    if n < 3:
+        return []
+    out = []
+    for i in range(1, n - 1):
+        a, b = d1[i - 1], d1[i]
+        if a <= SINGLE_FRAME_GLITCH_DIFF_MIN or \
+                b <= SINGLE_FRAME_GLITCH_DIFF_MIN:
+            continue
+        span = float(np.abs(arr[i - 1] - arr[i + 1]).mean())
+        if span < SINGLE_FRAME_GLITCH_SPAN_RATIO * min(a, b):
+            out.append(i)
+    return out
+
+
+def analyze_single_frame_glitches(frames):
+    """Count-based glitch verdict for a frame stack (pure).
+
+    ``repairable`` is False when the count is so large the
+    frames cannot be isolated glitches (alternating cameras):
+    repairing those would mask a broken take, so the caller
+    rejects / switches filming mode instead."""
+    indices = detect_single_frame_glitches(frames)
+    n = len(frames)
+    cap = min(SINGLE_FRAME_GLITCH_REPAIR_MAX_COUNT,
+              max(4, int(SINGLE_FRAME_GLITCH_REPAIR_MAX_RATIO * n)))
+    return {
+        "frames_measured": n,
+        "detected_count": len(indices),
+        "glitch_frame_indices": indices,
+        "glitch_ratio": round(len(indices) / max(1, n), 4),
+        "repair_max_count": cap,
+        "repairable": len(indices) <= cap,
+        "diff_threshold": SINGLE_FRAME_GLITCH_DIFF_MIN,
+        "span_ratio": SINGLE_FRAME_GLITCH_SPAN_RATIO,
+    }
+
+
+def _extract_gray_frames(path, ffmpeg, start_frame=0,
+                         frame_count=None, width=160, height=90):
+    """Small grayscale frames of a window, or None on failure.
+
+    One cheap whole-window decode shared by duplicate / dark /
+    flicker / glitch QA (fix63 speed: was three decodes)."""
+    try:
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+             "-protocol_whitelist", "file,pipe", "-i", str(path),
+             "-vf", (f"trim=start_frame={max(0, int(start_frame))},"
+                     f"scale={width}:{height},format=gray"),
+             "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=300, check=False)
+        if proc.returncode:
+            return None
+        fb = width * height
+        count = len(proc.stdout) // fb
+        if frame_count:
+            count = min(count, int(frame_count))
+        if count < 3:
+            return None
+        return [proc.stdout[i * fb:(i + 1) * fb]
+                for i in range(count)]
+    except Exception:
+        return None
+
+
+def measure_single_frame_glitches(path, ffmpeg, start_frame=0,
+                                  frame_count=None):
+    """Glitch count over a whole take / final MP4 window.
+
+    Cheap (160x90 gray) so it always covers the whole window,
+    unlike the localised flicker check.  Indices are relative
+    to ``start_frame``.  None on measurement failure."""
+    frames = _extract_gray_frames(path, ffmpeg, start_frame,
+                                  frame_count)
+    if frames is None:
+        return None
+    result = analyze_single_frame_glitches(frames)
+    result["window_start_frame"] = max(0, int(start_frame))
+    return result
+
+
+def measure_take_qa(path, ffmpeg, start_frame=0, frame_count=None,
+                    kill_frames=None):
+    """All take QA from ONE small-grayscale decode (fix63).
+
+    Returns {duplicate_qa, dark_qa, flicker_qa, glitch_qa,
+    qa_measure_seconds} or None when the decode failed.
+    Duplicate/dark/glitch cover the whole window (cheap);
+    flicker is localised to kill +-1.5s when kill frames are
+    known (Qwen 1842), because that is where a jumping camera
+    is visible and where the verdict matters.  Glitch indices
+    are relative to ``start_frame``."""
+    import numpy as np
+    started = time.monotonic()
+    frames = _extract_gray_frames(path, ffmpeg, start_frame,
+                                  frame_count)
+    if frames is None:
+        return None
+    d1, n, arr = _frame_diffs(frames)
+    duplicates = int((d1 < 0.5).sum())
+    ratio = duplicates / max(1, len(d1))
+    duplicate_qa = {
+        "duplicate_frames": duplicates,
+        "frames_measured": n,
+        "duplicate_ratio": round(ratio, 4),
+        "duplicate_longest_run": _longest_duplicate_run(
+            d1.tolist()),
+        "effective_fps": round(FPS * (1.0 - ratio), 1)}
+    step = max(1, int(round(FPS / DARK_SAMPLE_FPS)))
+    dark_qa = dark_luma_stats(arr[::step].mean(axis=1).tolist())
+    dark_qa["sample_fps"] = FPS / step
+    dark_qa["window_start_seconds"] = round(
+        max(0, int(start_frame)) / FPS, 6)
+    dark_qa["window_duration_seconds"] = round(n / FPS, 6)
+    # Flicker localised around kills when known.
+    flicker_frames = frames
+    window = "whole_take"
+    if kill_frames:
+        keep = sorted({i for k in kill_frames
+                       for i in range(max(0, int(k) - 90),
+                                      min(n, int(k) + 91))})
+        if len(keep) >= 8:
+            flicker_frames = [frames[i] for i in keep]
+            window = "kill_pm_1.5s"
+    flicker_qa = analyze_frame_flicker(flicker_frames)
+    flicker_qa["window"] = window
+    glitch_qa = analyze_single_frame_glitches(frames)
+    glitch_qa["window_start_frame"] = max(0, int(start_frame))
+    return {"duplicate_qa": duplicate_qa, "dark_qa": dark_qa,
+            "flicker_qa": flicker_qa, "glitch_qa": glitch_qa,
+            "qa_measure_seconds": round(
+                time.monotonic() - started, 3)}
+
+
+def _probe_video_shape(path, ffmpeg):
+    """(width, height, fps) from `ffmpeg -i` stderr, or None."""
+    try:
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-nostdin",
+             "-protocol_whitelist", "file,pipe", "-i", str(path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL, timeout=60, check=False)
+        text = proc.stderr.decode("utf-8", "replace")
+    except Exception:
+        return None
+    match = re.search(
+        r"Video:.*?(\d{2,5})x(\d{2,5}).*?(\d+(?:\.\d+)?)\s*fps",
+        text)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)),
+            float(match.group(3)))
+
+
+def repair_single_frame_glitches(path, ffmpeg, indices,
+                                 output=None, mode="blend",
+                                 fps=None, verify=True):
+    """Replace glitch frames by prev/next blend (or duplicate).
+
+    Streams the video through raw pipes frame by frame (one
+    frame in memory), re-encodes h264 CRF12 like the take
+    conversion, and copies any audio track from the original.
+    Frame count and timing are unchanged.  ``indices`` are
+    absolute frame numbers in ``path``.  With ``output=None``
+    the file is repaired in place via a same-directory temp
+    file + atomic replace; the original is untouched on any
+    failure.  Returns a diagnostics dict; raises RuntimeError
+    on failure so the caller can reject / switch mode instead
+    of shipping a half-repaired file.
+
+    Public API for the production/final-MP4 side: pair with
+    measure_single_frame_glitches(), or use the one-call
+    detect_and_repair_single_frame_glitches()."""
+    import numpy as np
+    from pathlib import Path as _Path
+    src = _Path(path)
+    wanted = sorted({int(i) for i in (indices or []) if int(i) > 0})
+    result = {"detected_count": len(wanted),
+              "glitch_frame_indices": wanted,
+              "repaired_count": 0, "mode": mode,
+              "output": str(output or src)}
+    if not wanted:
+        result["remaining_count"] = 0
+        return result
+    if mode not in ("blend", "duplicate"):
+        raise ValueError(f"repair mode が不正です: {mode!r}")
+    shape = _probe_video_shape(src, ffmpeg)
+    if shape is None:
+        raise RuntimeError(
+            f"ゴミフレーム修復: 映像形状を読めません: {src}")
+    width, height, probed_fps = shape
+    fps = float(fps or probed_fps or FPS)
+    frame_bytes = width * height * 3  # rgb24
+    dst = _Path(output) if output else src.with_name(
+        src.stem + ".glitch-repair" + src.suffix)
+    if dst.exists():
+        dst.unlink()
+    decode = subprocess.Popen(
+        [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+         "-protocol_whitelist", "file,pipe", "-i", str(src),
+         "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL)
+    encode = subprocess.Popen(
+        [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+         # fd: the rawvideo stdin pipe (ffmpeg 8 rejects it
+         # under a file,pipe-only whitelist).
+         "-protocol_whitelist", "file,pipe,fd",
+         "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{width}x{height}", "-r", f"{fps:g}", "-i", "-",
+         "-i", str(src), "-map", "0:v:0", "-map", "1:a?",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "12",
+         "-pix_fmt", "yuv420p", "-r", f"{fps:g}",
+         "-fps_mode", "cfr", "-c:a", "copy",
+         "-colorspace", "bt709", "-color_primaries", "bt709",
+         "-color_trc", "bt709", str(dst)],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE)
+    wanted_set = set(wanted)
+    repaired = 0
+    started = time.monotonic()
+    try:
+        prev = None
+        pending = None  # (index, frame) held for blend lookahead
+        index = -1
+        while True:
+            frame = decode.stdout.read(frame_bytes)
+            if len(frame) < frame_bytes:
+                break
+            index += 1
+            if pending is not None:
+                p_index, p_frame = pending
+                if p_index in wanted_set and prev is not None:
+                    if mode == "blend":
+                        blended = ((np.frombuffer(
+                            prev, dtype=np.uint8).astype(np.uint16)
+                            + np.frombuffer(
+                                frame, dtype=np.uint8).astype(
+                                    np.uint16)) // 2)
+                        p_frame = blended.astype(np.uint8).tobytes()
+                    else:
+                        p_frame = prev
+                    repaired += 1
+                encode.stdin.write(p_frame)
+                # prev for the next repair is the ORIGINAL
+                # previous frame, not the repaired blend.
+                prev = pending[1]
+                pending = None
+            pending = (index, frame)
+        if pending is not None:
+            # Last frame cannot be a detected glitch (needs a
+            # next neighbour); write it unchanged.
+            encode.stdin.write(pending[1])
+        encode.stdin.close()
+        encode.wait(timeout=1200)
+        decode.wait(timeout=1200)
+    except Exception:
+        for proc in (decode, encode):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+        raise
+    if encode.returncode or not dst.is_file() \
+            or dst.stat().st_size <= 0:
+        try:
+            dst.unlink()
+        except OSError:
+            pass
+        detail = encode.stderr.read().decode(
+            "utf-8", "replace")[-300:] if encode.stderr else ""
+        raise RuntimeError(
+            "ゴミフレーム修復の再エンコードに失敗しました: "
+            + detail)
+    if output is None:
+        dst.replace(src)
+    result["repaired_count"] = repaired
+    result["repair_seconds"] = round(time.monotonic() - started, 3)
+    if verify:
+        check = measure_single_frame_glitches(
+            output or src, ffmpeg)
+        result["remaining_count"] = (
+            check["detected_count"] if check else None)
+        result["verify"] = check
+    return result
+
+
+def detect_and_repair_single_frame_glitches(path, ffmpeg,
+                                            start_frame=0,
+                                            frame_count=None,
+                                            mode="blend"):
+    """One-call glitch detect + repair for a take / final MP4.
+
+    Public API for production: measure the whole window
+    cheaply, repair in place when the count is repairable,
+    and return the QA dict to record in diagnostics
+    ({detected_count, repaired_count, remaining_count,
+    repairable, ...}).  Raises RuntimeError when glitches are
+    present but unrepairable or remain after repair, so the
+    caller switches mode / holds instead of shipping them;
+    returns a zero-count dict when clean.  ``start_frame`` /
+    ``frame_count`` limit detection to a window; repair
+    indices are shifted to absolute frame numbers."""
+    qa = measure_single_frame_glitches(
+        path, ffmpeg, start_frame=start_frame,
+        frame_count=frame_count)
+    if qa is None:
+        raise RuntimeError(
+            "単発ゴミフレーム検査が測れなかったため採用しません")
+    if not qa["detected_count"]:
+        qa.update(repaired_count=0, remaining_count=0, mode=mode)
+        return qa
+    if not qa["repairable"]:
+        raise RuntimeError(
+            f"単発ゴミフレームが{qa['detected_count']}枚と多すぎて"
+            "修復では隠せません（カメラ競合の疑い）")
+    absolute = [i + qa["window_start_frame"]
+                for i in qa["glitch_frame_indices"]]
+    repair = repair_single_frame_glitches(
+        path, ffmpeg, absolute, mode=mode)
+    qa.update(repaired_count=repair["repaired_count"],
+              remaining_count=repair.get("remaining_count"),
+              repair_seconds=repair.get("repair_seconds"),
+              mode=mode)
+    if qa["remaining_count"]:
+        raise RuntimeError(
+            f"ゴミフレーム修復後も{qa['remaining_count']}枚"
+            "残っています")
+    return qa

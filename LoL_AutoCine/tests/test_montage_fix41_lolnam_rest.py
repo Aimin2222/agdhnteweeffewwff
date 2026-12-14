@@ -251,22 +251,37 @@ class CameraPresetTests(unittest.TestCase):
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="standard")
         self.assertEqual(plain, standard)
-        self.assertEqual(
-            CAMERA_CURVE_PRESETS["standard"]["dist_end"], 1.0)
+        # fix63: presets carry smoothing only -- no distance
+        # or FOV shaping multipliers anywhere.
+        for preset in CAMERA_CURVE_PRESETS.values():
+            self.assertNotIn("dist_end", preset)
+            self.assertNotIn("fov_end", preset)
 
-    def test_push_in_closes_distance_and_amplifies_fov(self):
+    def test_push_in_no_longer_closes_distance(self):
+        # fix63: stacked push multipliers (0.88x distance,
+        # 1.25x FOV) were a root cause of the too-close
+        # framing; push_in is now lighter FOV smoothing only
+        # and distance is decided once by the solver band.
         seq = build_sequence_keyframes(
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="push_in")
-        distances = _distances(seq)
-        self.assertLess(distances[-1], distances[0] * 0.92)
+        standard = build_sequence_keyframes(
+            SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
+            preset="standard")
+        # Distance tracks standard within 1% (smoothing sigma
+        # differs slightly; no 0.88x closing multiplier).
+        for got, want in zip(_distances(seq),
+                             _distances(standard)):
+            self.assertAlmostEqual(got, want, delta=want * 0.01)
         fovs = [k["value"] for k in seq["fieldOfView"]]
-        self.assertGreater(fovs[-1] - fovs[0], 10.0)
+        # Plan FOV 50->60 clamped into the 55-60 band.
+        self.assertTrue(all(55.0 <= v <= 60.0 for v in fovs))
+        self.assertLessEqual(fovs[-1] - fovs[0], 5.0)
 
-    def test_linger_pulls_back_and_damps_fov(self):
-        # fix60 occupancy clamp: FOV rises 50->60 in FakePlan, so
-        # the occupancy ceiling pulls every preset closer by the
-        # end; linger still ends farther than standard.
+    def test_linger_damps_fov_without_distance_shaping(self):
+        # fix63: linger is stronger smoothing only; it no
+        # longer pulls the camera back (dist_end removed) --
+        # distance tracks standard, FOV ramp is damped more.
         seq = build_sequence_keyframes(
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="linger")
@@ -274,18 +289,23 @@ class CameraPresetTests(unittest.TestCase):
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="standard")
         distances = _distances(seq)
-        self.assertGreater(distances[-1],
-                           _distances(standard)[-1] * 1.01)
-        self.assertEqual(
-            CAMERA_CURVE_PRESETS["linger"]["dist_end"], 1.03)
+        self.assertAlmostEqual(
+            distances[-1], _distances(standard)[-1],
+            delta=distances[0] * 0.05)
+        self.assertNotIn("dist_end",
+                         CAMERA_CURVE_PRESETS["linger"])
         fovs = [k["value"] for k in seq["fieldOfView"]]
-        self.assertLess(fovs[-1] - fovs[0], 10.0)
+        std_fovs = [k["value"] for k in standard["fieldOfView"]]
+        # Endpoints clamp to the same 55-60 band, so the
+        # damped ramp spans no more than standard.
+        self.assertLessEqual(fovs[-1] - fovs[0],
+                             std_fovs[-1] - std_fovs[0] + 1e-9)
         self.assertEqual(
             CAMERA_CURVE_PRESETS["linger"]["target_sigma"], 0.35)  # fix61
 
     def test_smooth_keeps_distance(self):
-        # fix60: dist_end=1.0 preset; end distance tracks the
-        # standard preset (occupancy ceiling), no extra dolly.
+        # fix63: smoothing-only preset; end distance tracks
+        # the standard preset, no extra dolly.
         seq = build_sequence_keyframes(
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="smooth")
@@ -296,8 +316,8 @@ class CameraPresetTests(unittest.TestCase):
         self.assertAlmostEqual(distances[-1],
                                _distances(standard)[-1],
                                delta=distances[0] * 0.02)
-        self.assertEqual(
-            CAMERA_CURVE_PRESETS["smooth"]["dist_end"], 1.0)
+        self.assertNotIn("dist_end",
+                         CAMERA_CURVE_PRESETS["smooth"])
 
     def test_unknown_preset_rejected(self):
         with self.assertRaises(ValueError):

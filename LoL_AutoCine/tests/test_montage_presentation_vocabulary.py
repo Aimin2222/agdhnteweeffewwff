@@ -27,7 +27,7 @@ from montage_studio.production_render import (
     CUTAWAY_CROSSFADE_SECONDS, _music_presentation, assemble,
     effect_filter, render_segment)
 
-BASE_STYLE = {"style": "cinematic", "grade": 0.38, "accent": 0.34}
+BASE_STYLE = {"style": "cinematic", "grade": 0.55, "accent": 0.45}  # fix63
 FFMPEG = shutil.which("ffmpeg")
 FFPROBE = shutil.which("ffprobe")
 
@@ -116,14 +116,15 @@ class PresentationBuildTests(unittest.TestCase):
             sel = pres["selection"]
             self.assertLessEqual(len(sel["chosen"]), sel["budget"])
             # fix59: kill callout abolished; fix50 highlight
-            # glow boost kept, so budget may reach 3 (finale
-            # two accents + skill glow).
-            self.assertLessEqual(sel["budget"], 3)
+            # glow boost and fix63 medium/hot/highlight zoom
+            # punch are kept outside the budget, so the finale
+            # may record 4 (two main accents + glow + zoom).
+            self.assertLessEqual(sel["budget"], 4)
             self.assertNotIn("callout", sel["chosen"])
-            if True:
-                self.assertLessEqual(
-                    len([c for c in sel["chosen"]
-                         if c not in ("callout", "glow_boost")]), 2)
+            self.assertLessEqual(
+                len([c for c in sel["chosen"]
+                     if c not in ("callout", "glow_boost",
+                                   "zoom")]), 2)
         quiet, _medium, hot = (r["presentation"] for r in rows)
         # Music structure: quiet section weaker than the climax.
         self.assertLess(quiet["factor"], hot["factor"])
@@ -144,23 +145,28 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertTrue(finale_event["stop"])
         self.assertLessEqual(finale_event["depth"], 0.35)
         self.assertEqual(finale_event["sfx_volume"], 0.0)
-        # Beat zoom only when it wins an accent slot: on the
-        # finale slow + music stop outrank it (fix44), so it
-        # is dropped, not stacked.  fix59: with the kill
-        # callout abolished the quiet shot's accent is zoom.
-        self.assertIn("beat_motion", quiet)
-        self.assertNotIn("beat_motion", hot)
-        self.assertIn("zoom", hot["selection"]["dropped"])
+        # fix63: on medium/hot/highlight shots the zoom punch
+        # is base vocabulary kept outside the accent budget,
+        # so the finale keeps it alongside slow + music stop.
+        # Quiet shots still compete for it; here the retained
+        # medium/hot punches exhaust the rationing allowance,
+        # so the quiet punch is rationed out (recorded).
+        self.assertNotIn("beat_motion", quiet)
+        self.assertIn("zoom", quiet["selection"]["dropped"])
+        self.assertIn("beat_motion", hot)
+        self.assertEqual(hot["beat_motion"]["zoom"], 0.05)
+        self.assertNotIn("zoom", hot["selection"]["dropped"])
         # Finale main accents: speed ramp + music duck/stop,
-        # plus skill glow boost (fix50); no callout (fix59).
+        # plus skill glow boost (fix50) and zoom punch
+        # (fix63); no callout (fix59).
         self.assertEqual(hot["selection"]["chosen"],
-                         ["slow", "duck", "glow_boost"])
+                         ["slow", "duck", "glow_boost", "zoom"])
         self.assertIn("speed", hot)
         self.assertNotIn("callout", hot)
-        # The quiet shot's one accent is beat zoom, plus the
-        # fix54 kill flash kept outside the budget.
+        # Quiet shot keeps only the fix54 kill flash after
+        # rationing removes its zoom punch.
         self.assertEqual(quiet["selection"]["chosen"],
-                         ["zoom", "glow_boost"])
+                         ["glow_boost"])
         self.assertNotIn("callout", quiet)
         # Recording <-> 3D cutaway crossfade is 0.30s (fix44:
         # long dissolves read as mosaic double-exposure).
@@ -238,15 +244,17 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("vignette=angle=", vf)
         self.assertIn("mode=backward", vf)
         # fix44 accent budget: the finale's main accents are
-        # slow + music stop, so flash / beat zoom are pruned
-        # instead of stacked.  fix59: no kill callout;
-        # fix50: skill glow boost kept (below).
+        # slow + music stop, so flash/chroma are pruned.
+        # fix63: the zoom punch is kept outside the budget on
+        # the highlight finale (Gaussian scale, no mod pulse).
+        # fix59: no kill callout; fix50: skill glow kept.
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
-        self.assertNotIn("mod(t-", vf)            # no beat zoom
+        self.assertNotIn("mod(t-", vf)
+        self.assertIn("1+0.0500*", vf)            # fix63 zoom punch
         self.assertNotIn("fontsize=84", vf)       # fix59 kill text abolished
         self.assertNotIn("DOUBLE KILL", vf)
-        self.assertIn("0.0900*exp(-(t-2.100000000)", vf)  # fix50 skill glow
+        self.assertIn("0.1100*exp(-(t-2.100000000)", vf)  # fix63 skill glow
         # Finale tail: fog fade after the fix56 afterglow
         # (brightness -0.12 max, never true black) at shot end.
         finale = dict(shot, finale_tail=True)

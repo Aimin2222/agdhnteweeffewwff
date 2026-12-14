@@ -634,12 +634,18 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                  "複数視点版は作りません")
         return None,diag
     multi_root.mkdir()
-    raw={};composited=0
-    for sid,(record,takes,windows,duration) in planned.items():
+    # fix63 speed: composites are independent per shot (own
+    # output file, own takes) and each is one NVENC encode,
+    # so run them in parallel up to the same 3-session cap
+    # as segment renders (_segment_workers) instead of one
+    # shot at a time.  Results are collected in plan order,
+    # so diag/failures stay deterministic.
+    def composite_one(item):
+        sid,(record,takes,windows,duration)=item
         _copy_verified(root/record["audio"],multi_root/record["audio"],
                        record["audio_info"])
         qa=copy.deepcopy(record["qa"])
-        done=False
+        done=False;failure=None;video_info=None
         if takes:
             try:
                 result=composite_take(
@@ -661,30 +667,47 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                         "status":"composited",
                         "base":"3d_takes_recording_audio",
                         "angles":[t.get("label") for t in takes],
-                        "windows":diag["shots"][sid]["windows"]},
+                        "windows":diag["shots"][sid]["windows"],
+                        "composite_seconds":
+                            result.get("composite_seconds"),
+                        "composite_encoder":result.get("encoder")},
                 })
-                done=True;composited+=1
+                done=True
             except Exception as exc:
-                failures.append({"shot_id":sid,"key":None,
-                                 "label":"合成","style":None,
-                                 "suffix":"",
-                                 "reason":str(exc) or exc.__class__.__name__})
-                diag["shots"][sid]["failures"].append(failures[-1])
+                failure={"shot_id":sid,"key":None,
+                         "label":"合成","style":None,
+                         "suffix":"",
+                         "reason":str(exc) or exc.__class__.__name__}
                 progress(f"複数視点：{sid}の合成に失敗したため通常テイク"
                          f"のままにします（理由：{exc}）")
         if not done:
             _copy_verified(root/record["video"],
                            multi_root/record["video"],
                            record["video_info"])
+            video_info=record["video_info"]
             qa["multiangle"]={"status":"normal_take_fallback",
                               "base":"3d_takes_recording_audio",
                               "angles":[],
                               "windows":diag["shots"][sid]["windows"]}
-            diag["shots"][sid]["composite"]="normal_take_fallback"
-        else:
-            diag["shots"][sid]["composite"]="composited"
-        raw[sid]={"video":record["video"],"audio":record["audio"],
-                  "qa":qa}
+        return sid,{"video":record["video"],
+                    "audio":record["audio"],"qa":qa,
+                    "video_info":video_info,
+                    "audio_info":record["audio_info"]},done,failure
+    workers=min(3,len(planned))
+    if workers>1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            outcomes=list(pool.map(composite_one,planned.items()))
+    else:
+        outcomes=[composite_one(item) for item in planned.items()]
+    raw={};composited=0
+    for sid,record_out,done,failure in outcomes:
+        raw[sid]=record_out
+        diag["shots"][sid]["composite"]=(
+            "composited" if done else "normal_take_fallback")
+        composited+=bool(done)
+        if failure is not None:
+            failures.append(failure)
+            diag["shots"][sid]["failures"].append(failure)
     if not composited:
         diag["status"]="composite_failed"
         shutil.rmtree(multi_root,ignore_errors=True)
@@ -747,46 +770,59 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
     """Capture records for the replay-only bundle, or (None, diag).
 
     Aimin 2026-12-12: a montage made from the in-game replay
-    alone -- no recording footage.  Every shot uses a 3D take:
-    the dedicated closer "-replayonly" take filmed in the
-    same session for every shot (fix38), the normal take only
-    as fallback, copied (verified) into the replay-only root under
-    the standard <shot>-capture.mp4 name.  A shot that could
-    not be filmed is filled with recording footage at render
-    time and recorded here with its reason, so the version is
-    never silently impure; when no shot has a 3D take at all,
-    no replay-only version is made.  The diagnostics dict is
-    recorded in plan["replayonly"]."""
+    alone -- no recording footage.  Every shot uses a 3D take,
+    copied (verified) into the replay-only root under the
+    standard <shot>-capture.mp4 name.
+
+    fix63 (take merging, 14 -> 10 takes for 4 shots): the
+    normal take is the shared take for both versions.  The
+    filming side no longer needs a dedicated "-replayonly"
+    take for a shot that already has a normal take -- this
+    receiver accepts all three shapes without caring which
+    the filming side produced:
+      * no dedicated take (shared normal take only),
+      * a dedicated take that IS the normal take (same
+        video/audio files, source "normal_take_shared"),
+      * a real dedicated take (unfilmed shots, or the old
+        fix38 session), which still wins for that shot.
+    A shot that could not be filmed is filled with recording
+    footage at render time and recorded here with its reason,
+    so the version is never silently impure; when no shot has
+    a 3D take at all, no replay-only version is made.  The
+    diagnostics dict is recorded in plan["replayonly"]."""
     failures=list((extra or {}).get("failures") or [])
     takes=(extra or {}).get("takes") or {}
     diag={"enabled":True,"status":"pending","shots":{},
           "failures":failures,
-          "camera":"方向一貫の滑らかな回り込み（角速度上限）＋"
-                   "降下（仰角52→34°）＋寄り（距離0.75倍、"
-                   "1.35→0.9倍の寄り）",
+          "camera":"通常テイクを複数視点版と共有（fix63）。"
+                   "通常撮影していないショットだけ専用テイク",
           "look":"統一グレード＋グロー＋明るい霧（撮影時DOF/霧）"}
     planned={}
     for shot in plan["shots"]:
         sid=shot["shot_id"]
         record=captures.get(sid)
         take=takes.get(sid)
-        # fix38: the dedicated closer replay-only take wins
-        # over the normal take; the normal take is only the
-        # fallback when the closer take failed.
-        if take is not None:
+        shared=(take is not None and record is not None
+                and take.get("video")==record.get("video")
+                and take.get("audio")==record.get("audio"))
+        if take is not None and not shared:
             diag["shots"][sid]={"filmed":True,
                                 "source":"replayonly_take",
                                 "style":(take.get("qa") or {})
                                     .get("camera_style")}
             planned[sid]=(take["video"],take["audio"],
-                          _file_info(root/take["video"]),
-                          _file_info(root/take["audio"]),
+                          take.get("video_info")
+                              or _file_info(root/take["video"]),
+                          take.get("audio_info")
+                              or _file_info(root/take["audio"]),
                           take["qa"])
         elif record is not None:
-            diag["shots"][sid]={"filmed":True,
-                                "source":"normal_take",
-                                "style":(record.get("qa") or {})
-                                    .get("camera_style")}
+            diag["shots"][sid]={
+                "filmed":True,
+                "source":("normal_take_shared" if shared
+                          else "normal_take"),
+                "style":(record.get("qa") or {})
+                    .get("camera_style")}
             planned[sid]=(record["video"],record["audio"],
                           record["video_info"],record["audio_info"],
                           record["qa"])
@@ -813,10 +849,18 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
         qa=copy.deepcopy(qa)
         qa["replayonly"]={"source":diag["shots"][sid]["source"]}
         raw[sid]={"video":sid+"-capture.mp4",
-                  "audio":sid+"-capture.wav","qa":qa}
+                  "audio":sid+"-capture.wav","qa":qa,
+                  "video_info":video_info,"audio_info":audio_info}
     fallback=[sid for sid,row in diag["shots"].items()
               if not row["filmed"]]
     diag["filmed_shots"]=len(planned)
+    diag["shared_normal_take_shots"]=[
+        sid for sid,row in diag["shots"].items()
+        if row.get("source") in ("normal_take",
+                                 "normal_take_shared")]
+    diag["dedicated_take_shots"]=[
+        sid for sid,row in diag["shots"].items()
+        if row.get("source")=="replayonly_take"]
     diag["recording_fallback_shots"]=fallback
     diag["status"]=("ready_with_recording_fallback" if fallback
                     else "ready")
@@ -991,9 +1035,15 @@ def _key(shot,style,capture,assets,engine):
 
 
 def _copy_verified(src,dst,info):
+    # fix63 speed: hash the source once and the copy once.
+    # _file_info already stats before/after its own read, so
+    # the old third hash (source again after the copy) only
+    # re-read a multi-hundred-MB take to re-prove the same
+    # bytes; every version root copies every take, so this
+    # was 3 full reads per take per version.
     if not _same(_file_info(src),info) or dst.exists():raise PlanError("既存成果・再利用素材のハッシュHOLD")
     with src.open("rb") as f,dst.open("xb") as g:shutil.copyfileobj(f,g,1024*1024)
-    if not _same(_file_info(dst),info) or not _same(_file_info(src),info):
+    if not _same(_file_info(dst),info):
         raise PlanError("再利用素材のreadback不一致")
 
 
@@ -1003,8 +1053,16 @@ def _capture_record(root,captures):
         fixed=sid+"-capture.mp4";wav=sid+"-capture.wav"
         if record.get("video")!=fixed or record.get("audio")!=wav:
             raise PlanError("3D撮影素材名不正")
-        result[sid]={"video":fixed,"audio":wav,"video_info":_file_info(root/fixed),
-                     "audio_info":_file_info(root/wav),"qa":record["qa"]}
+        # fix63 speed: a caller that just made a verified copy
+        # into this root passes the already-proven info; do
+        # not hash the same take again.  Fresh filming records
+        # carry no info and are hashed here as before.
+        result[sid]={"video":fixed,"audio":wav,
+                     "video_info":record.get("video_info")
+                         or _file_info(root/fixed),
+                     "audio_info":record.get("audio_info")
+                         or _file_info(root/wav),
+                     "qa":record["qa"]}
     return result
 
 
@@ -1127,26 +1185,165 @@ def _versions_diag(mode,primary_version,produced):
             "normal_mixed_produced":mode=="single",
             "primary_version":primary_version,
             "produced":list(produced),
-            "filming":"撮影テイクは従来どおり（通常テイク＋追加視点＋"
-                      "リプレイのみ用テイク）。リプレイのみ用テイクを"
-                      "複数視点版の角度0に流用するのは、キル窓の保護と"
-                      "寄りカメラの構図が変わるため行いません",
+            "filming":"通常テイクを複数視点版の角度0とリプレイのみ版で"
+                      "共有します（fix63テイク統合、4ショットで14→10"
+                      "テイク）。専用リプレイのみテイクは通常撮影して"
+                      "いないショットだけです",
             "callout":_callout_diag()}
 
 
 def _phase_summary(phase):
+    # fix63: finer breakdown (fingerprint / direction /
+    # per-version finish) so the next speed decision reads
+    # where the minutes actually went.
     labels=(("scan_seconds","イベント取得"),
-            ("prepare_seconds","計画"),
+            ("fingerprint_seconds","素材確認"),
+            ("prepare_seconds","計画（曲・ビート解析含む）"),
+            ("direction_seconds","演出設計"),
             ("capture_seconds","撮影（録画・変換・検証の合計）"),
             ("multiangle_composite_seconds","複数視点の合成"),
             ("replayonly_prepare_seconds","リプレイのみ版の準備"),
             ("normal_render_seconds","通常版の書き出し"),
             ("multiangle_render_seconds","複数視点版の書き出し"),
+            ("multiangle_finish_seconds","複数視点版の確定"),
             ("replayonly_render_seconds","リプレイのみ版の書き出し"),
+            ("replayonly_finish_seconds","リプレイのみ版の確定"),
             ("total_seconds","合計"))
     parts=[f"{label} {phase[key]:.1f}秒" for key,label in labels
            if isinstance(phase.get(key),(int,float))]
     return "所要時間："+"／".join(parts) if parts else ""
+
+
+# fix63: single garbage-frame detect -> repair -> recheck
+# on the FINAL mp4.  1842 measured ~20 deterministic
+# one-frame go-and-return frames in the finished video
+# while every take-level check passed, and retakes
+# reproduce them at the same timestamps, so the check
+# belongs on the candidate that is about to be published,
+# judged by COUNT (a ratio hides 20 bad frames in a long
+# video and flags 1 dissolve frame in a short one).
+# camera_diagnostics.detect_and_repair_single_frame_
+# glitches() does the whole pass: measure the whole file
+# cheaply, repair in place (prev/next blend, CRF12
+# re-encode, audio copied) only when glitches exist, and
+# re-measure.  Count judgement, recorded in the QA record:
+#   detected 0            -> file untouched, PASS
+#   1..repair_max_count   -> repaired, recheck 0 = PASS
+#                            (status REPAIRED)
+#   over the cap, repair
+#   failure, or glitches
+#   remaining             -> WARN_GARBAGE_FRAMES, the
+#                            candidate ships as-is (never
+#                            stop a finished production;
+#                            a re-shoot cannot fix a
+#                            deterministic glitch)
+#   unmeasurable          -> NOT_MEASURED, ships as-is
+# The re-encode only happens when a glitch was actually
+# detected, so a clean final MP4 keeps its original
+# encode bit-for-bit.
+_GARBAGE_FRAME_WARN_COUNT=2
+
+
+def _final_frame_flicker(candidate,ffmpeg,progress):
+    """QA record for the final-MP4 garbage-frame pass.
+
+    Detect -> repair -> recheck via camera_diagnostics;
+    the record carries detected / repaired / remaining
+    counts and the count judgement so the manifest shows
+    exactly what was found and what was done.  Never
+    raises: a measurement/repair failure is a WARN record,
+    not a stopped production.
+    """
+    record={"status":"NOT_MEASURED","garbage_frame_count":None,
+            "detected_count":None,"repaired_count":None,
+            "remaining_count":None,
+            "warn_over":_GARBAGE_FRAME_WARN_COUNT,
+            "judgement":("検出0=無変更でPASS／修復上限以内="
+                         "修復して再検査0でPASS／上限超過・"
+                         "修復失敗・残存=WARN（映像はそのまま）"),
+            "passed":None}
+    try:
+        from . import camera_diagnostics
+        detect_repair=(camera_diagnostics
+                       .detect_and_repair_single_frame_glitches)
+    except Exception as exc:
+        record["error"]=str(exc) or exc.__class__.__name__
+        return record
+    record["measure"]="detect_and_repair_single_frame_glitches"
+    _t0=time.monotonic()
+    try:
+        stats=detect_repair(candidate,ffmpeg)
+    except Exception as exc:
+        record["seconds"]=round(time.monotonic()-_t0,3)
+        record["error"]=str(exc) or exc.__class__.__name__
+        # Re-measure so the record still carries the count
+        # judgement (over-cap vs remaining-after-repair vs
+        # unmeasurable).  The candidate is untouched when
+        # the count was over the repair cap; after a
+        # partial repair it holds the repaired file.
+        remaining=None
+        try:
+            check=camera_diagnostics.measure_single_frame_glitches(
+                candidate,ffmpeg)
+        except Exception:
+            check=None
+        if isinstance(check,dict):
+            remaining=check.get("detected_count")
+            record["stats"]=check
+            record["repair_max_count"]=check.get(
+                "repair_max_count")
+            record["repairable"]=check.get("repairable")
+            record["glitch_frame_indices"]=check.get(
+                "glitch_frame_indices")
+        if remaining is None:
+            return record  # NOT_MEASURED
+        record["remaining_count"]=remaining
+        record["garbage_frame_count"]=remaining
+        record["status"]="WARN_GARBAGE_FRAMES"
+        record["passed"]=False
+        progress("最終映像の確認：単発のゴミフレームが"
+                 f"{remaining}枚残っています（{record['error']}）。"
+                 "制作履歴のQAに記録し、映像はそのまま出します"
+                 "（再撮影では直らないため）")
+        return record
+    record["seconds"]=round(time.monotonic()-_t0,3)
+    if not isinstance(stats,dict):
+        return record
+    record["stats"]=stats
+    detected=stats.get("detected_count")
+    repaired=stats.get("repaired_count")
+    remaining=stats.get("remaining_count")
+    record["detected_count"]=detected
+    record["repaired_count"]=repaired
+    record["remaining_count"]=remaining
+    record["garbage_frame_count"]=remaining
+    record["repair_max_count"]=stats.get("repair_max_count")
+    record["repairable"]=stats.get("repairable")
+    record["glitch_frame_indices"]=stats.get(
+        "glitch_frame_indices")
+    if repaired:
+        # The repair re-encodes (libx264 CRF12, audio
+        # copied); say so, since qa["video_encoder"] still
+        # names the segment encoder.
+        record["repair_encoder"]="libx264_crf12"
+        record["repair_mode"]=stats.get("mode")
+        record["repair_seconds"]=stats.get("repair_seconds")
+    if remaining==0 and not detected:
+        record["status"]="PASS"
+        record["passed"]=True
+    elif remaining==0 and repaired:
+        record["status"]="REPAIRED"
+        record["passed"]=True
+        progress("最終映像の確認：単発のゴミフレーム"
+                 f"{detected}枚を検出し、{repaired}枚を修復"
+                 "しました（再検査で0枚）")
+    else:
+        record["status"]="WARN_GARBAGE_FRAMES"
+        record["passed"]=False
+        progress("最終映像の確認：単発のゴミフレームが"
+                 f"{remaining}枚残っています。"
+                 "制作履歴のQAに記録し、映像はそのまま出します")
+    return record
 
 
 def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
@@ -1203,6 +1400,7 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     # _segment_workers).  MONTAGE_SEGMENT_WORKERS=1 restores the
     # old sequential path.
     def render_one(index_shot):
+        _render_t0=time.monotonic()
         i,shot=index_shot
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
         style=validate_style(styles[sid]);capture=captures.get(sid)
@@ -1371,6 +1569,10 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                                    or _multiangle_base(capture))
                                else cutaway_ranges(shot) if capture
                                else [])
+        # fix63 phase detail: wall time of this segment
+        # (encode + readback QA, or the verified reuse copy).
+        row["render_seconds"]=round(
+            time.monotonic()-_render_t0,3)
         return row
     # fix59 D4: default 3 workers, capped by encoder (NVENC
     # session limit); fix59 D3: phase timers for segments and
@@ -1384,15 +1586,36 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         rows=[render_one(pair) for pair in enumerate(shots)]
     segment_seconds=time.monotonic()-_t0
     _stop(stop)
+    # fix63 smart-cut: assemble may stream-copy the parts of
+    # the segments outside the dissolve windows only when
+    # every segment was encoded by the same encoder/profile
+    # (a mixed NVENC/libx264 fallback bundle, or segments of
+    # unknown origin, keep the full xfade re-encode).
+    _encoders={(r.get("encoder"),r.get("encoder_profile"))
+               for r in rows}
+    segment_encoder=(_encoders.pop()[0]
+                     if len(_encoders)==1 else None)
     _t0=time.monotonic()
     candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,
                           encode_progress.assemble_message,aspect=aspect,
-                          progress_fraction=encode_progress.assemble_fraction())
+                          progress_fraction=encode_progress.assemble_fraction(),
+                          segment_encoder=segment_encoder)
     assemble_seconds=time.monotonic()-_t0
     encode_progress.bundle_done()
+    # fix63: single garbage-frame check on the final MP4
+    # (count-judged, recorded, never a production stop).
+    flicker=_final_frame_flicker(candidate,ffmpeg,progress)
+    qa["final_frame_flicker"]=flicker
     qa["phase_seconds"]={
+        **(qa.get("phase_seconds") or {}),
         "segment_seconds":round(segment_seconds,3),
+        "segment_render_seconds_total":round(sum(
+            r.get("render_seconds") or 0 for r in rows),3),
+        "segment_render_seconds_max":round(max(
+            [r.get("render_seconds") or 0 for r in rows],
+            default=0),3),
         "assemble_qa_seconds":round(assemble_seconds,3),
+        "final_flicker_seconds":flicker.get("seconds"),
         "segment_workers":workers,
         "segment_encoder":current_encoder}
     qa["callout"]=_callout_diag()
@@ -1924,6 +2147,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
         try:
             _stop(stop)
             progress("素材の原本とツールを確認中")
+            _fingerprint_t0=time.monotonic()
             if not project.get("events_json") and not recording_only:
                 if opts is None:raise PlanError("イベントJSONまたは本人確認したROFLイベント取得が必要")
                 preexisting=_fingerprints(project,require_events=False)
@@ -1940,6 +2164,11 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 raise PlanError("イベント取得のみモードではイベントJSON欄を空にしてください")
             else:
                 assets=_fingerprints(project)
+            # Fingerprint time excluding the scan itself
+            # (scan_seconds is recorded separately above).
+            phase["fingerprint_seconds"]=round(
+                time.monotonic()-_fingerprint_t0
+                -(phase.get("scan_seconds") or 0),3)
             _t0=time.monotonic()
             source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress,
                                                       exclude_event_ids=exclude_event_ids)
@@ -2006,10 +2235,19 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             engine["encoder"]=encoder
             _plan_check(plan,source,music,start,ffprobe)
             _stop(stop)
+            _direction_t0=time.monotonic()
             progress("演出を設計中")
-            progress("アシスト場面も含めて制作します"
-                     if (project.get("preferences") or {}).get("include_assists")
-                     else "キルシーンのみで制作します（アシスト場面は含めません）")
+            _prefs=project.get("preferences") or {}
+            _scope=_prefs.get("scene_scope") or (
+                "kill_assist" if _prefs.get("include_assists")
+                else "kill")
+            progress({
+                "auto":"場面の選び方：おまかせ（キル優先、25〜30秒に"
+                       "足りなければアシスト場面を追加します）",
+                "kill_assist":"アシスト場面も含めて制作します",
+                }.get(_scope,
+                      "キルシーンのみで制作します"
+                      "（アシスト場面は含めません）"))
             style,direction=choose_direction(instruction,preset,model=model,
                summary={"shots":len(plan["shots"]),"duration_frames":plan["duration_frames"],
                         "bpm":plan["music_analysis"].get("bpm"),
@@ -2041,6 +2279,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 else "normal",[])
             if effects_auto:
                 progress(auto_judgment_summary(judgment))
+            phase["direction_seconds"]=round(
+                time.monotonic()-_direction_t0,3)
             _stop(stop)
             # One scan, every camera (Aimin 2026-12-12): when the
             # multi-angle version is wanted, normal and direction
@@ -2077,6 +2317,30 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 phase["capture_breakdown"]=(
                     "record+convert+verify combined; per-phase "
                     "split is inside the capture session")
+                # fix63 take-merging evidence: how many takes
+                # the session actually filmed (14 -> 10 goal
+                # for 4 shots once the normal take is shared).
+                phase["capture_normal_takes"]=len(raw or {})
+                phase["capture_extra_takes"]=sum(
+                    len(v or []) for v in
+                    ((extra or {}).get("takes") or {}).values())
+                # Shared normal takes ride in "takes" too
+                # (same files as the normal record); only a
+                # take with its own files was actually filmed
+                # as a dedicated replay-only take.
+                phase["capture_replayonly_dedicated_takes"]=sum(
+                    1 for _sid,_take in
+                    ((replay_extra or {}).get("takes")
+                     or {}).items()
+                    if not (isinstance(_take,dict)
+                            and isinstance((raw or {}).get(_sid),dict)
+                            and _take.get("video")
+                            ==(raw or {})[_sid].get("video")
+                            and _take.get("audio")
+                            ==(raw or {})[_sid].get("audio")))
+                phase["capture_replayonly_shared_takes"]=(
+                    len((replay_extra or {}).get("takes") or {})
+                    -phase["capture_replayonly_dedicated_takes"])
             captures=_capture_record(root,raw)
             # Filming truncation (clip ran out / shot failed): the
             # plan tail was dropped inside capture_shots, so the
@@ -2302,9 +2566,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                               "windows_replay_capture":
                                   "MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN",
                               "formal_montage_acceptance":False}
+                    _t0=time.monotonic()
                     multi_result=_finish(multi_root,multi_out,
                                          candidate,manifest,assets,
                                          stop,ffmpeg=ffmpeg)
+                    phase["multiangle_finish_seconds"]=round(
+                        time.monotonic()-_t0,3)
                     finished.add(multi_root)
                     if two_versions:
                         finished.add(root)
@@ -2370,9 +2637,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                               "windows_replay_capture":
                                   "MEASURED_CANDIDATE_VISUAL_QA_NOT_RUN",
                               "formal_montage_acceptance":False}
+                    _t0=time.monotonic()
                     replay_result=_finish(replay_root,replay_out,
                                           candidate,manifest,assets,
                                           stop,ffmpeg=ffmpeg)
+                    phase["replayonly_finish_seconds"]=round(
+                        time.monotonic()-_t0,3)
                     finished.add(replay_root)
                     if two_versions:
                         finished.add(root)
