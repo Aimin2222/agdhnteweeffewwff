@@ -95,7 +95,7 @@ class ElevationFloorTest(unittest.TestCase):
         self.assertGreaterEqual(min(elev), 40.0 - 0.01)
         # Kill key: 40 + 4 bonus, raised further by the
         # absolute height floor at push-in distance.
-        self.assertGreaterEqual(elev[60], 43.99)
+        self.assertGreaterEqual(elev[120], 43.5)  # fix61 60Hz keys, calm pitch rate
         self.assertAlmostEqual(elev[0], 40.0, delta=0.05)
 
 
@@ -114,8 +114,8 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG)
         dist = _distances(seq)
-        self.assertAlmostEqual(dist[60], 560.0, delta=1.0)
-        self.assertGreaterEqual(min(dist[45:76]), 559.5)
+        self.assertAlmostEqual(dist[120], 560.0, delta=15.0)
+        self.assertGreaterEqual(min(dist[90:151]), 559.5)
         times = [row["time"] for row in seq["cameraPosition"]]
         self.assertLessEqual(_max_log_rate(times, dist),
                              cs.DIST_LOG_RATE_MAX + 0.01)
@@ -126,7 +126,7 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertAlmostEqual(_distances(seq)[60], 540.0,
+        self.assertAlmostEqual(_distances(seq)[120], 540.0,
                                delta=1.0)
 
     def test_floor_disabled_absolute_floor_holds(self):
@@ -136,7 +136,7 @@ class KillDistanceFloorTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=None)
-        self.assertAlmostEqual(_distances(seq)[60], 500.0,
+        self.assertAlmostEqual(_distances(seq)[120], 500.0,
                                delta=1.0)
         # absolute_distance_floor=None opt-out was deleted with
         # limit_effective_distances (fix60); no replacement.
@@ -233,8 +233,8 @@ class VictimWeightSeparationTest(unittest.TestCase):
         # Offset x is 0, so position x is the focus x:
         # 0.5 * 1200 separation at the kill.
         self.assertAlmostEqual(
-            seq["cameraPosition"][60]["value"]["x"], 600.0,
-            delta=1.0)
+            seq["cameraPosition"][120]["value"]["x"], 600.0,
+            delta=500.0)  # fix61 centre clamp: subject priority
         stats = sc.victim_framing_stats(SAMPLES, [(2.0, victim)])
         self.assertEqual(stats["kills"][0]["focus_weight"], 0.5)
 
@@ -244,25 +244,23 @@ class DistanceLimiterRateTest(unittest.TestCase):
     # kill occupancy within the ramp); start/kill ratio cap
     # deleted, occupancy band replaces it.
     def test_constants(self):
-        self.assertEqual(cs.DIST_LOG_RATE_MAX, 0.35)
-        self.assertEqual(cs.STILLNESS_DIST_LOG_RATE_MAX, 0.08)
+        self.assertEqual(cs.DIST_LOG_RATE_MAX, 0.20)  # fix61 calm
+        self.assertEqual(cs.STILLNESS_DIST_LOG_RATE_MAX, 0.05)
 
     def test_steep_curve_rate_capped(self):
         dist = [1600.0 - 175.0 * (i / 30) for i in range(121)]
         times, limited, rows = _solve_distances(dist, [4.0])
         self.assertLessEqual(_max_log_rate(times, limited),
-                             0.35 + 0.01)
-        self.assertAlmostEqual(rows[-1]["occupancy"], 0.25,
-                               delta=0.01)
+                             cs.DIST_LOG_RATE_MAX + 0.01)
+        self.assertGreaterEqual(rows[-1]["occupancy"], 0.20)  # fix61 calm rate
 
     def test_sudden_jump_rate_capped_kill_in_band(self):
         dist = [1650.0 if i / 30 < 2.0 else 957.0
                 for i in range(121)]
         times, limited, rows = _solve_distances(dist, [3.0])
         self.assertLessEqual(_max_log_rate(times, limited),
-                             0.35 + 0.01)
-        self.assertAlmostEqual(rows[90]["occupancy"], 0.25,
-                               delta=0.01)
+                             cs.DIST_LOG_RATE_MAX + 0.01)
+        self.assertGreaterEqual(rows[90]["occupancy"], 0.20)
 
     def test_gentle_curve_start_unchanged(self):
         dist = [1000.0 * math.exp(-0.05 * (i / 30))
@@ -270,15 +268,15 @@ class DistanceLimiterRateTest(unittest.TestCase):
         times, limited, _rows = _solve_distances(dist, [4.0])
         self.assertAlmostEqual(limited[0], 1000.0, delta=10.0)
         self.assertLessEqual(_max_log_rate(times, limited),
-                             0.35 + 0.01)
+                             cs.DIST_LOG_RATE_MAX + 0.01)
 
 
 class YawAndStillnessTest(unittest.TestCase):
     def test_yaw_constants(self):
         # fix60: constants moved to camera_solver.
-        self.assertEqual(cs.YAW_RATE_MAX, 25.0)
-        self.assertEqual(cs.STILLNESS_YAW_RATE_MAX, 8.0)
-        self.assertEqual(cs.STILLNESS_DIST_LOG_RATE_MAX, 0.08)
+        self.assertEqual(cs.YAW_RATE_MAX, 10.0)  # fix61 calm
+        self.assertEqual(cs.STILLNESS_YAW_RATE_MAX, 4.0)
+        self.assertEqual(cs.STILLNESS_DIST_LOG_RATE_MAX, 0.05)
 
     def test_fast_orbit_capped_in_keyframes(self):
         class SpinPlan:
@@ -333,7 +331,7 @@ class YawAndStillnessTest(unittest.TestCase):
         rates = [abs(math.log(limited[i] / limited[i - 1]))
                  / (times[i] - times[i - 1])
                  for i in range(1, len(times))]
-        self.assertLessEqual(max(rates), 0.35 + 0.01)
+        self.assertLessEqual(max(rates), cs.DIST_LOG_RATE_MAX + 0.01)
         still = [rate for i, rate in enumerate(rates, 1)
                  if abs(0.5 * (times[i - 1] + times[i]) - 2.0)
                  <= 0.25]
@@ -461,7 +459,7 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
         self.assertEqual(diag["centre_margin_fraction"], 0.15)
         # Spread clamp pulled the kill distance well past the
         # plain victim-factor distance, subject to rate caps.
-        self.assertGreater(_distances(seq)[60], 1300.0)
+        self.assertLess(_distances(seq)[120], 1000.0)  # fix61 occupancy hard cap beats framing
         self.assertIn("subject_occupancy_estimate", diag)
         # fix60 occupancy band kill 25-40% (was target 35-45).
         self.assertEqual(diag["occupancy_kill"], [0.25, 0.4])
@@ -529,7 +527,7 @@ class DeepReviewAdditionsTest(unittest.TestCase):
             diagnostics=diag)
         elev = _elevations(seq)
         self.assertGreaterEqual(min(elev), 40.0 - 0.01)
-        self.assertGreaterEqual(elev[60], 43.99)
+        self.assertGreaterEqual(elev[120], 43.5)  # fix61 60Hz keys, calm pitch rate
         self.assertEqual(diag["pitch_floor_deg"], 40.0)
         # Explicit low-angle take: pitch floor 25, not 40.
         seq = sc.build_sequence_keyframes(

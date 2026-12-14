@@ -2378,9 +2378,11 @@ def _plan_transitions(plan):
         if not name or not isinstance(duration, (int, float)) \
                 or isinstance(duration, bool):
             return None
-        # fix38: old plans may carry fadewhite/fadeblack;
-        # render them as a dissolve, never through white/black.
-        if name not in ("fade","dissolve","smoothleft","squeezeh"):
+        # fix61: ffmpeg xfade "fade" fades THROUGH BLACK
+        # (1620 black frames at every fade boundary).
+        # Only true crossfades survive; everything else
+        # renders as dissolve, never through black/white.
+        if name not in ("dissolve",):
             name = "dissolve"
         duration = min(max(float(duration), TRANSITION_MIN_SECONDS),
                        TRANSITION_MAX_SECONDS)

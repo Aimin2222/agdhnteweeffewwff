@@ -42,7 +42,7 @@ from pathlib import Path
 from .planner import FPS, PlanError
 
 SCHEMA = "AC_MONTAGE_OPTIONAL_TOOLS_V1"
-TRANSITIONS = ("fade", "dissolve")  # fix38: no fadewhite/black
+TRANSITIONS = ("dissolve",)  # fix61: xfade fade = through black
 GRADE_NAMES = ("unified",)
 TIERS = ("quiet", "medium", "hot")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$")

@@ -1,4 +1,4 @@
-"""fix60 subject-relative spherical camera solver.
+"""fix61 subject-relative spherical camera solver.
 
 Replaces the fix54-59 patchwork (stacked distance multipliers,
 separate position/rotation smoothing, elevation/distance floors
@@ -41,14 +41,14 @@ FOCUS_HEIGHT_OFFSET = 100.0
 ABSOLUTE_DISTANCE_FLOOR = 500.0
 KILL_DISTANCE_FLOOR = 560.0
 REPLAYONLY_KILL_DISTANCE_FLOOR = 540.0
-YAW_RATE_MAX = 25.0
-PITCH_RATE_MAX = 15.0
-DIST_LOG_RATE_MAX = 0.35  # reach kill occupancy within ramp
+YAW_RATE_MAX = 10.0  # fix61 smoothness first
+PITCH_RATE_MAX = 6.0
+DIST_LOG_RATE_MAX = 0.20  # reach kill occupancy within ramp
 STILLNESS_HALF_WINDOW = 0.25
-STILLNESS_YAW_RATE_MAX = 8.0
-STILLNESS_PITCH_RATE_MAX = 5.0
-STILLNESS_DIST_LOG_RATE_MAX = 0.08
-ANGULAR_VELOCITY_MAX = 30.0  # combined yaw+pitch, deg/s
+STILLNESS_YAW_RATE_MAX = 4.0
+STILLNESS_PITCH_RATE_MAX = 3.0
+STILLNESS_DIST_LOG_RATE_MAX = 0.05
+ANGULAR_VELOCITY_MAX = 12.0  # combined yaw+pitch, deg/s
 
 
 def subject_occupancy(distance, fov_deg):
@@ -127,7 +127,9 @@ def choose_occlusion_yaw_offset(yaws, pitches, distances, targets,
     other), penalise deviation from the planned yaw.  Returns
     (offset_deg, scores dict).  Only applied by caller when it
     beats the planned yaw by a margin."""
-    candidates = [-52.5, -37.5, -22.5, -7.5, 7.5, 22.5, 37.5, 52.5]
+    # fix61: no terrain data, so extreme shifts are harm
+    # without evidence (1620: -52.5deg always, into terrain).
+    candidates = [-22.5, -15.0, -7.5, 7.5, 15.0, 22.5]
     # hero-victim axis (mean), if available
     axis = None
     if victim_points:
@@ -239,12 +241,22 @@ def solve_camera(times, targets, focus_points, desired_offsets,
                  kill_distance_floor=KILL_DISTANCE_FLOOR,
                  framing_points=None, victim_points=None,
                  pitch_bonus_deg=0.0, yaw_offset_deg=None,
-                 smooth_sigma=0.06):
+                 smooth_sigma=0.20):
     """Solve spherical camera keys. Returns (offsets, rotations,
     qa_rows, diagnostics).  Offsets are focus-relative; rotations
     are analytic look-at Euler dicts per key."""
     from core.camera_tuning import target_center_rotation
     n = len(times)
+    # fix61 anti-flicker: zero-phase smooth the focus path
+    # (Kalista hops made camera speed spike to 1791 u/s and
+    # velocity change p95 420 u/s/key in 1620).  No lag:
+    # symmetric kernel.  Targets stay raw for centre checks.
+    if n >= 3:
+        step0 = (times[-1] - times[0]) / (n - 1)
+        cols = [_smooth([f[a] for f in focus_points], 0.30, step0)
+                for a in range(3)]
+        focus_points = [tuple(cols[a][i] for a in range(3))
+                        for i in range(n)]
     pitch_floor = max(PITCH_MIN_DEG, float(min_pitch_deg or 0.0))
     pitch_floor = min(pitch_floor + pitch_bonus_deg, PITCH_MAX_DEG)
     yaws, pitches, dists = [], [], []
@@ -268,7 +280,7 @@ def solve_camera(times, targets, focus_points, desired_offsets,
     if yaw_offset_deg is None:
         yaw_offset, occ_scores = choose_occlusion_yaw_offset(
             yaws, pitches, dists, targets, victim_points)
-        if occ_scores.get(yaw_offset, 0) <= occ_scores.get(0.0, 0) + 0.05:
+        if occ_scores.get(yaw_offset, 0) <= occ_scores.get(0.0, 0) + 0.15:
             yaw_offset = 0.0
     else:
         yaw_offset, occ_scores = float(yaw_offset_deg), {}
@@ -292,8 +304,12 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         floor = max(ABSOLUTE_DISTANCE_FLOOR,
                     (kill_distance_floor or 0.0) if w > 0 else 0.0)
         dist_min = max(dist_min, floor)
-        if framing_required[i] <= dist_max:
-            dists[i] = min(dists[i], dist_max)
+        # fix61: occupancy is the hard constraint.  Victim
+        # framing may pull back only to the occupancy floor
+        # distance; beyond that the victim leaves frame edge
+        # rather than shrinking the subject (1620: framing
+        # 1761-2103 crushed occupancy to ~10%).
+        dists[i] = min(dists[i], dist_max)
         dists[i] = max(dists[i], dist_min)
     # Smooth spherical channels only, then rate caps, re-clamp.
     step = (times[-1] - times[0]) / (n - 1) if n > 1 else 0.0
@@ -321,8 +337,7 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         occ_min = OCCUPANCY_NORMAL[0] + w * (
             OCCUPANCY_KILL[0] - OCCUPANCY_NORMAL[0])
         dist_ceiling = occupancy_distance(occ_min, fovs[i])
-        if framing_required[i] <= dist_ceiling:
-            dist = min(dist, dist_ceiling)
+        dist = min(dist, dist_ceiling)  # fix61 hard cap
         final_dists.append(dist)
     logd = _rate_limit(
         [math.log(d) for d in final_dists],
@@ -344,23 +359,32 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         horiz = dist * math.cos(pitch_r)
         offset = (horiz * math.sin(yaw_r), dist * math.sin(pitch_r),
                   horiz * math.cos(yaw_r))
-        offsets.append(offset)
-        # Analytic look-at chest height; failure raises (no stale).
-        aim_offset = (offset[0],
-                      offset[1] - FOCUS_HEIGHT_OFFSET
-                      + (focus_points[i][1] - targets[i][1]),
-                      offset[2])
-        # camera pos - aim point, aim = focus + chest
-        cam = tuple(focus_points[i][a] + offset[a] for a in range(3))
-        aim = (focus_points[i][0],
-               focus_points[i][1] + FOCUS_HEIGHT_OFFSET,
-               focus_points[i][2])
+        # fix61: clamp effective focus near the subject so
+        # centre_offset stays within margin (victim blend
+        # was dragging the subject off-centre).  Offset is
+        # re-based on the caller's focus point.
+        rel_focus = tuple(focus_points[i][a] - targets[i][a]
+                          for a in range(3))
+        rel_norm = math.sqrt(sum(c * c for c in rel_focus))
+        max_rel = 0.20 * dist * math.tan(
+            math.radians(fovs[i]) / 2.0) * FRAME_ASPECT
+        if rel_norm > max_rel > 0:
+            rel_focus = tuple(c * max_rel / rel_norm
+                              for c in rel_focus)
+        eff_focus = tuple(targets[i][a] + rel_focus[a]
+                          for a in range(3))
+        cam = tuple(eff_focus[a] + offset[a] for a in range(3))
+        offsets.append(tuple(cam[a] - focus_points[i][a]
+                             for a in range(3)))
+        aim = (eff_focus[0],
+               eff_focus[1] + FOCUS_HEIGHT_OFFSET,
+               eff_focus[2])
         rot = target_center_rotation(
             tuple(cam[a] - aim[a] for a in range(3)))
         rotations.append(rot)
         occ = subject_occupancy(dist, fovs[i])
         # centre offset: subject vs focus, as fraction of half-frame
-        rel = tuple(targets[i][a] - focus_points[i][a]
+        rel = tuple(targets[i][a] - eff_focus[a]
                     for a in range(3))
         centre = math.sqrt(sum(c * c for c in rel)) / max(
             1e-9, dist * math.tan(math.radians(fovs[i]) / 2.0)
@@ -382,8 +406,26 @@ def solve_camera(times, targets, focus_points, desired_offsets,
             rows[i]["pitch_deg"] - rows[i - 1]["pitch_deg"]) / dt, 3)
     if rows:
         rows[0]["angular_velocity_deg_s"] = 0.0
+    # fix61: camera velocity change per key (flicker metric)
+    cams = [tuple(focus_points[i][a] + offsets[i][a]
+                  for a in range(3)) for i in range(n)]
+    vels = []
+    for i in range(1, n):
+        dt = max(1e-9, times[i] - times[i - 1])
+        vels.append(tuple((cams[i][a] - cams[i - 1][a]) / dt
+                          for a in range(3)))
+    for i in range(n):
+        rows[i]["camera_speed"] = round(
+            math.sqrt(sum(v * v for v in vels[min(i, len(vels) - 1)]))
+            if vels else 0.0, 1)
+        if 1 <= i < len(vels):
+            rows[i]["velocity_change"] = round(math.sqrt(sum(
+                (vels[i][a] - vels[i - 1][a]) ** 2
+                for a in range(3))), 1)
+        else:
+            rows[i]["velocity_change"] = 0.0
     diag = {
-        "solver": "spherical_fix60",
+        "solver": "spherical_fix61",
         "pitch_floor_deg": pitch_floor,
         "pitch_range_deg": [PITCH_MIN_DEG, PITCH_MAX_DEG],
         "occupancy_normal": list(OCCUPANCY_NORMAL),
@@ -428,6 +470,10 @@ def camera_qa_gate(rows, dark_ratio=None):
             violations.append({"time": row["time"],
                                "check": "centre_offset",
                                "value": row["centre_offset"]})
+        if row.get("velocity_change", 0.0) > 200.0:
+            violations.append({"time": row["time"],
+                               "check": "velocity_change",
+                               "value": row["velocity_change"]})
         if row.get("angular_velocity_deg_s", 0.0) > ANGULAR_VELOCITY_MAX:
             violations.append({"time": row["time"],
                                "check": "angular_velocity",

@@ -775,3 +775,53 @@ def measure_dark_frames(path, ffmpeg, start_seconds=0.0,
         return stats
     except Exception:
         return None
+
+
+def analyze_frame_flicker(frames):
+    """Alternating-camera flicker signature (fix61, 1620).
+
+    frames: list of equal-length grayscale byte strings.
+    Two interleaved cameras give huge consecutive diffs but
+    small diffs two frames apart (A B A B...).  Normal motion
+    has diff2 >= diff1.  Returns stats + flicker verdict."""
+    if len(frames) < 8:
+        return {"frames_measured": len(frames), "flicker": False}
+    def diff(a, b):
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+    d1 = sorted(diff(frames[i], frames[i - 1])
+                for i in range(1, len(frames)))
+    d2 = sorted(diff(frames[i], frames[i - 2])
+                for i in range(2, len(frames)))
+    med1 = d1[len(d1) // 2]
+    med2 = d2[len(d2) // 2]
+    return {"frames_measured": len(frames),
+            "diff1_median": round(med1, 2),
+            "diff2_median": round(med2, 2),
+            "flicker": bool(med1 > 20.0 and med2 < med1 * 0.5)}
+
+
+def measure_frame_flicker(path, ffmpeg, frame_count=None):
+    """Frame-level flicker QA on a converted take (fix61).
+
+    160x90 gray, first ``frame_count`` frames.  Returns
+    analyze_frame_flicker stats or None on failure."""
+    try:
+        width, height = 160, 90
+        proc = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+             "-protocol_whitelist", "file,pipe", "-i", str(path),
+             "-vf", f"scale={width}:{height},format=gray",
+             "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, timeout=300, check=False)
+        if proc.returncode:
+            return None
+        fb = width * height
+        count = len(proc.stdout) // fb
+        if frame_count:
+            count = min(count, int(frame_count))
+        frames = [proc.stdout[i * fb:(i + 1) * fb]
+                  for i in range(count)]
+        return analyze_frame_flicker(frames)
+    except Exception:
+        return None

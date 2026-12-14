@@ -146,7 +146,8 @@ SLOW_REASON_LABELS = {
 # exists in the references).  fadeblack/fadewhite and the
 # geometric xfade shapes never appear; old plans carrying
 # them render as a plain fade (validate_presentation).
-TRANSITION_CYCLE = ("fade", "dissolve")
+# fix61: xfade "fade" goes through black; dissolve only.
+TRANSITION_CYCLE = ("dissolve",)
 # Scene-transition widths by tier (fix36-B, Aimin: scenes
 # should connect smoothly).  Lengthened from 0.30/0.24/0.18s;
 # assemble floors/caps them to [0.40, 0.65]s and never lets a
@@ -1064,7 +1065,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     if transition:
         chosen_transition = transition
     elif row.get("is_final"):
-        chosen_transition = "fade"
+        chosen_transition = "dissolve"
     else:
         chosen_transition = TRANSITION_CYCLE[
             index % len(TRANSITION_CYCLE)]
@@ -1320,7 +1321,7 @@ def validate_presentation(value):
         # Old plans may carry geometric xfade names; they render
         # as a plain fade now instead of failing the production.
         name = transition["name"] if transition["name"] \
-            in _TRANSITION_NAMES else "fade"
+            in _TRANSITION_NAMES else "dissolve"
         out["transition"] = {"name": name, "duration": duration}
     if "audio_events" in value:
         events = value["audio_events"]

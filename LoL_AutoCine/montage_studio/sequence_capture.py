@@ -160,14 +160,17 @@ def _validate_samples(samples) -> list:
 #: サンプル間隔が不均一だと時間幅が伸縮した）から、等間隔格子上の
 #: 時間基準ガウスに替えて強めた（fix36、PC診断: 加速度平均
 #: 3.0〜4.1、反転率 21%）。
-TARGET_SMOOTH_SIGMA_SECONDS = 0.11
+TARGET_SMOOTH_SIGMA_SECONDS = 0.25  # fix61 anti-flicker
 #: fix38: finale trajectory smoothing is stronger (19:00
 #: finale reversal/jump was the worst of every shot).
-FINALE_SMOOTH_SIGMA_SECONDS = 0.22
+FINALE_SMOOTH_SIGMA_SECONDS = 0.35  # fix61
 #: キーフレーム間隔の既定。0.1 秒だとゲーム側の線形補間で速度が
 #: 0.1 秒ごとに段差になる。1/30 秒に密化し、滑らかな曲線上の点を
 #: 渡すことで速度の段差を約 1/3 にする（fix36）。
-KEY_STEP_SECONDS = 1.0 / 30.0
+# fix61: 60Hz keys.  30Hz linear keys made game-side
+# interpolation velocity step every other captured frame
+# (1620 flicker, velocity_change p95 420 u/s per key).
+KEY_STEP_SECONDS = 1.0 / 60.0
 _GRID_STEP_SECONDS = 0.02
 
 #: fix41 camera curve presets.  Each preset is only a bundle
@@ -754,26 +757,31 @@ def build_sequence_keyframes(samples, plan, start, end,
             victim_points=victim_points,
             pitch_bonus_deg=pitch_bonus,
             yaw_offset_deg=yaw_offset,
-            smooth_sigma=max(0.04, curve_preset["position_sigma"]))
+            smooth_sigma=max(0.20, curve_preset["position_sigma"]))
 
     solved_offsets, rotations, rows, solver_diag = attempt(0.0, None)
     gate = camera_qa_gate(rows)
     attempts = 1
     if not gate["passed"]:
-        # One safer re-solve within budget: higher pitch and a
-        # different occlusion yaw candidate; keep the better.
+        # fix61: re-solve up to twice more with safer params
+        # (higher pitch, planned yaw) and keep the best;
+        # never film a known-bad solve when a better exists,
+        # but never crash the whole production either.
         base_yaw = solver_diag["occlusion_yaw_offset_deg"]
         alt_yaw = base_yaw + 22.5 if base_yaw <= 0 else base_yaw - 22.5
-        try:
-            o2, r2, rows2, diag2 = attempt(8.0, alt_yaw)
-            gate2 = camera_qa_gate(rows2)
-            attempts = 2
-            if gate2["violation_count"] < gate["violation_count"]:
-                solved_offsets, rotations, rows = o2, r2, rows2
-                solver_diag, gate = diag2, gate2
-                solver_diag["qa_resolve_kept"] = True
-        except Exception:
-            pass
+        for pitch_bonus, yaw_off in ((8.0, alt_yaw), (12.0, 0.0)):
+            if gate["passed"]:
+                break
+            try:
+                o2, r2, rows2, diag2 = attempt(pitch_bonus, yaw_off)
+                gate2 = camera_qa_gate(rows2)
+                attempts += 1
+                if gate2["violation_count"] < gate["violation_count"]:
+                    solved_offsets, rotations, rows = o2, r2, rows2
+                    solver_diag, gate = diag2, gate2
+                    solver_diag["qa_resolve_kept"] = True
+            except Exception:
+                pass
     positions_xyz = [
         tuple(focus_points[i][a] + solved_offsets[i][a]
               for a in range(3)) for i in range(len(key_times))]

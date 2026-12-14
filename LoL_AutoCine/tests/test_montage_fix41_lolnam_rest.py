@@ -281,7 +281,7 @@ class CameraPresetTests(unittest.TestCase):
         fovs = [k["value"] for k in seq["fieldOfView"]]
         self.assertLess(fovs[-1] - fovs[0], 10.0)
         self.assertEqual(
-            CAMERA_CURVE_PRESETS["linger"]["target_sigma"], 0.22)
+            CAMERA_CURVE_PRESETS["linger"]["target_sigma"], 0.35)  # fix61
 
     def test_smooth_keeps_distance(self):
         # fix60: dist_end=1.0 preset; end distance tracks the

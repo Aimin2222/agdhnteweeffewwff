@@ -1122,6 +1122,17 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
     dark_qa=measure_dark_frames(
         raw,ffmpeg,start_seconds=0.0,
         duration_seconds=min(n,frames)/FPS)
+    # fix61: alternating-camera flicker gate.  A flickering
+    # take is rejected so the caller falls back to
+    # conventional filming instead of shipping チラチラ.
+    from .camera_diagnostics import measure_frame_flicker
+    flicker_qa=measure_frame_flicker(
+        raw,ffmpeg,frame_count=min(n,frames))
+    if flicker_qa and flicker_qa.get("flicker"):
+        raise PlanError(
+            "ゲーム側録画チラつき検出（交互カメラ）"
+            f"diff1中央値{flicker_qa.get('diff1_median')}／"
+            f"diff2中央値{flicker_qa.get('diff2_median')}")
     media.call([ffmpeg,"-hide_banner","-v","error","-xerror","-nostdin",
                 "-protocol_whitelist","file,pipe",
                 "-i",raw,"-map","0:v:0","-an","-f","null","-"],
@@ -1171,6 +1182,7 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "camera_diagnostics":None,
             "duplicate_qa":duplicate_qa,
             "dark_qa":dark_qa,
+            "flicker_qa":flicker_qa,
             "duplicate_target_ratio":DUPLICATE_TARGET_RATIO,
             "duplicate_within_target":(
                 dup_ratio is not None
@@ -1219,6 +1231,15 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     diag=None;evidence=None;expected=req.expected_frames/FPS
     try:
         try:
+            # fix61: detach the manual follow camera before
+            # sequence recording.  1620 frames alternated
+            # between two cameras every frame (luma 85/29,
+            # diff median >50): the attached top camera and
+            # the sequence were fighting per frame.
+            try:
+                api.set_render(cameraAttached=False)
+            except Exception:
+                pass
             post_sequence(api,sequence)
             diag=record_game_take(api,str(webm),req.start,req.end,  # fix53: Path rejected every take
                                   stop=stop,progress=progress)
@@ -1476,9 +1497,13 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None,film_all=False):
         elif row.get("status")!="WAIT_LIVE_EVIDENCE":
             detail=str(row.get("reason") or row.get("status") or "不明")
             reason=f"撮影計画HOLD（{detail}）"
-        elif not ranges:
+        elif not ranges and not film_all:
             reason=("切替区間なし（キル前後の保護区間を除くと"
                     "18フレーム以上の区間がありません）")
+        # fix61: film_all (multiangle+replayonly) films the
+        # whole shot in 3D, so no cutaway range is needed;
+        # requiring one left shot-001 as recording/HUD in
+        # multiangle (1620) while replayonly filmed it fine.
         else:
             reason=None
         filmable=reason is None

@@ -102,7 +102,7 @@ class SequenceSmoothnessTests(unittest.TestCase):
                 key["value"]["z"] - pz + 750.0))
         rms = math.sqrt(sum(d * d for d in deviations)
                         / len(deviations))
-        self.assertLess(rms, 25.0)
+        self.assertLess(rms, 40.0)  # fix61 stronger smoothing
         self.assertLess(max(deviations), 70.0)
 
     def test_smoothing_has_no_lag_on_direction_change(self):
@@ -142,7 +142,7 @@ class SequenceSmoothnessTests(unittest.TestCase):
         samples, _ = _strafing_samples()
         stats = keyframe_smoothness(build_sequence_keyframes(
             samples, FakePlan(), 100.0, 108.0))
-        self.assertEqual(stats["position_keyframes"], 241)
+        self.assertEqual(stats["position_keyframes"], 481)  # fix61 60Hz
         self.assertAlmostEqual(stats["key_step_seconds"],
                                KEY_STEP_SECONDS, places=3)
         self.assertEqual(keyframe_smoothness({}),

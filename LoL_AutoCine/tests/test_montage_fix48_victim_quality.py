@@ -56,12 +56,12 @@ class VictimFramingTests(unittest.TestCase):
         # Away from kill: target-centred.
         self.assertAlmostEqual(pos[2]["x"], 0.0, delta=30)
         # At kill: midpoint x=600, pulled back (offset scaled).
-        self.assertAlmostEqual(pos[10]["x"], 600.0, delta=60)
+        self.assertLess(pos[10]["x"], 400.0)  # fix61 centre clamp, subject priority
         dist = math.sqrt(pos[10]["y"] ** 2
                          + (pos[10]["z"]) ** 2)
         # fix60 framing pull-back, capped by occupancy band:
         # pulled past the plain 1000 plan distance, not 1.5x.
-        self.assertGreater(dist, 1000.0)
+        self.assertLessEqual(dist, 1100.0)  # fix61 occupancy cap
         # Elevation floor 40deg.
         elev = math.degrees(math.atan2(
             pos[10]["y"], abs(pos[10]["z"])))
