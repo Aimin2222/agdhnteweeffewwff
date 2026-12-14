@@ -6,10 +6,9 @@
 スキャン→撮影→素材MP4＋イベントJSON出力まで全自動
 （保存先は既定フォルダを自動作成）。台本・声は作らない。
 素材2ファイルをClaudeチャットに投げると、映像を見て酷評解説の
-最終動画を作る。手動で.roflを選ぶ道は補助として残す。
-
-モンタージュアプリとは別プロセス・別フォルダで、モンタージュ側
-（../LoL_AutoCine）は core / montage_studio の読み取り import のみ。
+最終動画を作る。
+独立アプリ: リプレイAPI通信・スキャン・撮影・結合はすべて
+このフォルダ内の自前コードで完結する。
 """
 from __future__ import annotations
 
@@ -30,21 +29,15 @@ def default_output_dir():
 
 
 def auto_replay_action(found):
-    """Decide what to do with detect_current_replay()'s result.
+    """Decide what to do with detect_open_replay()'s result.
 
-    Returns ("load", basis_text) when a replay is open in the client
-    (the .rofl file may or may not be identified -- the live replay
-    itself is what gets scanned/filmed), or ("none", guidance) when
-    no replay is open.  The newest .rofl on disk is never loaded
-    behind the user's back: the open replay is the source.
+    ("load", basis) when a replay is open in the client, else
+    ("none", guidance).  The open replay itself is the source;
+    no .rofl file is ever picked or identified.
     """
     if not found or not found.get("running"):
         return "none", AUTO_NONE_MESSAGE
-    if found.get("rofl_path") and found.get("basis") == "lcu_game_id":
-        return "load", "試合IDで特定"
-    if found.get("rofl_path"):
-        return "load", "開いているリプレイ（ファイルは最新候補）"
-    return "load", "開いているリプレイ（ファイル未特定）"
+    return "load", "開いているリプレイ"
 
 
 class RoastMaterialApp:
@@ -70,9 +63,6 @@ class RoastMaterialApp:
         self.auto_btn = ttk.Button(row, text="開いているリプレイを読み取る",
                                    command=self.auto_load_replay)
         self.auto_btn.pack(side="left", padx=(0, 8))
-        self.rofl_btn = ttk.Button(row, text="手動でROFLを選ぶ（補助）",
-                                   command=self.choose_rofl)
-        self.rofl_btn.pack(side="left", padx=(0, 8))
         self.rofl_label = ttk.Label(row, text="未読み取り", wraplength=420)
         self.rofl_label.pack(side="left")
 
@@ -128,7 +118,6 @@ class RoastMaterialApp:
         self.busy = busy
         state = "disabled" if busy else "normal"
         self.auto_btn.configure(state=state)
-        self.rofl_btn.configure(state=state)
         self.out_btn.configure(state=state)
         self.retry_btn.configure(state=state)
         self.stop_btn.configure(state="normal" if busy else "disabled")
@@ -163,10 +152,9 @@ class RoastMaterialApp:
     def auto_load_replay(self):
         """Read the replay already open in the LoL client.
 
-        Reuses the montage side's detect_current_replay (import
-        only; montage files are never modified).  No .rofl pick
-        needed.  When nothing is open, say so plainly instead of
-        silently loading some other file.
+        Own detect_open_replay against the local replay API.
+        No .rofl pick needed.  When nothing is open, say so
+        plainly instead of silently loading some other file.
         """
         if self.busy:
             return
@@ -177,57 +165,20 @@ class RoastMaterialApp:
         self.status.set("開いているリプレイを確認中…")
 
         def load():
-            from montage_studio.replay_flow import (
-                detect_current_replay, fetch_players)
-            found = detect_current_replay()
+            from .replay_api import (ReplayAPI, detect_open_replay,
+                                     fetch_players)
+            found = detect_open_replay()
             action, basis = auto_replay_action(found)
             if action == "none":
                 return ("none", basis)
-            rofl = found.get("rofl_path")
-            from core.replay_api import ReplayAPI
             api = ReplayAPI()
             try:
                 players, warning = fetch_players(api, stop=self.stop)
             finally:
                 api.close()
-            return ("loaded", players, warning, basis, rofl)
+            return ("loaded", players, warning, basis, None)
 
         self.worker(load, "auto_replay")
-
-    def choose_rofl(self):
-        if self.busy:
-            return
-        try:
-            from core.paths import replays_dir
-            initial = str(replays_dir())
-        except Exception:
-            initial = ""
-        path = filedialog.askopenfilename(
-            title="リプレイ（ROFL）を選択", initialdir=initial,
-            filetypes=[("LoL Replay", "*.rofl"), ("すべて", "*.*")])
-        if not path:
-            return
-        self.rofl_path = Path(path)
-        self.rofl_label.configure(text=self.rofl_path.name)
-        self._reset_for_load()
-        self.set_busy(True)
-        self.status.set(f"リプレイを読み込み中…：{self.rofl_path.name}")
-
-        def load():
-            from montage_studio.replay_flow import (
-                check_replay_prerequisites, fetch_players, launch_replay)
-            for ok, message in check_replay_prerequisites():
-                self.messages.put(("log", ("✓ " if ok else "！") + message))
-            method = launch_replay(self.rofl_path)
-            from core.replay_api import ReplayAPI
-            api = ReplayAPI()
-            try:
-                players, warning = fetch_players(api, stop=self.stop)
-            finally:
-                api.close()
-            return players, warning, method, str(self.rofl_path)
-
-        self.worker(load, "players")
 
     # -- step 2: player ----------------------------------------------
     def on_player(self, _event=None):
@@ -254,15 +205,14 @@ class RoastMaterialApp:
         rofl_path = self.rofl_path
 
         def scan():
-            from core.replay_api import ReplayAPI
-            from montage_studio.replay_flow import scan_match
+            from .replay_api import ReplayAPI, scan_match
             api = ReplayAPI()
             try:
                 return scan_match(
                     api,
                     progress=lambda *a: self.messages.put(
                         ("scan_progress", a)),
-                    stop=self.stop, rofl_path=rofl_path)
+                    stop=self.stop)
             finally:
                 api.close()
 
@@ -298,8 +248,7 @@ class RoastMaterialApp:
         output_dir = self.output_dir.get().strip() or str(default_output_dir())
 
         def create():
-            from core.replay_api import ReplayAPI
-            from montage_studio.replay_flow import scan_match
+            from .replay_api import ReplayAPI, scan_match
             from .material import produce_material
             Path(output_dir).mkdir(parents=True, exist_ok=True)
             api = ReplayAPI()
@@ -312,7 +261,7 @@ class RoastMaterialApp:
                         api,
                         progress=lambda *a: self.messages.put(
                             ("scan_progress", a)),
-                        stop=self.stop, rofl_path=rofl_path)
+                        stop=self.stop)
                     self.messages.put(("scan_done_auto", result))
                 self.messages.put(("log", "撮影中…"))
                 return produce_material(

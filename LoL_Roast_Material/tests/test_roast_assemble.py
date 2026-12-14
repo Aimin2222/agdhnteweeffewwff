@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Assemble join: montage-proven concat demuxer + quoted subtitles.
+"""Assemble join: own concat demuxer + quoted subtitles.
 
 Regression for the 2026-12-14 PC failure: the old hand-rolled graph
 opened every clip as its own input and used unquoted
@@ -11,7 +11,6 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "LoL_AutoCine"))
 
 from roast_app import material as rm
 

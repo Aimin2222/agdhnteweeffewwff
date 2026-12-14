@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Roast-commentary highlight material export (separate app).
+"""Roast-commentary highlight material export (standalone app).
+
+Independent implementation: no montage-app imports or reference;
+replay API, scan, camera, filming and joining are all own code
+in this folder (replay_api.py + this module).
 
 Aimin's decision (2026-12-14): template roast scripts are garbage.
 The app therefore does NOT write commentary or synthesize voice.
@@ -32,7 +36,7 @@ FPS = 60
 
 
 class RoastMaterialError(RuntimeError):
-    """Material export failed; montage production is unaffected."""
+    """Material export failed."""
 
 
 def _norm(name):
@@ -44,13 +48,13 @@ def _aliases(player):
         return set()
     if hasattr(player, "aliases"):
         try:
-            # Player.aliases() includes the champion name; events
-            # carry player names, and a mirror match would make the
-            # champion alias match the opponent.  Drop it.
-            champion = _norm(getattr(player, "champion", ""))
-            selection = _norm(getattr(player, "selection_name", ""))
-            return {a for a in player.aliases()
-                    if a not in (champion, selection)}
+            # aliases() includes champion names; events carry
+            # player names, and a mirror match would make the
+            # champion alias match the opponent.  Drop champion
+            # aliases only -- the summoner name is the identity.
+            drop = {_norm(getattr(player, "champion", "")),
+                    _norm(getattr(player, "champion_raw", ""))}
+            return {a for a in player.aliases() if a not in drop}
         except Exception:
             pass
     values = []
@@ -256,20 +260,95 @@ def events_document(scenes, segments, player, match_length,
     }
 
 
+# ----------------------------------------------------------------------
+# Own media helpers (no montage imports anywhere in this app).
+# ----------------------------------------------------------------------
+
+def find_ffmpeg_tools(ffmpeg=None, ffprobe=None):
+    """Locate ffmpeg/ffprobe: explicit, PATH, then common folders."""
+    import os
+    import shutil
+    candidates = []
+    if os.name == "nt":
+        candidates += [r"C:\ffmpeg\bin", r"C:\Program Files\ffmpeg\bin"]
+    def find(name, given):
+        if given:
+            return str(given)
+        found = shutil.which(name)
+        if found:
+            return found
+        for folder in candidates:
+            exe = Path(folder) / (name + ".exe")
+            if exe.is_file():
+                return str(exe)
+        return None
+    ffmpeg = find("ffmpeg", ffmpeg)
+    ffprobe = find("ffprobe", ffprobe)
+    if not ffmpeg or not ffprobe:
+        raise RoastMaterialError(
+            "ffmpeg/ffprobeが見つかりません。ffmpegをインストールして"
+            "PATHを通すか、C:\\ffmpeg\\bin に置いてください")
+    return ffmpeg, ffprobe
+
+
+def _escape_filter_path(path):
+    """Escape a path for an ffmpeg filter argument (Windows-safe)."""
+    text = str(path).replace("\\", "/")
+    for ch in "':,[];":
+        text = text.replace(ch, "\\" + ch)
+    return text
+
+
+def find_jp_font():
+    """A Japanese font file for label burn-in, or None."""
+    import os
+    candidates = []
+    if os.name == "nt":
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        for name in ("YuGothM.ttc", "YuGothB.ttc", "meiryo.ttc",
+                     "msgothic.ttc", "YuGothic.ttf"):
+            candidates.append(Path(windir) / "Fonts" / name)
+    candidates += [
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def _run_ffmpeg(argv, timeout=1800):
+    """Run ffmpeg; raise with the stderr tail on failure."""
+    proc = subprocess.run([str(a) for a in argv],
+                          capture_output=True, text=True,
+                          timeout=timeout)
+    if proc.returncode:
+        raise RoastMaterialError(
+            "ffmpegの実行に失敗しました: "
+            + (proc.stderr or proc.stdout or "")[-600:])
+    return proc
+
+
+def probe_duration(path, ffprobe):
+    proc = subprocess.run(
+        [str(ffprobe), "-hide_banner", "-v", "error",
+         "-show_entries", "format=duration", "-of", "csv=p=0",
+         str(path)], capture_output=True, text=True, timeout=120)
+    try:
+        return float(proc.stdout.strip())
+    except ValueError:
+        raise RoastMaterialError(
+            f"動画の長さを読めませんでした：{path}")
+
+
 def _label_filter(ass_path, fontfile):
-    """Montage-proven subtitle burn (production_render): the ASS path
-    is single-quoted and escaped, with fontsdir beside the JP font.
-    The old roast code used unquoted ``ass=<path>``, which breaks on
-    Windows drive-letter paths -- that was the assemble failure."""
-    from montage_studio.media import escape_filter_path
     fontsdir = str(Path(str(fontfile)).parent) if fontfile else "."
-    return (f"subtitles=filename='{escape_filter_path(str(ass_path))}'"
-            f":fontsdir='{escape_filter_path(fontsdir)}'")
+    return (f"subtitles=filename='{_escape_filter_path(ass_path)}'"
+            f":fontsdir='{_escape_filter_path(fontsdir)}'")
 
 
 def _drawtext_filters(segments, fontfile):
-    """Fallback label burn, same drawtext shape as production_render."""
-    from montage_studio.media import escape_filter_path
     parts = []
     for segment in segments:
         start = segment["video_start"]
@@ -279,7 +358,7 @@ def _drawtext_filters(segments, fontfile):
             for ch in "\\':%":
                 text = text.replace(ch, "\\" + ch)
             parts.append(
-                f"drawtext=fontfile='{escape_filter_path(fontfile)}'"
+                f"drawtext=fontfile='{_escape_filter_path(fontfile)}'"
                 f":text='{text}':fontsize=54:fontcolor=white"
                 f":borderw=4:bordercolor=black:x=48:y={40 + i * 68}"
                 f":box=1:boxcolor=black@0.55:boxborderw=10"
@@ -292,16 +371,12 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
              ass_path=None):
     """Join filmed clips into the material MP4 (1080p60, labels).
 
-    Reuses the montage-proven join instead of a hand-rolled graph:
-    an ffconcat list (one decoder, like _assemble_concat) plus
-    media.call / prepare_candidate / verify_candidate from
-    montage_studio.media, and the quoted subtitles= burn from
-    production_render with a drawtext fallback.  The previous
-    version opened every clip as its own input (15 decoders at
-    1080p60) and used unquoted ass=<windows path>; it failed on
-    the PC at the join step with no usable error.
+    Own join: ffconcat demuxer (one input), quoted subtitles=
+    label burn with drawtext / no-label fallbacks, silent stereo
+    audio track, duration verified with ffprobe before the
+    candidate replaces the output.  ffmpeg errors are logged to
+    ffmpeg_assemble.log and shown, never swallowed.
     """
-    from montage_studio import media
     work_dir = Path(work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     clips = [Path(c) for c in clips]
@@ -315,22 +390,17 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
         ass_path.write_text(build_ass(segments), encoding="utf-8")
     else:
         ass_path = Path(ass_path)
-    # ffconcat list beside the clips, basenames only (-safe 1),
-    # the same shape _assemble_concat writes.
-    lst = media.prepare_candidate(work_dir / "roast_segments.ffconcat")
-    with lst.open("x", encoding="utf-8") as f:
+    lst = work_dir / "roast_segments.ffconcat"
+    with lst.open("w", encoding="utf-8") as f:
         f.write("ffconcat version 1.0\n")
         for clip in clips:
             name = clip.name.replace("'", "'\\''")
             f.write(f"file '{name}'\n")
     total = sum(s["duration"] for s in segments)
-    try:
-        from montage_studio.production_render import find_jp_font
-        fontfile = find_jp_font()
-    except Exception:
-        fontfile = None
+    fontfile = find_jp_font()
     base_vf = f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1"
-    attempts = [("字幕ラベル", base_vf + "," + _label_filter(ass_path, fontfile))]
+    attempts = [("字幕ラベル",
+                 base_vf + "," + _label_filter(ass_path, fontfile))]
     if fontfile:
         attempts.append(("drawtextラベル",
                          base_vf + "," + ",".join(
@@ -339,9 +409,11 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
     log_path = work_dir / "ffmpeg_assemble.log"
     errors = []
     for label, vf in attempts:
-        candidate = media.prepare_candidate(work_dir / "candidate.mp4")
+        candidate = work_dir / "candidate.mp4"
+        if candidate.exists():
+            candidate.unlink()
         argv = [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
-                "-n", "-f", "concat", "-safe", "1",
+                "-y", "-f", "concat", "-safe", "1",
                 "-protocol_whitelist", "file,pipe", "-i", str(lst),
                 "-f", "lavfi", "-t", f"{total:.3f}",
                 "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
@@ -355,9 +427,13 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
             if runner is not None:
                 runner(argv)
             else:
-                media.call(argv, timeout=1800)
-            media.verify_candidate(candidate, expected_seconds=total,
-                                   ffprobe=ffprobe, tolerance=1.0)
+                _run_ffmpeg(argv, timeout=1800)
+            if ffprobe is not None:
+                got = probe_duration(candidate, ffprobe)
+                if abs(got - total) > 1.0:
+                    raise RoastMaterialError(
+                        f"結合結果の長さが合いません：{got:.2f}秒"
+                        f"（期待 {total:.2f}秒）")
         except Exception as exc:
             errors.append(f"[{label}] {exc}")
             with log_path.open("a", encoding="utf-8") as f:
@@ -403,23 +479,13 @@ def write_plan(work_dir, *, material, events, segments, scenes,
 
 def reassemble(root, ffmpeg=None, ffprobe=None,
                progress=lambda line: None):
-    """Retry only the join for an already-filmed roast folder.
-
-    Works for new folders (roast_plan.json) and for the folder the
-    old version left behind (scene-*.mp4 clips + roast_labels.ass,
-    no plan): segment timings are then rebuilt from clip durations
-    and the existing ASS labels are reused as-is.
-    """
-    from montage_studio.media import tools as media_tools
+    """Retry only the join for an already-filmed roast folder."""
     root = Path(root)
     work = root / ".autocine" / "roast"
     if not work.is_dir():
-        # root itself may be the work dir
         work = root if (root / "roast_labels.ass").exists() or \
             list(root.glob("scene-*.mp4")) else work
-    if ffmpeg is None or ffprobe is None:
-        ffmpeg, ffprobe = media_tools(ffmpeg, ffprobe,
-                                      prefer_nvenc=False)
+    ffmpeg, ffprobe = find_ffmpeg_tools(ffmpeg, ffprobe)
     plan_file = _plan_path(work)
     if plan_file.is_file():
         plan = json.loads(plan_file.read_text(encoding="utf-8"))
@@ -441,11 +507,10 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
         if not clips:
             raise RoastMaterialError(
                 f"撮影済みクリップが見つかりません：{work}")
-        from montage_studio import media
         segments = []
         cursor = 0.0
         for i, clip in enumerate(clips):
-            dur = media.duration(media.probe(clip, ffprobe))
+            dur = probe_duration(clip, ffprobe)
             segments.append({"index": i, "start": cursor,
                              "end": cursor + dur, "duration": dur,
                              "video_start": cursor, "scenes": []})
@@ -497,37 +562,56 @@ def find_retry_folder(output_dir):
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
 
+# ----------------------------------------------------------------------
+# Own filming procedure (independent design, Aimin 2026-12-14).
+#
+# Primary: realtime screen capture.  Seek to the segment start,
+# wait for the seek to settle, attach the overhead (top) camera to
+# the target and verify by readback, start ffmpeg window capture,
+# resume playback at 1x, and stop when the replay clock reaches
+# the segment end.  During normal playback the attached overhead
+# camera follows the champion (that is the replay's auto camera),
+# and the HUD stays visible for analysis.
+#
+# Fallback: game-side recording (/replay/recording).  Used when
+# screen capture is unavailable/fails.  It is started WITHOUT a
+# preceding seek (the recording request carries start/end itself)
+# and with stall detection, so a stuck recording fails in tens of
+# seconds instead of hanging for minutes; the caller then still
+# has the other path.  One segment failing never kills the run:
+# both paths are tried per segment, and the method used is logged.
+# ----------------------------------------------------------------------
+
+def _selection_name(player):
+    return (_field(player, "selection_name") or _field(player, "name")
+            or _field(player, "champion_raw")
+            or _field(player, "champion") or "")
+
+
+def _player_label(player):
+    label = getattr(player, "label", None)
+    if callable(label):
+        try:
+            return label()
+        except Exception:
+            pass
+    return _field(player, "champion") or _field(player, "name") or "対象"
+
 
 def set_auto_overhead_camera(api, player, progress=lambda line: None,
                              attempts=3, interval=0.25):
-    """Auto camera, overhead: attach the top camera to the target.
+    """Attach the overhead (top) camera to the target; verify.
 
-    Aimin's call (2026-12-14): no 3D camera work for roast
-    material -- just film the overhead view with the replay's
-    auto-follow camera on the selected champion.  In Replay API
-    terms that is cameraMode="top" + cameraAttached=True +
-    selectionName=<target> + selectionOffset=0 (the same state
-    montage _prepare_capture_state prepares and verifies, and
-    _restore_manual_camera returns to).  There is no separate
-    "directed" cameraMode in the API/montage code -- the modes
-    are "top" (overhead) and "fps" (attached third/first person);
-    attached top is the overhead auto-follow.
-
-    Set immediately before each segment recording (not once at
-    the start: the first PC test set it once and the filmed
-    camera did not follow), then read back and log the actual
-    values so the PC log shows whether the client accepted it.
-    HUD stays visible for analysis.
+    cameraMode="top" + cameraAttached=True + selectionName +
+    selectionOffset=0 is the replay's overhead auto-follow.
+    HUD stays visible.  Readback values are logged so the PC log
+    shows exactly what the client accepted.
     """
-    from montage_studio.live_capture import (_player_aliases,
-                                             _target_label,
-                                             _target_selection_name,
-                                             norm)
-    selection = _target_selection_name(player)
+    selection = _selection_name(player)
     if not selection:
         raise RoastMaterialError(
             "対象のカメラ追従名（selectionName）を決められませんでした")
-    aliases = _player_aliases(player)
+    aliases = _aliases(player) | {_norm(selection)}
     state = None
     for attempt in range(max(1, attempts)):
         api.set_render(selectionName=selection, cameraMode="top",
@@ -541,9 +625,9 @@ def set_auto_overhead_camera(api, player, progress=lambda line: None,
                 and state.get("cameraMode") == "top"
                 and state.get("cameraAttached") is True
                 and isinstance(state.get("selectionName"), str)
-                and norm(state["selectionName"]) in aliases):
+                and _norm(state["selectionName"]) in aliases):
             progress(
-                f"オートカメラ（俯瞰）設定OK：{_target_label(player)}"
+                f"オートカメラ（俯瞰）設定OK：{_player_label(player)}"
                 f"を追従（cameraMode={state.get('cameraMode')}／"
                 f"cameraAttached={state.get('cameraAttached')}／"
                 f"selectionName={state.get('selectionName')}／"
@@ -556,29 +640,270 @@ def set_auto_overhead_camera(api, player, progress=lambda line: None,
         f"／selectionName={state.get('selectionName') if isinstance(state, dict) else '-'}）")
 
 
-def film_segment(api, player, segment, webm_path, progress, stop=None):
-    """Film one segment with the overhead auto camera on the target.
+def _wait_seek_settled(api, stop=None, timeout=20.0):
+    from .replay_api import _wait_seek_settled as wait
+    return wait(api, stop=stop, timeout=timeout)
 
-    Simple route (Aimin 2026-12-14): seek to the segment start,
-    attach the overhead (top) camera to the selected champion,
-    verify by readback, then game-side record just that window.
-    No trajectory sampling, no sequence keyframes, no 3D camera.
-    Any sequence left over from montage filming is cleared first
-    so keyframes cannot override the attached camera.
+
+def _capture_argv(ffmpeg, source, raw_path):
+    return [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+            "-y", "-f", "gdigrab", "-framerate", str(FPS),
+            "-draw_mouse", "0", "-i", source,
+            "-vf", f"fps={FPS},scale=1920:1080:flags=lanczos,"
+                   "format=yuv420p,setsar=1",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+            "-r", str(FPS), str(raw_path)]
+
+
+def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
+                             progress, stop=None,
+                             popen=subprocess.Popen):
+    """Film one segment by realtime window capture (primary).
+
+    Returns the clip path.  Raises RoastMaterialError on failure
+    so the caller can fall back to game-side recording.
     """
-    from montage_studio.game_recording import record_game_take
-    from montage_studio.sequence_capture import clear_sequence
-    start, end = segment["start"], segment["end"]
-    try:
-        clear_sequence(api)
-    except Exception:
-        pass
-    # Park at the segment start so the attach is evaluated where
-    # filming begins, like opening the replay on the champion.
-    api.set_playback(time=float(start), paused=True, speed=1.0)
+    import os
+    if os.name != "nt" and popen is subprocess.Popen:
+        raise RoastMaterialError(
+            "画面キャプチャ撮影はWindowsでのみ使えます")
+    start, end = float(segment["start"]), float(segment["end"])
+    duration = end - start
+    clip_path = Path(clip_path)
+    raw_path = clip_path.with_name(clip_path.stem + "-capture.mp4")
+    # 1. Seek while paused and WAIT for the seek to settle.
+    #    (Starting anything mid-seek is the prime suspect for the
+    #    previous recording hang.)
+    api.set_playback(time=start, paused=True, speed=1.0)
+    pb = _wait_seek_settled(api, stop=stop)
+    progress(f"再生位置 {float(pb.get('time') or 0):.1f}秒"
+             f"（場面開始 {start:.1f}秒）・一時停止・1倍速")
+    # 2. Overhead auto camera on the target, verified by readback.
     set_auto_overhead_camera(api, player, progress)
-    return record_game_take(api, str(webm_path), start, end,
-                            stop=stop, progress=progress)
+    # 3. Start capture (game window first, desktop as fallback).
+    sources = ["title=League of Legends (TM) Client", "desktop"]
+    proc = None
+    last_error = ""
+    for source in sources:
+        if raw_path.exists():
+            raw_path.unlink()
+        proc = popen(_capture_argv(ffmpeg, source, raw_path),
+                     stdin=subprocess.PIPE,
+                     stdout=subprocess.DEVNULL,
+                     stderr=subprocess.PIPE)
+        time.sleep(0.8)
+        if proc.poll() is None:
+            progress(f"画面キャプチャ開始（{source}）")
+            break
+        last_error = ""
+        try:
+            last_error = (proc.stderr.read() or b"").decode(
+                "utf-8", "replace")[-300:]
+        except Exception:
+            pass
+        proc = None
+        progress(f"画面キャプチャ開始失敗（{source}）：{last_error}")
+    if proc is None:
+        raise RoastMaterialError(
+            f"画面キャプチャを開始できませんでした：{last_error}")
+    # 4. Resume playback; capture runs in realtime with it.
+    capture_started = time.monotonic()
+    api.set_playback(paused=False, speed=1.0)
+    progress(f"録画開始：{start:.1f}秒から{end:.1f}秒まで"
+             f"（{duration:.1f}秒、実時間）")
+    deadline = time.monotonic() + duration + 30.0
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                raise RoastMaterialError("CANCELLED_NO_RETRY")
+            if proc.poll() is not None:
+                raise RoastMaterialError(
+                    "画面キャプチャが途中で終了しました")
+            pb = api.playback()
+            t = float(pb.get("time") or 0)
+            if t >= end - 0.05:
+                break
+            if time.monotonic() > deadline:
+                raise RoastMaterialError(
+                    "撮影が終わりませんでした"
+                    f"（再生位置 {t:.1f}/{end:.1f}秒）")
+            time.sleep(0.2)
+    finally:
+        try:
+            api.set_playback(paused=True, speed=1.0)
+        except Exception:
+            pass
+        # Stop ffmpeg cleanly so the MP4 is finalized.
+        try:
+            if proc.poll() is None:
+                proc.stdin.write(b"q")
+                proc.stdin.flush()
+                proc.wait(timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    elapsed = time.monotonic() - capture_started
+    if not raw_path.is_file() or raw_path.stat().st_size == 0:
+        raise RoastMaterialError("画面キャプチャの映像が残りませんでした")
+    # 5. Trim the pre-roll (capture started ~0.8s before playback
+    #    resumed, plus seek/camera time before that is not in the
+    #    file) and normalize to exactly the segment duration.
+    preroll = max(0.0, elapsed - duration)
+    progress(f"録画完了：実時間{elapsed:.1f}秒、"
+             f"頭{preroll:.1f}秒を切って{clip_path.name}へ")
+    _run_ffmpeg(
+        [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin", "-y",
+         "-ss", f"{preroll:.3f}", "-i", str(raw_path),
+         "-t", f"{duration:.3f}",
+         "-vf", f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+         "-r", str(FPS), "-an", str(clip_path)], timeout=600)
+    try:
+        raw_path.unlink()
+    except OSError:
+        pass
+    return clip_path
+
+
+def record_segment_game_side(api, player, segment, clip_path,
+                             ffmpeg, ffprobe, progress, stop=None):
+    """Film one segment with /replay/recording (fallback).
+
+    Own request + wait: no preceding seek (start/end ride in the
+    request), camera attached first, completion from the client
+    recording flag + file growth, with stall detection so a stuck
+    recording fails fast instead of hanging for minutes.
+    """
+    start, end = float(segment["start"]), float(segment["end"])
+    duration = end - start
+    clip_path = Path(clip_path)
+    webm = clip_path.with_name(clip_path.stem + "-game.webm")
+    if webm.exists():
+        webm.unlink()
+    set_auto_overhead_camera(api, player, progress)
+    request = {
+        "recording": True,
+        "path": str(webm),
+        "codec": "webm",
+        "startTime": start,
+        "endTime": end,
+        "enforceFrameRate": True,
+        "framesPerSecond": FPS,
+        "replaySpeed": 1.0,
+    }
+    progress(f"ゲーム側録画開始：{start:.1f}秒から{end:.1f}秒"
+             f"（{duration:.1f}秒）")
+    api.set_recording(request)
+    started = time.monotonic()
+    hard_deadline = started + max(90.0, duration * 6.0 + 45.0)
+    last_size = -1
+    last_growth = started
+    seen_recording = False
+    stable_polls = 0
+    try:
+        while True:
+            if stop is not None and stop.is_set():
+                raise RoastMaterialError("CANCELLED_NO_RETRY")
+            now = time.monotonic()
+            state = api.recording_state()
+            recording = state.get("recording")
+            if recording is True:
+                seen_recording = True
+            try:
+                size = webm.stat().st_size
+            except OSError:
+                size = -1
+            if size > last_size:
+                last_size = size
+                last_growth = now
+                stable_polls = 0
+            elif size > 0:
+                stable_polls += 1
+            elapsed = now - started
+            # Finished: client says idle and a file is present.
+            if size > 0 and recording is False and (
+                    seen_recording or elapsed >= 3.0) and \
+                    stable_polls >= 2:
+                break
+            # Never started: no flag, no file growth -> fail fast.
+            if not seen_recording and size <= 0 and elapsed > 20.0:
+                raise RoastMaterialError(
+                    "ゲーム側録画が開始しませんでした"
+                    "（20秒待っても録画状態・ファイルなし）")
+            # Stalled: started but nothing grows for a while.
+            if seen_recording and now - last_growth > 30.0 and \
+                    recording is not False:
+                raise RoastMaterialError(
+                    "ゲーム側録画が止まりました"
+                    f"（{elapsed:.0f}秒経過、ファイル{max(last_size, 0)}"
+                    "バイトで増加なし）")
+            if now > hard_deadline:
+                raise RoastMaterialError(
+                    f"ゲーム側録画が{hard_deadline - started:.0f}秒"
+                    "以内に終わりませんでした")
+            time.sleep(0.5)
+    finally:
+        try:
+            api.set_recording({"recording": False})
+        except Exception:
+            pass
+        try:
+            api.set_playback(paused=True, speed=1.0)
+        except Exception:
+            pass
+    if not webm.is_file() or webm.stat().st_size == 0:
+        raise RoastMaterialError("ゲーム側録画のファイルが残りませんでした")
+    got = probe_duration(webm, ffprobe)
+    progress(f"ゲーム側録画完了：実測{got:.1f}秒"
+             f"（期待{duration:.1f}秒）、MP4へ変換します")
+    # Frame-stepped output can carry stretched timestamps; if the
+    # container is far longer than the segment, repack at 60fps.
+    vf = f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1"
+    if got > duration + 1.0:
+        vf = f"setpts=N/({FPS}*TB)," + vf
+    _run_ffmpeg(
+        [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin", "-y",
+         "-i", str(webm), "-t", f"{duration:.3f}", "-vf", vf,
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+         "-r", str(FPS), "-an", str(clip_path)], timeout=900)
+    return clip_path
+
+
+def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
+                 progress, stop=None):
+    """Film one segment; try both own paths, log which was used.
+
+    Realtime capture first (attached overhead camera follows
+    during playback); game-side recording as fallback.  A single
+    segment only fails the run when both paths fail.
+    """
+    errors = []
+    for label, fn in (
+            ("画面キャプチャ", lambda: capture_segment_realtime(
+                api, player, segment, clip_path, ffmpeg, progress,
+                stop=stop)),
+            ("ゲーム側録画", lambda: record_segment_game_side(
+                api, player, segment, clip_path, ffmpeg, ffprobe,
+                progress, stop=stop))):
+        try:
+            fn()
+            progress(f"場面撮影完了（{label}）：{Path(clip_path).name}")
+            return label
+        except Exception as exc:
+            if str(exc) == "CANCELLED_NO_RETRY" or (
+                    stop is not None and stop.is_set()):
+                raise RoastMaterialError("停止しました")
+            errors.append(f"{label}：{exc}")
+            progress(f"{label}で撮影できませんでした：{exc}"
+                     "。次の方法で撮影します")
+            try:
+                Path(clip_path).unlink()
+            except OSError:
+                pass
+    raise RoastMaterialError(
+        "場面を撮影できませんでした（" + "／".join(errors) + "）")
 
 
 def produce_material(api, player, players, scan_result, output_dir,
@@ -587,18 +912,10 @@ def produce_material(api, player, players, scan_result, output_dir,
                      now=None):
     """Film all kill/death/assist scenes and export MP4 + JSON.
 
-    ``recorder(api, webm_path, start, end, stop)`` is a test seam;
-    the default films each segment with the overhead auto
-    camera attached to the target (see film_segment) and the
-    HUD left visible for analysis.
+    ``recorder(api, player, segment, clip_path, progress, stop)``
+    is a test seam writing the segment MP4; the default is
+    film_segment (own realtime capture + game-side fallback).
     """
-    from montage_studio.game_recording import (convert_game_recording,
-                                  probe_game_recording,
-                                  record_game_take)
-    from montage_studio.live_capture import (_leave_paused,
-                                            _prepare_capture_state)
-    from montage_studio.media import tools as media_tools
-
     if player is None:
         raise RoastMaterialError("対象を選んでください")
     if scan_result is None or not getattr(scan_result, "complete", False):
@@ -618,7 +935,8 @@ def produce_material(api, player, players, scan_result, output_dir,
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     champion = re.sub(r"[^\w\-]+", "_",
-                      _field(player, "champion") or "target")
+                      _field(player, "champion_raw")
+                      or _field(player, "champion") or "target")
     root = Path(output_dir) / f"{stamp}_{champion}_roast"
     suffix = 1
     while root.exists():
@@ -628,16 +946,14 @@ def produce_material(api, player, players, scan_result, output_dir,
     work.mkdir(parents=True)
     material = root / f"{stamp}_{champion}_roast_material.mp4"
     events_path = root / f"{stamp}_{champion}_roast_events.json"
-
-    if ffmpeg is None or ffprobe is None:
-        ffmpeg, ffprobe = media_tools(ffmpeg, ffprobe,
-                                      prefer_nvenc=False)
-    record = recorder  # None = film_segment (overhead auto camera)
+    ffmpeg, ffprobe = find_ffmpeg_tools(ffmpeg, ffprobe)
 
     clips = []
+    methods = []
     try:
-        _prepare_capture_state(api, player, progress,
-                               expected_length=match_length)
+        # Prepare: paused at 1x, overhead camera on the target.
+        api.set_playback(paused=True, speed=1.0)
+        set_auto_overhead_camera(api, player, progress)
         for segment in segments:
             if stop is not None and stop.is_set():
                 raise RoastMaterialError("停止しました")
@@ -645,31 +961,36 @@ def produce_material(api, player, players, scan_result, output_dir,
             labels = " / ".join(scene_label(s)
                                  for s in segment["scenes"])
             progress(f"撮影中 {index + 1}/{len(segments)}：{labels}")
-            webm = work / f"scene-{index:03d}-game.webm"
-            if record is not None:
-                record(api, str(webm), segment["start"],
-                       segment["end"], stop=stop)
-            else:
-                film_segment(api, player, segment, webm,
-                             progress, stop=stop)
-            evidence = probe_game_recording(
-                webm, ffprobe, expected_seconds=segment["duration"])
             clip = work / f"scene-{index:03d}.mp4"
-            convert_game_recording(
-                ffmpeg, webm, clip,
-                retime=bool(evidence.get("retime_required")))
+            if recorder is not None:
+                recorder(api, player, segment, clip, progress, stop)
+                methods.append("test")
+            else:
+                methods.append(film_segment(
+                    api, player, segment, clip, ffmpeg, ffprobe,
+                    progress, stop=stop))
+            if not clip.is_file() or clip.stat().st_size == 0:
+                raise RoastMaterialError(
+                    f"場面{index + 1}のクリップが残りませんでした")
             clips.append(clip)
+            # Persist the plan after every segment so even a later
+            # failure leaves a join-retryable folder.
+            write_plan(work, material=material, events=events_path,
+                       segments=segments, scenes=scenes,
+                       player=player, match_length=match_length,
+                       clips=clips)
     finally:
-        _leave_paused(api)
+        try:
+            api.set_playback(paused=True, speed=1.0)
+        except Exception:
+            pass
 
-    write_plan(work, material=material, events=events_path,
-               segments=segments, scenes=scenes, player=player,
-               match_length=match_length, clips=clips)
     progress("素材動画を結合しています…")
     assemble(clips, segments, material, ffmpeg, work,
              ffprobe=ffprobe, progress=progress)
     document = events_document(scenes, segments, player, match_length,
                                material.name)
+    document["filming_methods"] = methods
     events_path.write_text(
         json.dumps(document, ensure_ascii=False, indent=1),
         encoding="utf-8")

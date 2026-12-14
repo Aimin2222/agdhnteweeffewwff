@@ -13,10 +13,8 @@ from pathlib import Path
 
 _APP = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_APP))
-sys.path.insert(0, str(_APP.parent / "LoL_AutoCine"))
 
-from core.players import Player
-from core.scanner import ScanResult
+from roast_app.replay_api import Player, ScanResult
 from roast_app.material import (
     RoastMaterialError, build_ass, events_document, extract_scenes,
     plan_segments, produce_material, scene_label)
@@ -24,14 +22,18 @@ from roast_app.material import (
 
 def players():
     return [
-        Player(0, "Aimin", "Aimin#JP1", "Aimin", "カリスタ", "CHAOS",
-               "", "Kalista"),
-        Player(1, "Ally", "Ally#JP1", "Ally", "リサンドラ", "CHAOS",
-               "", "Lissandra"),
-        Player(5, "Enemy1", "Enemy1#JP1", "Enemy1", "カイ＝サ", "ORDER",
-               "", "Kaisa"),
-        Player(6, "Enemy2", "Enemy2#JP1", "Enemy2", "スレッシュ",
-               "ORDER", "", "Thresh"),
+        Player(name="Aimin", riot_id="Aimin#JP1", champion="カリスタ",
+               champion_raw="Kalista", team="CHAOS",
+               selection_name="Aimin"),
+        Player(name="Ally", riot_id="Ally#JP1", champion="リサンドラ",
+               champion_raw="Lissandra", team="CHAOS",
+               selection_name="Ally"),
+        Player(name="Enemy1", riot_id="Enemy1#JP1", champion="カイ＝サ",
+               champion_raw="Kaisa", team="ORDER",
+               selection_name="Enemy1"),
+        Player(name="Enemy2", riot_id="Enemy2#JP1", champion="スレッシュ",
+               champion_raw="Thresh", team="ORDER",
+               selection_name="Enemy2"),
     ]
 
 
@@ -64,8 +66,9 @@ class ExtractScenesTest(unittest.TestCase):
 
     def test_mirror_champion_alias_does_not_match(self):
         roster = players() + [
-            Player(7, "Mirror", "Mirror#JP1", "Mirror", "カリスタ",
-                   "ORDER", "", "Kalista")]
+            Player(name="Mirror", riot_id="Mirror#JP1",
+                   champion="カリスタ", champion_raw="Kalista",
+                   team="ORDER", selection_name="Mirror")]
         events = [{"event_id": 9, "time": 500.0, "killer": "Mirror",
                    "victim": "Ally", "assisters": []}]
         self.assertEqual(extract_scenes(events, roster[0], roster), [])
@@ -118,41 +121,41 @@ class PlanSegmentsTest(unittest.TestCase):
         self.assertIn("Claude", doc["note"])
 
 
+class FakeApi:
+    def __init__(self):
+        self.calls = []
+
+    def set_playback(self, **kw):
+        self.calls.append(("set_playback", kw))
+
+    def set_render(self, **kw):
+        self.calls.append(("set_render", kw))
+
+    def render(self):
+        return {"cameraMode": "top", "cameraAttached": True,
+                "selectionName": "Aimin",
+                "cameraPosition": {"x": 1, "y": 2, "z": 3}}
+
+
 class ProduceMaterialTest(unittest.TestCase):
     def test_produce_with_fake_recorder_and_ffmpeg(self):
         roster = players()
-        scan = ScanResult(total_events=len(EVENTS), kills=[],
-                          length=1133.0, complete=True,
-                          events=list(EVENTS))
+        scan = ScanResult(events=list(EVENTS), length=1133.0,
+                          complete=True, total_events=len(EVENTS))
         recorded = []
 
-        def fake_record(api, path, start, end, stop=None):
-            recorded.append((start, end))
-            Path(path).write_bytes(b"webm")
-            return {}
+        def fake_record(api, player, segment, clip, progress, stop):
+            recorded.append((segment["start"], segment["end"]))
+            Path(clip).write_bytes(b"mp4")
 
         import roast_app.material as rm
-        orig_probe = None
-        # Patch probe/convert/prepare/assemble seams via module
-        # attributes used inside produce_material imports.
-        import montage_studio.game_recording as gr
-        import montage_studio.live_capture as lc
-        saved = (gr.probe_game_recording, gr.convert_game_recording,
-                 lc._prepare_capture_state, lc._leave_paused,
-                 rm.assemble)
+        saved = rm.assemble
         try:
-            gr.probe_game_recording = lambda *a, **k: {
-                "retime_required": False}
-            gr.convert_game_recording = (
-                lambda ffmpeg, src, dst, retime=False:
-                Path(dst).write_bytes(b"mp4"))
-            lc._prepare_capture_state = lambda *a, **k: None
-            lc._leave_paused = lambda api: None
             rm.assemble = lambda clips, segments, output, ffmpeg, work, **kw: (
                 Path(output).write_bytes(b"material"))
             with tempfile.TemporaryDirectory() as tmp:
                 result = produce_material(
-                    object(), roster[0], roster, scan, tmp,
+                    FakeApi(), roster[0], roster, scan, tmp,
                     recorder=fake_record, ffmpeg="ffmpeg",
                     ffprobe="ffprobe", now=1700000000)
                 self.assertTrue(Path(result["material"]).is_file())
@@ -162,14 +165,12 @@ class ProduceMaterialTest(unittest.TestCase):
                 self.assertEqual(result["segments"], 4)
                 self.assertEqual(len(recorded), 4)
         finally:
-            (gr.probe_game_recording, gr.convert_game_recording,
-             lc._prepare_capture_state, lc._leave_paused,
-             rm.assemble) = saved
+            rm.assemble = saved
 
     def test_no_scan_fails_loudly(self):
         roster = players()
         with self.assertRaises(RoastMaterialError):
-            produce_material(object(), roster[0], roster, None, "/tmp",
+            produce_material(FakeApi(), roster[0], roster, None, "/tmp",
                              ffmpeg="ffmpeg", ffprobe="ffprobe")
 
 

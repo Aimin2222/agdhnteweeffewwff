@@ -1,14 +1,7 @@
 # -*- coding: utf-8 -*-
-"""酷評解説用ハイライト素材アプリ（モンタージュとは別アプリ）。
+"""酷評解説用ハイライト素材アプリ（独立アプリ）。
 
-モンタージュ側（../LoL_AutoCine）の core / montage_studio は
-読み取り import のみで再利用する。モンタージュ側のファイルは
-このアプリからは一切変更しない。
+モンタージュアプリとは無関係の単独実装。リプレイAPI通信・
+スキャン・カメラ設定・撮影・結合はすべてこのフォルダ内の
+自前コード（replay_api.py / material.py / desktop.py）で完結する。
 """
-import sys
-from pathlib import Path
-
-# LoL_AutoCine/ を import パスへ（core.* / montage_studio.* 用）。
-_AUTOCINE = Path(__file__).resolve().parent.parent.parent / "LoL_AutoCine"
-if _AUTOCINE.is_dir() and str(_AUTOCINE) not in sys.path:
-    sys.path.insert(0, str(_AUTOCINE))
