@@ -170,7 +170,7 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("callout", quiet)
         # Recording <-> 3D cutaway crossfade is 0.30s (fix44:
         # long dissolves read as mosaic double-exposure).
-        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.30)
+        self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.20)  # fix66
 
     def test_grade_is_unified_not_cycled_per_scene(self):
         judgment = build_auto_judgment(_plan())
@@ -219,8 +219,8 @@ class PresentationBuildTests(unittest.TestCase):
         plan["auto_judgment"] = build_auto_judgment(plan)
         expr, sfx = _music_presentation(plan)
         self.assertIsNotNone(expr)
-        self.assertIn("exp(-pow", expr)          # duck/stop dips
-        self.assertIn("if(lt(t,", expr)          # energy envelope
+        self.assertIn("max(0.7079", expr)        # fix66 duck floor
+        self.assertIn("clip((t-", expr)          # smooth envelope
         self.assertEqual(len(sfx), 0)            # kill SFX removed
         manual = _plan()
         self.assertEqual(_music_presentation(manual), (None, []))

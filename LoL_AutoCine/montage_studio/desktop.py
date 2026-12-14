@@ -1403,6 +1403,11 @@ class Studio:
         self.simple_oneclick_btn.pack(side="left",padx=(0,6))
         self.simple_cancel_btn=ttk.Button(btns,text="停止予約",command=self.cancel,state="disabled")
         self.simple_cancel_btn.pack(side="left")
+        # fix66: one-click recording diagnostics (same scene,
+        # 4 conditions) for the game-recording duration issue.
+        self.recording_diag_btn=ttk.Button(
+            btns,text="録画診断",command=self.start_recording_diagnostics)
+        self.recording_diag_btn.pack(side="left",padx=(6,0))
         ttk.Label(step5,textvariable=self.oneclick_status,wraplength=740).pack(anchor="w",pady=(2,0))
         # dor sync basis line (design 4.2 step 5): packed only while
         # the dor material is loaded; see _refresh_simple_material.
@@ -1414,6 +1419,37 @@ class Studio:
             command=self._goto_manual_anchors)
         self._refresh_simple_recent()
         self._refresh_oneclick_button()
+
+    def start_recording_diagnostics(self):
+        """fix66: film the current scene under 4 recording
+        conditions once and save recording-diagnostics.json."""
+        if self.running or self._replay_loading or self._scanning:
+            return
+        out=self.output_dir.get().strip()
+        if not out:
+            self.simple_status.set(
+                "録画診断: 先に保存先フォルダを選んでください")
+            return
+        self.simple_status.set("録画診断中…（同じ場面を4条件で撮影）")
+        def worker():
+            try:
+                from core.replay_api import ReplayAPI
+                from .game_recording import run_recording_diagnostics
+                api=ReplayAPI()
+                try:
+                    pb=api.playback()
+                    start=max(0.0,float(pb.get("time") or 0.0))
+                    result=run_recording_diagnostics(
+                        api,Path(out)/"recording-diagnostics",
+                        start,start+6.0,
+                        progress=lambda m:self.messages.put(
+                            ("diag_progress",m)))
+                    self.messages.put(("diag_done",result))
+                finally:
+                    api.close()
+            except Exception as e:
+                self.messages.put(("diag_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
 
     def toggle_edit_mode(self):
         """Compatibility entry point; there is one screen only.
@@ -4803,6 +4839,16 @@ class Studio:
             self.simple_status.set(f"リプレイを読み込めませんでした：{data}")
             self.append(f"リプレイを読み込めませんでした：{data}")
             messagebox.showwarning("リプレイの読み込み",f"リプレイを読み込めませんでした：{data}")
+        elif tag=="diag_progress":
+            self.simple_status.set(f"録画診断: {data}")
+            self.append(f"録画診断: {data}")
+        elif tag=="diag_done":
+            msg=(data.get("summary_ja") or "録画診断が終わりました")
+            self.simple_status.set(msg)
+            self.append(msg+f"（{data.get('json_path','')}）")
+        elif tag=="diag_failed":
+            self.simple_status.set(f"録画診断に失敗しました：{data}")
+            self.append(f"録画診断に失敗しました：{data}")
         elif tag=="scan_progress":
             pct,cur,length,_n_events,n_kills=data
             self.simple_scan_status.set(

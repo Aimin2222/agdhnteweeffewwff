@@ -56,6 +56,16 @@ Safety rules (filming must never stop or break over FX):
   manager / explicit restore()) and a failed restoration is kept
   as pending carry-over for the next session, like hud.py.
 
+fix66 note: momentary skill emphasis (selective glow x2,
+saturation, background desat, hit-stop) is deliberately NOT
+done here.  Render properties are per-take state with
+save/restore; writing them per kill would fight the sequence
+capture, risk a visible pop if a write lands a frame late, and
+leave FX state behind on failure.  Background separation at
+filming time stays the modest constant fog/DOF below; the
+momentary part lives in presentation.py's impact envelope,
+where it is frame-exact and smooth.
+
 NOT verified on the real machine yet (実機未検証): the field names
 and types come from LeagueDirector's Render.fields and the Trial's
 render_fx values, but how the current client renders these exact

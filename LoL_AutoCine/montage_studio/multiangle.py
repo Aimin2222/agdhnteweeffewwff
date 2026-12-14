@@ -460,6 +460,31 @@ def shot_kill_offsets(shot):
 #: libx264 CRF14 it replaces).
 COMPOSITE_NVENC_CQ = 18
 
+#: fix66 (review-2357): angle windows switch with hard cuts
+#: only (never a dissolve between angles), the composite is
+#: always a full re-encode (no stream-copy pieces), GOP is
+#: short (15), an I-frame is forced at every window boundary,
+#: and the track timescale is pinned to 60000 on the CPU path
+#: (NVENC: GOP rewritten in place inside the adopted profile
+#: args, no unprobed option types added).
+COMPOSITE_GOP_FRAMES = 15
+COMPOSITE_VIDEO_TRACK_TIMESCALE = 60000
+
+
+def _rewrite_gop_frames(args, gop=COMPOSITE_GOP_FRAMES):
+    """args with any -g/-keyint_min value rewritten to `gop`."""
+    out = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-g", "-keyint_min") and i + 1 < len(args):
+            out += [arg, str(gop)]
+            i += 2
+            continue
+        out.append(arg)
+        i += 1
+    return out
+
 
 def composite_take(ffmpeg, take_paths, windows, out, *,
                    offsets=None, width=1920, height=1080, fps=FPS,
@@ -548,6 +573,7 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
     filters.append(
         "".join(labels)
         + f"concat=n={len(windows)}:v=1:a=0,"
+          f"fps={fps},settb=1/{fps},"
           f"trim=end_frame={total_frames},setpts=PTS-STARTPTS[out]")
     out = Path(out)
     if out.exists():
@@ -578,10 +604,26 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
             cq = nvenc["cq"]
             # Adopted tail pins -pix_fmt; do not append yuv420p
             # after it (could re-break an nv12-only adoption).
-            plan.append(("h264_nvenc", list(nvenc["args"])))
+            # fix66: GOP 15 rewritten in place only.
+            plan.append(("h264_nvenc",
+                         _rewrite_gop_frames(list(nvenc["args"]))))
     plan.append(("libx264", ["-c:v", "libx264", "-preset",
                              "veryfast", "-crf", "14",
-                             "-pix_fmt", "yuv420p"]))
+                             "-pix_fmt", "yuv420p",
+                             "-g", str(COMPOSITE_GOP_FRAMES),
+                             "-keyint_min",
+                             str(COMPOSITE_GOP_FRAMES),
+                             "-sc_threshold", "0", "-bf", "0",
+                             "-video_track_timescale",
+                             str(COMPOSITE_VIDEO_TRACK_TIMESCALE)]))
+    # fix66: I-frame at every angle-window boundary so a hard
+    # cut never predicts the new angle from the old one.
+    boundary_frames = [b for b in bounds[1:-1] if b > 0]
+    if boundary_frames:
+        expr = "+".join(f"eq(n,{b})" for b in boundary_frames)
+        plan = [(name, [*args, "-force_key_frames",
+                         f"expr:{expr}"])
+                for name, args in plan]
     run = runner or subprocess.run
     started = time.monotonic()
     attempts = []
@@ -622,6 +664,19 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
                     "encoder": name,
                     "nvenc_profile": nvenc_profile,
                     "cq": cq if name == "h264_nvenc" else None,
+                    # fix66 diagnostics: full re-encode, hard
+                    # angle cuts, short GOP / pinned timescale
+                    # as actually present in the encode args.
+                    "encode_mode": "full_reencode",
+                    "angle_transition": "hard_cut",
+                    "gop_frames": (
+                        int(encode_args[encode_args.index("-g") + 1])
+                        if "-g" in encode_args else None),
+                    "video_track_timescale": (
+                        int(encode_args[encode_args.index(
+                            "-video_track_timescale") + 1])
+                        if "-video_track_timescale" in encode_args
+                        else None),
                     "composite_seconds": round(
                         time.monotonic() - started, 3),
                     "attempts": attempts,

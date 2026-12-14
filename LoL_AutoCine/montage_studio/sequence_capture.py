@@ -68,6 +68,9 @@ __all__ = [
     "framing_required_distance",
     "FINALE_SMOOTH_SIGMA_SECONDS",
     "aa_windows_from_plan_shot",
+    "ThrottledCameraProxy",
+    "camera_send_decision",
+    "camera_send_hz",
 ]
 
 #: 実機未検証である旨の注記。ログや診断表示にそのまま使える。
@@ -1459,6 +1462,239 @@ class SequenceApiProxy:
     def __repr__(self):
         return (f"SequenceApiProxy({self.api!r}, playing={self.playing}, "
                 f"suppressed_writes={self.suppressed_writes})")
+
+
+# fix66 conventional-camera send throttle (2357 reviews:
+# effective 10-42fps, duplicates 34-82% -- the 60Hz HTTP pose
+# writes themselves load the client/capture path, so poses
+# arrive late and frames repeat).  Conventional filming now
+# sends pose writes at 15-30Hz and skips micro-changes; the
+# game interpolates/holds between sends.  Structural writes
+# (selection/mode/attach, HUD) are never throttled, and
+# pre-shot baseline writes (not playing) pass untouched so
+# rig acquisition is unchanged.
+CAMERA_SEND_HZ_DEFAULT = 20.0
+CAMERA_SEND_HZ_MIN = 15.0
+CAMERA_SEND_HZ_MAX = 30.0
+_SEND_HZ_ENV_VAR = "MONTAGE_CAMERA_SEND_HZ"
+#: Pose keys subject to throttling (subset of POSE_RENDER_KEYS).
+THROTTLED_POSE_KEYS = frozenset({
+    "selectionOffset", "cameraRotation", "fieldOfView"})
+#: Micro-change thresholds: below these a resend cannot move
+#: the picture visibly, so it is skipped at any cadence.
+POSE_OFFSET_EPSILON = 3.0  # world units
+POSE_ROTATION_EPSILON = 0.05  # degrees per axis
+POSE_FOV_EPSILON = 0.05
+
+
+def camera_send_hz(env=None):
+    """Configured conventional pose-send rate, or None=off.
+
+    ``MONTAGE_CAMERA_SEND_HZ``: unset/invalid -> 20Hz;
+    numeric values clamp to 15-30Hz; "0"/"off"/"false"
+    disables throttling (legacy 60Hz writes, for A/B)."""
+    source = os.environ if env is None else env
+    raw = source.get(_SEND_HZ_ENV_VAR)
+    if raw is None or str(raw).strip() == "":
+        return CAMERA_SEND_HZ_DEFAULT
+    text = str(raw).strip().lower()
+    if text in ("0", "off", "false", "no"):
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return CAMERA_SEND_HZ_DEFAULT
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return max(CAMERA_SEND_HZ_MIN,
+               min(CAMERA_SEND_HZ_MAX, value))
+
+
+def _pose_vector(kw):
+    """(offset tuple|None, rotation tuple|None, fov|None)."""
+    def vec(value):
+        if isinstance(value, dict):
+            try:
+                return tuple(float(value[a]) for a in "xyz")
+            except (KeyError, TypeError, ValueError):
+                return None
+        return None
+    fov = kw.get("fieldOfView")
+    try:
+        fov = float(fov) if fov is not None else None
+    except (TypeError, ValueError):
+        fov = None
+    return (vec(kw.get("selectionOffset")),
+            vec(kw.get("cameraRotation")), fov)
+
+
+def _pose_is_micro(last_pose, pose):
+    """True when every present channel moved < epsilon."""
+    if last_pose is None:
+        return False
+    last_off, last_rot, last_fov = last_pose
+    off, rot, fov = pose
+    if off is not None:
+        if last_off is None or math.sqrt(sum(
+                (a - b) ** 2
+                for a, b in zip(off, last_off))) \
+                >= POSE_OFFSET_EPSILON:
+            return False
+    if rot is not None:
+        if last_rot is None or any(
+                abs(a - b) >= POSE_ROTATION_EPSILON
+                for a, b in zip(rot, last_rot)):
+            return False
+    if fov is not None:
+        if last_fov is None or abs(fov - last_fov) \
+                >= POSE_FOV_EPSILON:
+            return False
+    return True
+
+
+def camera_send_decision(last_sent_at, last_pose, now, pose,
+                         hz):
+    """Pure throttle decision: (send, reason).
+
+    reason is "send" / "throttled" / "micro_change" /
+    "disabled" / "first".  Micro-changes skip even when the
+    interval elapsed; otherwise sends are at most ``hz``."""
+    if hz is None:
+        return True, "disabled"
+    if last_sent_at is None:
+        return True, "first"
+    if _pose_is_micro(last_pose, pose):
+        return False, "micro_change"
+    if now - last_sent_at < 1.0 / hz:
+        return False, "throttled"
+    return True, "send"
+
+
+class ThrottledCameraProxy:
+    """Wrap the real api for conventional (per-frame) filming.
+
+    fix66 replacement for raw 60Hz pose writes: while playing,
+    pose set_render calls are throttled to ``hz`` (default
+    from ``camera_send_hz()``, 15-30Hz) and micro-changes are
+    skipped.  The latest throttled pose is kept pending and
+    flushed on pause, so the final pose is never lost.
+    Non-pose keys in a throttled call still go through
+    immediately.  Everything else delegates to the real api.
+    ``diagnostics`` records sent/skipped counts for the take
+    QA / camera diagnostics JSON."""
+
+    _OWN_ATTRS = frozenset({
+        "_api", "_hz", "_clock", "_playing", "_last_sent_at",
+        "_last_pose", "_pending", "sent_writes",
+        "skipped_throttled", "skipped_micro"})
+
+    def __init__(self, api, hz="env", clock=None):
+        object.__setattr__(self, "_api", api)
+        object.__setattr__(
+            self, "_hz", camera_send_hz() if hz == "env" else hz)
+        object.__setattr__(self, "_clock", clock or time.monotonic)
+        object.__setattr__(self, "_playing", False)
+        object.__setattr__(self, "_last_sent_at", None)
+        object.__setattr__(self, "_last_pose", None)
+        object.__setattr__(self, "_pending", None)
+        object.__setattr__(self, "sent_writes", 0)
+        object.__setattr__(self, "skipped_throttled", 0)
+        object.__setattr__(self, "skipped_micro", 0)
+
+    @property
+    def api(self):
+        return object.__getattribute__(self, "_api")
+
+    @property
+    def hz(self):
+        return object.__getattribute__(self, "_hz")
+
+    @property
+    def diagnostics(self):
+        return {
+            "mode": "throttled_conventional",
+            "send_hz": self.hz,
+            "sent_pose_writes": self.sent_writes,
+            "skipped_throttled": self.skipped_throttled,
+            "skipped_micro_change": self.skipped_micro}
+
+    def __getattr__(self, name):
+        try:
+            api = object.__getattribute__(self, "_api")
+        except AttributeError:
+            raise AttributeError(name) from None
+        return getattr(api, name)
+
+    def __setattr__(self, name, value):
+        if name in ThrottledCameraProxy._OWN_ATTRS:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_api"),
+                    name, value)
+
+    def _send_pose(self, kw, now):
+        object.__setattr__(self, "_last_sent_at", now)
+        object.__setattr__(self, "_last_pose", _pose_vector(kw))
+        object.__setattr__(self, "_pending", None)
+        object.__setattr__(self, "sent_writes",
+                           self.sent_writes + 1)
+        return self.api.set_render(**kw)
+
+    def flush(self):
+        """Send the pending throttled pose, if any."""
+        pending = object.__getattribute__(self, "_pending")
+        if pending is None:
+            return None
+        return self._send_pose(pending, self._clock())
+
+    def set_playback(self, **kw):
+        if kw.get("paused") is True:
+            # Never lose the final pose to the throttle.
+            self.flush()
+        result = self.api.set_playback(**kw)
+        if kw.get("paused") is False:
+            object.__setattr__(self, "_playing", True)
+        elif kw.get("paused") is True:
+            object.__setattr__(self, "_playing", False)
+        return result
+
+    def set_render(self, **kw):
+        pose_keys = THROTTLED_POSE_KEYS & kw.keys()
+        playing = object.__getattribute__(self, "_playing")
+        if not pose_keys or not playing or self.hz is None:
+            if pose_keys:
+                object.__setattr__(self, "_last_sent_at",
+                                   self._clock())
+                object.__setattr__(self, "_last_pose",
+                                   _pose_vector(kw))
+                object.__setattr__(self, "sent_writes",
+                                   self.sent_writes + 1)
+            return self.api.set_render(**kw)
+        now = self._clock()
+        send, reason = camera_send_decision(
+            object.__getattribute__(self, "_last_sent_at"),
+            object.__getattribute__(self, "_last_pose"),
+            now, _pose_vector(kw), self.hz)
+        if send:
+            return self._send_pose(kw, now)
+        if reason == "micro_change":
+            object.__setattr__(self, "skipped_micro",
+                               self.skipped_micro + 1)
+        else:
+            object.__setattr__(self, "skipped_throttled",
+                               self.skipped_throttled + 1)
+            object.__setattr__(self, "_pending", dict(kw))
+        kept = {k: v for k, v in kw.items()
+                if k not in THROTTLED_POSE_KEYS}
+        if not kept:
+            return None
+        return self.api.set_render(**kept)
+
+    def __repr__(self):
+        return (f"ThrottledCameraProxy({self.api!r}, "
+                f"hz={self.hz}, sent={self.sent_writes}, "
+                f"skipped={self.skipped_throttled}"
+                f"+{self.skipped_micro})")
 
 
 def post_sequence(api, sequence):

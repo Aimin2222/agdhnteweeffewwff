@@ -236,12 +236,12 @@ class MusicDipTests(unittest.TestCase):
     def test_landing_dip_and_lowpass(self):
         plan = self._plan()
         expr, sfx = pr._music_presentation(plan)
-        self.assertIn("between(t,3.8500,4.0000)", expr)
-        self.assertIn("1-0.55*sin(PI*(t-3.8500)/0.15)", expr)
+        # fix66: single raised-cosine duck, -3dB floor, no
+        # landing dip / lowpass (music dropout cause).
+        self.assertIn("max(0.7079", expr)
+        self.assertNotIn("lowpass", expr)
         self.assertEqual(sfx, [])  # kill SFX stays banned
-        self.assertEqual(
-            pr._music_lowpass_dip_filter(plan),
-            ",lowpass=f=800:enable='between(t,3.8500,4.0000)'")
+        self.assertEqual(pr._music_lowpass_dip_filter(plan), "")
 
     def test_manual_plan_no_dip(self):
         plan = {"duration_frames": 216, "shots": [_shot()]}

@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from .planner import FPS, PlanError
-from .music import analyze_pcm
+from .music import analyze_pcm, music_gain_expr
 
 
 class MediaError(RuntimeError):
@@ -31,19 +31,52 @@ def _finite_number(value, label):
 
 
 # fix48 game audio: was 0.64 (louder than music 0.32; pings/UI
-# included).  Now 0.25 around kills (+-0.8s), 0.12 elsewhere.
-GAME_AUDIO_KILL_VOLUME = 0.25
+# included), then 0.25 around kills / 0.12 elsewhere.
+# fix66 (review 2357: BGM stable, game audio -6..-12dB under it,
+# limiter, no unintended ducking): 0.25 was only -2.1dB under
+# the 0.32 music base -- and louder than the old quiet-shot
+# music envelope -- so game peaks masked the BGM and the final
+# loudnorm/limiter rode the whole mix down.  Kill windows are
+# now 0.16 (-6.0dB under the music base), elsewhere 0.12
+# (-8.5dB): the whole game track stays inside -6..-12dB.
+# The old hard between() gate also stepped +6.4dB in one frame
+# at kill-0.8s and back down at kill+0.8s; the window now
+# ramps smoothly over 0.25s at both edges.
+GAME_AUDIO_KILL_VOLUME = 0.16
 GAME_AUDIO_BASE_VOLUME = 0.12
 GAME_AUDIO_GATE_SECONDS = 0.8
+GAME_AUDIO_RAMP_SECONDS = 0.25
+# Game-branch peak control (fix66): a downward compressor with
+# no makeup gain tames kill/UI peaks before they can mask the
+# music or drive the final limiter; the limiter ceiling sits
+# just above the loudest possible gated sample (0.16), so it
+# only catches float overshoot, never rides the level.
+# level=0 matters: alimiter's auto level (the default) quietly
+# re-gains the whole track (measured +0.5dB on a synthetic mix
+# whose peaks never reached the limit).
+GAME_AUDIO_COMPRESSOR = ("acompressor=threshold=0.06:ratio=3:"
+                         "attack=3:release=150:makeup=1")
+GAME_AUDIO_LIMITER = "alimiter=limit=0.18:level=0:latency=1"
+# Final mix ceiling: -1dBFS true-peak target of the loudnorm
+# stage, enforced by a plain limiter (no auto level).
+FINAL_LIMITER = "alimiter=limit=0.89:level=0:latency=1"
+
+
+def _smoothstep_expr(argument):
+    return f"pow({argument},2)*(3-2*({argument}))"
 
 
 def game_audio_volume_expr(shots):
     """FFmpeg volume expression for game audio (eval=frame).
 
-    Kill windows come from shot events' output_frame (60fps).
+    Kill windows come from shot events' output_frame (60fps):
+    a plateau at GAME_AUDIO_KILL_VOLUME around each kill with
+    smoothstep ramps at both edges (no one-frame gain step).
+    Overlapping windows cap at the kill level via min(1, ...).
     No events -> constant base volume.
     """
     windows = []
+    seen = set()
     for shot in shots or ():
         if not isinstance(shot, dict):
             continue
@@ -51,17 +84,123 @@ def game_audio_volume_expr(shots):
             if not isinstance(ev, dict):
                 continue
             frame = ev.get("output_frame")
-            if isinstance(frame, int) and frame >= 0:
+            if isinstance(frame, int) and not isinstance(frame, bool) \
+                    and frame >= 0 and frame not in seen:
+                seen.add(frame)
                 t = frame / FPS
-                windows.append(
-                    f"between(t,{max(0.0, t - GAME_AUDIO_GATE_SECONDS):.3f},"
-                    f"{t + GAME_AUDIO_GATE_SECONDS:.3f})")
+                ramp = GAME_AUDIO_RAMP_SECONDS
+                up = _smoothstep_expr(
+                    f"clip((t-{max(0.0, t - GAME_AUDIO_GATE_SECONDS):.3f})"
+                    f"/{ramp:.3f},0,1)")
+                down = _smoothstep_expr(
+                    f"clip(({t + GAME_AUDIO_GATE_SECONDS:.3f}-t)"
+                    f"/{ramp:.3f},0,1)")
+                windows.append(f"({up})*({down})")
     if not windows:
         return f"{GAME_AUDIO_BASE_VOLUME:.2f}"
     gate = "+".join(windows)
     lift = GAME_AUDIO_KILL_VOLUME - GAME_AUDIO_BASE_VOLUME
     return (f"{GAME_AUDIO_BASE_VOLUME:.2f}"
             f"+{lift:.2f}*min(1,{gate})")
+
+
+def game_audio_filter(shots):
+    """Game-audio branch filter: gated gain, compressor, limiter.
+
+    The single chain every mix path should apply to the joined
+    game audio (production_render still applies only the volume
+    expression -- see the fix66 wiring note in the report).
+    """
+    return (f"volume='{game_audio_volume_expr(shots)}':eval=frame,"
+            f"{GAME_AUDIO_COMPRESSOR},{GAME_AUDIO_LIMITER}")
+
+
+def loudness_filter():
+    """-14 LUFS loudnorm + final limiter (fix66).
+
+    Single-pass loudnorm to the -14 LUFS / -1dBTP target (the
+    existing fix38 stage, kept: measured on a synthetic mix it
+    did not pump the quiet sections), back to 48kHz, then a
+    plain limiter at the same -1dB ceiling with auto level
+    OFF.  correct_loudness() afterwards linear-corrects the
+    integrated value the dynamic pass lands on (~1.3dB hot).
+    """
+    return (f"loudnorm=I={AUDIO_TARGET_LUFS:.0f}:TP=-1.0:LRA=11,"
+            f"aresample=48000,{FINAL_LIMITER}")
+
+
+def _audio_label(label):
+    if not isinstance(label, str) \
+            or not re.fullmatch(r"[A-Za-z0-9_:.\-]+", label or ""):
+        raise MediaError(f"音声ラベルが不正です：{label!r}")
+    return label
+
+
+def audio_mix_parts(game_label, music_label, duration_seconds,
+                    shots=None, music_envelope=None,
+                    duck_events=None, fade_filter=""):
+    """Filter parts mixing joined game audio + continuous music.
+
+    Output label [a].  The music is ONE continuous input: never
+    cut, restarted, faded or lowpassed at shot boundaries; its
+    gain comes from music.music_gain_expr (envelope clamped to
+    +-1dB with gliding boundaries, ducking floored at -3dB).
+    Game audio goes through game_audio_filter (-6..-12dB under
+    the music base, compressed, limited).  The sum is loudnormed
+    to -14 LUFS and limited; `fade_filter` is the caller's
+    finale afade fragment (leading comma) applied last, or "".
+    """
+    game_label = _audio_label(game_label)
+    music_label = _audio_label(music_label)
+    duration = _finite_number(duration_seconds, "ミックスの長さ")
+    if duration <= 0:
+        raise MediaError("ミックスの長さが不正です")
+    if fade_filter and (not fade_filter.startswith(",")
+                        or any(c in fade_filter for c in ";[]")):
+        raise MediaError("フェードフィルタが不正です")
+    d = f"{duration:.9f}"
+    return [
+        f"[{game_label}]aresample=48000,"
+        f"aformat=channel_layouts=stereo,{game_audio_filter(shots)}[g]",
+        f"[{music_label}]aresample=48000,"
+        f"aformat=channel_layouts=stereo,atrim=duration={d},"
+        f"asetpts=PTS-STARTPTS,"
+        f"volume='{music_gain_expr(music_envelope, duck_events)}'"
+        f":eval=frame[m]",
+        "[g][m]amix=inputs=2:duration=first"
+        ":dropout_transition=0:normalize=0,"
+        f"{loudness_filter()}{fade_filter}[a]",
+    ]
+
+
+def audio_boundary_join_parts(labels):
+    """(parts, final_label) joining segment game audio in order.
+
+    fix66 root cause of the 0.12-0.15s audio dropouts: the
+    xfade/smart-cut assemble padded the outgoing game audio
+    with SILENCE (apad whole_dur=cumulative+transition) and
+    acrossfaded that silence against the incoming segment, so
+    at every shot boundary the game audio faded in from zero
+    over the full 0.12-0.30s transition (measured -14dB in the
+    first 50ms after a 0.15s boundary on synthetic tones).
+    The video dissolve may keep its freeze-padded tail; the
+    audio must not.  A plain concat switches at the boundary
+    instant: no silence gap, no fade, no timing drift (an
+    acrossfade of real audio would shorten the track and pull
+    every later kill out of sync).  The possible click is
+    masked by the continuous music and the game track's
+    -6..-12dB level.  One label joins to itself with no parts.
+    """
+    labels = [_audio_label(label) for label in labels or ()]
+    if not labels:
+        raise MediaError("結合する音声がありません")
+    parts = []
+    current = labels[0]
+    for i, label in enumerate(labels[1:], start=1):
+        out = f"xa{i}"
+        parts.append(f"[{current}][{label}]concat=n=2:v=0:a=1[{out}]")
+        current = out
+    return parts, current
 
 
 def prepare_candidate(path):
@@ -1671,7 +1810,9 @@ def correct_loudness(path,ffmpeg,target=AUDIO_TARGET_LUFS,measured=None):
         call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
               "-protocol_whitelist","file,pipe","-i",str(path),
               "-map","0:v:0","-map","0:a:0","-c:v","copy",
-              "-af",f"volume={delta:.2f}dB,alimiter=limit=0.94:latency=1",
+              # fix66: plain limiter, auto level off (it re-gained
+              # the whole track), ceiling at the -1dBTP target.
+              "-af",f"volume={delta:.2f}dB,{FINAL_LIMITER}",
               "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
               "-movflags","+faststart",str(corrected)],timeout=1200)
         verify_candidate(corrected)
@@ -1749,12 +1890,17 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
         lst=prepare_candidate(root/"segments.ffconcat");lst.write_text("ffconcat version 1.0\n"+"".join(entries),encoding="ascii")
         candidate=prepare_candidate(root/"candidate.mp4")
         # Continuous music track: never cut/restart BGM between clips.
+        # fix66: the shared stable mix (music constant at the base
+        # level here -- this legacy path has no presentation
+        # envelope/ducking -- game audio -6..-12dB under it with
+        # compressor+limiter, -14 LUFS loudnorm, plain limiter).
+        # Segment game audio joins by concat demuxer with exact
+        # per-segment durations, so no silence is inserted at
+        # shot boundaries.
         fade_filter,fade_seconds=_music_fade_filter(float(d))
-        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,"
-            f"volume='{game_audio_volume_expr(shots)}':eval=frame[g];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
-            "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"loudnorm=I=-14:TP=-1.0:LRA=11,aresample=48000,alimiter=limit=0.94:latency=1{fade_filter}[a]")  # fix38 -14 LUFS
+        ag=";".join(audio_mix_parts(
+            "0:a", "1:a", float(d), shots=shots,
+            fade_filter=fade_filter))
         emit(85,"楽曲・ゲーム音を合成中")
         call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1","-protocol_whitelist","file,pipe","-i",lst,
               "-ss",f"{music_start:.9f}","-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,"-map","0:v:0","-map","[a]",

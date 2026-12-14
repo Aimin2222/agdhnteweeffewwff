@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 
 from . import media
+from .music import music_gain_expr, stable_music_level
 from .direction import (ADOPTED_EFFECTS, EFFECT_ORDER, EFFECT_TAIL,
                         KILL_MOMENT_EFFECTS, validate_style)
 from .presentation import impact_filter_fragments
@@ -56,7 +57,7 @@ ASPECTS=(ASPECT_HORIZONTAL,ASPECT_VERTICAL)
 # Segments are re-encoded at assemble, so
 # they must start near-lossless.  File size grows ~1.5x.
 ENCODE=["-c:v","libx264","-preset","fast","-crf","16","-threads","4",
-        "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
+        "-pix_fmt","yuv420p","-g","15","-keyint_min","15","-sc_threshold","0","-bf","0",
         "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # NVENC (Trial encoder_args, ported): same tail as ENCODE so only the
 # codec head differs. CQ 21 is roughly comparable to CRF 20 for game
@@ -71,7 +72,7 @@ ENCODE=["-c:v","libx264","-preset","fast","-crf","16","-threads","4",
 # Pascal GTX 1070 Ti), via _nvenc_segment_encode() below.
 ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
               "-cq","18","-b:v","0","-maxrate","50M","-bufsize","100M","-threads","4",  # fix53: 1080p clean, quality over size
-              "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
+              "-pix_fmt","yuv420p","-g","15","-keyint_min","15","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
 # Draft stays libx264 on purpose (fix35-A): a draft is a fast
 # timing/composition check at 960x540, where ultrafast CPU encode
@@ -79,11 +80,37 @@ ENCODE_NVENC=["-c:v","h264_nvenc","-preset","p5","-tune","hq","-rc","vbr",
 # the NVENC probe -- preview has to work on any machine, including
 # while the GPU is busy filming the replay.
 ENCODE_DRAFT=["-c:v","libx264","-preset","ultrafast","-crf","28","-threads","4",
-              "-pix_fmt","yuv420p","-g","60","-keyint_min","60","-sc_threshold","0","-bf","0",
+              "-pix_fmt","yuv420p","-g","15","-keyint_min","15","-sc_threshold","0","-bf","0",
               "-video_track_timescale","60000","-c:a","pcm_s16le","-ar","48000","-ac","2"]
-RENDERER_VERSION="AC_STUDIO_SEGMENTS_V1"
+# fix66: GOP 60->15 + shorter cutaway dissolve; bump so cached
+# segments rendered with the old dissolve/GOP are not reused.
+RENDERER_VERSION="AC_STUDIO_SEGMENTS_V2"
 
 ENCODER_POLICIES=("auto","nvenc","cpu")
+
+# fix66 (review-2357 Gemini/Qwen): the mosaic at scene switches
+# is decode corruption at the smart-cut copy/re-encode boundary
+# (GOP/reference mismatch between stream-copied pieces and the
+# re-encoded dissolve heads), aggravated by dissolves carrying
+# two scenes at once under a bitrate cap.  A montage is short,
+# so assemble now ALWAYS re-encodes the whole video in one
+# unified encode (no partial stream-copy anywhere in assemble),
+# hard beat cuts are the default transition (dissolve only into
+# the finale/climax, <=0.15s), the GOP is short (15 frames),
+# an I-frame is forced at every shot boundary, and the rate
+# control has >=50Mbps-class headroom (NVENC maxrate 80M; CPU
+# CRF16 uncapped).  Frame counts and the video track timescale
+# are pinned exactly (see _assemble_encode_args / the exact
+# trim=end_frame segment graphs) so boundaries cannot drift.
+ASSEMBLE_GOP_FRAMES=15
+ASSEMBLE_VIDEO_TRACK_TIMESCALE=60000
+ASSEMBLE_NVENC_MAXRATE="80M"
+ASSEMBLE_NVENC_BUFSIZE="160M"
+ASSEMBLE_CPU_CRF=16
+SMARTCUT_DISABLED_REASON=(
+    "fix66: smartcut partial stream-copy disabled "
+    "(decode corruption/mosaic at copy/re-encode GOP boundary); "
+    "full unified re-encode")
 
 
 def resolve_encoder(policy, ffmpeg):
@@ -140,9 +167,10 @@ def resolve_encoder(policy, ffmpeg):
 #     every use here is sandwiched between CPU filters, so
 #     hwupload+hwdownload per stage costs more than the CPU
 #     scale it replaces.  The one place frames could stay on
-#     GPU end-to-end (assemble) is instead stream-copied by
-#     the smart-cut path below, which is faster than any
-#     GPU filter.
+#     GPU end-to-end (assemble) is re-encoded whole by
+#     the unified assemble below (fix66: the fix63 smart-cut
+#     partial stream-copy is abolished -- its copy/re-encode
+#     boundary corrupted decoding into mosaic at switches).
 GPU_DECODE_ARGS=["-hwaccel","cuda"]
 _SEGMENT_AUDIO_ARGS=["-c:a","pcm_s16le","-ar","48000","-ac","2"]
 
@@ -326,7 +354,7 @@ MIN_CUTAWAY_FRAMES=18
 # longer dissolve reads as one continuous camera move instead
 # of a cut.  Short ranges get a proportionally shorter fade
 # (see _cutaway_fade_seconds) so they still reach full 3D.
-CUTAWAY_CROSSFADE_SECONDS=0.30  # fix44: long dissolve = double exposure
+CUTAWAY_CROSSFADE_SECONDS=0.20  # fix66: 12f max (was 0.30); long dissolve = double exposure/mosaic
 # Weak temporal blend applied ONLY inside a transition window
 # (cutaway crossfade / scene xfade), fix36-B: 1/8 of the
 # previous frame softens the velocity discontinuity at the
@@ -1150,6 +1178,11 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # before the glow split, so the glow source is boosted too.
     if frag["eq"]:
         vf+=","+frag["eq"]
+    # fix66: background desaturation (huesaturation) right
+    # after the impact eq, guarded for older FFmpeg builds.
+    if frag.get("background") and (ffmpeg is None or
+            _ffmpeg_has_filter(ffmpeg,"huesaturation")):
+        vf+=","+frag["background"]
     # Presentation vocabulary (auto mode, presentation.py).  The
     # unified grade is already in the base chain above; the
     # recorded pres["grade"] is not applied a second time.
@@ -1573,10 +1606,15 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
                 if encoder=="h264_nvenc" else None)
     gpu_decode=_gpu_decode_args("h264_nvenc" if nvenc_args else "libx264")
     if nvenc_args:
-        encode=["-an",*nvenc_args,str(out)]
+        # fix66: GOP 15 rewritten in place (no unprobed options).
+        encode=["-an",*_rewrite_gop(nvenc_args)[0],str(out)]
     else:
         encode=["-an","-c:v","libx264","-preset","veryfast","-crf","12",
-                "-pix_fmt","yuv420p",str(out)]
+                "-pix_fmt","yuv420p","-g",str(ASSEMBLE_GOP_FRAMES),
+                "-keyint_min",str(ASSEMBLE_GOP_FRAMES),
+                "-sc_threshold","0","-bf","0",
+                "-video_track_timescale",
+                str(ASSEMBLE_VIDEO_TRACK_TIMESCALE),str(out)]
     if report is not None:
         report.update({
             "encoder":"h264_nvenc" if nvenc_args else "libx264",
@@ -2218,93 +2256,60 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
     raise media.MediaError("segment HOLD")
 
 
-def _music_presentation(plan):
-    """(volume_expression, sfx_events) for assemble(), or (None, []).
+def _music_envelope_ducks(plan):
+    """(envelope, duck_events) for media.audio_mix_parts.
 
-    Reads the auto judgment's per-shot presentation: the music
-    envelope follows the energy curve (quiet sections sit lower,
-    the climax at full level -- music structure), and each kill
-    ducks or briefly stops the music.  Manual plans (no judgment)
-    return (None, []) and assemble keeps the old constant mix."""
+    envelope is [(end_seconds, level)] with levels from
+    music.stable_music_level (base +-1dB); duck_events are
+    {"time", "depth"} kill dips for music.music_gain_expr
+    (single raised-cosine dip per kill, floored at -3dB).
+    Manual plans (no auto judgment) return (None, None): the
+    mix then keeps the constant base level."""
     judgment = plan.get("auto_judgment") or {}
     rows = judgment.get("shots") or []
     if len(rows) != len(plan.get("shots") or []):
-        return None, []
+        return None, None
     envelope = []
-    sfx = []
-    duck_factors = []
+    duck_events = []
     for shot, row in zip(plan["shots"], rows):
         pres = row.get("presentation") or {}
         if not pres:
-            return None, []
-        energy = pres.get("energy", 0.5)
-        # fix56: wider energy envelope (0153 LRA measured
-        # 2.2LU, target >=6LU).  Quiet sections sit ~7dB under
-        # the climax instead of ~4.5dB; the landing dips below
-        # add the short-term contrast.  loudnorm still targets
-        # -14LUFS / -1dBTP on the final mix.
-        level = 0.32 * (0.58 + 0.68 * energy)
-        end = shot["output_end"] / FPS
-        envelope.append((end, level))
+            return None, None
+        envelope.append((shot["output_end"] / FPS,
+                         stable_music_level(
+                             pres.get("energy", 0.5))))
         for event in pres.get("audio_events") or []:
-            t = event["time"]; depth = event["depth"]
-            if depth > 0.01:
-                # Smooth dip centred just before the kill: the
-                # music stops, the kill lands, the music returns.
-                width = 0.10 if event["stop"] else 0.16
-                duck_factors.append(
-                    f"(1-{depth:.3f}*exp(-pow((t-{t - 0.03:.4f})"
-                    f"/{width:.3f},2)))")
-                # fix56 landing 音抜き (perfect-10: -6..-10dB
-                # from kill-150ms, full level back at the kill;
-                # the lowpass twin is _music_lowpass_dip_filter).
-                # A sine window over [kill-0.15, kill] peaks at
-                # kill-75ms; combined with the duck above the
-                # deepest point is roughly -8dB and the factor
-                # is exactly 1 at the kill frame.  This replaces
-                # any kill SFX, which stays banned.
-                duck_factors.append(
-                    f"if(between(t,{t - 0.15:.4f},{t:.4f}),"
-                    f"1-0.55*sin(PI*(t-{t - 0.15:.4f})/0.15),1)")
-            # Kill SFX removed (Aimin 2026-12-12): ducking stays,
-            # synthesized impact sounds are never mixed.
+            if event.get("depth", 0) > 0.01:
+                duck_events.append({"time": float(event["time"]),
+                                    "depth": float(event["depth"])})
     if not envelope:
+        return None, None
+    return envelope, duck_events
+
+
+def _music_presentation(plan):
+    """(volume_expression, sfx_events) for assemble(), or (None, []).
+
+    fix66 (review-2357 Gemini/Qwen): the old expression stacked
+    a Gaussian duck AND a 0.15s sine landing dip (combined
+    ~-10dB) on a wide stepped energy envelope, with an 800Hz
+    lowpass twin -- that was the perceived music dropout.
+    Now the single music.music_gain_expr policy: envelope
+    +-1dB gliding between shots, one shallow duck per kill
+    floored at -3dB, no landing dip, no lowpass, no kill SFX.
+    Manual plans return (None, []) and keep the constant mix."""
+    envelope, duck_events = _music_envelope_ducks(plan)
+    if envelope is None:
         return None, []
-    expr = f"{envelope[-1][1]:.4f}"
-    for end, level in reversed(envelope[:-1]):
-        expr = f"if(lt(t,{end:.4f}),{level:.4f},{expr})"
-    if duck_factors:
-        expr = f"({expr})*" + "*".join(duck_factors[:64])
-    return expr, sfx[:24]
+    return music_gain_expr(envelope, duck_events), []
 
 
 def _music_lowpass_dip_filter(plan):
-    """Lowpass twin of the landing 音抜き, or "".
+    """Abolished in fix66: always "" (no 800Hz landing lowpass).
 
-    fix56 (perfect-10): from kill-150ms the music is lowpassed
-    at 800Hz and restored at the kill, together with the
-    -6..-10dB volume dip in _music_presentation.  No kill SFX
-    is ever added.  Auto plans only (audio_events with a judged
-    duck depth); manual plans keep the constant mix.  The
-    enable windows are the same [kill-0.15, kill] span as the
-    volume dip, so the muffle is already under the dip when it
-    switches and lifts exactly on the impact."""
-    judgment = plan.get("auto_judgment") or {}
-    rows = judgment.get("shots") or []
-    if len(rows) != len(plan.get("shots") or []):
-        return ""
-    windows = []
-    for row in rows:
-        pres = row.get("presentation") or {}
-        for event in pres.get("audio_events") or []:
-            if event.get("depth", 0) > 0.01:
-                t = float(event["time"])
-                windows.append(
-                    f"between(t,{max(0., t - 0.15):.4f},{t:.4f})")
-    if not windows:
-        return ""
-    return (",lowpass=f=800:enable='"
-            + "+".join(windows[:32]) + "'")
+    Kept as a stub so stale callers get no filter instead of
+    reviving the muffle that read as a music dropout."""
+    return ""
 
 
 # Finale fade-out length shared by picture and sound (fix36-B,
@@ -2398,18 +2403,26 @@ def _audio_fade_filter(plan):
 
 
 
-def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
+def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None,segment_encoder=None):
     """Join rendered segments and mix the continuous music track.
 
     Draft preview (draft=True): identical join and mix, but the final
     objective QA (verify_output, 1080p/h264/aac checks) is skipped --
     a 540p draft cannot pass it. Returns a light qa dict with
-    status "DRAFT" instead. draft=False is the previous behaviour.
+    status "DRAFT" instead.
 
-    Aspect: "16:9" (default) or "9:16". The segments are joined with
-    -c:v copy (resolution-independent); only the final QA
+    Aspect: "16:9" (default) or "9:16"; only the final QA
     (verify_output) takes the aspect, so a vertical output is checked
     against 1080x1920 instead of 1920x1080.
+
+    fix66: the join is a FULL unified re-encode, never -c:v
+    copy (the copy join was the other half of the switch-mosaic
+    boundary problem).  The video graph pins fps/format/SAR/
+    timebase and the exact planned frame count
+    (tpad-clone + trim=end_frame), the game audio is pinned to
+    the exact sample count, an I-frame is forced at every shot
+    boundary, and the encoder is _assemble_encode_args
+    (NVENC adopted profile or libx264 CRF16, GOP 15).
     """
     if not isinstance(plan,dict) or type(plan.get("duration_frames")) is not int \
             or plan["duration_frames"]<=0 or not isinstance(plan.get("shots"),list) \
@@ -2437,33 +2450,41 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
         for name,shot in zip(segments,plan["shots"]):
             f.write(f"file '{name}'\nduration {sec(shot['output_end']-shot['output_start'])}\n")
     candidate=media.prepare_candidate(root/"candidate.mp4")
-    music_expr,_=_music_presentation(plan)
-    # fix36-B: music + game audio fade out with the finale
-    # picture fade (both mix branches, concat path).
     audio_fade=_audio_fade_filter(plan)
-    if music_expr is None:
-        ag=("[0:a]aresample=48000,aformat=channel_layouts=stereo,"
-            f"volume='{media.game_audio_volume_expr(plan['shots'])}':eval=frame[g];"
-            f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},asetpts=PTS-STARTPTS,volume=0.32[m];"
-            "[g][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
-            f"{_loudness_filter()}alimiter=limit=0.94:latency=1{audio_fade}[a]")
-    else:
-        parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,"
-               f"volume='{media.game_audio_volume_expr(plan['shots'])}':eval=frame[g]",
-               f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
-               f"asetpts=PTS-STARTPTS,volume='{music_expr}':eval=frame"
-               f"{_music_lowpass_dip_filter(plan)}[m]"]
-        labels=["[g]","[m]"]
-        parts.append("".join(labels)
-                     +f"amix=inputs={len(labels)}:duration=first"
-                     ":dropout_transition=0:normalize=0,"
-                     f"{_loudness_filter()}alimiter=limit=0.94:latency=1{audio_fade}[a]")
-        ag=";".join(parts)
-    progress("連続BGMと実プレイ音を合成中")
+    # Exact frame/sample counts: a segment that is a frame or a
+    # few samples short/long must not shift later boundaries.
+    vg=(f"[0:v]fps={FPS},format=yuv420p,setsar=1,settb=1/{FPS},"
+        f"tpad=stop=-1:stop_mode=clone,trim=end_frame={n},"
+        "setpts=PTS-STARTPTS[v]")
+    # fix66 audio wiring (review-2357): game branch through
+    # media.game_audio_filter, music gain through
+    # music.music_gain_expr (stable envelope, -3dB duck floor,
+    # no landing dip / 800Hz lowpass), final ceiling
+    # media.FINAL_LIMITER -- all inside media.audio_mix_parts.
+    envelope,duck_events=_music_envelope_ducks(plan)
+    ag=";".join([
+        vg,
+        "[0:a]aresample=48000,aformat=channel_layouts=stereo,"
+        f"apad,atrim=end_sample={n*800},asetpts=PTS-STARTPTS"
+        "[gamejoined]",
+        *media.audio_mix_parts(
+            "gamejoined","1:a",float(d),shots=plan["shots"],
+            music_envelope=envelope,duck_events=duck_events,
+            fade_filter=audio_fade)])
+    encode,encoder_name,profile_name=_assemble_encode_args(
+        ffmpeg,draft=draft,segment_encoder=segment_encoder)
+    boundaries=[];_cum=0
+    for shot in plan["shots"][:-1]:
+        _cum+=shot["output_end"]-shot["output_start"]
+        boundaries.append(_cum)
+    if not draft:
+        encode+=_force_keyframe_args(boundaries)
+    progress("連続BGMと実プレイ音を合成し全編再エンコード中")
     media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1",
                 "-protocol_whitelist","file,pipe","-i",lst,"-ss",f"{start:.9f}",
                 "-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,
-                "-map","0:v:0","-map","[a]","-t",d,"-c:v","copy","-c:a","aac","-b:a","320k",
+                "-map","[v]","-map","[a]","-frames:v",str(n),"-t",d,
+                *encode,"-c:a","aac","-b:a","320k",
                 "-ar","48000","-ac","2","-movflags","+faststart",candidate],timeout=1200,
                 progress_fraction=progress_fraction,
                 total_seconds=float(d) if progress_fraction is not None else None)
@@ -2482,23 +2503,23 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
             "width":v.get("width"),"height":v.get("height"),
             "music_and_game_mix":"original_recording_audio_plus_continuous_music",
             "gpu_filter_execution":"NOT_USED",
-            "video_encoder":"libx264",
-            # fix35-A: concat joins with -c:v copy -- no video
-            # decode/encode happens here at all, so GPU decode /
-            # NVENC would only add a lossy re-encode.  The segment
-            # rows carry the encoder/profile actually used.
-            "assemble_encoder":"copy",
-            "assemble_encoder_profile":None,
+            "video_encoder":encoder_name,
+            # fix66: full re-encode (CPU decode: the ffconcat
+            # demuxer input is not GPU-decoded).
+            "assemble_encoder":encoder_name,
+            "assemble_encoder_profile":profile_name,
             "assemble_gpu_decode":False,
+            **_assemble_qa_fields(encode),
             "audio_fade_out_seconds":_finale_audio_fade_seconds(plan)}
         return candidate,qa
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
     qa["music_and_game_mix"]="original_recording_audio_plus_continuous_music"
     qa["gpu_filter_execution"]="NOT_USED"
-    qa["video_encoder"]="libx264"
-    qa["assemble_encoder"]="copy"
-    qa["assemble_encoder_profile"]=None
+    qa["video_encoder"]=encoder_name
+    qa["assemble_encoder"]=encoder_name
+    qa["assemble_encoder_profile"]=profile_name
     qa["assemble_gpu_decode"]=False
+    qa.update(_assemble_qa_fields(encode))
     qa["audio_fade_out_seconds"]=_finale_audio_fade_seconds(plan)
     return candidate,qa
 
@@ -2509,6 +2530,13 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
 # defaults live in presentation.build_presentation.
 TRANSITION_MIN_SECONDS=0.12
 TRANSITION_MAX_SECONDS=0.30
+# fix66: hard beat cut is the DEFAULT boundary.  A dissolve
+# survives only into the finale / a climax-aligned shot, and
+# then at most 0.15s (9 frames, inside the review's 6-12f):
+# every other boundary is a clean cut on the beat, so no
+# two-scene blend can starve the encoder into mosaic.
+DISSOLVE_MAX_SECONDS=0.15
+DISSOLVE_MIN_FRAMES=6
 # Slow drift zoom applied to the freeze-padded outgoing tail
 # during a scene xfade (fix36-B): the cloned last frame keeps
 # easing in by this fraction (smoothstep) instead of sitting
@@ -2519,24 +2547,27 @@ TRANSITION_TAIL_DRIFT=0.025
 
 
 def _plan_transitions(plan):
-    """Per-boundary xfade choices from auto presentation, or None.
+    """Per-boundary transition choices from auto presentation, or None.
 
-    Returns a list aligned with shots[:-1] of (name, duration).
-    Duration is floored/capped to
-    [TRANSITION_MIN_SECONDS, TRANSITION_MAX_SECONDS] (fix36-B)
-    and capped so the blend ends at least 0.1s before the next
-    shot's kill anchor: the transition lives in pre-roll and
-    never covers the kill moment.  Total duration and kill/beat
-    positions do not move (the outgoing tail is padded by
-    exactly the transition width).  Manual plans return None
-    and keep the concat-copy join."""
+    Returns a list aligned with shots[:-1] of (name, duration);
+    (None, 0.0) is a hard cut.  fix66: hard beat cuts are the
+    default -- a dissolve is kept ONLY into the finale or a
+    climax-aligned shot (the incoming row's is_final /
+    climax_aligned), capped at DISSOLVE_MAX_SECONDS and
+    quantised DOWN to whole frames so the blend window is an
+    exact frame count, and capped so it ends at least 0.1s
+    before the next shot's kill anchor.  An explicit
+    cut/hardcut/none name is always a hard cut.  Total duration
+    and kill/beat positions do not move (the outgoing tail is
+    padded by exactly the transition width).  Manual plans
+    return None and take the concat re-encode join."""
     judgment = plan.get("auto_judgment") or {}
     rows = judgment.get("shots") or []
     shots = plan.get("shots") or []
     if len(rows) != len(shots) or len(shots) < 2:
         return None
     transitions = []
-    for row, next_shot in zip(rows, shots[1:]):
+    for index, (row, next_shot) in enumerate(zip(rows, shots[1:])):
         pres = row.get("presentation") or {}
         transition = pres.get("transition") or {}
         name = transition.get("name")
@@ -2544,24 +2575,28 @@ def _plan_transitions(plan):
         if not name or not isinstance(duration, (int, float)) \
                 or isinstance(duration, bool):
             return None
-        # fix61: ffmpeg xfade "fade" fades THROUGH BLACK
-        # (1620 black frames at every fade boundary).
-        # Only true crossfades survive; everything else
-        # renders as dissolve, never through black/white.
-        if name not in ("dissolve",):
-            name = "dissolve"
+        next_row = rows[index + 1] if index + 1 < len(rows) else {}
+        soft_entry = bool(next_row.get("is_final")
+                          or next_row.get("climax_aligned")
+                          or next_shot.get("finale_tail"))
+        if name in ("cut", "hardcut", "hard_cut", "none") \
+                or not soft_entry:
+            transitions.append((None, 0.0))
+            continue
+        # fix61: ffmpeg xfade "fade" fades THROUGH BLACK.
+        # Only a true dissolve survives; never through black.
         duration = min(max(float(duration), TRANSITION_MIN_SECONDS),
-                       TRANSITION_MAX_SECONDS)
+                       DISSOLVE_MAX_SECONDS)
         anchor = next_shot.get("anchor_output")
         if isinstance(anchor, int):
             pre_roll = (anchor - next_shot["output_start"]) / FPS
             duration = min(duration, pre_roll - 0.10)
-        if duration < 0.05:
+        frames = math.floor(duration * FPS + 1e-6)
+        if frames < DISSOLVE_MIN_FRAMES:
             transitions.append((None, 0.0))
         else:
-            transitions.append((name, round(duration, 3)))
+            transitions.append(("dissolve", frames / FPS))
     return transitions
-
 
 
 def _raise_maxrate(args, maxrate, bufsize):
@@ -2576,6 +2611,96 @@ def _raise_maxrate(args, maxrate, bufsize):
     return out+["-maxrate",maxrate,"-bufsize",bufsize]
 
 
+def _rewrite_gop(args,gop=ASSEMBLE_GOP_FRAMES):
+    """args with any -g/-keyint_min value rewritten to `gop`.
+
+    In-place only: no new option types are introduced, so an
+    NVENC profile adopted with a minimal tail (because the
+    GPU/driver rejected some tail option) never gains an
+    unproven option at assemble time.  Returns (args, had_gop)."""
+    out=[];had=False
+    i=0
+    while i<len(args):
+        arg=args[i]
+        if arg in ("-g","-keyint_min") and i+1<len(args):
+            out+=[arg,str(gop)];had=True;i+=2;continue
+        out.append(arg);i+=1
+    return out,had
+
+
+def _assemble_encode_args(ffmpeg,draft=False,segment_encoder=None):
+    """Unified full-re-encode args for assemble (fix66).
+
+    Returns (encode_args, encoder_name, profile_name).  NVENC
+    follows the profile adopted upstream (assemble never probes
+    on its own; a known libx264 segment bundle stays CPU), with
+    the maxrate raised to ASSEMBLE_NVENC_MAXRATE (80M, above
+    the 50Mbps floor the review asked for) and the GOP
+    rewritten in place to ASSEMBLE_GOP_FRAMES.  CPU is libx264
+    CRF16 uncapped (50Mbps-class on game footage) with the
+    full pinned tail: GOP 15, no B-frames, no scene-cut
+    keyframes, video_track_timescale 60000.  Draft stays
+    libx264 ultrafast/CRF28 (preview must not depend on a GPU)
+    but is still a full re-encode, never a stream copy."""
+    profile_name=None
+    nvenc_args=None
+    if not draft and segment_encoder!="libx264":
+        profile_name=media.cached_nvenc_profile_name(ffmpeg)
+        nvenc_args=(media.nvenc_encode_args(ffmpeg)
+                    if profile_name else None)
+    if nvenc_args:
+        encode=_raise_maxrate(nvenc_args,ASSEMBLE_NVENC_MAXRATE,
+                              ASSEMBLE_NVENC_BUFSIZE)
+        encode,_had_gop=_rewrite_gop(encode)
+        encode+=["-r",str(FPS),"-bf","0"]
+        return encode,"h264_nvenc",profile_name
+    encode=["-c:v","libx264","-preset",
+            "ultrafast" if draft else "fast",
+            "-crf","28" if draft else str(ASSEMBLE_CPU_CRF),
+            "-threads","4","-pix_fmt","yuv420p","-r",str(FPS),
+            "-g",str(ASSEMBLE_GOP_FRAMES),
+            "-keyint_min",str(ASSEMBLE_GOP_FRAMES),
+            "-sc_threshold","0","-bf","0",
+            "-video_track_timescale",
+            str(ASSEMBLE_VIDEO_TRACK_TIMESCALE)]
+    return encode,"libx264",None
+
+
+def _force_keyframe_args(boundary_frames):
+    """-force_key_frames at each shot boundary frame.
+
+    A hard cut (or dissolve start) must never predict the new
+    scene from the old one across the GOP -- that prediction
+    chain is half of the switch mosaic.  Boundaries are exact
+    output frame numbers."""
+    frames=sorted({int(f) for f in boundary_frames if int(f)>0})
+    if not frames:
+        return []
+    expr="+".join(f"eq(n,{f})" for f in frames)
+    return ["-force_key_frames",f"expr:{expr}"]
+
+
+def _assemble_qa_fields(encode):
+    """fix66 assemble diagnostics recorded in QA."""
+    timescale=None
+    if "-video_track_timescale" in encode:
+        try:
+            timescale=int(encode[encode.index(
+                "-video_track_timescale")+1])
+        except (ValueError,IndexError):
+            timescale=None
+    gop=None
+    if "-g" in encode:
+        try:
+            gop=int(encode[encode.index("-g")+1])
+        except (ValueError,IndexError):
+            gop=None
+    return {"assemble_mode":"full_reencode",
+            "smartcut_disabled":SMARTCUT_DISABLED_REASON,
+            "assemble_gop_frames":gop,
+            "assemble_video_track_timescale":timescale}
+
+
 def _drift_tail_parts(label,duration,tag,out=None):
     """Filter parts drifting a freeze tail in slowly.
 
@@ -2585,9 +2710,7 @@ def _drift_tail_parts(label,duration,tag,out=None):
     agnostic (finale pull-back pattern): scale the tail up
     relative to iw/ih and overlay it centred on a same-size
     black canvas, so the output size never changes whatever
-    the segment size is.  Shared by the xfade assemble and
-    the smart-cut head pieces so both dissolves look the
-    same."""
+    the segment size is."""
     prog=f"clip(t/{duration:.3f},0,1)"
     smooth=f"({prog}*{prog}*(3-2*{prog}))"
     return [
@@ -2608,422 +2731,152 @@ def _game_music_mix_parts(current_a,music_index,plan,d):
     """Filter parts mixing game audio + continuous music.
 
     `current_a` is the joined game-audio label, the music is
-    input `music_index`; output label [a].  Shared by the
-    xfade and smart-cut assembles (the concat assemble has
-    its own single-input variant)."""
-    music_expr,_=_music_presentation(plan)
-    parts=[f"[{current_a}]volume="
-           f"'{media.game_audio_volume_expr(plan['shots'])}'"
-           ":eval=frame[g]"]
-    if music_expr is None:
-        parts.append(f"[{music_index}:a]aresample=48000,"
-                     f"aformat=channel_layouts=stereo,"
-                     f"atrim=duration={d},asetpts=PTS-STARTPTS,"
-                     f"volume=0.32[m]")
-    else:
-        parts.append(f"[{music_index}:a]aresample=48000,"
-                     f"aformat=channel_layouts=stereo,"
-                     f"atrim=duration={d},asetpts=PTS-STARTPTS,"
-                     f"volume='{music_expr}':eval=frame"
-                     f"{_music_lowpass_dip_filter(plan)}[m]")
-    parts.append("[g][m]amix=inputs=2:duration=first"
-                 ":dropout_transition=0:normalize=0,"
-                 f"{_loudness_filter()}alimiter=limit=0.94:latency=1"
-                 f"{_audio_fade_filter(plan)}[a]")
-    return parts
+    input `music_index`; output label [a].  fix66 audio
+    wiring: media.audio_mix_parts applies
+    media.game_audio_filter to the game branch,
+    music.music_gain_expr to the music (stable +-1dB envelope,
+    single -3dB-floored duck per kill, no landing dip, no
+    800Hz lowpass) and media.FINAL_LIMITER after loudnorm,
+    with the finale afade last."""
+    envelope,duck_events=_music_envelope_ducks(plan)
+    return media.audio_mix_parts(
+        current_a,f"{music_index}:a",float(d),
+        shots=plan["shots"],music_envelope=envelope,
+        duck_events=duck_events,
+        fade_filter=_audio_fade_filter(plan))
 
 
-# fix63 smart-cut assemble: the xfade assemble re-encodes
-# the WHOLE video a second time (segments were already
-# encoded once), although only the dissolve windows
-# (0.12-0.30s per boundary) actually change pixels.  Here
-# only each incoming segment's head -- from its first frame
-# to the first keyframe after the dissolve (segments are
-# GOP-60, bf=0, so frame 60) -- is re-encoded with the
-# dissolve baked in, with the exact encoder settings the
-# segments themselves used; everything else is stream-
-# copied and the pieces are concat-copied with the audio
-# mix.  Copied frames are bit-identical to the segment
-# encode, so quality cannot drop; the head re-encode is at
-# segment quality (CRF16 / adopted NVENC profile), the same
-# generation the xfade path produced everywhere.
-#
-# Eligibility is strict, because stream-copy concatenation
-# is only valid when every piece shares codec parameters:
-# the caller must state the uniform segment encoder (mixed
-# NVENC/libx264 fallback bundles are excluded upstream),
-# every segment must probe as the same h264 shape/profile/
-# level at 60fps, every segment's video track timescale
-# must be exactly 60000 (the ENCODE/NVENC tail value the
-# re-encoded heads carry -- a segment from an NVENC fallback
-# tail without -video_track_timescale, or a reused older
-# segment, concat-copies into broken timestamps against the
-# 60000 heads), and a keyframe must sit exactly at the copy
-# start frame.  Any doubt or failure raises MediaError and
-# assemble() falls back to the full xfade re-encode,
-# recording the reason in qa["smartcut_skipped"] --
-# smart-cut can only ever make a production faster, never
-# broken.  MONTAGE_SMARTCUT=0 disables it.
-SMARTCUT_HEAD_FRAMES=60
-SMARTCUT_VIDEO_TRACK_TIMESCALE=60000
-
-
-def _smartcut_keyframe_at(path,ffprobe,frame):
-    """True when packet `frame` of the video is a keyframe.
-
-    Segments are bf=0, so packet order is presentation
-    order.  Any probe failure is False (ineligible)."""
-    try:
-        q=media.call([ffprobe,"-v","error",
-                      "-protocol_whitelist","file,pipe",
-                      "-select_streams","v:0",
-                      "-show_entries","packet=flags",
-                      "-of","csv=p=0",str(path)],timeout=120)
-    except Exception:
-        return False
-    flags=q.stdout.decode("utf-8","replace").splitlines()
-    return frame<len(flags) and "K" in flags[frame]
+# fix66: the fix63 smart-cut assemble (re-encode only the
+# dissolve heads, stream-copy the rest, concat-copy the
+# pieces) is ABOLISHED.  Review-2357 (Gemini/Qwen) identifies
+# the switch mosaic as decode corruption at that copy /
+# re-encode boundary: copied pieces keep the segment GOP /
+# reference structure while the re-encoded heads start a new
+# one, and the concat-copy join can hand the decoder frames
+# whose references do not line up.  A montage is short, so
+# assemble() now always re-encodes the whole video in one
+# unified encode (_assemble_xfade / _assemble_concat, both
+# full re-encodes with GOP 15 and boundary I-frames).  The
+# stub stays so any stale caller fails loudly with the reason
+# instead of silently reviving the copy path; assemble()
+# records SMARTCUT_DISABLED_REASON in QA and never calls it.
+SMARTCUT_HEAD_FRAMES=60  # legacy, unused since fix66
+SMARTCUT_VIDEO_TRACK_TIMESCALE=60000  # legacy, unused since fix66
 
 
 def _assemble_smartcut(root,segments,music,plan,start,ffmpeg,ffprobe,
                        progress,transitions,aspect,
                        segment_encoder,progress_fraction=None):
-    root=Path(root)
-    if os.environ.get("MONTAGE_SMARTCUT")=="0":
-        raise media.MediaError("smartcut disabled by env")
-    if segment_encoder not in ("libx264","h264_nvenc"):
-        raise media.MediaError(
-            f"smartcut: segment encoder unknown ({segment_encoder})")
-    shots=plan["shots"]
-    lengths=[s["output_end"]-s["output_start"] for s in shots]
-    n=plan["duration_frames"]; d=sec(n)
-    # Uniform codec parameters across segments.
-    shape=None
-    for name in segments:
-        info=media.probe(root/name,ffprobe)
-        v=media.stream(info,"video")
-        try:
-            fps=float(Fraction(v["avg_frame_rate"]))
-        except (KeyError,ValueError,ZeroDivisionError):
-            raise media.MediaError("smartcut: segment fps unknown")
-        current=(v.get("codec_name"),v.get("width"),
-                 v.get("height"),v.get("pix_fmt"),
-                 v.get("profile"),v.get("level"))
-        if current[0]!="h264" or abs(fps-FPS)>.03:
-            raise media.MediaError(
-                f"smartcut: segment not h264/60fps ({current})")
-        # Track timescale (ffprobe stream time_base, e.g.
-        # "1/60000"): the copied pieces keep the segment's,
-        # the re-encoded heads carry 60000, and concat-copy
-        # across differing timescales corrupts timestamps.
-        # Judge ineligible up front (xfade fallback) instead
-        # of discovering it in a broken candidate.
-        try:
-            timescale=Fraction(v["time_base"])
-            timescale=(timescale.denominator
-                       if timescale.numerator==1 else None)
-        except (KeyError,ValueError,ZeroDivisionError):
-            timescale=None
-        if timescale!=SMARTCUT_VIDEO_TRACK_TIMESCALE:
-            raise media.MediaError(
-                "smartcut: segment video_track_timescale "
-                f"{timescale} != "
-                f"{SMARTCUT_VIDEO_TRACK_TIMESCALE} ({name}); "
-                "concat-copy would corrupt timestamps")
-        if shape is None:
-            shape=current
-        elif current!=shape:
-            raise media.MediaError(
-                "smartcut: segment codec parameters differ "
-                f"({shape} vs {current})")
-    if segment_encoder=="h264_nvenc":
-        encode=media.nvenc_encode_args(ffmpeg)
-        if not encode:
-            raise media.MediaError(
-                "smartcut: no adopted NVENC profile")
-        profile_name=media.cached_nvenc_profile_name(ffmpeg)
-    else:
-        encode=ENCODE[:ENCODE.index("-c:a")]
-        profile_name=None
-    # Piece plan: (kind, segment_index, frames, transition)
-    pieces=[]
-    reencoded=0; copied=0
-    for i,(name,length) in enumerate(zip(segments,lengths)):
-        transition=transitions[i-1] if i else (None,0.0)
-        tname,tduration=transition
-        if i==0 or tname is None:
-            pieces.append(("copy",i,0,length,None))
-            copied+=length
-            continue
-        head=min(SMARTCUT_HEAD_FRAMES,length)
-        dframes=round(tduration*FPS)
-        if not 1<=dframes<head:
-            raise media.MediaError(
-                "smartcut: dissolve does not fit segment head")
-        if length>head and not _smartcut_keyframe_at(
-                root/name,ffprobe,head):
-            raise media.MediaError(
-                f"smartcut: no keyframe at frame {head} "
-                f"of {name}")
-        pieces.append(("head",i,0,head,(tname,tduration)))
-        reencoded+=head
-        if length>head:
-            pieces.append(("copy",i,head,length-head,None))
-            copied+=length-head
-    if not reencoded or copied<=reencoded:
-        raise media.MediaError(
-            "smartcut: no copy saving "
-            f"(copied {copied} / reencoded {reencoded} frames)")
-    piece_dir=root/"smartcut-pieces"
-    piece_dir.mkdir(exist_ok=True)
-    piece_paths=[piece_dir/f"piece-{j:04d}.mov"
-                 for j in range(len(pieces))]
-    _t0=time.monotonic()
-    try:
-        def make_piece(item):
-            j,(kind,i,offset,frames,transition)=item
-            dst=media.prepare_candidate(piece_paths[j])
-            src=root/segments[i]
-            if kind=="copy":
-                args=[ffmpeg,"-hide_banner","-v","error",
-                      "-nostdin","-n"]
-                if offset:
-                    args+=["-ss",f"{offset/FPS:.9f}"]
-                args+=["-protocol_whitelist","file,pipe",
-                       "-i",src,"-map","0:v:0",
-                       "-frames:v",str(frames),
-                       "-c:v","copy","-an",dst]
-                media.call(args,timeout=600)
-                return
-            tname,tduration=transition
-            prev=root/segments[i-1]
-            prev_len=lengths[i-1]
-            dframes=round(tduration*FPS)
-            graph=[
-                f"[0:v]trim=start_frame={prev_len-1}"
-                f":end_frame={prev_len},setpts=PTS-STARTPTS,"
-                f"tpad=stop_mode=clone:stop_duration="
-                f"{tduration:.3f},trim=end_frame={dframes},"
-                f"setpts=PTS-STARTPTS,fps={FPS},"
-                f"format=yuv420p[tailraw]"]
-            graph+=_drift_tail_parts("tailraw",tduration,"sc",
-                                     out="tail")
-            graph.append(
-                f"[1:v]trim=end_frame={frames},"
-                f"setpts=PTS-STARTPTS,fps={FPS},"
-                f"format=yuv420p[head]")
-            graph.append(
-                f"[tail][head]xfade=transition={tname}:"
-                f"duration={tduration:.3f}:offset=0[out]")
-            media.call(
-                [ffmpeg,"-hide_banner","-v","error","-nostdin",
-                 "-n","-protocol_whitelist","file,pipe",
-                 "-i",prev,"-protocol_whitelist","file,pipe",
-                 "-i",src,"-filter_complex",";".join(graph),
-                 "-map","[out]","-frames:v",str(frames),
-                 "-r",str(FPS),*encode,"-an",dst],
-                timeout=600)
-        # Head encodes are independent NVENC sessions (cap
-        # 3, as segment renders); copies are plain IO.
-        workers=min(3,len(pieces))
-        if workers>1:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                list(pool.map(make_piece,enumerate(pieces)))
-        else:
-            for item in enumerate(pieces):
-                make_piece(item)
-        for path in piece_paths:
-            media.verify_candidate(path)
-        lst=media.prepare_candidate(piece_dir/"pieces.ffconcat")
-        with lst.open("x",encoding="ascii") as f:
-            f.write("ffconcat version 1.0\n")
-            for path in piece_paths:
-                f.write(f"file '{path.name}'\n")
-        # Audio: same acrossfade chain + music mix as the
-        # xfade assemble, from the segment files themselves.
-        parts=[]
-        for i in range(len(segments)):
-            parts.append(f"[{i+1}:a]aresample=48000,"
-                         f"aformat=channel_layouts=stereo[a{i}]")
-        current_a="a0"
-        cumulative=lengths[0]/FPS
-        for i,(tname,tduration) in enumerate(transitions,start=1):
-            if tname is None:
-                parts.append(f"[{current_a}][a{i}]concat=n=2:"
-                             f"v=0:a=1[xa{i}]")
-            else:
-                parts.append(f"[{current_a}]apad=whole_dur="
-                             f"{cumulative+tduration:.3f}[pa{i}]")
-                parts.append(f"[pa{i}][a{i}]acrossfade="
-                             f"d={tduration:.3f}:c1=tri:c2=tri"
-                             f"[xa{i}]")
-            current_a=f"xa{i}"
-            cumulative+=lengths[i]/FPS
-        music_index=len(segments)+1
-        parts+=_game_music_mix_parts(current_a,music_index,plan,d)
-        candidate=media.prepare_candidate(root/"candidate.mp4")
-        inputs=["-f","concat","-safe","1",
-                "-protocol_whitelist","file,pipe","-i",lst]
-        for name in segments:
-            inputs+=["-protocol_whitelist","file,pipe",
-                     "-i",root/name]
-        inputs+=["-ss",f"{start:.9f}",
-                 "-protocol_whitelist","file,pipe","-i",music]
-        progress("場面遷移だけ再エンコードし、残りはコピーで"
-                 "結合中（smart-cut）")
-        media.call(
-            [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
-             *inputs,"-filter_complex",";".join(parts),
-             "-map","0:v:0","-map","[a]","-t",d,
-             "-c:v","copy","-c:a","aac","-b:a","320k",
-             "-ar","48000","-ac","2",
-             "-movflags","+faststart",candidate],
-            timeout=1200,progress_fraction=progress_fraction,
-            total_seconds=float(d)
-            if progress_fraction is not None else None)
-        media.verify_candidate(candidate,expected_seconds=float(d),
-                               ffprobe=ffprobe,tolerance=0.15)
-        qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
-    finally:
-        # Pieces are intermediates; the counts in QA are the
-        # record.  (Also runs on failure, before the xfade
-        # fallback reuses the root.)
-        for path in piece_paths:
-            path.unlink(missing_ok=True)
-        (piece_dir/"pieces.ffconcat").unlink(missing_ok=True)
-    qa["music_and_game_mix"]=\
-        "original_recording_audio_plus_continuous_music"
-    qa["gpu_filter_execution"]="NOT_USED"
-    qa["video_encoder"]=segment_encoder
-    qa["assemble_encoder"]="smartcut_copy"
-    qa["assemble_encoder_profile"]=profile_name
-    qa["assemble_gpu_decode"]=False
-    qa["audio_fade_out_seconds"]=_finale_audio_fade_seconds(plan)
-    qa["transitions"]=[name for name,_ in transitions]
-    qa["smartcut"]={
-        "video_track_timescale":SMARTCUT_VIDEO_TRACK_TIMESCALE,
-        "pieces":len(pieces),
-        "reencoded_frames":reencoded,
-        "copied_frames":copied,
-        "total_frames":n,
-        "seconds":round(time.monotonic()-_t0,3)}
-    return candidate,qa
+    """Disabled in fix66: always raises with the reason."""
+    raise media.MediaError(SMARTCUT_DISABLED_REASON)
 
 
 def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
                     transitions,draft=False,aspect=ASPECT_HORIZONTAL,
-                    progress_fraction=None):
-    """Join segments with per-scene xfade transitions.
+                    progress_fraction=None,segment_encoder=None):
+    """Join segments, hard cuts by default, in one full re-encode.
 
-    Total duration and every kill/beat position are preserved: the
-    outgoing segment's tail is freeze-padded by the transition
-    duration and xfade starts exactly at the original boundary, so
-    the blend covers only the incoming shot's pre-roll.  Game audio
-    is padded and acrossfaded the same way; music stays continuous.
-    fix36-B: the freeze-padded tail drifts in slowly
-    (TRANSITION_TAIL_DRIFT, smoothstep, tail frames only) instead
-    of sitting frozen under the longer dissolve, a weak tmix runs
-    only inside each blend window, and the final mix fades out
-    with the finale picture fade (_audio_fade_filter).
+    fix66: this is the unified assemble encode -- every frame
+    is re-encoded here (no stream-copy pieces), boundaries are
+    frame-exact (each segment graph pins fps/format/SAR/
+    timebase and its exact planned frame count via tpad-clone
+    + trim=end_frame; game audio is pinned to the exact sample
+    count; xfade offsets/durations are whole frames), an
+    I-frame is forced at every shot boundary, and the encoder
+    is _assemble_encode_args (NVENC adopted profile at 80M
+    maxrate or libx264 CRF16, GOP 15, bf=0).
+
+    A dissolve boundary (only into finale/climax, see
+    _plan_transitions) freeze-pads the outgoing tail by the
+    transition frame count and xfades starting exactly at the
+    boundary frame, so the blend covers only the incoming
+    shot's pre-roll; the padded tail drifts in slowly
+    (TRANSITION_TAIL_DRIFT).  Hard-cut boundaries concat the
+    exact frame counts.  Total duration and every kill/beat
+    position are preserved either way; music stays continuous
+    and the final mix fades out with the finale picture fade.
     """
     root=Path(root)
     n=plan["duration_frames"]; d=sec(n)
     shots=plan["shots"]
-    durations=[(shot["output_end"]-shot["output_start"])/FPS
-               for shot in shots]
+    lengths=[shot["output_end"]-shot["output_start"]
+             for shot in shots]
     parts=[]
-    for i in range(len(segments)):
-        parts.append(f"[{i}:v]setpts=PTS-STARTPTS,fps={FPS},"
-                     f"format=yuv420p[v{i}]")
-        parts.append(f"[{i}:a]aresample=48000,"
-                     f"aformat=channel_layouts=stereo[a{i}]")
+    for i,length in enumerate(lengths):
+        parts.append(
+            f"[{i}:v]setpts=PTS-STARTPTS,fps={FPS},"
+            f"format=yuv420p,setsar=1,settb=1/{FPS},"
+            f"tpad=stop=-1:stop_mode=clone,"
+            f"trim=end_frame={length},setpts=PTS-STARTPTS[v{i}]")
+        parts.append(
+            f"[{i}:a]aresample=48000,"
+            f"aformat=channel_layouts=stereo,apad,"
+            f"atrim=end_sample={length*800},"
+            f"asetpts=PTS-STARTPTS[a{i}]")
     current_v, current_a = "v0", "a0"
-    cumulative = durations[0]
-    blend_windows=[]
+    cumulative_frames = lengths[0]
+    boundaries=[]
     for i,(name,duration) in enumerate(transitions, start=1):
-        if name is None:
-            parts.append(f"[{current_v}][v{i}]concat=n=2:v=1:a=0[xv{i}]")
-            parts.append(f"[{current_a}][a{i}]concat=n=2:v=0:a=1[xa{i}]")
+        boundaries.append(cumulative_frames)
+        dframes=round(duration*FPS) if name else 0
+        # fix66 audio: game audio ALWAYS concats at the
+        # boundary instant, even under a video dissolve.  The
+        # old apad(silence)+acrossfade faded the game audio in
+        # from zero over the whole transition -- the measured
+        # 0.12-0.15s dropout at every switch (review-2357).
+        parts.append(f"[{current_a}][a{i}]concat=n=2:v=0:a=1[xa{i}]")
+        if name is None or dframes<1:
+            # Hard beat cut: exact frame counts concat; the
+            # boundary I-frame (below) keeps the new scene
+            # from predicting off the old one.
+            parts.append(f"[{current_v}][v{i}]concat=n=2:v=1:a=0,"
+                         f"settb=1/{FPS}[xv{i}]")
         else:
-            # Freeze-pad, then split so ONLY the padded tail is
-            # resampled by the drift zoom; the real footage
-            # (trim=end) passes through untouched.  fps=60 after
-            # the concat restores the 1/60 timebase xfade needs
-            # (concat emits 1/1000000; measured on synthetic
-            # data, frame count stays exact).
+            duration=dframes/FPS
+            # Freeze-pad by exactly dframes, then split so ONLY
+            # the padded tail is resampled by the drift zoom;
+            # the real footage (trim=end_frame) is untouched.
             parts.append(f"[{current_v}]tpad=stop_mode=clone:"
-                         f"stop_duration={duration:.3f}[pad{i}]")
+                         f"stop={dframes}[pad{i}]")
             parts.append(f"[pad{i}]split[pm{i}][pt{i}]")
-            parts.append(f"[pm{i}]trim=end={cumulative:.3f},"
+            parts.append(f"[pm{i}]trim=end_frame={cumulative_frames},"
                          f"setpts=PTS-STARTPTS[pmain{i}]")
             parts.append(
-                f"[pt{i}]trim=start={cumulative:.3f},"
+                f"[pt{i}]trim=start_frame={cumulative_frames},"
                 f"setpts=PTS-STARTPTS[ptail{i}raw]")
             parts+=_drift_tail_parts(f"ptail{i}raw",duration,
                                      f"pt{i}",out=f"ptail{i}")
             parts.append(f"[pmain{i}][ptail{i}]concat=n=2:v=1:a=0,"
-                         f"fps={FPS}[pv{i}]")
+                         f"fps={FPS},settb=1/{FPS}[pv{i}]")
             parts.append(f"[pv{i}][v{i}]xfade=transition={name}:"
-                         f"duration={duration:.3f}:"
-                         f"offset={cumulative:.3f}[xv{i}]")
-            parts.append(f"[{current_a}]apad=whole_dur="
-                         f"{cumulative+duration:.3f}[pa{i}]")
-            parts.append(f"[pa{i}][a{i}]acrossfade=d={duration:.3f}"
-                         f":c1=tri:c2=tri[xa{i}]")
-            blend_windows.append((cumulative,cumulative+duration))
+                         f"duration={duration:.6f}:"
+                         f"offset={cumulative_frames/FPS:.6f}[xv{i}]")
         current_v, current_a = f"xv{i}", f"xa{i}"
-        cumulative += durations[i]
+        cumulative_frames += lengths[i]
     # fix44: no tmix inside the scene blend either (same
     # mosaic-like ghosting as the cutaway switch).
     parts+=_game_music_mix_parts(current_a,len(segments),plan,d)
     candidate=media.prepare_candidate(root/"candidate.mp4")
-    # fix35-A: xfade re-encodes, so it follows the NVENC profile
-    # already adopted upstream (segment rendering / policy
-    # resolution probed it) with GPU decode on the segment inputs
-    # and a CPU-decode retry.  Assemble never probes by itself:
-    # the encoder policy lives in production, and a "cpu" policy
-    # (which never probes) must not be overridden here.  Draft
-    # stays libx264 (ENCODE_DRAFT comment: preview must not
-    # depend on a GPU).
-    profile_name=(None if draft
-                  else media.cached_nvenc_profile_name(ffmpeg))
-    nvenc_args=media.nvenc_encode_args(ffmpeg) if profile_name else None
-    gpu=_gpu_decode_args("h264_nvenc" if nvenc_args else "libx264",
-                         draft=draft)
-    if nvenc_args:
-        encode=[*nvenc_args,"-r",str(FPS)]
-        if not draft:
-            # fix44 mosaic対策: a dissolve carries two scenes at
-            # once, so the cap starved exactly the blend frames
-            # (block noise at the switch).  fix46: assemble is
-            # the second encode, so it gets 40M headroom over
-            # the 35M segment cap.
-            encode=_raise_maxrate(encode,"60M","120M")
-    else:
-        encode=["-c:v","libx264","-preset",
-                "ultrafast" if draft else "fast",
-                # fix44: assemble CRF 23 -> 21; fix46 -> 18
-                # (second encode of already-encoded segments;
-                # blends and fine detail block first).
-                "-crf","28" if draft else "16",
-                "-pix_fmt","yuv420p","-r",str(FPS)]
-    if blend_windows and not draft:
-        # Force an I-frame at each blend start so the dissolve
-        # never has to predict a new scene from the old one
-        # across a 60-frame GOP (the other half of the mosaic).
-        frames="+".join(f"eq(n,{round(lo*FPS)})"
-                        for lo,_hi in blend_windows)
-        encode+=["-force_key_frames",f"expr:{frames}"]
+    # fix35-A/fix66: follow the NVENC profile adopted upstream
+    # (assemble never probes by itself; a known libx264 segment
+    # bundle stays CPU) with GPU decode on the segment inputs
+    # and a CPU-decode retry.  Draft stays libx264.
+    encode,assemble_encoder,profile_name=_assemble_encode_args(
+        ffmpeg,draft=draft,segment_encoder=segment_encoder)
+    gpu=_gpu_decode_args(assemble_encoder,draft=draft)
+    if not draft:
+        encode+=_force_keyframe_args(boundaries)
     inputs=[]
     for name in segments:
         inputs += [*gpu,"-protocol_whitelist","file,pipe","-i",root/name]
     inputs += ["-ss",f"{start:.9f}","-protocol_whitelist","file,pipe",
                "-i",music]
-    progress("場面遷移（xfade）と連続BGMを合成中")
+    progress("場面遷移（ハードカット中心）と連続BGMを全編再エンコード中")
     gpu_used=_call_with_gpu_decode(
         [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
          *inputs,"-filter_complex",";".join(parts),
-         "-map",f"[{current_v}]","-map","[a]","-t",d,
+         "-map",f"[{current_v}]","-map","[a]",
+         "-frames:v",str(n),"-t",d,
          *encode,
          "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
          "-movflags","+faststart",candidate],candidate,
@@ -3031,7 +2884,6 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
         progress_fraction=progress_fraction,
         total_seconds=float(d) if progress_fraction is not None
         else None)
-    assemble_encoder="h264_nvenc" if nvenc_args else "libx264"
     media.verify_candidate(candidate,expected_seconds=float(d),
                            ffprobe=ffprobe,tolerance=0.15)
     if draft:
@@ -3048,6 +2900,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             "assemble_encoder":assemble_encoder,
             "assemble_encoder_profile":profile_name,
             "assemble_gpu_decode":gpu_used,
+            **_assemble_qa_fields(encode),
             "audio_fade_out_seconds":_finale_audio_fade_seconds(plan),
             "transitions":[name for name,_ in transitions]}
     qa=media.verify_output(candidate,n,ffmpeg,ffprobe,aspect)
@@ -3057,6 +2910,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     qa["assemble_encoder"]=assemble_encoder
     qa["assemble_encoder_profile"]=profile_name
     qa["assemble_gpu_decode"]=gpu_used
+    qa.update(_assemble_qa_fields(encode))
     qa["audio_fade_out_seconds"]=_finale_audio_fade_seconds(plan)
     qa["transitions"]=[name for name,_ in transitions]
     return candidate,qa
@@ -3184,54 +3038,47 @@ def _quality_gate(plan,qa):
 
 
 def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None,segment_encoder=None):
-    """Join segments; xfade variety in auto mode, concat otherwise.
+    """Join segments in one unified full re-encode (fix66).
 
-    An xfade failure (old FFmpeg build, odd segment) falls back to
-    the concat join and records it in QA instead of stopping the
-    production.  fix35-A: the xfade re-encode uses the NVENC
-    profile adopted upstream when there is one (GPU decode with
-    CPU-decode retry); the concat join copies video, so it needs
-    no GPU.  QA records assemble_encoder / assemble_encoder_
-    profile / assemble_gpu_decode either way.
-
-    fix63: with transitions, a known uniform segment encoder
-    and no draft, the smart-cut join is tried first (only the
-    dissolve heads re-encode, the rest stream-copies -- see
-    _assemble_smartcut); any ineligibility/failure falls back
-    to the full xfade re-encode and records why in
-    qa["smartcut_skipped"]."""
+    Hard beat cuts are the default boundary (dissolve only
+    into finale/climax -- _plan_transitions); the smart-cut
+    partial stream-copy is abolished (SMARTCUT_DISABLED_REASON
+    is recorded in QA as smartcut_disabled / smartcut_skipped
+    and logged via progress).  With auto transitions the xfade
+    graph joins the exact frame counts; manual plans and the
+    xfade-failure fallback take the concat graph -- both are
+    full re-encodes (_assemble_encode_args: NVENC adopted
+    profile or libx264 CRF16, GOP 15, boundary I-frames), so
+    no path stream-copies video.  The fallback forces CPU
+    encode so an NVENC-args failure cannot repeat itself.
+    QA records assemble_encoder / assemble_encoder_profile /
+    assemble_gpu_decode / assemble_mode either way."""
     transitions=_plan_transitions(plan) if isinstance(plan,dict) else None
     _join_t0=time.monotonic()
-    smartcut_skipped=None
+    progress("結合は全編統一再エンコード（smartcut部分コピー廃止: "
+             "切り替えモザイク対策）")
     if transitions and _ffmpeg_has_filter(ffmpeg,"xfade"):
-        candidate=qa=None
-        if not draft and segment_encoder in ("libx264","h264_nvenc"):
-            try:
-                candidate,qa=_assemble_smartcut(
-                    root,segments,music,plan,start,ffmpeg,ffprobe,
-                    progress,transitions,aspect,segment_encoder,
-                    progress_fraction=progress_fraction)
-            except media.MediaError as exc:
-                smartcut_skipped=str(exc)[:300]
-                candidate=qa=None
-        if candidate is None:
-            try:
-                candidate,qa=_assemble_xfade(
-                    root,segments,music,plan,start,ffmpeg,ffprobe,progress,
-                    transitions,draft=draft,aspect=aspect,
-                    progress_fraction=progress_fraction)
-            except media.MediaError:
-                candidate,qa=_assemble_concat(
-                    root,segments,music,plan,start,ffmpeg,ffprobe,progress,
-                    draft=draft,aspect=aspect,
-                    progress_fraction=progress_fraction)
-                qa["transition_fallback"]="concat"
-        if smartcut_skipped:
-            qa["smartcut_skipped"]=smartcut_skipped
+        try:
+            candidate,qa=_assemble_xfade(
+                root,segments,music,plan,start,ffmpeg,ffprobe,
+                progress,transitions,draft=draft,aspect=aspect,
+                progress_fraction=progress_fraction,
+                segment_encoder=segment_encoder)
+        except media.MediaError:
+            candidate,qa=_assemble_concat(
+                root,segments,music,plan,start,ffmpeg,ffprobe,
+                progress,draft=draft,aspect=aspect,
+                progress_fraction=progress_fraction,
+                segment_encoder="libx264")
+            qa["transition_fallback"]="concat"
     else:
         candidate,qa=_assemble_concat(
             root,segments,music,plan,start,ffmpeg,ffprobe,progress,
-            draft=draft,aspect=aspect,progress_fraction=progress_fraction)
+            draft=draft,aspect=aspect,
+            progress_fraction=progress_fraction,
+            segment_encoder=segment_encoder)
+    qa["smartcut_disabled"]=SMARTCUT_DISABLED_REASON
+    qa["smartcut_skipped"]=SMARTCUT_DISABLED_REASON
     join_seconds=round(time.monotonic()-_join_t0,3)
     # fix36-E QA: which FFmpeg pair tools() chose (candidates,
     # NVENC probe outcomes, generation mismatch) and whether a
@@ -3239,8 +3086,8 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
     loudness_seconds=None
     if not draft:
         _loud_t0=time.monotonic()
-        # fix63: verify_output already measured loudness on
-        # this exact candidate during its decode pass.
+        # verify_output already measured loudness on this
+        # exact candidate during its decode pass.
         qa.update(media.correct_loudness(
             candidate,ffmpeg,measured=qa.get("loudness_lufs")))
         loudness_seconds=round(time.monotonic()-_loud_t0,3)

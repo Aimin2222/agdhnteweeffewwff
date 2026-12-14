@@ -28,6 +28,154 @@ class MusicAnalysis:
         return self.energy[min(len(self.energy)-1,max(0,int(time/self.energy_step)))]
 
 
+# --- fix66 stable BGM gain -------------------------------------------------
+# Review 2357 (Gemini/Qwen): the music audibly shrank at moments and
+# dropped out for 0.12-0.15s.  Two gain structures in the old mix
+# explain that without any silence being inserted into the music
+# track itself:
+#   * the per-shot energy envelope stepped instantly between
+#     0.32*(0.58+0.68*energy) levels -- up to 6.7dB in one frame at
+#     a shot boundary;
+#   * each kill stacked TWO dips (a Gaussian duck plus a 0.15s
+#     sine "landing" dip of depth 0.55), reaching a combined
+#     factor of ~0.32 (-9.9dB) for roughly the observed
+#     0.12-0.15s, on top of an 800Hz lowpass gate.
+# The helpers below are the single replacement policy, shared by
+# every mix path: the envelope moves at most +-1dB around the base
+# level and glides between shots (never steps), and ducking is one
+# shallow raised-cosine dip per kill whose combined factor can
+# never go below -3dB.  Pure functions returning an FFmpeg
+# volume-expression string (eval=frame); no audio is touched here.
+MUSIC_BASE_VOLUME = 0.32
+MUSIC_ENVELOPE_MAX_DB = 1.0
+MUSIC_DUCK_MAX_DB = 3.0
+MUSIC_DUCK_MIN_FACTOR = 10 ** (-MUSIC_DUCK_MAX_DB / 20)  # 0.7079
+MUSIC_DUCK_HALF_WIDTH_SECONDS = 0.12
+MUSIC_ENVELOPE_TRANSITION_SECONDS = 0.6
+_MAX_GAIN_TERMS = 64
+
+
+def _gain_number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not isfinite(value):
+        raise PlanError(f"{label} must be a finite number")
+    return float(value)
+
+
+def stable_music_level(energy, base=MUSIC_BASE_VOLUME):
+    """Music gain for a shot energy (0..1): base +-1dB, never more.
+
+    The old 0.58..1.26 factor range (-4.7..+2.0dB) is what made
+    quiet shots sound like the BGM had been turned down; energy
+    still shades the level, but inside a +-1dB window.
+    """
+    base = _gain_number(base, "music base volume")
+    if base <= 0:
+        raise PlanError("music base volume must be positive")
+    energy = min(1.0, max(0.0, _gain_number(energy, "music energy")))
+    return base * 10 ** ((energy - 0.5) * 2 * MUSIC_ENVELOPE_MAX_DB / 20)
+
+
+def clamp_duck_depth(depth):
+    """Duck depth (0..1) clamped so one dip stays above -3dB."""
+    depth = _gain_number(depth, "music duck depth")
+    return min(max(depth, 0.0), 1.0 - MUSIC_DUCK_MIN_FACTOR)
+
+
+def _smoothstep_expr(argument):
+    return f"pow({argument},2)*(3-2*({argument}))"
+
+
+def music_gain_expr(envelope=None, duck_events=None,
+                    base=MUSIC_BASE_VOLUME,
+                    transition_seconds=MUSIC_ENVELOPE_TRANSITION_SECONDS):
+    """FFmpeg volume expression for the continuous music track.
+
+    `envelope` is an iterable of (end_seconds, level) per shot;
+    levels are clamped to base +-1dB (so even a caller still
+    computing the old wide envelope gets a stable BGM) and each
+    boundary glides over `transition_seconds` centred on the
+    boundary instead of stepping.  `duck_events` is an iterable
+    of {"time": kill_seconds, "depth": d} dicts or (time, depth)
+    pairs; each becomes ONE raised-cosine dip centred 30ms
+    before the kill, and the product of overlapping dips is
+    floored at -3dB.  No envelope and no ducking returns the
+    constant base level.  The music track itself is never cut,
+    restarted, faded or lowpassed by this expression.
+    """
+    base = _gain_number(base, "music base volume")
+    if base <= 0:
+        raise PlanError("music base volume must be positive")
+    transition = _gain_number(transition_seconds, "music transition")
+    if transition <= 0:
+        raise PlanError("music transition must be positive")
+    lo = base * 10 ** (-MUSIC_ENVELOPE_MAX_DB / 20)
+    hi = base * 10 ** (MUSIC_ENVELOPE_MAX_DB / 20)
+    points = []
+    for item in envelope or ():
+        try:
+            end, level = item
+        except (TypeError, ValueError) as exc:
+            raise PlanError("music envelope entries are (end, level)") \
+                from exc
+        end = _gain_number(end, "music envelope end")
+        level = min(hi, max(lo, _gain_number(level, "music level")))
+        if end <= 0 or (points and end <= points[-1][0]):
+            raise PlanError("music envelope ends must ascend from > 0")
+        points.append((end, level))
+    if len(points) > _MAX_GAIN_TERMS:
+        raise PlanError("too many music envelope points")
+    if points:
+        expr = f"{points[0][1]:.4f}"
+        for (end, _level), (_next_end, next_level) in zip(
+                points, points[1:]):
+            delta = next_level - _level
+            if abs(delta) < 1e-9:
+                continue
+            start = end - transition / 2
+            glide = _smoothstep_expr(
+                f"clip((t-{start:.4f})/{transition:.4f},0,1)")
+            expr += f"+{delta:.4f}*({glide})"
+    else:
+        expr = f"{base:.4f}"
+    factors = []
+    seen = set()
+    for event in duck_events or ():
+        if isinstance(event, dict):
+            when = event.get("time")
+            depth = event.get("depth", 0.0)
+        else:
+            try:
+                when, depth = event
+            except (TypeError, ValueError) as exc:
+                raise PlanError(
+                    "duck events are dicts or (time, depth) pairs") \
+                    from exc
+        when = _gain_number(when, "duck time")
+        depth = clamp_duck_depth(depth)
+        if when < 0:
+            raise PlanError("duck time must not be negative")
+        if depth <= 0.01:
+            continue
+        key = round(when, 3)
+        if key in seen:
+            continue
+        seen.add(key)
+        centre = max(0.0, when - 0.03)
+        half = MUSIC_DUCK_HALF_WIDTH_SECONDS
+        factors.append(
+            f"(1-{depth:.4f}*0.5*(1+cos(PI*clip("
+            f"(t-{centre:.4f})/{half:.4f},-1,1))))")
+    if len(factors) > _MAX_GAIN_TERMS:
+        raise PlanError("too many music duck events")
+    if factors:
+        # The max() floor is the -3dB guarantee even when several
+        # kills land inside one dip width and their factors stack.
+        expr = (f"({expr})*max({MUSIC_DUCK_MIN_FACTOR:.4f},"
+                + "*".join(factors) + ")")
+    return expr
+
+
 # --- Tempo-change detection (tempo-change-design.md) -----------------------
 # Windowed local tempo: 8s windows, 2s step. A window is "reliable" when
 # its beat-grid score is >= _RELIABLE_GRID. A tempo change needs two

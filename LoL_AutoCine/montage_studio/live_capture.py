@@ -79,6 +79,10 @@ EVENT_SYNC_CORRECTION_MAX=1.0
 #   per-frame conventional filming; flicker/glitch-remaining
 #   in validation likewise forces that one conventional
 #   retake (existing PlanError handling in capture loop).
+# * fix66: a sequence take over 20% duplicate frames is
+#   rejected and re-filmed conventionally; conventional
+#   pose sends are throttled to 15-30Hz + micro-change skip
+#   (ThrottledCameraProxy, MONTAGE_CAMERA_SEND_HZ).
 # * FINAL fallback (per-frame conventional): duplicate/dark
 #   only are accepted with warnings + accepted_over_limit
 #   recorded (_accept_defect_warnings), so a deterministic
@@ -92,7 +96,8 @@ EVENT_SYNC_CORRECTION_MAX=1.0
 
 def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
                         kill_frames,progress,label,
-                        reject_dark=False,strict=False):
+                        reject_dark=False,strict=False,
+                        duplicate_reject_ratio=None):
     """Combined take QA + single-frame glitch repair.
 
     One cheap whole-window decode measures duplicate / dark /
@@ -141,6 +146,19 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
             f"最大{qa['dark_qa'].get('max_consecutive_dark')}"
             "サンプル連続）。QA不合格のためこのテイクは"
             "採用せず、撮り直さず従来方式へ切り替えます")
+    # fix66 duplicate gate: a non-final tier (sequence take)
+    # over the reject ratio (20%) is not accepted -- raising
+    # here re-films conventionally.  Only the final fallback
+    # (duplicate_reject_ratio=None) may accept, with warning.
+    if duplicate_reject_ratio is not None and not strict:
+        dup=pre_duplicate.get("duplicate_ratio")
+        if dup is not None and dup>duplicate_reject_ratio:
+            raise PlanError(
+                f"{label}重複フレーム過多（{dup:.0%}、許容"
+                f"{duplicate_reject_ratio:.0%}、実効約"
+                f"{pre_duplicate.get('effective_fps')}fps）。"
+                "QA不合格のためこのテイクは採用せず、"
+                "従来方式で撮り直します")
     if strict:
         dup=pre_duplicate.get("duplicate_ratio")
         if dup is not None and dup>TAKE_DUPLICATE_RATIO_MAX:
@@ -216,6 +234,7 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
             "QA不合格のためこのテイクは採用しません")
     qa["strict_gate"]={
         "strict":bool(strict),
+        "duplicate_reject_ratio":duplicate_reject_ratio,
         "reject_dark":bool(reject_dark or strict),
         "duplicate_basis":"pre_repair",
         "pre_repair_duplicate_qa":pre_duplicate,
@@ -255,6 +274,13 @@ def _accept_defect_warnings(info,shot_id,progress,
         return
     dup_qa=info.get("duplicate_qa") or {}
     dup=dup_qa.get("duplicate_ratio")
+    if dup is not None:
+        # fix66: record the explicit gate verdict; over the
+        # 20% reject limit this is a warned final-fallback
+        # acceptance, never a QA pass.
+        from .camera_diagnostics import duplicate_gate_verdict
+        dup_qa["duplicate_gate"]=duplicate_gate_verdict(
+            dup,final_fallback=True)
     if dup is not None and dup>0.05:
         eff=dup_qa.get("effective_fps")
         dup_qa["accepted_over_limit"]=True
@@ -263,7 +289,9 @@ def _accept_defect_warnings(info,shot_id,progress,
             dup_qa["below_30fps"]=True
         progress(
             f"警告：{shot_id}の重複フレームが{dup:.0%}あります"
-            f"（実効約{eff}fps）。最終フォールバック"
+            f"（実効約{eff}fps"
+            + ("、20%の採用上限超え" if dup>0.20 else "")
+            + "）。最終フォールバック"
             "（従来方式）のため撮り直さず、描画時の"
             "重複除去で使います（QA不合格として記録）")
     from .camera_diagnostics import TAKE_FREEZE_RUN_MAX
@@ -575,7 +603,8 @@ def _take_camera_diagnostics(take):
     return None
 
 
-def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
+def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None,
+                  duplicate_reject_ratio=None):
     """Measured capture timing and isolated native WAV; visual QA remains separate.
 
     The event-sync delta is the primary timing evidence: it proves
@@ -729,7 +758,8 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
     qa=_qa_and_repair_take(
         raw,ffmpeg,start_frame=int(round(correction*FPS)),
         frame_count=n,kill_frames=kill_frames,
-        progress=progress,label="")
+        progress=progress,label="",
+        duplicate_reject_ratio=duplicate_reject_ratio)
     duplicate_qa=qa["duplicate_qa"];dark_qa=qa["dark_qa"]
     flicker_qa=qa["flicker_qa"];glitch_qa=qa["glitch_qa"]
     return {"status":"PASS_CAPTURE_MEASUREMENT_ONLY","frames":frames,"fps":fps,
@@ -1239,6 +1269,23 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
     return sequence,info
 
 
+def _record_conventional(api,backend,source,player,tpl,req,raw,
+                         stop,progress):
+    """Conventional filming through the fix66 send throttle.
+
+    Replaces raw 60Hz pose writes (2357: the writes load the
+    client/capture path, effective 10-42fps, duplicates
+    34-82%) with 15-30Hz throttled + micro-change-skipped
+    sends (MONTAGE_CAMERA_SEND_HZ, default 20, 0=off).
+    Returns (take, camera_send_diagnostics)."""
+    from .sequence_capture import ThrottledCameraProxy
+    proxy=ThrottledCameraProxy(api)
+    take=backend.record(proxy,source,player,tpl,req.start,
+                        req.end,list(req.kills),raw,stop,
+                        progress,backend.audio_factory)
+    return take,proxy.diagnostics
+
+
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                           progress,trajectory_cache=None,finale=False,
                           players=None,kill_distance_floor=None,
@@ -1261,11 +1308,11 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         if any(getattr(k,"role",None)=="kill" for k in req.kills):
             tpl.third_dist=max(float(getattr(tpl,"third_dist",1400.)),1500.)
             tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
-        take=backend.record(api,source,player,tpl,req.start,req.end,
-                            list(req.kills),raw,stop,progress,
-                            backend.audio_factory)
+        take,camera_send=_record_conventional(
+            api,backend,source,player,tpl,req,raw,stop,progress)
         return take,{"mode":"conventional","reason":"disabled_by_env",
-                     "unverified":False}
+                     "unverified":False,
+                     "camera_send":camera_send}
     sequence_info={}
     try:
         sequence,info=_build_take_sequence(
@@ -1327,12 +1374,12 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
             tpl.third_elev=max(float(getattr(tpl,"third_elev",38.)),44.)
         progress(f"{req.shot_id}：キーフレーム撮影が使えなかったため"
                  f"従来方式で撮影します（理由：{exc}）")
-        take=backend.record(api,source,player,tpl,req.start,req.end,
-                            list(req.kills),raw,stop,progress,
-                            backend.audio_factory)
+        take,camera_send=_record_conventional(
+            api,backend,source,player,tpl,req,raw,stop,progress)
         fallback={"mode":"conventional_fallback","unverified":True,
                   "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
-                  "reason":str(exc)}
+                  "reason":str(exc),
+                  "camera_send":camera_send}
         if isinstance(getattr(exc,"camera_qa",None),dict):
             # fix64: qa_failed solve -> this per-frame take is
             # the final fallback; keep the gate verdict.
@@ -1551,7 +1598,8 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
         _cancel(stop)
         probe_started=time.monotonic()
         evidence=probe_game_recording(
-            webm,ffprobe,expected_seconds=expected)
+            webm,ffprobe,expected_seconds=expected,
+            measure_frame_intervals=True)
         timings["probe_seconds"]=round(
             time.monotonic()-probe_started,3)
         # fix64 defence in depth: probe already discards a
@@ -2386,14 +2434,14 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 while info is None:
                     try:
                         if force_conventional:
-                            take=backend.record(
-                                api,source,player,tpl,req.start,req.end,
-                                list(req.kills),raw,stop,progress,
-                                backend.audio_factory)
+                            take,camera_send=_record_conventional(
+                                api,backend,source,player,tpl,req,
+                                raw,stop,progress)
                             sequence_info={
                                 "mode":"conventional_fallback",
                                 "unverified":True,
-                                "reason":sequence_fallback_reason}
+                                "reason":sequence_fallback_reason,
+                                "camera_send":camera_send}
                         else:
                             take,sequence_info=_record_with_sequence(
                                 api,backend,source,player,tpl,req,raw,
@@ -2404,7 +2452,19 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                 kill_distance_floor=kill_distance_floor,
                                 shot=by_id.get(req.shot_id))
                         _cancel(stop)
-                        info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
+                        # fix66: a sequence take over 20%
+                        # duplicate frames is rejected and
+                        # re-filmed conventionally (PlanError
+                        # handling below); the conventional
+                        # final fallback accepts with warning.
+                        from .camera_diagnostics import (
+                            TAKE_DUPLICATE_REJECT_RATIO)
+                        info=validate_take(
+                            take,raw,req,ffmpeg,ffprobe,progress,
+                            duplicate_reject_ratio=(
+                                TAKE_DUPLICATE_REJECT_RATIO
+                                if sequence_info.get("mode")
+                                =="sequence" else None))
                         info["sequence_camera"]=sequence_info
                         # fix64 FINAL fallback tier: conventional
                         # filming accepts duplicate/dark/freeze

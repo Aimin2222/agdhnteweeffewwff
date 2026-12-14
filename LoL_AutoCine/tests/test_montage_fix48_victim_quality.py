@@ -119,7 +119,7 @@ class GameAudioTests(unittest.TestCase):
     def test_gate_expression(self):
         shots = [{"events": [{"output_frame": 600}]}]
         expr = media.game_audio_volume_expr(shots)
-        self.assertIn("0.12+0.13*min(1,between(t,9.200,10.800))",
+        self.assertIn("0.12+0.04*",  # fix66 smoothstep gate
                       expr)
 
     def test_no_events_base(self):

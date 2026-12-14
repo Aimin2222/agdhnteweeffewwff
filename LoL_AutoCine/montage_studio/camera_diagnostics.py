@@ -105,6 +105,75 @@ FLICKER_JUMP_RATIO_MAX = 0.02
 # 21-28 frames froze visibly), not slow motion -- raw takes
 # carry no hit-stop effect yet.
 TAKE_FREEZE_RUN_MAX = 20
+# fix66 duplicate gate (2357 reviews: duplicates 34-82%,
+# effective 10-42fps, yet QA "passed" via accepted_over_limit):
+# a take over 20% duplicate frames is NOT accepted in any
+# tier that has an alternative (game-side strict already
+# rejects over 5%; a sequence take over 20% is rejected and
+# re-filmed conventionally).  Only the final conventional
+# fallback -- where rejecting would make production
+# impossible -- may accept it, always with a warning and the
+# verdict recorded (duplicate_gate_verdict), never as a pass.
+TAKE_DUPLICATE_REJECT_RATIO = 0.20
+
+
+def duplicate_gate_verdict(ratio, *, final_fallback=False,
+                           strict=False):
+    """Pure duplicate-frame gate verdict for one take.
+
+    Returns {duplicate_ratio, limit, strict_limit,
+    effective_fps, verdict} where verdict is "pass",
+    "reject", or "final_fallback_accepted_with_warning".
+    ``strict`` (game-side) uses the 5% limit; otherwise the
+    fix66 20% reject limit applies, waived only for the
+    final fallback (recorded, warned -- not a pass)."""
+    try:
+        value = float(ratio) if ratio is not None else None
+    except (TypeError, ValueError):
+        value = None
+    limit = (TAKE_DUPLICATE_RATIO_MAX if strict
+             else TAKE_DUPLICATE_REJECT_RATIO)
+    if value is None:
+        verdict = "unmeasured"
+    elif value <= limit:
+        verdict = "pass"
+    elif final_fallback and not strict:
+        verdict = "final_fallback_accepted_with_warning"
+    else:
+        verdict = "reject"
+    return {
+        "duplicate_ratio": (round(value, 4)
+                            if value is not None else None),
+        "limit": limit,
+        "strict_limit": TAKE_DUPLICATE_RATIO_MAX,
+        "reject_limit": TAKE_DUPLICATE_REJECT_RATIO,
+        "effective_fps": (round(FPS * (1.0 - value), 1)
+                          if value is not None else None),
+        "final_fallback": bool(final_fallback),
+        "verdict": verdict,
+    }
+
+
+def _game_duration_diagnosis(game_rec):
+    """duration_ratio_diagnosis dict nested in a game record."""
+    if not isinstance(game_rec, dict):
+        return None
+    candidates = [game_rec, game_rec.get("probe"),
+                  (game_rec.get("diagnostics") or {}).get("probe")
+                  if isinstance(game_rec.get("diagnostics"), dict)
+                  else None,
+                  game_rec.get("game_recording_diagnostics")]
+    for cand in candidates:
+        if isinstance(cand, dict):
+            diag = cand.get("duration_ratio_diagnosis")
+            if isinstance(diag, dict):
+                return diag
+            if isinstance(cand.get("probe"), dict):
+                diag = cand["probe"].get(
+                    "duration_ratio_diagnosis")
+                if isinstance(diag, dict):
+                    return diag
+    return None
 
 
 def _num(value):
@@ -370,6 +439,34 @@ def _director_summary(raw):
     return None
 
 
+def _p0_experiment_summary(qa):
+    """P0 measurement bundle for the diagnostics JSON."""
+    if not isinstance(qa, dict):
+        return None
+    game = qa.get("game_recording") or {}
+    if not isinstance(game, dict):
+        game = {}
+    probe = game.get("probe") if isinstance(
+        game.get("probe"), dict) else {}
+    dup = qa.get("duplicate_qa") or {}
+    if not game and not dup:
+        return None
+    return {
+        "recording_method": game.get("recording_method")
+            or probe.get("recording_method"),
+        "recording_experiment": game.get(
+            "recording_experiment")
+            or probe.get("recording_experiment"),
+        "duration_diagnosis": _game_duration_diagnosis(game),
+        "playback_slope": game.get("playback_slope"),
+        "frame_intervals": probe.get("frame_intervals"),
+        "duplicate_ratio": dup.get("duplicate_ratio")
+            if isinstance(dup, dict) else None,
+        "effective_fps": dup.get("effective_fps")
+            if isinstance(dup, dict) else None,
+    }
+
+
 def _suspected_causes(shot):
     causes = []
     d = shot.get("director") or {}
@@ -456,6 +553,21 @@ def _suspected_causes(shot):
         causes.append(
             "ゲーム側録画が使えず従来撮影にフォールバック"
             f"しました（理由：{game_rec.get('reason')}）。")
+    # fix66: surface the game-recording duration-ratio
+    # diagnosis (requested/measured/ratio + cause candidates)
+    # in plain Japanese, not only as nested probe numbers.
+    duration_diag = _game_duration_diagnosis(game_rec)
+    if duration_diag and duration_diag.get("classification") \
+            not in (None, "ok"):
+        top = (duration_diag.get("cause_candidates") or [{}])[0]
+        causes.append(
+            "ゲーム側録画の長さの比が異常です"
+            f"（方式：{game_rec.get('recording_method') or '不明'}）"
+            f"（要求{duration_diag.get('requested_seconds')}秒／"
+            f"実測{duration_diag.get('measured_seconds')}秒／"
+            f"{duration_diag.get('duration_ratio')}倍、"
+            f"分類：{duration_diag.get('classification')}）。"
+            f"推定原因候補：{top.get('description_ja', '不明')}")
     dup_qa = shot.get("duplicate_qa") or {}
     if dup_qa.get("duplicate_ratio", 0) > TAKE_DUPLICATE_RATIO_MAX:
         causes.append(
@@ -598,6 +710,24 @@ def build_report(plan, captures, motion=None):
             # manifest but never reached diagnostics, so the
             # 1714 retake could not even be confirmed.
             "duplicate_qa": qa.get("duplicate_qa"),
+            # fix66: explicit gate verdict (pass / reject /
+            # final-fallback warning) beside the raw ratio.
+            "duplicate_gate": duplicate_gate_verdict(
+                (qa.get("duplicate_qa") or {}).get(
+                    "duplicate_ratio")
+                if isinstance(qa.get("duplicate_qa"), dict)
+                else None,
+                final_fallback=bool(
+                    (qa.get("duplicate_qa") or {}).get(
+                        "final_fallback_accepted"))
+                if isinstance(qa.get("duplicate_qa"), dict)
+                else False),
+            "game_recording_duration_diagnosis":
+                _game_duration_diagnosis(qa.get("game_recording")),
+            # fix66 P0 experiment measurements in one place:
+            # method/experiment label, duration diagnosis,
+            # playback slope, frame intervals, duplicates.
+            "p0_experiment": _p0_experiment_summary(qa),
             # fix59 E: dark/buried-frame gate outcome per take.
             "dark_qa": qa.get("dark_qa"),
             "flicker_qa": qa.get("flicker_qa"),

@@ -80,6 +80,24 @@ AA_RAMP_OUT_SECONDS = 0.40
 # instead of lunging.  The +-0.25s kill stillness cap is
 # unchanged.
 AA_DIST_LOG_RATE_MAX = 0.22
+# fix66 (2357 reviews: direction reversals 40-100%, effective
+# 10-42fps): velocity caps alone let acceleration/jerk spike
+# at every key, which reads as direction reversal.  Generation
+# now also caps acceleration and jerk per channel, and the
+# focus path is a zero-phase critically-damped spring (no lag,
+# no overshoot) instead of a plain Gaussian, then the same
+# kinematic limiter.  Caps are generous -- they only cut
+# spikes, normal travel is untouched.
+FOCUS_SPRING_OMEGA = 6.0  # rad/s, ~fix61 sigma=0.30 response
+FOCUS_VELOCITY_MAX = 900.0  # world units/s per axis
+FOCUS_ACCEL_MAX = 4500.0  # world units/s^2 per axis
+FOCUS_JERK_MAX = 45000.0  # world units/s^3 per axis
+YAW_ACCEL_MAX = 60.0  # deg/s^2
+YAW_JERK_MAX = 600.0  # deg/s^3
+PITCH_ACCEL_MAX = 40.0
+PITCH_JERK_MAX = 400.0
+DIST_LOG_ACCEL_MAX = 1.2  # log-distance /s^2
+DIST_LOG_JERK_MAX = 12.0
 
 
 def subject_occupancy(distance, fov_deg):
@@ -280,6 +298,179 @@ def _smooth(values, sigma, step):
     return out
 
 
+def _spring_pass(times, values, omega):
+    """One causal critically-damped spring tracking pass."""
+    p, v = float(values[0]), 0.0
+    out = [p]
+    for i in range(1, len(values)):
+        dt = max(1e-9, times[i] - times[i - 1])
+        # Substep so semi-implicit Euler stays stable/accurate
+        # even on coarse key grids.
+        steps = max(1, int(math.ceil(dt * omega / 0.25)))
+        h = dt / steps
+        for _ in range(steps):
+            a = omega * omega * (values[i] - p) - 2.0 * omega * v
+            v += a * h
+            p += v * h
+        out.append(p)
+    return out
+
+
+def spring_smooth(times, values, omega=FOCUS_SPRING_OMEGA):
+    """Zero-phase critically-damped spring lowpass (pure).
+
+    Forward + backward passes averaged: no phase lag (the
+    camera does not trail the subject), no overshoot/ringing
+    (critically damped), and a constant signal is preserved
+    exactly.  Replaces the fix61 Gaussian focus smoothing."""
+    values = [float(v) for v in values]
+    if len(values) < 3 or omega <= 0:
+        return list(values)
+    # Reflect-pad both ends (~3/omega seconds) so the spring
+    # state settles before the real keys; without it the
+    # endpoints keep half the raw first/last value.
+    step = (times[-1] - times[0]) / (len(times) - 1)
+    pad = min(len(values) - 1,
+              max(1, int(math.ceil(3.0 / omega / max(step, 1e-9)))))
+    ext_times = ([times[0] - step * (pad - i) for i in range(pad)]
+                 + list(times)
+                 + [times[-1] + step * (i + 1)
+                    for i in range(pad)])
+    ext_values = ([2.0 * values[0] - values[pad - i]
+                   for i in range(pad)]
+                  + values
+                  + [2.0 * values[-1] - values[-2 - i]
+                     for i in range(pad)])
+    fwd = _spring_pass(ext_times, ext_values, omega)
+    rev_times = [-t for t in reversed(ext_times)]
+    bwd = list(reversed(_spring_pass(
+        rev_times, list(reversed(ext_values)), omega)))
+    out = [0.5 * (a + b) for a, b in zip(fwd, bwd)]
+    return out[pad:pad + len(values)]
+
+
+def _divided_diffs(times, values):
+    """(velocities, accelerations, jerks) finite differences."""
+    vels = [(values[i + 1] - values[i])
+            / max(1e-9, times[i + 1] - times[i])
+            for i in range(len(values) - 1)]
+    accs = []
+    for i in range(len(vels) - 1):
+        dt = 0.5 * ((times[i + 1] - times[i])
+                    + (times[i + 2] - times[i + 1]))
+        accs.append((vels[i + 1] - vels[i]) / max(1e-9, dt))
+    jerks = []
+    for i in range(len(accs) - 1):
+        dt = 0.5 * ((times[i + 2] - times[i])
+                    + (times[i + 3] - times[i + 1]))
+        jerks.append((accs[i + 1] - accs[i]) / max(1e-9, dt))
+    return vels, accs, jerks
+
+
+def kinematic_stats(times, values):
+    """Observed max |velocity|/|acceleration|/|jerk| (pure)."""
+    if len(values) < 2:
+        return {"velocity_max": 0.0, "accel_max": 0.0,
+                "jerk_max": 0.0}
+    vels, accs, jerks = _divided_diffs(times, values)
+    return {
+        "velocity_max": round(max((abs(v) for v in vels),
+                                  default=0.0), 4),
+        "accel_max": round(max((abs(a) for a in accs),
+                               default=0.0), 4),
+        "jerk_max": round(max((abs(j) for j in jerks),
+                              default=0.0), 4)}
+
+
+def limit_kinematics(times, values, velocity_max=None,
+                     accel_max=None, jerk_max=None,
+                     iterations=300):
+    """Cap |velocity|, |acceleration| and |jerk| (pure).
+
+    Cyclic projection (POCS) onto each finite-difference
+    constraint: every constraint is convex, so iterating the
+    exact projections converges to a curve satisfying all
+    caps whenever one exists near the input; already-smooth
+    input is returned unchanged on the first pass.  This is
+    the generation-stage limiter fix66 adds on top of the
+    existing velocity rate caps -- spikes are spread over
+    neighbouring keys instead of reversing direction."""
+    p = [float(v) for v in values]
+    n = len(p)
+    if n < 2:
+        return p
+    dts = [max(1e-9, times[i + 1] - times[i])
+           for i in range(n - 1)]
+
+    # Precompute every constraint once: (indices, coeffs,
+    # bound, 1/|coeffs|^2).  Over-relaxed cyclic projection
+    # (factor 1.6) converges far faster than plain POCS on
+    # the stiff jerk constraints.
+    constraints = []
+    if velocity_max:
+        for i in range(n - 1):
+            coeffs = (-1.0 / dts[i], 1.0 / dts[i])
+            constraints.append(((i, i + 1), coeffs, velocity_max))
+    if accel_max and n >= 3:
+        for i in range(n - 2):
+            dtm = 0.5 * (dts[i] + dts[i + 1])
+            coeffs = (1.0 / (dts[i] * dtm),
+                      -(1.0 / dts[i] + 1.0 / dts[i + 1]) / dtm,
+                      1.0 / (dts[i + 1] * dtm))
+            constraints.append(((i, i + 1, i + 2), coeffs,
+                                accel_max))
+    if jerk_max and n >= 4:
+        def acc_coeffs(j):
+            dtm = 0.5 * (dts[j] + dts[j + 1])
+            return (1.0 / (dts[j] * dtm),
+                    -(1.0 / dts[j] + 1.0 / dts[j + 1]) / dtm,
+                    1.0 / (dts[j + 1] * dtm))
+        for i in range(n - 3):
+            dt = 0.5 * (dts[i] + 2.0 * dts[i + 1] + dts[i + 2])
+            a0, a1 = acc_coeffs(i), acc_coeffs(i + 1)
+            coeffs = (-a0[0] / dt, (a1[0] - a0[1]) / dt,
+                      (a1[1] - a0[2]) / dt, a1[2] / dt)
+            constraints.append(((i, i + 1, i + 2, i + 3),
+                                coeffs, jerk_max))
+    constraints = [(idxs, coeffs, bound,
+                    1.6 / sum(c * c for c in coeffs))
+                   for idxs, coeffs, bound in constraints]
+    for _ in range(iterations):
+        worst_ratio = 0.0
+        for idxs, coeffs, bound, scale in constraints:
+            value = sum(c * p[i] for i, c in zip(idxs, coeffs))
+            excess = abs(value) - bound
+            if excess <= 0:
+                continue
+            worst_ratio = max(worst_ratio, excess / bound)
+            step = (1.0 if value > 0 else -1.0) * excess * scale
+            for i, c in zip(idxs, coeffs):
+                p[i] -= step * c
+        if worst_ratio <= 1e-9:
+            break
+    return p
+
+
+def smooth_target_path(times, points, omega=FOCUS_SPRING_OMEGA,
+                       velocity_max=FOCUS_VELOCITY_MAX,
+                       accel_max=FOCUS_ACCEL_MAX,
+                       jerk_max=FOCUS_JERK_MAX):
+    """Spring-smooth + kinematic-limit a 3D target path (pure).
+
+    Per-axis caps; returns a new list of (x, y, z) tuples."""
+    points = [tuple(float(c) for c in pt) for pt in points]
+    if len(points) < 3:
+        return points
+    cols = []
+    for axis in range(3):
+        col = spring_smooth(times, [pt[axis] for pt in points],
+                            omega)
+        cols.append(limit_kinematics(
+            times, col, velocity_max, accel_max, jerk_max))
+    return [tuple(cols[a][i] for a in range(3))
+            for i in range(len(points))]
+
+
 def _unwrap(values):
     out, offset, prev = [], 0.0, None
     for v in values:
@@ -377,14 +568,13 @@ def solve_camera(times, targets, focus_points, desired_offsets,
     n = len(times)
     # fix61 anti-flicker: zero-phase smooth the focus path
     # (Kalista hops made camera speed spike to 1791 u/s and
-    # velocity change p95 420 u/s/key in 1620).  No lag:
-    # symmetric kernel.  Targets stay raw for centre checks.
+    # velocity change p95 420 u/s/key in 1620).  fix66
+    # replaces the Gaussian with a zero-phase critically-
+    # damped spring + velocity/acceleration/jerk limiter
+    # (2357: direction reversals 40-100%).  No lag, no
+    # overshoot.  Targets stay raw for centre checks.
     if n >= 3:
-        step0 = (times[-1] - times[0]) / (n - 1)
-        cols = [_smooth([f[a] for f in focus_points], 0.30, step0)
-                for a in range(3)]
-        focus_points = [tuple(cols[a][i] for a in range(3))
-                        for i in range(n)]
+        focus_points = smooth_target_path(times, focus_points)
     pitch_floor = max(PITCH_MIN_DEG, float(min_pitch_deg or 0.0))
     pitch_floor = min(pitch_floor + pitch_bonus_deg, PITCH_MAX_DEG)
     yaws, pitches, dists = [], [], []
@@ -448,17 +638,34 @@ def solve_camera(times, targets, focus_points, desired_offsets,
                        dist_min, floor)
     # Smooth spherical channels only, then rate caps, re-clamp.
     step = (times[-1] - times[0]) / (n - 1) if n > 1 else 0.0
-    yaws = _rate_limit(_smooth(yaws, smooth_sigma, step),
-                       _caps(times, kill_times, YAW_RATE_MAX,
-                             STILLNESS_YAW_RATE_MAX))
-    pitches = _rate_limit(_smooth(pitches, smooth_sigma, step),
-                          _caps(times, kill_times, PITCH_RATE_MAX,
-                                STILLNESS_PITCH_RATE_MAX))
-    logd = _rate_limit(
-        _smooth([math.log(d) for d in dists], smooth_sigma, step),
-        _caps(times, kill_times, DIST_LOG_RATE_MAX,
-              STILLNESS_DIST_LOG_RATE_MAX,
-              aa_windows=aa_windows))
+    # fix66: after the velocity rate caps, also cap
+    # acceleration/jerk at generation (limit_kinematics).
+    # Velocity caps are re-asserted inside the limiter so
+    # the projection cannot reintroduce a rate spike; the
+    # tighter kill-stillness caps were already applied by
+    # _rate_limit and the limiter only spreads spikes.
+    yaws = limit_kinematics(
+        times,
+        _rate_limit(_smooth(yaws, smooth_sigma, step),
+                    _caps(times, kill_times, YAW_RATE_MAX,
+                          STILLNESS_YAW_RATE_MAX)),
+        YAW_RATE_MAX, YAW_ACCEL_MAX, YAW_JERK_MAX)
+    pitches = limit_kinematics(
+        times,
+        _rate_limit(_smooth(pitches, smooth_sigma, step),
+                    _caps(times, kill_times, PITCH_RATE_MAX,
+                          STILLNESS_PITCH_RATE_MAX)),
+        PITCH_RATE_MAX, PITCH_ACCEL_MAX, PITCH_JERK_MAX)
+    logd = limit_kinematics(
+        times,
+        _rate_limit(
+            _smooth([math.log(d) for d in dists],
+                    smooth_sigma, step),
+            _caps(times, kill_times, DIST_LOG_RATE_MAX,
+                  STILLNESS_DIST_LOG_RATE_MAX,
+                  aa_windows=aa_windows)),
+        AA_DIST_LOG_RATE_MAX, DIST_LOG_ACCEL_MAX,
+        DIST_LOG_JERK_MAX)
     # Re-apply the hard constraints to the smoothed curve as
     # a rate-capped majorant: the result is >= the hard floor
     # (framing / 800 kill floor / occupancy upper bound) at
@@ -609,6 +816,24 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         "occlusion_proxy_scores": {str(k): v for k, v in occ_scores.items()},
         "framing_required_distance_max": round(
             max(framing_required, default=0.0), 1),
+        # fix66 generation-stage kinematic limits + observed.
+        "focus_smoothing": (
+            "zero_phase_critically_damped_spring"
+            "+kinematic_limit"),
+        "kinematic_limits": {
+            "focus_velocity_max": FOCUS_VELOCITY_MAX,
+            "focus_accel_max": FOCUS_ACCEL_MAX,
+            "focus_jerk_max": FOCUS_JERK_MAX,
+            "yaw_accel_max": YAW_ACCEL_MAX,
+            "yaw_jerk_max": YAW_JERK_MAX,
+            "pitch_accel_max": PITCH_ACCEL_MAX,
+            "pitch_jerk_max": PITCH_JERK_MAX,
+            "dist_log_accel_max": DIST_LOG_ACCEL_MAX,
+            "dist_log_jerk_max": DIST_LOG_JERK_MAX},
+        "kinematic_observed": {
+            "yaw": kinematic_stats(times, yaws),
+            "pitch": kinematic_stats(times, pitches),
+            "log_distance": kinematic_stats(times, logd)},
         "rotation_mode": "analytic_look_at_every_key",
         "rotation_recompute_fallbacks": 0,
     }

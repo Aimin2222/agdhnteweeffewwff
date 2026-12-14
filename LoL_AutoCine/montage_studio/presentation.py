@@ -273,6 +273,55 @@ IMPACT_BOOSTS = {
 IMPACT_INTENSITY = 1.0
 IMPACT_AA_WEIGHT = 0.75
 IMPACT_AA_MAX_INTERVALS = 32
+# fix66 (2357 reviews + Aimin: skill effects may be emphasised
+# more).  The plan-recorded boosts above stay unchanged (old
+# plans / cache contract); the renderer-facing fragments apply
+# these multipliers inside the same raised-cosine envelope, so
+# nothing is constant and there is still no hard ON/OFF:
+# * selective glow x2 -- the glow branch is thresholded
+#   highlights only (production_render curves 0/0 0.6/0 1/1,
+#   blurred, screen-blended), so doubling its brightness pulse
+#   doubles the highlight/skill contribution, not the whole
+#   frame.  Peak capped so an old plan at the kill_boost
+#   validation ceiling cannot white-out.
+# * saturation boost x1.30 -- peak relative saturation becomes
+#   quiet +21% / medium +34% / hot +44% / highlight +50%
+#   (capped) for a few frames, then returns to the measured
+#   unified grade.  AA hills peak at IMPACT_AA_WEIGHT of that.
+# * background desaturation -- see the "background" fragment in
+#   impact_filter_fragments.  No FFmpeg selective-saturation
+#   filter takes a per-frame expression (huesaturation /
+#   selectivecolor / vibrance are float + timeline-enable only),
+#   and a spatial maskedmerge desat measured ~25x slower than
+#   the eq fragment at 1080p (39.7s vs 1.6s for 2s synthetic),
+#   so the background fragment is a 4-step huesaturation
+#   staircase on the green/yellow terrain hues (the hues the
+#   base grade already desaturates), each step gated to the
+#   window where the envelope exceeds its threshold.  Measured
+#   on a synthetic green frame: peak saturation index
+#   0.658 -> 0.598, largest single-frame step 0.016 (below the
+#   eq hill's own <=0.03/frame), red subject hues untouched.
+#   It is returned as its own fragment, NOT spliced into "eq":
+#   huesaturation is absent from older FFmpeg builds and
+#   production_render already guards its base-chain use with
+#   _ffmpeg_has_filter -- the integrator must splice
+#   fragments["background"] under that same guard.
+# * directional motion blur: NOT implemented, deliberately.
+#   dblur's angle/radius are floats with timeline-enable only
+#   (a hard ON/OFF at the kill, against the envelope rule),
+#   the true skill/camera direction is not in the presentation
+#   data (a fixed angle is wrong whenever the action runs the
+#   other way), it blurs the subject that must stay readable
+#   at the kill, and the temporal substitutes (tmix/tblend)
+#   ghost -- the mosaic/duplicate complaint in the same
+#   reviews.  The zoom punch + hit-stop blend interpolation
+#   already give the moment its motion feel without smearing.
+IMPACT_GLOW_MULTIPLIER = 2.0
+IMPACT_GLOW_PEAK_CAP = 0.30
+IMPACT_SATURATION_MULTIPLIER = 1.30
+IMPACT_SATURATION_PEAK_CAP = 0.50
+IMPACT_BACKGROUND_DESAT_STEP = -0.15
+IMPACT_BACKGROUND_DESAT_THRESHOLDS = (0.2, 0.4, 0.6, 0.8)
 _IMPACT_KEYS = {"saturation_boost", "contrast_boost",
                 "brightness_boost", "zoom", "vignette_angle",
                 "half_width_seconds", "aa_moments"}
@@ -476,31 +525,42 @@ def impact_filter_fragments(impact, event_times=(),
                             glow_boost=None):
     """FFmpeg fragments for the impact envelope, by insertion point.
 
-    Returns {"envelope", "eq", "zoom", "vignette", "glow_pulse"}
-    with "" for anything that does not apply (no impact / no
-    moments), so the renderer can splice unconditionally:
+    Returns {"envelope", "eq", "zoom", "vignette", "glow_pulse",
+    "background"} with "" for anything that does not apply (no
+    impact / no moments), so the renderer can splice
+    unconditionally:
 
     * ``eq`` -- saturation/contrast/brightness hill; insert right
       after the base grade (before the glow split, so the glow
       source is boosted too).  When present it replaces the
       direction accent's triangular brightness pulse, which would
-      otherwise stack on the same moment.
+      otherwise stack on the same moment.  fix66: the saturation
+      term carries IMPACT_SATURATION_MULTIPLIER (peak-capped).
     * ``zoom`` -- scale+crop punch; replaces the beat_motion
       Gaussian zoom (never stack two scale/crop punches).
     * ``glow_pulse`` -- expression for the glow branch's eq
       brightness (pass the plan's glow kill_boost as
       ``glow_boost``); replaces the old kill+0.10s step-decay
       pulse with the smooth hill peaking on the moment.
+      fix66: IMPACT_GLOW_MULTIPLIER x (peak-capped) -- selective
+      because that branch holds thresholded highlights only.
     * ``vignette`` -- peak-only forward vignette; insert after
       the glow/haze (so it is frame-fixed, not zoomed, and nets
       against the constant backward-haze corner lift) and before
       any finale fade.
+    * ``background`` -- fix66 green/yellow background desat
+      staircase (see IMPACT_BACKGROUND_DESAT_*); insert right
+      after ``eq`` ONLY when the FFmpeg build has huesaturation
+      (same guard production_render uses for its base chain).
+      Never splice it unconditionally.
 
     ``impact_filter_chain`` joins eq+zoom+vignette for callers
-    that want one fragment (tests, manual paths).
+    that want one fragment (tests, manual paths); it excludes
+    ``background`` for the availability reason above.
     """
     fragments = {"envelope": "0", "eq": "", "zoom": "",
-                 "vignette": "", "glow_pulse": ""}
+                 "vignette": "", "glow_pulse": "",
+                 "background": ""}
     moments = impact_moments(impact, event_times, aa_intervals)
     if not moments:
         return fragments
@@ -515,11 +575,42 @@ def impact_filter_fragments(impact, event_times=(),
     con = impact["contrast_boost"]
     bri = impact["brightness_boost"]
     if sat > 0.001 or con > 0.001 or bri > 0.0005:
+        # fix66: saturation boost x1.30 inside the envelope,
+        # peak-capped (the multiplier shrinks instead of the
+        # plan value changing, so old plans render stronger
+        # too and the recorded boost stays the contract).
+        sat_mult = (min(IMPACT_SATURATION_MULTIPLIER,
+                        IMPACT_SATURATION_PEAK_CAP / sat)
+                    if sat > 0.001 else 1.0)
         fragments["eq"] = (
-            f"eq=saturation='1+{sat:.4f}*({env})'"
+            f"eq=saturation='1+{sat:.4f}*({env})*{sat_mult:.4f}'"
             f":contrast='1+{con:.4f}*({env})'"
             f":brightness='{bri:.4f}*({env})'"
             f":eval=frame:enable='{gate}'")
+        # fix66 background desat staircase: one huesaturation
+        # step per envelope threshold, gated to the window
+        # where that moment's hill exceeds the threshold
+        # (weight scales the hill, so an AA moment at 0.75
+        # weight only reaches the lower steps).  Windows are
+        # derived from the raised cosine, not hand-timed.
+        steps = []
+        for threshold in IMPACT_BACKGROUND_DESAT_THRESHOLDS:
+            windows = []
+            for centre, half, weight in moments:
+                if weight <= threshold:
+                    continue
+                width = half * math.acos(
+                    _clamp(2.0 * threshold / weight - 1.0,
+                           -1.0, 1.0)) / math.pi
+                windows.append(
+                    f"between(t,{max(0.0, centre - width):.4f},"
+                    f"{centre + width:.4f})")
+            if windows:
+                steps.append(
+                    "huesaturation=colors=g+y"
+                    f":saturation={IMPACT_BACKGROUND_DESAT_STEP:.4f}"
+                    f":enable='{'+'.join(windows)}'")
+        fragments["background"] = ",".join(steps)
     zoom = impact["zoom"]
     if zoom > 0.001:
         width, height = int(size[0]), int(size[1])
@@ -539,7 +630,12 @@ def impact_filter_fragments(impact, event_times=(),
     if glow_boost is not None:
         boost = _clamp(glow_boost, 0.0, 0.25)
         if boost > 0.001:
-            fragments["glow_pulse"] = f"{boost:.4f}*({env})"
+            # fix66: selective glow x2 inside the envelope
+            # (highlight-threshold branch only), peak-capped.
+            glow_mult = min(IMPACT_GLOW_MULTIPLIER,
+                            IMPACT_GLOW_PEAK_CAP / boost)
+            fragments["glow_pulse"] = (
+                f"{boost:.4f}*({env})*{glow_mult:.4f}")
     return fragments
 
 
@@ -560,15 +656,27 @@ def impact_filter_chain(impact, event_times=(), aa_intervals=None,
 
 # fix56 landing profile (perfect-10 proposals, central judgment):
 # on the kill placement the dip is shaped as a landing, not a
-# symmetric bowl -- 0.45x already at kill-150ms, a 2-3 frame
-# hit-stop at impact (0.15-0.25x depending on tier depth; the
-# integer breakpoint map quantises the rendered segment slope to
-# roughly 0.3x), then a 0.55x afterglow at kill+400ms.  A
-# multi-kill whose neighbouring kill is under 2s away shortens
-# the afterglow to 180ms so the next kill is not buried in slow.
+# symmetric bowl -- 0.45x already at kill-150ms, a hit-stop at
+# impact, then a 0.55x afterglow at kill+400ms.  A multi-kill
+# whose neighbouring kill is under 2s away shortens the
+# afterglow to 180ms so the next kill is not buried in slow.
+# fix66 (Qwen 2357: hit-stop 0.1-0.15s): the hit-stop plateau
+# is 8 frames = 0.133s at hitstop_speed (max(0.22, target*0.55),
+# so ~0.22-0.30x by tier), integrated into this same landing
+# ramp -- approach smoothsteps into it and the afterglow
+# smoothsteps out, no separate freeze segment is spliced in.
+# Judder avoidance: the speed never reaches 0 (no frozen frame
+# is replayed; the integer map advances 2-3 source frames over
+# the 8 output frames, a 0.25-0.375x segment), the warp's
+# minterpolate blend crossfades those source frames instead of
+# duplicating them, and no non-landmark breakpoint may split
+# the hit-stop segment (a split quantised to a 1/6 slope piece
+# in simulation).  Kill frame / endpoints stay fixed and the
+# compensation plateau repays the saved frames as before, so
+# shot length and beat alignment do not move.
 LANDING_APPROACH_SECONDS = 0.15
 LANDING_APPROACH_SPEED = 0.45
-LANDING_HITSTOP_FRAMES = 3
+LANDING_HITSTOP_FRAMES = 8  # fix66: 0.133s (was 3 frames)
 LANDING_AFTERGLOW_SECONDS = 0.40
 LANDING_AFTERGLOW_SHORT_SECONDS = 0.18
 LANDING_AFTERGLOW_SPEED = 0.55
@@ -679,14 +787,22 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
     hitstop_speed = max(0.22, target * 0.55)
     afterglow_speed = min(0.75, max(LANDING_AFTERGLOW_SPEED,
                                     target + 0.10))
+    # fix66: with the 0.133s hit-stop, the short-afterglow
+    # midpoint (0.6*0.18 = 0.108s) would fall INSIDE the
+    # hit-stop plateau and the control points would be out of
+    # order; keep the target point after the plateau and
+    # before the afterglow point.
+    landing_mid_t = min(
+        max(min_t if afterglow_t > min_t else afterglow_t * 0.6,
+            LANDING_HITSTOP_FRAMES / FPS + 0.02),
+        afterglow_t - 0.02)
     landing_controls = (
         (-0.60, 0.90), (-0.30, 0.62),
         (-LANDING_APPROACH_SECONDS, approach_speed),
         (-0.05, approach_speed * 0.85),
         (0.0, hitstop_speed),
         (LANDING_HITSTOP_FRAMES / FPS, hitstop_speed),
-        (min_t if afterglow_t > min_t else afterglow_t * 0.6,
-         target),
+        (landing_mid_t, target),
         (afterglow_t, afterglow_speed),
         (0.80, max(0.72, afterglow_speed + 0.20)),
     )
@@ -819,8 +935,8 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
             landmarks.add(point)
     if landing:
         # fix56 landing landmarks: approach (-150ms), hit-stop
-        # end (+3 frames) and the afterglow point, so the
-        # rendered piecewise map actually contains the shape.
+        # end (+8 frames, fix66) and the afterglow point, so
+        # the rendered piecewise map actually contains the shape.
         for point in (k - int(round(LANDING_APPROACH_SECONDS * FPS)),
                       k + LANDING_HITSTOP_FRAMES,
                       k + int(round(afterglow_t * FPS))):
@@ -834,6 +950,12 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
     wanted.update(range(n_frames - 24, n_frames + 1, 12))
     out_frames = []
     for point in sorted(p for p in wanted if 0 <= p <= n_frames):
+        if landing and k < point < k + LANDING_HITSTOP_FRAMES:
+            # fix66: never split the hit-stop segment -- a
+            # stray grid point inside it quantised to a ~1/6
+            # slope piece followed by a jump (judder).  The
+            # whole 8 frames render as one segment.
+            continue
         if out_frames and point - out_frames[-1] < 6 \
                 and point not in landmarks:
             continue
@@ -845,11 +967,16 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
         item = [out_f, int(round(cumulative[out_f]))]
         if rounded and item[1] <= rounded[-1][1]:
             if landing and out_f == k + LANDING_HITSTOP_FRAMES:
-                # Hit-stop quantisation: 3 output frames advance
-                # the source by exactly 1 frame (0.33x segment),
-                # the deepest the integer map can represent
-                # without replaying a source frame.
-                item[1] = rounded[-1][1] + 1
+                # Hit-stop quantisation (fix66): the 8 output
+                # frames normally advance the source by 2-3
+                # frames; if a rescaled short side rounds that
+                # to <=0, advance exactly 2 (0.25x segment) --
+                # never 0/1, which would replay a source frame
+                # for 8 frames and read as a freeze, not a
+                # hit-stop.  The following segment absorbs the
+                # difference (its source span shrinks by the
+                # same amount; endpoints stay fixed).
+                item[1] = rounded[-1][1] + 2
             elif out_f in landmarks:
                 return None
             else:
