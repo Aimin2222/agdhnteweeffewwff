@@ -384,6 +384,98 @@ def fetch_timeline_sample(api, fallback_time=0.0):
                                 fallback_time=fallback_time)
 
 
+class ScanCollector:
+    """Collect events + timeline while something else plays.
+
+    Aimin (2026-12-14): scan and filming must happen in the
+    same single playback, not scan-then-film (two passes).
+    The filming loop therefore polls this collector while the
+    game-side recording (or realtime capture) runs: eventdata
+    is cumulative, so each poll keeps the latest full snapshot
+    and dedupe_events() collapses re-fired copies at the end.
+    Timeline samples are taken every ~4 match-seconds, exactly
+    as in the standalone scan.
+    """
+
+    def __init__(self):
+        self.collected = []
+        self.timeline = []
+        self.timeline_errors = []
+        self.last_sample_time = -999.0
+        self.max_time_seen = 0.0
+        self.poll_count = 0
+        self.poll_errors = []
+
+    def collect(self, api):
+        snapshot = [e for e in api.eventdata()
+                    if isinstance(e, dict)]
+        if len(snapshot) >= len(self.collected):
+            self.collected[:] = snapshot
+        else:
+            self.collected.extend(snapshot)
+
+    def sample_timeline(self, api, t):
+        if t - self.last_sample_time < 4.0:
+            return
+        self.last_sample_time = t
+        try:
+            self.timeline.append(fetch_timeline_sample(api, t))
+        except Exception as exc:
+            if len(self.timeline_errors) < 3:
+                self.timeline_errors.append(str(exc))
+
+    def poll(self, api, t=None):
+        """One simultaneous-scan poll; returns playback time.
+
+        Never raises: a transient live-client hiccup must not
+        kill the recording running beside it.  Errors are kept
+        for the log / coverage check instead.
+        """
+        self.poll_count += 1
+        try:
+            self.collect(api)
+            if t is None:
+                t = float(api.playback().get("time") or 0)
+            t = float(t or 0)
+            self.max_time_seen = max(self.max_time_seen, t)
+            self.sample_timeline(api, t)
+            return t
+        except Exception as exc:
+            if len(self.poll_errors) < 3:
+                self.poll_errors.append(str(exc))
+            return float(t or 0)
+
+    def coverage_ok(self, length):
+        """Did the simultaneous polls actually see the match?
+
+        Game-side recording drives the replay internally; if
+        the live-client feed did not advance with it, events /
+        timeline would be missing and the caller must fall back
+        to a standalone scan rather than ship an empty JSON.
+        """
+        if not self.collected:
+            return False
+        if self.max_time_seen < float(length) - 5.0:
+            # Playback clock never reported near the end: the
+            # event snapshot may still be complete (cumulative
+            # feed fetched after recording), so accept it only
+            # when events reach near the end of the match.
+            latest = max(
+                (float(e.get("EventTime") or 0)
+                 for e in self.collected), default=0.0)
+            if latest < float(length) * 0.8:
+                return False
+        return True
+
+    def finish(self, length):
+        events = dedupe_events(self.collected)
+        return ScanResult(events=events, length=float(length),
+                          complete=True,
+                          total_events=len(events),
+                          timeline=self.timeline,
+                          timeline_errors=self.timeline_errors)
+
+
 def scan_match(api, progress=lambda *a: None, stop=None,
                speed=8.0, poll_seconds=0.5):
     """Play the replay at high speed and collect every event.
@@ -400,35 +492,10 @@ def scan_match(api, progress=lambda *a: None, stop=None,
     api.set_playback(time=0.0, paused=True, speed=1.0)
     _wait_seek_settled(api, stop=stop)
     api.set_playback(paused=False, speed=float(speed))
-    collected = []
-
-    def collect():
-        # The feed is cumulative, so each poll returns everything
-        # so far (plus re-fired copies after seeks).  Keep the
-        # latest full snapshot; dedupe_events() collapses the
-        # re-fired copies at the end.
-        snapshot = [e for e in api.eventdata() if isinstance(e, dict)]
-        if len(snapshot) >= len(collected):
-            collected[:] = snapshot
-        else:
-            collected.extend(snapshot)
+    collector = ScanCollector()
     deadline = time.monotonic() + length / float(speed) + 180.0
     last_time = -1.0
     stalled_since = None
-    timeline = []
-    timeline_errors = []
-    last_sample_time = -999.0
-
-    def sample_timeline(t):
-        nonlocal last_sample_time
-        if t - last_sample_time < 4.0:
-            return
-        last_sample_time = t
-        try:
-            timeline.append(fetch_timeline_sample(api, t))
-        except Exception as exc:
-            if len(timeline_errors) < 3:
-                timeline_errors.append(str(exc))
     try:
         while True:
             if stop is not None and stop.is_set():
@@ -437,10 +504,9 @@ def scan_match(api, progress=lambda *a: None, stop=None,
                 raise ReplayApiError(
                     "スキャンがタイムアウトしました"
                     f"（再生位置 {last_time:.0f}/{length:.0f}秒）")
-            collect()
             pb = api.playback()
             t = float(pb.get("time") or 0)
-            sample_timeline(t)
+            collector.poll(api, t)
             progress(min(100.0, 100.0 * t / length) if length else 0.0)
             if t >= length - 0.5:
                 break
@@ -459,17 +525,18 @@ def scan_match(api, progress=lambda *a: None, stop=None,
             last_time = t
             time.sleep(poll_seconds)
         # Final cumulative fetch at the end of the match.
-        collect()
+        collector.poll(api, length)
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
         except Exception:
             pass
-    events = dedupe_events(collected)
+    if not collector.collected and collector.poll_errors:
+        raise ReplayApiError(
+            "イベントを取得できませんでした："
+            + "／".join(collector.poll_errors))
     progress(100.0)
-    return ScanResult(events=events, length=length, complete=True,
-                      total_events=len(events), timeline=timeline,
-                      timeline_errors=timeline_errors)
+    return collector.finish(length)
 
 
 def _wait_seek_settled(api, stop=None, timeout=20.0,

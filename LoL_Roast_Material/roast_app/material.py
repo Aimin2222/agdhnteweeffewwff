@@ -35,8 +35,11 @@ PRE_SECONDS = 10.0    # context before the event (skill usage etc.)
 POST_SECONDS = 6.0    # aftermath
 FPS = 60
 
-# Full-match material (Aimin 2026-12-14): scan first, then film
-# the whole replay in chunks so progress / black-frame checks /
+# Full-match material (Aimin 2026-12-14): scan and filming in
+# ONE playback (events/timeline polled while recording; the
+# earlier scan-then-film two-pass flow was rejected the same
+# day).  The whole replay is filmed in chunks so progress /
+# black-frame checks /
 # camera re-apply happen per chunk and one failure does not lose
 # a 30-minute take.  Filming may run at replay speed > 1 (Aimin:
 # 8x is fine); the recorded chunk is then stretched back to match
@@ -1345,7 +1348,8 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                              progress, stop=None,
                              popen=subprocess.Popen, mode="fps_attach",
                              on_fraction=None, players=None,
-                             key_sender=None, speed=1.0):
+                             key_sender=None, speed=1.0,
+                             on_poll=None):
     """Film one segment by realtime capture (fallback path).
 
     ``mode`` comes from probe_camera_follow(): "lock" re-applies
@@ -1437,6 +1441,10 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                     "画面キャプチャが途中で終了しました")
             pb = api.playback()
             t = float(pb.get("time") or 0)
+            if on_poll is not None:
+                # Simultaneous scan: collect events/timeline
+                # during this same playback (Aimin 2026-12-14).
+                on_poll(t)
             camera_samples.append((t, _camera_position(api.render())))
             if on_fraction is not None and duration > 0:
                 on_fraction(min(1.0, max(0.0, (t - start) / duration)))
@@ -1493,7 +1501,8 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
 def record_segment_game_side(api, player, segment, clip_path,
                              ffmpeg, ffprobe, progress, stop=None,
                              players=None, key_sender=None,
-                             mode="fps_attach", speed=1.0):
+                             mode="fps_attach", speed=1.0,
+                             on_poll=None):
     """Film one segment with /replay/recording (primary).
 
     The game renders this itself, so it cannot come back black
@@ -1551,6 +1560,11 @@ def record_segment_game_side(api, player, segment, clip_path,
             now = time.monotonic()
             camera_samples.append(
                 (now, _camera_position(api.render())))
+            if on_poll is not None:
+                # Simultaneous scan while the game records:
+                # poll events/timeline in this same pass, so
+                # no separate scan playback is needed.
+                on_poll(None)
             state = api.recording_state()
             recording = state.get("recording")
             if recording is True:
@@ -1624,7 +1638,7 @@ def record_segment_game_side(api, player, segment, clip_path,
 def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
                  progress, stop=None, mode="fps_attach",
                  on_fraction=None, players=None, key_sender=None,
-                 speed=1.0):
+                 speed=1.0, on_poll=None):
     """Film one segment; log which path was used.
 
     Game-side recording first (the game renders it, with the
@@ -1640,11 +1654,13 @@ def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
         ("ゲーム側録画", lambda: record_segment_game_side(
             api, player, segment, clip_path, ffmpeg, ffprobe,
             progress, stop=stop, players=players,
-            key_sender=key_sender, mode=mode, speed=speed)),
+            key_sender=key_sender, mode=mode, speed=speed,
+            on_poll=on_poll)),
         ("画面キャプチャ", lambda: capture_segment_realtime(
             api, player, segment, clip_path, ffmpeg, progress,
             stop=stop, mode=mode, on_fraction=on_fraction,
-            players=players, key_sender=key_sender, speed=speed)),
+            players=players, key_sender=key_sender, speed=speed,
+            on_poll=on_poll)),
     ]
     for label, fn in attempts:
         try:
@@ -1817,24 +1833,41 @@ def produce_full_material(api, player, players, scan_result,
                           chunk_seconds=FULL_CHUNK_SECONDS):
     """Film the whole match for full commentary; MP4 + JSON.
 
-    Scan must already be done (events are written into the JSON
-    alongside the footage).  The match is filmed in chunks at
-    ``capture_speed`` replay speed and each chunk is stretched
-    back to match duration, so video_time == match_time in the
-    exported material.  Camera probe, HUD, NVENC preference and
-    black-frame checks match the highlight path.
+    Single pass (Aimin 2026-12-14): when ``scan_result`` is
+    None, events + timeline are collected *while* filming --
+    the filming loop polls the live-client feed during the
+    same playback that records, so the replay is played once,
+    not scanned first and filmed second.  The selected player
+    is camera-locked before filming starts and followed for
+    the whole match.  A completed ``scan_result`` may still
+    be passed (already-scanned path).  Chunks are stretched
+    back to match duration, so video_time == match_time.
     """
     if player is None:
         raise RoastMaterialError("対象を選んでください")
-    if scan_result is None or not getattr(scan_result, "complete", False):
-        raise RoastMaterialError(
-            "先にスキャンしてください（イベント取得後に撮影します）")
     speed = float(capture_speed)
     if speed not in CAPTURE_SPEEDS:
         raise RoastMaterialError(
             f"撮影速度は{CAPTURE_SPEEDS}のどれかにしてください：{speed}")
-    scenes = extract_scenes(scan_result.events, player, players)
-    match_length = float(scan_result.length)
+    single_pass = not (
+        scan_result is not None
+        and getattr(scan_result, "complete", False))
+    if single_pass:
+        try:
+            match_length = float(api.playback().get("length") or 0)
+        except Exception as exc:
+            raise RoastMaterialError(
+                "リプレイの長さを取得できませんでした。"
+                f"リプレイが開いているか確認してください：{exc}"
+            ) from exc
+        if match_length <= 0:
+            raise RoastMaterialError(
+                "リプレイの長さを取得できませんでした。"
+                "リプレイが開いているか確認してください")
+        scenes = []
+    else:
+        scenes = extract_scenes(scan_result.events, player, players)
+        match_length = float(scan_result.length)
     segments = plan_full_chunks(match_length, chunk_seconds)
     kills = sum(1 for s in scenes if s["kind"] == "kill")
     deaths = sum(1 for s in scenes if s["kind"] == "death")
@@ -1843,8 +1876,10 @@ def produce_full_material(api, player, players, scan_result,
         f"フル解説素材：試合{match_length / 60:.1f}分を"
         f"{len(segments)}分割、{speed:g}倍速で撮影します"
         f"（実効{effective_fps(speed):g}fps、出力は等速に"
-        f"引き伸ばし、動画時刻＝試合時刻）／"
-        f"{kills}キル{deaths}デス{assists}アシスト")
+        f"引き伸ばし、動画時刻＝試合時刻）"
+        + ("／スキャンと録画を同時に行います（一度だけ再生）"
+           if single_pass else
+           f"／{kills}キル{deaths}デス{assists}アシスト"))
 
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
     champion = re.sub(r"[^\w\-]+", "_",
@@ -1872,6 +1907,17 @@ def produce_full_material(api, player, players, scan_result,
         if progress_percent is not None:
             progress_percent(10.0 + 80.0 * fraction_of_filming)
 
+    collector = None
+    on_poll = None
+    if single_pass:
+        from .replay_api import ScanCollector
+        collector = ScanCollector()
+
+        def on_poll(t):
+            seen = collector.poll(api, t)
+            if match_length > 0:
+                report_percent(min(1.0, seen / match_length))
+
     try:
         api.set_playback(paused=True, speed=1.0)
         _enc, _reason, _chosen = detect_encoder_report(ffmpeg)
@@ -1879,6 +1925,25 @@ def produce_full_material(api, player, players, scan_result,
                  f"（{_reason}）")
         if recorder is not None:
             mode = "fps_attach"
+        elif single_pass:
+            # Lock onto the selected character BEFORE filming
+            # (Aimin 2026-12-14: キャラはちゃんと選ぶこと).
+            # No probe playback: that would replay the opening
+            # twice.  Follow is instead verified by the camera
+            # movement check inside the recording itself, and
+            # fixed-camera footage is discarded there.
+            progress(f"対象キャラにカメラ固定します："
+                     f"{_player_label(player)}")
+            try:
+                set_fps_attach_camera(api, player, progress)
+                mode = "fps_attach"
+            except RoastMaterialError as exc:
+                if str(exc) == "CANCELLED_NO_RETRY":
+                    raise
+                progress(f"FPSアタッチが使えませんでした：{exc}。"
+                         "俯瞰アタッチで固定します")
+                set_auto_overhead_camera(api, player, progress)
+                mode = "attach"
         else:
             mode = probe_camera_follow(api, player, segments[0],
                                        progress, stop=stop,
@@ -1896,6 +1961,8 @@ def produce_full_material(api, player, players, scan_result,
             clip = work / f"scene-{index:03d}.mp4"
             if recorder is not None:
                 recorder(api, player, segment, clip, progress, stop)
+                if on_poll is not None:
+                    on_poll(segment["end"])
                 methods.append("test")
             else:
                 base = filmed_duration
@@ -1909,27 +1976,61 @@ def produce_full_material(api, player, players, scan_result,
                     api, player, segment, clip, ffmpeg, ffprobe,
                     progress, stop=stop, mode=mode,
                     on_fraction=on_fraction, players=players,
-                    speed=speed))
+                    speed=speed, on_poll=on_poll))
             filmed_duration += segment["duration"]
             report_percent(filmed_duration / total_duration)
             if not clip.is_file() or clip.stat().st_size == 0:
                 raise RoastMaterialError(
                     f"分割{index + 1}のクリップが残りませんでした")
             clips.append(clip)
-            write_plan(work, material=material, events=events_path,
-                       segments=segments, scenes=scenes,
-                       player=player, match_length=match_length,
-                       clips=clips, mode="full",
-                       capture_speed=speed,
-                       scan_events=list(scan_result.events or []),
-                       timeline=list(
-                           getattr(scan_result, "timeline", [])
-                           or []))
+            write_plan(
+                work, material=material, events=events_path,
+                segments=segments, scenes=scenes,
+                player=player, match_length=match_length,
+                clips=clips, mode="full",
+                capture_speed=speed,
+                scan_events=list(
+                    collector.collected if collector is not None
+                    else scan_result.events or []),
+                timeline=list(
+                    collector.timeline if collector is not None
+                    else getattr(scan_result, "timeline", [])
+                    or []))
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
         except Exception:
             pass
+
+    if single_pass:
+        # Final cumulative fetch, then judge whether the
+        # simultaneous polls really saw the match.  If the
+        # game-side recording did not advance the live-client
+        # feed, fall back to a standalone scan (second pass)
+        # rather than ship an empty events JSON.
+        collector.poll(api, match_length)
+        progress(
+            f"同時スキャン結果：イベント{len(collector.collected)}件／"
+            f"タイムライン{len(collector.timeline)}件／"
+            f"再生位置の最大{collector.max_time_seen:.0f}秒"
+            f"（試合{match_length:.0f}秒）／"
+            f"ポーリング{collector.poll_count}回")
+        if collector.coverage_ok(match_length):
+            scan_result = collector.finish(match_length)
+            progress("スキャンと録画を同時に完了しました"
+                     "（再生は一度だけ）")
+        else:
+            progress("同時スキャンでイベントを取り切れませんでした"
+                     "（録画中にイベント取得が進まなかった可能性）。"
+                     "スキャンだけ追加で実行します")
+            from .replay_api import scan_match
+            scan_result = scan_match(api, stop=stop, speed=8.0)
+        scenes = extract_scenes(scan_result.events, player, players)
+        kills = sum(1 for s in scenes if s["kind"] == "kill")
+        deaths = sum(1 for s in scenes if s["kind"] == "death")
+        assists = sum(1 for s in scenes if s["kind"] == "assist")
+        progress(f"スキャン結果：{kills}キル{deaths}デス"
+                 f"{assists}アシスト（イベントJSONに記録します）")
 
     progress("素材動画を結合しています…")
     if progress_percent is not None:
@@ -1957,4 +2058,6 @@ def produce_full_material(api, player, players, scan_result,
             "folder": str(root), "scenes": len(scenes),
             "segments": len(segments), "test_mode": False,
             "mode": "full", "capture_speed": speed,
+            "single_pass": bool(single_pass),
+            "scan_result": scan_result,
             "kills": kills, "deaths": deaths, "assists": assists}

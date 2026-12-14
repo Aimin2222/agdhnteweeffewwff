@@ -284,7 +284,7 @@ class RoastMaterialApp:
         return 8.0
 
     def start_full_create(self):
-        """フル解説用: スキャン→試合全体を倍速撮影→出力。"""
+        """フル解説用: 選択キャラ固定＋スキャンと録画を同時実行。"""
         self.start_create(full_mode=True)
 
     def start_test_create(self):
@@ -306,9 +306,11 @@ class RoastMaterialApp:
         speed = self.capture_speed()
         if full_mode:
             confirm = (
-                "フル解説用に、スキャン後に試合全体を撮影します"
+                "フル解説用に、選んだキャラにカメラ固定して、"
+                "スキャンと録画を同時に行います（一度だけ再生）"
                 f"（{speed:g}倍速撮影、出力は等速に戻します。"
-                "動画時刻＝試合時刻）。"
+                "動画時刻＝試合時刻）。スキャン結果はイベント"
+                "JSONに記録します。"
                 "LoLのリプレイを開いたままにしてください。"
                 "\n続けますか？")
         elif test_mode:
@@ -332,7 +334,7 @@ class RoastMaterialApp:
         self.set_progress(0.0)
         self.status.set(
             "テスト作成中…（1場面だけ撮影）" if test_mode else
-            "フル解説素材を作成中…（スキャン→全試合撮影→出力）"
+            "フル解説素材を作成中…（キャラ固定＋スキャン・録画同時）"
             if full_mode else
             "作成中…（スキャン→撮影→出力、全自動）")
         player, players = self.selected, list(self.players)
@@ -346,7 +348,14 @@ class RoastMaterialApp:
             api = ReplayAPI()
             try:
                 result = scan_result
-                if result is None:
+                if full_mode and result is None:
+                    # Single pass: produce_full_material polls
+                    # events/timeline while recording, so no
+                    # separate scan playback happens here.
+                    self.messages.put(
+                        ("log", "スキャンと録画を同時に行います"
+                                "（選択キャラにカメラ固定）"))
+                elif result is None:
                     self.messages.put(
                         ("log", "スキャン中…（リプレイを8倍速で再生しています）"))
                     result = scan_match(
@@ -355,7 +364,8 @@ class RoastMaterialApp:
                             ("scan_progress", a)),
                         stop=self.stop)
                     self.messages.put(("scan_done_auto", result))
-                self.messages.put(("log", "撮影中…"))
+                if not full_mode:
+                    self.messages.put(("log", "撮影中…"))
                 if full_mode:
                     return produce_full_material(
                         api, player, players, result, output_dir,
@@ -464,6 +474,11 @@ class RoastMaterialApp:
                     self.status.set("保存先を選んで素材を作ってください")
                     self.append(self.scan_label.cget("text"))
                 elif tag == "produced":
+                    if data.get("scan_result") is not None:
+                        self.scan_result = data["scan_result"]
+                        self.scan_label.configure(
+                            text="スキャン完了："
+                            f"{len(self.scan_result.events)}件のイベント")
                     self.set_busy(False)
                     self.set_progress(100.0)
                     head = ("テスト素材（1場面）ができました"
