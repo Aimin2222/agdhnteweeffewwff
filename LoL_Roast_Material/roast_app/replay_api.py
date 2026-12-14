@@ -36,20 +36,33 @@ def _norm(name):
     return re.sub(r"\s+", "", str(name or "")).casefold()
 
 
+def split_riot_id(value):
+    """(game name, tag) from 'name#TAG' (tag may be '')."""
+    text = str(value or "").strip()
+    if "#" in text:
+        game, _, tag = text.partition("#")
+        return game.strip(), tag.strip()
+    return text, ""
+
+
 @dataclass
 class Player:
     """One player in the open replay (own shape, no montage types)."""
-    name: str = ""              # summoner name (event feed name)
+    name: str = ""              # summoner name as reported (may
+                                # carry a #TAG suffix)
     riot_id: str = ""
     champion: str = ""          # display champion name
     champion_raw: str = ""      # e.g. Aphelios (file naming)
     team: str = ""              # ORDER / CHAOS as reported
     selection_name: str = ""    # name the camera attaches by
+    game_name: str = ""         # name without the #TAG part
+    tag: str = ""               # Riot ID tag line ('' if none)
 
     def aliases(self):
         out = set()
         for value in (self.name, self.riot_id, self.champion,
-                      self.champion_raw, self.selection_name):
+                      self.champion_raw, self.selection_name,
+                      self.game_name):
             if value:
                 out.add(_norm(value))
                 if "#" in str(value):
@@ -192,16 +205,29 @@ def fetch_players(api, stop=None):
         if not name:
             continue
         champion = str(row.get("championName") or "")
+        # summonerName may carry a #TAG suffix ('ゆーとく#omti');
+        # the camera's selectionName rejects the tagged form
+        # (readback came back empty on the PC, 2026-12-14), so keep
+        # game name and tag separate and attach by the game name.
+        game_name, tag = split_riot_id(name)
+        riot_game = str(row.get("riotIdGameName") or "")
+        riot_tag = str(row.get("riotIdTagLine") or "")
+        if riot_game:
+            game_name = split_riot_id(riot_game)[0] or game_name
+        if riot_tag:
+            tag = riot_tag.lstrip("#")
+        riot_id = str(row.get("riotId") or "")
+        if not riot_id and game_name and tag:
+            riot_id = f"{game_name}#{tag}"
         players.append(Player(
             name=name,
-            riot_id=str(row.get("riotId") or row.get("riotIdGameName")
-                        or ""),
+            riot_id=riot_id,
             champion=champion or _champion_raw(row),
             champion_raw=_champion_raw(row),
             team=str(row.get("team") or ""),
-            # The camera attaches by summoner name in the replay UI
-            # (readback on the PC confirmed selectionName=<name>).
-            selection_name=name,
+            selection_name=game_name or name,
+            game_name=game_name,
+            tag=tag,
         ))
     if not players:
         raise ReplayApiError(
@@ -211,6 +237,21 @@ def fetch_players(api, stop=None):
     if len(players) != 10:
         warning = f"プレイヤーが{len(players)}人しか取得できませんでした"
     return players, warning
+
+
+def _event_key(event):
+    """Content identity of one event, ignoring EventID.
+
+    The event feed is cumulative for the replay session: seeking
+    back to 0 and replaying re-fires past events, and they can
+    come back under new EventIDs.  Keying by EventID alone then
+    counts the same kill two or three times (the PC scan showed
+    roughly tripled kill/assist counts on a re-scan).  The event
+    content itself (name, time, participants) is the identity.
+    """
+    body = {k: v for k, v in event.items() if k != "EventID"}
+    return json.dumps(body, ensure_ascii=False, sort_keys=True,
+                      default=str)
 
 
 def scan_match(api, progress=lambda *a: None, stop=None,
@@ -229,7 +270,12 @@ def scan_match(api, progress=lambda *a: None, stop=None,
     api.set_playback(time=0.0, paused=True, speed=1.0)
     _wait_seek_settled(api, stop=stop)
     api.set_playback(paused=False, speed=float(speed))
-    events_by_id = {}
+    events_by_key = {}
+
+    def collect():
+        for event in api.eventdata():
+            if isinstance(event, dict):
+                events_by_key.setdefault(_event_key(event), event)
     deadline = time.monotonic() + length / float(speed) + 180.0
     last_time = -1.0
     stalled_since = None
@@ -241,11 +287,7 @@ def scan_match(api, progress=lambda *a: None, stop=None,
                 raise ReplayApiError(
                     "スキャンがタイムアウトしました"
                     f"（再生位置 {last_time:.0f}/{length:.0f}秒）")
-            for event in api.eventdata():
-                if isinstance(event, dict):
-                    key = event.get("EventID")
-                    events_by_id[key if key is not None
-                                   else len(events_by_id)] = event
+            collect()
             pb = api.playback()
             t = float(pb.get("time") or 0)
             progress(min(100.0, 100.0 * t / length) if length else 0.0)
@@ -266,17 +308,13 @@ def scan_match(api, progress=lambda *a: None, stop=None,
             last_time = t
             time.sleep(poll_seconds)
         # Final cumulative fetch at the end of the match.
-        for event in api.eventdata():
-            if isinstance(event, dict):
-                key = event.get("EventID")
-                events_by_id[key if key is not None
-                               else len(events_by_id)] = event
+        collect()
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
         except Exception:
             pass
-    events = sorted(events_by_id.values(),
+    events = sorted(events_by_key.values(),
                     key=lambda e: float(e.get("EventTime") or 0))
     progress(100.0)
     return ScanResult(events=events, length=length, complete=True,

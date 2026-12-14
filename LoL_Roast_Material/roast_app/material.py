@@ -116,6 +116,20 @@ def extract_scenes(events, player, players):
             continue
         row["assisters"] = [str(a) for a in row["assisters"] if a]
         rows.append(row)
+    # The cumulative event feed can carry the same kill more than
+    # once (re-fired after a seek, under a new EventID); the same
+    # time + killer + victim + assisters is one scene, not two.
+    seen = set()
+    unique = []
+    for row in rows:
+        key = (round(row["time"], 3), _norm(row["killer"]),
+               _norm(row["victim"]),
+               tuple(sorted(_norm(a) for a in row["assisters"])))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(row)
+    rows = unique
     rows.sort(key=lambda r: r["time"])
 
     scenes = []
@@ -588,6 +602,35 @@ def _selection_name(player):
             or _field(player, "champion") or "")
 
 
+def _selection_candidates(player):
+    """Ordered selectionName candidates for the camera attach.
+
+    The tagged form ('ゆーとく#omti') was rejected by the client
+    (selectionName read back empty, PC test 2026-12-14), while
+    the bare game name ('ゆーとく') was accepted before.  Try
+    the game name first, then the tagged/full forms, then the
+    champion names as a last resort.
+    """
+    raw = []
+    for key in ("game_name", "selection_name", "name", "riot_id"):
+        value = str(_field(player, key) or "").strip()
+        if value:
+            raw.append(value.split("#")[0].strip())
+    for key in ("selection_name", "name", "riot_id"):
+        value = str(_field(player, key) or "").strip()
+        if value:
+            raw.append(value)
+    for key in ("champion_raw", "champion"):
+        value = str(_field(player, key) or "").strip()
+        if value:
+            raw.append(value)
+    out = []
+    for value in raw:
+        if value and _norm(value) not in {_norm(v) for v in out}:
+            out.append(value)
+    return out
+
+
 def _player_label(player):
     label = getattr(player, "label", None)
     if callable(label):
@@ -599,46 +642,59 @@ def _player_label(player):
 
 
 def set_auto_overhead_camera(api, player, progress=lambda line: None,
-                             attempts=3, interval=0.25):
+                             attempts=2, interval=0.25):
     """Attach the overhead (top) camera to the target; verify.
 
     cameraMode="top" + cameraAttached=True + selectionName +
     selectionOffset=0 is the replay's overhead auto-follow.
-    HUD stays visible.  Readback values are logged so the PC log
-    shows exactly what the client accepted.
+    HUD stays visible.  selectionName candidates are tried in
+    order (bare game name first -- the #TAG form read back
+    empty on the PC); a candidate is adopted only when the
+    readback confirms it.  Every rejection is logged with the
+    candidate and the readback values.
     """
-    selection = _selection_name(player)
-    if not selection:
+    candidates = _selection_candidates(player)
+    if not candidates:
         raise RoastMaterialError(
             "対象のカメラ追従名（selectionName）を決められませんでした")
-    aliases = _aliases(player) | {_norm(selection)}
+    aliases = _aliases(player) | {_norm(c) for c in candidates}
+    tried = []
     state = None
-    for attempt in range(max(1, attempts)):
-        api.set_render(selectionName=selection, cameraMode="top",
-                       cameraAttached=True,
-                       selectionOffset={"x": 0.0, "y": 0.0, "z": 0.0},
-                       interfaceAll=True, healthBarChampions=True)
-        if interval > 0:
-            time.sleep(interval)
-        state = api.render()
-        if (isinstance(state, dict)
-                and state.get("cameraMode") == "top"
-                and state.get("cameraAttached") is True
-                and isinstance(state.get("selectionName"), str)
-                and _norm(state["selectionName"]) in aliases):
-            progress(
-                f"オートカメラ（俯瞰）設定OK：{_player_label(player)}"
-                f"を追従（cameraMode={state.get('cameraMode')}／"
-                f"cameraAttached={state.get('cameraAttached')}／"
-                f"selectionName={state.get('selectionName')}／"
-                f"cameraPosition={state.get('cameraPosition')}）")
-            return state
+    for selection in candidates:
+        for _attempt in range(max(1, attempts)):
+            api.set_render(selectionName=selection, cameraMode="top",
+                           cameraAttached=True,
+                           selectionOffset={"x": 0.0, "y": 0.0,
+                                            "z": 0.0},
+                           interfaceAll=True,
+                           healthBarChampions=True)
+            if interval > 0:
+                time.sleep(interval)
+            state = api.render()
+            if (isinstance(state, dict)
+                    and state.get("cameraMode") == "top"
+                    and state.get("cameraAttached") is True
+                    and isinstance(state.get("selectionName"), str)
+                    and _norm(state["selectionName"]) in aliases):
+                progress(
+                    f"オートカメラ（俯瞰）設定OK：{_player_label(player)}"
+                    f"を追従（cameraMode={state.get('cameraMode')}／"
+                    f"cameraAttached={state.get('cameraAttached')}／"
+                    f"selectionName={state.get('selectionName')}／"
+                    f"cameraPosition={state.get('cameraPosition')}）")
+                return state
+        tried.append(
+            f"{selection}→selectionName="
+            f"{state.get('selectionName') if isinstance(state, dict) else state}")
+        progress(
+            "オートカメラ候補が通りませんでした："
+            f"selectionName={selection}／読み戻し "
+            f"cameraMode={state.get('cameraMode') if isinstance(state, dict) else '-'}／"
+            f"cameraAttached={state.get('cameraAttached') if isinstance(state, dict) else '-'}／"
+            f"selectionName={state.get('selectionName') if isinstance(state, dict) else '-'}")
     raise RoastMaterialError(
         "オートカメラ（俯瞰）で対象を追従する状態にできませんでした"
-        f"（cameraMode={state.get('cameraMode') if isinstance(state, dict) else state}"
-        f"／cameraAttached={state.get('cameraAttached') if isinstance(state, dict) else '-'}"
-        f"／selectionName={state.get('selectionName') if isinstance(state, dict) else '-'}）")
-
+        f"（試した候補：{'、'.join(tried)}）")
 
 def _wait_seek_settled(api, stop=None, timeout=20.0):
     from .replay_api import _wait_seek_settled as wait
