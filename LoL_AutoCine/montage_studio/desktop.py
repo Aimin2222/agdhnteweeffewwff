@@ -453,6 +453,8 @@ class Studio:
             value=beat_this_env.display_text())
         self._beat_setup_running=False
         self._beat_last_used=None
+        self._roast_running=False
+        self.roast_status=tk.StringVar(value="酷評素材：リプレイを読み込んで対象を選び、スキャンしてから押してください")
         # Main-screen music summary (step 4): filled automatically
         # when a song is selected.
         self.music_auto_status=tk.StringVar(
@@ -1305,6 +1307,18 @@ class Studio:
         self.simple_cancel_btn=ttk.Button(btns,text="停止予約",command=self.cancel,state="disabled")
         self.simple_cancel_btn.pack(side="left")
         ttk.Label(step5,textvariable=self.oneclick_status,wraplength=740).pack(anchor="w",pady=(2,0))
+        # fix59: roast-commentary material export.  The app only
+        # films kill/death/assist scenes + event JSON; Muse writes
+        # the roast from the footage in chat (no template/TTS here).
+        roast_row=ttk.Frame(step5);roast_row.pack(fill="x",pady=(8,0))
+        self.roast_btn=ttk.Button(
+            roast_row,text="酷評解説用ハイライト素材を作る（ROFL）",
+            command=self.start_roast_material)
+        self.roast_btn.pack(side="left",padx=(0,6))
+        ttk.Label(roast_row,
+            text="キル／デス／アシスト全場面を撮影して素材MP4＋イベントJSONを出します",
+            wraplength=520).pack(side="left")
+        ttk.Label(step5,textvariable=self.roast_status,wraplength=740).pack(anchor="w",pady=(2,0))
         # dor sync basis line (design 4.2 step 5): packed only while
         # the dor material is loaded; see _refresh_simple_material.
         self._simple_dor_sync_label=ttk.Label(step5,text="",wraplength=740)
@@ -2362,6 +2376,61 @@ class Studio:
             self.beat_setup_btn.configure(
                 text="Beat This!を導入（無料・約200MB超）",
                 state="normal")
+
+    def start_roast_material(self):
+        """Export kill/death/assist highlight material + event JSON.
+
+        fix59: no template script and no TTS in the app.  Aimin
+        drops the material MP4 and the JSON into the Muse,
+        which watches the footage and makes the voiced roast.
+        """
+        if self.running or self._roast_running or self._scanning:
+            return False
+        flow=self.replay_flow
+        if flow.selected is None or flow.scan_result is None:
+            messagebox.showwarning(
+                "酷評素材",
+                "リプレイを読み込んで対象を選び、スキャンしてから"
+                "押してください")
+            return False
+        output_dir=self.output_dir.get().strip()
+        if not output_dir:
+            messagebox.showwarning(
+                "酷評素材","保存先フォルダを選択してください")
+            return False
+        if not messagebox.askyesno(
+                "酷評素材の撮影",
+                "リプレイのカメラを対象追従に設定して、"
+                "キル／デス／アシスト全場面を撮影します。"
+                "LoLのリプレイを開いたままにしてください。\n"
+                "続けますか？"):
+            return False
+        self._roast_running=True
+        self.roast_btn.configure(state="disabled")
+        self.roast_status.set("酷評素材：撮影中…")
+        player=flow.selected
+        players=list(flow.players)
+        scan_result=flow.scan_result
+
+        def progress(line):
+            self.messages.put(("roast_progress",line))
+
+        def worker():
+            try:
+                from core.replay_api import ReplayAPI
+                from .roast_material import produce_material
+                api=ReplayAPI()
+                try:
+                    result=produce_material(
+                        api,player,players,scan_result,output_dir,
+                        progress=progress,stop=self.stop)
+                finally:
+                    api.close()
+                self.messages.put(("roast_done",result))
+            except Exception as e:
+                self.messages.put(("roast_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
+        return True
 
     def start_beat_this_setup(self):
         """One-click Beat This! setup in a worker thread.
@@ -4577,6 +4646,26 @@ class Studio:
                 self.append("従来推定で制作できます。"
                             "ボタンでもう一度試せます")
             self._refresh_beat_engine()
+        elif tag=="roast_progress":
+            self.roast_status.set(data);self.append(data)
+        elif tag=="roast_done":
+            self._roast_running=False
+            self.roast_btn.configure(state="normal")
+            msg=(f"酷評素材ができました：{data['kills']}キル"
+                 f"{data['deaths']}デス{data['assists']}アシスト／"
+                 f"{data['segments']}場面\n"
+                 f"素材MP4：{data['material']}\n"
+                 f"イベントJSON：{data['events']}\n"
+                 "この2つをClaudeチャットに投げてください。"
+                 "映像を見て酷評台本・声・字幕付き最終動画を作ります")
+            self.roast_status.set(msg);self.append(msg)
+            messagebox.showinfo("酷評素材",msg)
+        elif tag=="roast_failed":
+            self._roast_running=False
+            self.roast_btn.configure(state="normal")
+            self.roast_status.set(f"酷評素材に失敗しました：{data}")
+            self.append(f"酷評素材に失敗しました：{data}")
+            messagebox.showwarning("酷評素材",str(data))
         elif tag=="sync_detected":
             self._detecting=False
             pass
