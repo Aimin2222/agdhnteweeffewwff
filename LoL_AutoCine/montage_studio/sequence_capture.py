@@ -32,6 +32,12 @@ import os
 import time
 
 from core.camera import INTENSITY, CameraPlan, RigInfo
+from .camera_solver import (
+    ABSOLUTE_DISTANCE_FLOOR, CENTER_MARGIN_FRACTION,
+    KILL_DISTANCE_FLOOR, PITCH_MAX_DEG, PITCH_MIN_DEG,
+    REPLAYONLY_KILL_DISTANCE_FLOOR, camera_qa_gate,
+    choose_occlusion_yaw_offset, framing_required_distance,
+    occupancy_distance, subject_occupancy)
 
 __all__ = [
     "SEQUENCE_UNVERIFIED_NOTE_JA",
@@ -39,7 +45,6 @@ __all__ = [
     "DirectionalPlan",
     "SequenceApiProxy",
     "build_sequence_keyframes",
-    "limit_effective_distances",
     "choose_camera_curve_preset",
     "clear_sequence",
     "keyframe_smoothness",
@@ -51,6 +56,9 @@ __all__ = [
     "victim_focus_weight",
     "victim_max_focus_weight",
     "filter_trajectory_outliers",
+    "framing_required_distance", "occupancy_distance",
+    "subject_occupancy", "choose_occlusion_yaw_offset",
+    "camera_qa_gate",
     "framing_required_distance",
     "FINALE_SMOOTH_SIGMA_SECONDS",
 ]
@@ -525,306 +533,15 @@ VICTIM_FOCUS_SEPARATION_NEAR = 400.0
 VICTIM_FOCUS_SEPARATION_FAR = 900.0
 # Back-compat name: the weight when separation is unknown/close.
 VICTIM_MAX_FOCUS_WEIGHT = VICTIM_FOCUS_WEIGHT_NEAR
-VICTIM_DISTANCE_FREE_SEPARATION = 550.0  # fix58: was 350 (pullback stacked into zoom jump, PC 1013)
-VICTIM_DISTANCE_PER_UNIT = 1.0 / 1600.0  # fix58: was 1/900
-VICTIM_DISTANCE_MAX_FACTOR = 1.35  # fix58: was 1.9
 # Foreground occlusion (1610: trees/grass ate 30-50% of frame at
 # low elevation; 1055: camera buried in tree/wall, subject lost):
 # normal/replay-only takes never go below this.
-MIN_ELEVATION_DEG = 40.0  # fix59 A1: was 36 (fix58); 1055 anti-bury
-# fix54 kill push-in (other-AI harsh reviews: subject ~10% of
-# frame height at the kill, target 25-35%; but fix46's globally
-# closer distance was itself harshly rejected and reverted in
-# fix49).  So distance only closes around the kill itself:
-# full distance in travel, KILL_PUSH_IN_FACTOR at the kill,
-# eased in from 0.8s before, held to +0.5s, back out by +1.4s.
-# Victim pull-back still multiplies on top, so a separated
-# victim stays in frame.  Near the kill the elevation floor
-# also rises (occlusion: rock/terrain ate the subject in 2113).
-KILL_PUSH_IN_FACTOR = 0.82
-KILL_PUSH_IN_RAMP = (-1.6, -0.2)  # fix58: was (-0.8,-0.1), too abrupt stacked
-KILL_PUSH_IN_HOLD_END = 0.5
-KILL_PUSH_IN_OUT_END = 1.4
-KILL_OCCLUSION_ELEVATION_BONUS_DEG = 4.0  # fix59 A1: was 2 (kill floor ~44deg)
-
-
-def kill_push_in_weight(t, kill_time):
-    """0 in travel, 1 across the kill (smoothstep edges)."""
-    rel = float(t) - float(kill_time)
-    a, b = KILL_PUSH_IN_RAMP
-    if rel <= a or rel >= KILL_PUSH_IN_OUT_END:
-        return 0.0
-    if rel < b:
-        return _ease01((rel - a) / (b - a))
-    if rel <= KILL_PUSH_IN_HOLD_END:
-        return 1.0
-    return 1.0 - _ease01((rel - KILL_PUSH_IN_HOLD_END)
-                         / (KILL_PUSH_IN_OUT_END
-                            - KILL_PUSH_IN_HOLD_END))
-
-
-def kill_distance_factor(t, kill_times):
-    """Distance multiplier from the strongest nearby kill."""
-    weight = max((kill_push_in_weight(t, k) for k in kill_times),
-                 default=0.0)
-    return 1.0 - (1.0 - KILL_PUSH_IN_FACTOR) * weight, weight
-
-
-# fix58 composite distance limiter (PC 1013 camera bug): five or
-# six eased multipliers stack (core descent, DirectionalPlan
-# dist, victim pullback, kill push-in, scene zoom, preset
-# dist_end) and their product changed by -42% in 0.5s mid-shot.
-# Whatever the individual curves do, the COMPOSITE effective
-# distance may not change faster than this log rate, and the
-# shot may not start more than this ratio farther than the kill
-# framing (subject was ~9% of frame height at shot start).
-DISTANCE_LOG_RATE_MAX = 0.25       # fix59 A5: was 0.35 |d ln d / dt|/s
-START_KILL_DISTANCE_RATIO_MAX = 1.25  # fix59 A5: was 1.35
-# fix59 A2 anti-bury distance floor at the kill: the composite
-# effective distance may not close below this around a kill, so
-# the camera cannot end up inside the tree/wall next to the
-# subject (1055).  Replay-only takes are framed closer by
-# design, so their floor is slightly lower; live_capture passes
-# it explicitly for "-replayonly" entries.
-KILL_DISTANCE_FLOOR = 720.0
-REPLAYONLY_KILL_DISTANCE_FLOOR = 700.0
-# Absolute floor at every key (external review, ~700-750;
-# deliberately NOT 1100 -- the subject is already only
-# 5-15% of frame height, so a higher floor would shrink it
-# further).  No keyframe may close inside 700 units, kill
-# or not, so the camera cannot sit inside foreground
-# geometry during travel either.
-ABSOLUTE_DISTANCE_FLOOR = 700.0
-# Look-at height offset: aim at chest height (+110 units)
-# instead of the ground point, so the champion sits centred
-# rather than in the upper half of frame.  Applied to the
-# rotation aim point only; camera position/elevation floor
-# are unchanged.
-FOCUS_HEIGHT_OFFSET = 100.0
-# Absolute camera height floor (offset y) for normal-height
-# takes, separate from the elevation floor: at the 720 kill
-# distance / 44deg the offset height is only ~500, inside
-# tree-canopy height.  900-1000 (one review) is geometrically
-# incompatible with the 720 floor + occupancy (it would force
-# distance >1250 or elevation >60deg), so 550 is the safe
-# subset: kill elevation rises to ~49deg at 720 distance.
-# Explicit low-angle takes (min_elevation_deg=None) are
-# exempt; their floor belongs to the multiangle params.
-MIN_CAM_HEIGHT_ABS = 550.0
-# Narrow-FOV option: cap FOV at this and scale distance by
-# tan(fov/2)/tan(cap/2) so framing/occupancy are unchanged
-# while the camera sits farther from foreground geometry.
+MIN_ELEVATION_DEG = 40.0
 NARROW_FOV_DEG = 45.0
-# Full floor across this window (seconds rel. kill); outside it
-# the floor decays at the distance log-rate limit, so enforcing
-# it can never itself create a zoom jump.
-KILL_DISTANCE_FLOOR_HOLD = (-0.5, 0.5)
-# fix59 A6: orbit/yaw rate cap for sequence keyframes.  Normal
-# orbiting is a few deg/s; 25 deg/s only bites on pathological
-# sweeps / target dashes that read as a spin (1055).
-YAW_RATE_MAX_DEG_PER_SEC = 25.0
-# fix59 A7 camera stillness across the kill: inside +-0.25s the
-# distance and yaw change rates are reduced well below the
-# general caps, so the kill moment itself is settled.
-KILL_STILLNESS_HALF_WINDOW = 0.25
-KILL_STILLNESS_DISTANCE_LOG_RATE_MAX = 0.08
-KILL_STILLNESS_YAW_RATE_MAX_DEG_PER_SEC = 8.0
-# External-review additions (fix59): screen-space framing
-# solve + occupancy targets.  Hero and victim are projected
-# onto the camera right/up axes and the distance is pulled
-# back (never pushed in) so both stay inside the inner 80%
-# of the frame -- this is also the spread-based dynamic
-# distance clamp: multiplied distance factors (dist_scale x
-# preset x kill push-in) can no longer close the camera past
-# what the hero-victim spread allows.  Occupancy targets are
-# recorded in diagnostics as estimates only: at the 720 kill
-# floor with a ~190-unit champion they are not reachable by
-# closing in, and anti-bury wins that trade-off.
-FRAMING_INNER_FRACTION = 0.8
-FRAMING_SOLVE_MAX_FACTOR = 1.6
-FRAMING_SUBJECT_RADIUS = 90.0
-FRAME_ASPECT = 16.0 / 9.0
-SUBJECT_HEIGHT_UNITS = 190.0
-OCCUPANCY_TARGET_NORMAL = (0.25, 0.35)
-OCCUPANCY_TARGET_KILL = (0.35, 0.45)
-CENTER_OFFSET_TARGET_MAX = 0.05
-# Elevation / look-at rate caps on the final keyframes
-# (yaw caps are above).  Stillness-window values apply
-# within +-0.25s of a kill.
-ELEVATION_RATE_MAX_DEG_PER_SEC = 15.0
-KILL_STILLNESS_ELEVATION_RATE_MAX_DEG_PER_SEC = 5.0
-LOOK_AT_OFFSET_RATE_MAX_UNITS_PER_SEC = 600.0
-KILL_STILLNESS_LOOK_AT_OFFSET_RATE_MAX_UNITS_PER_SEC = 250.0
-# fix58: sequence-path FOV bonus (conventional keeps +8 in core).
+# fix58 sequence-only FOV bonus (conventional path keeps +8);
+# fix60 rewrite dropped the constant but make_camera_plan
+# still referenced it (NameError on every plan build).
 SEQUENCE_FOV_BONUS = 2.0
-
-
-def _interval_rates(times, kill_times):
-    """Per-interval distance log-rate caps (fix59 A7).
-
-    ``rates[i]`` caps the change between key i-1 and key i.
-    Inside the kill stillness window (+-0.25s, judged by the
-    interval midpoint) the cap drops to the stillness rate;
-    everywhere else it is the general A5 cap."""
-    kills = [float(k) for k in (kill_times or ())]
-    rates = []
-    for i in range(1, len(times)):
-        mid = 0.5 * (times[i - 1] + times[i])
-        if any(abs(mid - k) <= KILL_STILLNESS_HALF_WINDOW
-               for k in kills):
-            rates.append(KILL_STILLNESS_DISTANCE_LOG_RATE_MAX)
-        else:
-            rates.append(DISTANCE_LOG_RATE_MAX)
-    return rates
-
-
-def _limit_log_distance(times, logd, rate):
-    """Largest rate-limited minorant of logd (forward-backward).
-
-    Forward pass caps rises, backward pass caps falls by
-    starting the descent earlier; values only ever move down,
-    so a sudden zoom-in becomes an earlier, gentler close-in
-    and the kill framing itself is preserved.  ``rate`` is a
-    scalar cap or a per-interval cap list (fix59 A7 stillness).
-    """
-    if isinstance(rate, (list, tuple)):
-        rates = list(rate)
-    else:
-        rates = [float(rate)] * max(0, len(logd) - 1)
-    y = list(logd)
-    for i in range(1, len(y)):
-        cap = y[i - 1] + rates[i - 1] * (times[i] - times[i - 1])
-        if y[i] > cap:
-            y[i] = cap
-    for i in range(len(y) - 2, -1, -1):
-        cap = y[i + 1] + rates[i] * (times[i + 1] - times[i])
-        if y[i] > cap:
-            y[i] = cap
-    return y
-
-
-def _smooth_log_distance(logd):
-    """One light [1,2,1]/4 pass (endpoints unchanged)."""
-    if len(logd) < 3:
-        return list(logd)
-    out = list(logd)
-    for i in range(1, len(logd) - 1):
-        out[i] = (logd[i - 1] + 2.0 * logd[i] + logd[i + 1]) / 4.0
-    return out
-
-
-def _kill_floor_log(times, kills, floor):
-    """Log-distance floor profile around each kill (fix59 A2).
-
-    Full ``floor`` across KILL_DISTANCE_FLOOR_HOLD, decaying
-    outside it at DISTANCE_LOG_RATE_MAX in log space.  The
-    profile is flat inside the stillness window and never
-    slopes faster than the interval rate caps, so taking
-    max(limited, profile) keeps the composite rate-limited
-    (max of two functions obeying the same slope caps)."""
-    log_floor = math.log(floor)
-    lo, hi = KILL_DISTANCE_FLOOR_HOLD
-    profile = []
-    for t in times:
-        best = None
-        for kill in kills:
-            rel = t - kill
-            outside = max(lo - rel, rel - hi, 0.0)
-            value = log_floor - DISTANCE_LOG_RATE_MAX * outside
-            best = value if best is None else max(best, value)
-        profile.append(best)
-    return profile
-
-
-def limit_effective_distances(times, distances, kill_times=None,
-                              kill_distance_floor=KILL_DISTANCE_FLOOR,
-                              absolute_distance_floor=ABSOLUTE_DISTANCE_FLOOR):
-    """Rate-limit composite effective distances (fix58/59).
-
-    Returns (limited_distances, diagnostics dict).  Enforces
-    |d ln d/dt| <= DISTANCE_LOG_RATE_MAX (fix59 A5, reduced to
-    the stillness rate within +-0.25s of a kill, A7) and, when
-    kill times are given, start/kill distance ratio <=
-    START_KILL_DISTANCE_RATIO_MAX by lowering the pre-kill
-    distances (never by pushing the kill framing out), plus
-    the A2 kill-time distance floor: near a kill the effective
-    distance is raised to at least ``kill_distance_floor``
-    (720 normal / 700 replay-only; None or <=0 disables).
-    """
-    times = [float(t) for t in times]
-    dist = [max(1.0, float(d)) for d in distances]
-    if len(times) != len(dist) or not dist:
-        raise ValueError("times/distances length mismatch")
-    kills = [float(k) for k in (kill_times or ())
-             if times[0] - 1e-9 <= float(k) <= times[-1] + 1e-9]
-    rates = _interval_rates(times, kills)
-    logd = [math.log(d) for d in dist]
-    logd = _limit_log_distance(times, logd, rates)
-    logd = _smooth_log_distance(logd)
-    logd = _limit_log_distance(times, logd, rates)
-    kill_index = None
-    if kills:
-        kill_index = min(range(len(times)),
-                         key=lambda i: abs(times[i] - kills[0]))
-        for _ in range(2):
-            cap = logd[kill_index] + math.log(
-                START_KILL_DISTANCE_RATIO_MAX)
-            capped = [min(v, cap) if times[i] <= kills[0] else v
-                      for i, v in enumerate(logd)]
-            logd = _limit_log_distance(times, capped, rates)
-    floor = None
-    floor_applied_keys = 0
-    absolute_floor = None
-    if absolute_distance_floor:
-        try:
-            absolute_value = float(absolute_distance_floor)
-        except (TypeError, ValueError):
-            absolute_value = 0.0
-        if absolute_value > 0 and math.isfinite(absolute_value):
-            absolute_floor = absolute_value
-            log_absolute = math.log(absolute_floor)
-            logd = [max(v, log_absolute) for v in logd]
-    if kills and kill_distance_floor:
-        try:
-            floor_value = float(kill_distance_floor)
-        except (TypeError, ValueError):
-            floor_value = 0.0
-        if floor_value > 0 and math.isfinite(floor_value):
-            floor = floor_value
-            profile = _kill_floor_log(times, kills, floor)
-            raised = []
-            for value, minimum in zip(logd, profile):
-                if minimum is not None and value < minimum:
-                    floor_applied_keys += 1
-                    raised.append(minimum)
-                else:
-                    raised.append(value)
-            logd = raised
-    limited = [math.exp(v) for v in logd]
-    max_rate = 0.0
-    for i in range(1, len(times)):
-        dt = times[i] - times[i - 1]
-        if dt > 0:
-            max_rate = max(max_rate,
-                           abs(logd[i] - logd[i - 1]) / dt)
-    diag = {
-        "effective_distance_start": round(limited[0], 1),
-        "effective_distance_kill": (
-            round(limited[kill_index], 1)
-            if kill_index is not None else None),
-        "effective_distance_min": round(min(limited), 1),
-        "effective_distance_max_log_rate": round(max_rate, 4),
-        "start_kill_distance_ratio": (
-            round(limited[0] / limited[kill_index], 4)
-            if kill_index is not None else None),
-        "distance_log_rate_max": DISTANCE_LOG_RATE_MAX,
-        "kill_stillness_distance_log_rate_max":
-            KILL_STILLNESS_DISTANCE_LOG_RATE_MAX,
-        "kill_distance_floor": floor,
-        "kill_distance_floor_applied_keys": floor_applied_keys,
-        "absolute_distance_floor": absolute_floor,
-    }
-    return limited, diag
 
 
 def _ease01(u):
@@ -870,35 +587,6 @@ def victim_focus_weight(t, kill_time, separation=None):
                          - VICTIM_FOCUS_HOLD_END)))
 
 
-def victim_distance_factor(separation, weight):
-    """Pull-back factor so both champions fit at the kill."""
-    extra = max(0.0, float(separation)
-                - VICTIM_DISTANCE_FREE_SEPARATION)
-    full = min(VICTIM_DISTANCE_MAX_FACTOR,
-               1.0 + extra * VICTIM_DISTANCE_PER_UNIT)
-    share = max(0.0, min(1.0, weight / VICTIM_MAX_FOCUS_WEIGHT))
-    return 1.0 + (full - 1.0) * share
-
-
-def _raise_elevation(offset, min_deg):
-    """Raise offset elevation to min_deg, preserving magnitude."""
-    if not min_deg:
-        return offset
-    x, y, z = offset
-    magnitude = math.sqrt(x * x + y * y + z * z)
-    horizontal = math.hypot(x, z)
-    if magnitude <= 0 or horizontal <= 1e-9:
-        return offset
-    elev = math.degrees(math.atan2(y, horizontal))
-    if elev >= min_deg:
-        return offset
-    rad = math.radians(min_deg)
-    new_horizontal = magnitude * math.cos(rad)
-    return (x * new_horizontal / horizontal,
-            magnitude * math.sin(rad),
-            z * new_horizontal / horizontal)
-
-
 def victim_framing_stats(samples, victim_tracks):
     """Separation at each kill for diagnostics/log (pure)."""
     if not victim_tracks:
@@ -913,260 +601,10 @@ def victim_framing_stats(samples, victim_tracks):
             "kill_time": round(float(kill_time), 3),
             "separation": round(sep, 1),
             "focus_weight": round(victim_max_focus_weight(sep), 3),
-            "distance_factor": round(
-                victim_distance_factor(
-                    sep, victim_max_focus_weight(sep)), 3),
+            "distance_factor": 1.0,
         })
     return {"victim_tracks": len(rows), "kills": rows}
 
-
-
-def _yaw_interval_caps(times, kill_times):
-    """Per-interval yaw caps in degrees (fix59 A6/A7).
-
-    ``caps[i]`` bounds |yaw[i+1]-yaw[i]|: 25 deg/s generally,
-    8 deg/s for intervals whose midpoint is within +-0.25s of
-    a kill (camera stillness across the kill moment)."""
-    kills = [float(k) for k in (kill_times or ())]
-    caps = []
-    for i in range(len(times) - 1):
-        dt = max(0.0, times[i + 1] - times[i])
-        mid = 0.5 * (times[i] + times[i + 1])
-        rate = (KILL_STILLNESS_YAW_RATE_MAX_DEG_PER_SEC
-                if any(abs(mid - k) <= KILL_STILLNESS_HALF_WINDOW
-                       for k in kills)
-                else YAW_RATE_MAX_DEG_PER_SEC)
-        caps.append(rate * dt)
-    return caps
-
-
-def _limit_angle_steps(values, caps):
-    """Slope-limit an angle series to per-interval step caps.
-
-    Average of the greatest cap-Lipschitz minorant and the
-    smallest cap-Lipschitz majorant (forward-backward envelope
-    passes, same construction as _limit_log_distance).  Both
-    envelopes obey every interval cap, so their average does
-    too; a sustained over-fast sweep becomes a centred
-    cap-rate sweep with reduced total travel, and a single
-    jump becomes a ramp spread over neighbouring keys.
-    Returns (limited, max_step_deg)."""
-    y = [float(v) for v in values]
-    if len(y) < 2:
-        return y, 0.0
-    upper = list(y)   # minorant: only ever moves down
-    for i in range(1, len(y)):
-        upper[i] = min(upper[i], upper[i - 1] + caps[i - 1])
-    for i in range(len(y) - 2, -1, -1):
-        upper[i] = min(upper[i], upper[i + 1] + caps[i])
-    lower = list(y)   # majorant: only ever moves up
-    for i in range(1, len(y)):
-        lower[i] = max(lower[i], lower[i - 1] - caps[i - 1])
-    for i in range(len(y) - 2, -1, -1):
-        lower[i] = max(lower[i], lower[i + 1] - caps[i])
-    limited = [0.5 * (a + b) for a, b in zip(upper, lower)]
-    max_step = max((abs(limited[i + 1] - limited[i])
-                    for i in range(len(limited) - 1)), default=0.0)
-    return limited, max_step
-
-
-def _limit_offset_yaw(times, offsets, kill_times):
-    """Cap orbit (offset azimuth) rate by rotating offsets.
-
-    Azimuth is atan2(x, z) of the focus-relative offset; each
-    offset is rotated horizontally to the limited azimuth,
-    preserving distance and elevation exactly.  Returns
-    (offsets, diagnostics) with the measured max yaw rate of
-    the limited keys.  Offsets with no horizontal component
-    (camera straight overhead) keep their azimuth slot from
-    the neighbours and are left unrotated."""
-    if len(offsets) < 2:
-        return list(offsets), {}
-    azimuths = []
-    last = 0.0
-    for x, _y, z in offsets:
-        if math.hypot(x, z) > 1e-9:
-            last = math.degrees(math.atan2(x, z))
-        azimuths.append(last)
-    azimuths = _unwrap_degrees(azimuths)
-    caps = _yaw_interval_caps(times, kill_times)
-    limited, _max_step = _limit_angle_steps(azimuths, caps)
-    out = []
-    for (x, y, z), before, after in zip(offsets, azimuths, limited):
-        horizontal = math.hypot(x, z)
-        if horizontal <= 1e-9 or abs(after - before) <= 1e-12:
-            out.append((x, y, z))
-            continue
-        rad = math.radians(after)
-        out.append((horizontal * math.sin(rad), y,
-                    horizontal * math.cos(rad)))
-    max_rate = 0.0
-    for i in range(len(times) - 1):
-        dt = times[i + 1] - times[i]
-        if dt > 0:
-            max_rate = max(max_rate,
-                           abs(limited[i + 1] - limited[i]) / dt)
-    diag = {
-        "yaw_rate_max_deg_per_sec": round(max_rate, 3),
-        "yaw_rate_cap_deg_per_sec": YAW_RATE_MAX_DEG_PER_SEC,
-        "kill_stillness_yaw_rate_cap_deg_per_sec":
-            KILL_STILLNESS_YAW_RATE_MAX_DEG_PER_SEC,
-    }
-    return out, diag
-
-
-def framing_required_distance(offset, focus, points, fov_deg):
-    """Distance so every point stays in the inner frame.
-
-    Screen-space solve (fix59): project each point (hero /
-    victim) relative to the focus onto the camera right/up
-    axes implied by ``offset``; with vertical FOV ``fov_deg``
-    and 16:9 aspect, |NDC| <= FRAMING_INNER_FRACTION needs
-    distance >= (|lateral| + subject radius) /
-    (inner * tan(half-FOV)) per axis.  Returns the largest
-    required distance over points/axes, or 0 when there is
-    nothing to frame.  Depth differences along the view axis
-    are ignored (points are near the focus plane), which is
-    conservative enough at montage distances."""
-    norm = math.sqrt(sum(c * c for c in offset))
-    if norm <= 1e-9 or not points:
-        return 0.0
-    forward = tuple(-c / norm for c in offset)
-    # right = forward x world-up; degenerate when looking
-    # straight down, then any horizontal axis will do.
-    right = (forward[1] * 0.0 - forward[2] * 1.0,
-             forward[2] * 0.0 - forward[0] * 0.0,
-             forward[0] * 1.0 - forward[1] * 0.0)
-    right_norm = math.hypot(right[0], right[2])
-    if right_norm <= 1e-9:
-        right = (1.0, 0.0, 0.0)
-        right_norm = 1.0
-    right = (right[0] / right_norm, 0.0, right[2] / right_norm)
-    up = (right[1] * forward[2] - right[2] * forward[1],
-          right[2] * forward[0] - right[0] * forward[2],
-          right[0] * forward[1] - right[1] * forward[0])
-    try:
-        fov = float(fov_deg)
-    except (TypeError, ValueError):
-        fov = 60.0
-    if not math.isfinite(fov) or fov <= 1.0 or fov >= 179.0:
-        fov = 60.0
-    tan_v = math.tan(math.radians(fov) / 2.0)
-    tan_h = tan_v * FRAME_ASPECT
-    required = 0.0
-    for point in points:
-        rel = tuple(point[a] - focus[a] for a in range(3))
-        lateral = abs(sum(rel[a] * right[a] for a in range(3)))
-        vertical = abs(sum(rel[a] * up[a] for a in range(3)))
-        required = max(
-            required,
-            (lateral + FRAMING_SUBJECT_RADIUS)
-            / (FRAMING_INNER_FRACTION * tan_h),
-            (vertical + FRAMING_SUBJECT_RADIUS)
-            / (FRAMING_INNER_FRACTION * tan_v))
-    return required
-
-
-def _rate_caps(times, kill_times, normal_rate, stillness_rate):
-    """Per-interval caps for a rate that drops near kills."""
-    kills = [float(k) for k in (kill_times or ())]
-    caps = []
-    for i in range(len(times) - 1):
-        dt = max(0.0, times[i + 1] - times[i])
-        mid = 0.5 * (times[i] + times[i + 1])
-        rate = (stillness_rate
-                if any(abs(mid - k) <= KILL_STILLNESS_HALF_WINDOW
-                       for k in kills)
-                else normal_rate)
-        caps.append(rate * dt)
-    return caps
-
-
-def _limit_offset_elevation(times, offsets, kill_times,
-                            min_elevations=None):
-    """Cap offset elevation rate, preserving azimuth/distance.
-
-    Elevation series is slope-limited with the envelope
-    average (15 deg/s, 5 deg/s in the stillness window),
-    then re-raised to each key's elevation floor so the
-    anti-bury guarantee survives limiting.  Returns
-    (offsets, diagnostics)."""
-    if len(offsets) < 2:
-        return list(offsets), {}
-    elevations = []
-    for x, y, z in offsets:
-        elevations.append(math.degrees(
-            math.atan2(y, math.hypot(x, z))))
-    caps = _rate_caps(times, kill_times,
-                      ELEVATION_RATE_MAX_DEG_PER_SEC,
-                      KILL_STILLNESS_ELEVATION_RATE_MAX_DEG_PER_SEC)
-    limited, _step = _limit_angle_steps(elevations, caps)
-    out = []
-    for i, (x, y, z) in enumerate(offsets):
-        floor = (min_elevations[i]
-                 if min_elevations and i < len(min_elevations)
-                 else None)
-        elev = limited[i]
-        if floor:
-            elev = max(elev, float(floor))
-        if abs(elev - elevations[i]) <= 1e-12:
-            out.append((x, y, z))
-            continue
-        norm = math.sqrt(x * x + y * y + z * z)
-        horizontal = math.hypot(x, z)
-        if norm <= 1e-9 or horizontal <= 1e-9:
-            out.append((x, y, z))
-            continue
-        rad = math.radians(elev)
-        new_horizontal = norm * math.cos(rad)
-        out.append((x * new_horizontal / horizontal,
-                    norm * math.sin(rad),
-                    z * new_horizontal / horizontal))
-    max_rate = 0.0
-    final = [math.degrees(math.atan2(o[1], math.hypot(o[0], o[2])))
-             for o in out]
-    for i in range(len(times) - 1):
-        dt = times[i + 1] - times[i]
-        if dt > 0:
-            max_rate = max(max_rate,
-                           abs(final[i + 1] - final[i]) / dt)
-    return out, {
-        "elevation_rate_max_deg_per_sec": round(max_rate, 3),
-        "elevation_rate_cap_deg_per_sec":
-            ELEVATION_RATE_MAX_DEG_PER_SEC,
-    }
-
-
-def _limit_focus_offsets(times, targets, focus_points, kill_times):
-    """Cap look-at (focus-minus-target) offset rate.
-
-    The focus must follow the target, so only the victim
-    shift component is limited (600 units/s, 250 in the
-    stillness window, componentwise envelope average).
-    Returns (focus_points, max_offset_rate)."""
-    if len(focus_points) < 2:
-        return list(focus_points), 0.0
-    caps = _rate_caps(
-        times, kill_times,
-        LOOK_AT_OFFSET_RATE_MAX_UNITS_PER_SEC,
-        KILL_STILLNESS_LOOK_AT_OFFSET_RATE_MAX_UNITS_PER_SEC)
-    columns = []
-    for axis in range(3):
-        values = [focus_points[i][axis] - targets[i][axis]
-                  for i in range(len(times))]
-        limited, _step = _limit_angle_steps(values, caps)
-        columns.append(limited)
-    out = [tuple(targets[i][a] + columns[a][i] for a in range(3))
-           for i in range(len(times))]
-    max_rate = 0.0
-    for i in range(len(times) - 1):
-        dt = times[i + 1] - times[i]
-        if dt > 0:
-            delta = math.sqrt(sum(
-                (columns[a][i + 1] - columns[a][i]) ** 2
-                for a in range(3)))
-            max_rate = max(max_rate, delta / dt)
-    return out, max_rate
 
 
 def filter_trajectory_outliers(samples, spike_distance=500.0):
@@ -1212,36 +650,17 @@ def build_sequence_keyframes(samples, plan, start, end,
                              kill_distance_floor=KILL_DISTANCE_FLOOR,
                              narrow_fov_deg=None,
                              distance_scale=1.0) -> dict:
-    """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
+    """fix60: subject-relative spherical solver (camera_solver).
 
-    ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
-    ``plan`` は ``offset_at(t) -> (x, y, z)`` / ``rotation_at(t) -> dict|None``
-    / ``fov_at(t) -> float`` を持つ CameraPlan 互換オブジェクト。
-    ``start``..``end``（試合時刻・秒）を ``step`` 刻み（既定 1/30 秒）
-    で絶対座標化する。対象位置は等間隔格子＋零位相ガウス平滑化＋
-    Catmull-Rom の C1 曲線で評価し（範囲外は端でクランプ）、
-    最終的な位置・回転・FOV キーにも弱い零位相平滑化をかけて
-    計画側の折れ（キュー窓・シーンキー接合）が速度の段差として
-    ゲーム側へ渡らないようにする。回転は +-360 度の巻き戻しを
-    解いてから平滑化する（yaw が 179 -> -179 と跳ぶキー列は
-    ゲーム側補間で逆回転になる）。``rotation_at`` が None の時刻は
-    回転キーフレームを省く（全時刻 None なら cameraRotation は
-    空リスト）。blend は両端キーだけ "smoothStep"（ショット境界の
-    イーズイン／アウト）、中間キーは "linear"。全キー smoothStep
-    だと区間ごとに速度が 0→最大→0 と脈打ち、それ自体がばらつきの
-    原因になる（PC診断 2026-12-12: 加速度平均 3.0〜4.1、jump
-    6/34、反転率 21%）。playbackSpeed は 1.0 固定（開始・終了の
-    2 点、定数なので blend は無関係）。
-
-    ``preset`` は fix41 のカメラ曲線プリセット名
-    （CAMERA_CURVE_PRESETS、None は "standard"＝従来パラメータ）。
-    平滑化 sigma・距離の寄り／引き・FOV 振幅に反映される。
-    ``smooth_sigma`` を明示した場合は対象軌道 sigma だけ
-    プリセットより優先する（従来呼び出し互換）。
-
-    サンプル 2 点未満・時刻が単調増加でない・非有限値・
-    未知のプリセット名は ValueError。
-    """
+    Desired offsets come from the plan; the solver clamps
+    pitch/occupancy/margin, smooths yaw/pitch/log-distance with
+    rate caps, and computes rotation analytically look-at chest
+    height every key.  First key is the solved pose direct-set
+    (blend linear, no ease from a previous cut pose).  QA gate
+    failure triggers one re-solve with safer params (pitch +8,
+    next occlusion yaw candidate); the better result is kept and
+    violations are recorded, never silently passed."""
+    from .camera_solver import camera_qa_gate, solve_camera
     start = _finite_float(start, "start")
     end = _finite_float(end, "end")
     step = _finite_float(step, "step")
@@ -1255,372 +674,169 @@ def build_sequence_keyframes(samples, plan, start, end,
             f"カメラ曲線プリセットが不正です: {preset!r}"
             f"（{sorted(CAMERA_CURVE_PRESETS)} のどれか）")
     curve_preset = CAMERA_CURVE_PRESETS[preset_name]
-    curve = _TargetCurve(
-        samples,
-        sigma=(curve_preset["target_sigma"] if smooth_sigma is None
-               else smooth_sigma))
-    # fix48: [(kill_time, victim_samples), ...] optional.
-    victim_curves = []
-    for kill_time, track in (victim_tracks or ()):
-        victim_curves.append((
-            _finite_float(kill_time, "kill_time"),
-            _TargetCurve(
-                track,
-                sigma=(curve_preset["target_sigma"]
-                       if smooth_sigma is None else smooth_sigma))))
-
+    sigma = (curve_preset["target_sigma"] if smooth_sigma is None
+             else smooth_sigma)
+    curve = _TargetCurve(samples, sigma=sigma)
+    victim_curves = [(_finite_float(kt, "kill_time"),
+                      _TargetCurve(track, sigma=sigma))
+                     for kt, track in (victim_tracks or ())]
     count = int(math.floor((end - start) / step + 1e-9))
     key_times = [start + i * step for i in range(count + 1)]
     if end - key_times[-1] > 1e-9:
         key_times.append(end)
     else:
         key_times[-1] = end
-
-    def blend(index, total):
-        # Ease only at the shot boundaries; interior keys stay
-        # linear so velocity does not pulse every step interval.
-        return "smoothStep" if index in (0, total - 1) else "linear"
-
-    focus_points = []
-    targets = []
-    min_elevations = []
-    framing_solve_max_factor = 1.0
-    framing_required_max = 0.0
-    offsets = []
-    plan_rotations = {}         # key_index -> vec3 (plan's own)
-    raw_fovs = []
-    # fix58: aim rotation at the focus whenever framing was
-    # adjusted here (victim / elevation floor / kill push-in).
-    aim_at_focus = bool(victim_curves or min_elevation_deg
-                        or kill_times)
+    targets, focus_points, offsets, fovs = [], [], [], []
+    framing_points, victim_points = [], []
     dist_end = curve_preset["dist_end"]
-    for index, t in enumerate(key_times):
+    for t in key_times:
         target = curve.at(t)
         offset = _finite_vec3(plan.offset_at(t), f"offset_at({t})")
         fov = _finite_float(plan.fov_at(t), f"fov_at({t})")
         if distance_scale and float(distance_scale) != 1.0:
-            offset = tuple(v * float(distance_scale)
-                           for v in offset)
+            offset = tuple(v * float(distance_scale) for v in offset)
         if narrow_fov_deg and fov > float(narrow_fov_deg):
-            # Longer distance, same framing (see constants).
             scale = (math.tan(math.radians(fov) / 2.0)
                      / math.tan(math.radians(
                          float(narrow_fov_deg)) / 2.0))
             offset = tuple(v * scale for v in offset)
             fov = float(narrow_fov_deg)
         if dist_end != 1.0:
-            # fix41 preset distance shaping: quintic ease from
-            # 1.0 to dist_end, so push-in / pull-back starts
-            # and ends with zero added velocity.
             u = (t - start) / (end - start)
             factor = 1.0 + (dist_end - 1.0) * _ease5(u)
             offset = tuple(v * factor for v in offset)
-        # fix48 victim framing + foreground-occlusion floor.
         focus = target
-        dist_factor = 1.0
-        framing_points = [target]
-        framing_share = 0.0
+        points = [target]
+        victim_point = None
         for kill_time, victim_curve in victim_curves:
             victim = victim_curve.at(t)
             separation = math.sqrt(sum(
                 (target[a] - victim[a]) ** 2 for a in range(3)))
-            # fix59 A4: weight grows with separation.
             weight = victim_focus_weight(t, kill_time, separation)
             if weight <= 0:
                 continue
             focus = tuple(focus[a] + weight * (victim[a] - target[a])
                           for a in range(3))
-            dist_factor = max(
-                dist_factor,
-                victim_distance_factor(separation, weight))
-            framing_points.append(victim)
-            peak = victim_max_focus_weight(separation)
-            if peak > 0:
-                framing_share = max(framing_share,
-                                    min(1.0, weight / peak))
-        if dist_factor != 1.0:
-            offset = tuple(v * dist_factor for v in offset)
-        # fix54: close in only around the kill; raise the
-        # occlusion elevation floor there too (explicit
-        # low-angle takes pass min_elevation_deg=None and
-        # keep their angle, but still get the push-in).
-        push_factor, push_weight = kill_distance_factor(
-            t, kill_times or ())
-        if push_factor != 1.0:
-            offset = tuple(v * push_factor for v in offset)
-        effective_min_elev = min_elevation_deg
-        if min_elevation_deg and push_weight > 0:
-            effective_min_elev = (
-                min_elevation_deg
-                + KILL_OCCLUSION_ELEVATION_BONUS_DEG * push_weight)
-        offset = _raise_elevation(offset, effective_min_elev)
-        # fix59 framing solve: pull back (capped) so hero and
-        # victim both stay inside the inner 80% of frame.
-        # This is the spread-based dynamic distance clamp on
-        # top of the multiplied distance factors; the
-        # composite limiter below still rate-limits the result.
-        if len(framing_points) > 1:
-            required = framing_required_distance(
-                offset, focus, framing_points, fov)
-            framing_required_max = max(framing_required_max,
-                                       required)
-            norm = math.sqrt(sum(c * c for c in offset))
-            if norm > 1e-9 and required > norm:
-                # Fade the solve in with the focus shift: early
-                # in the ramp the victim is allowed near the
-                # edge; at the kill both must be inner-frame.
-                factor = 1.0 + framing_share * (
-                    min(required / norm,
-                        FRAMING_SOLVE_MAX_FACTOR) - 1.0)
-                framing_solve_max_factor = max(
-                    framing_solve_max_factor, factor)
-                offset = tuple(v * factor for v in offset)
+            points.append(victim)
+            victim_point = victim
         targets.append(target)
-        min_elevations.append(effective_min_elev)
         focus_points.append(focus)
         offsets.append(offset)
-        rotation = plan.rotation_at(t)
-        if rotation is not None:
-            plan_rotations[index] = _finite_vec3(
-                rotation, f"rotation_at({t})")
-        raw_fovs.append(fov)
-
-    # fix58 composite limiter: every multiplier above (plan
-    # descent/zoom, preset dist_end, victim pullback, kill
-    # push-in) is already folded into these offsets; cap the
-    # resulting effective-distance log rate and start/kill
-    # ratio by scaling offsets radially (direction/elevation
-    # unchanged).
-    def _norm(v):
-        return math.sqrt(sum(c * c for c in v))
-
-    limited, _diag = limit_effective_distances(
-        key_times, [_norm(o) for o in offsets], kill_times,
-        kill_distance_floor=kill_distance_floor)
-    def _rescale(vec, target):
-        norm = _norm(vec)
-        if norm <= 1e-9 or abs(target - norm) <= 1e-9 * norm:
-            return vec
-        return tuple(c * (target / norm) for c in vec)
-
-    offsets = [_rescale(o, limited[i])
-               for i, o in enumerate(offsets)]
-    # fix59: cap look-at offset rate (victim shift component).
-    focus_points, look_at_rate = _limit_focus_offsets(
-        key_times, targets, focus_points, kill_times)
-    raw_positions = [tuple(focus_points[i][a] + offsets[i][a]
-                           for a in range(3))
-                     for i in range(len(key_times))]
-
-    # Final zero-phase pass over the keys themselves (sigma well
-    # under the target smoothing, so kill framing/timing is
-    # unchanged; it only rounds plan-side velocity kinks).
-    positions_xyz = _smooth_key_channel(
-        raw_positions, key_times, curve_preset["position_sigma"])
-    # fix58: position smoothing (and focus motion) can re-open
-    # a distance-rate violation; re-limit the FINAL effective
-    # distances around the focus points so the guarantee holds
-    # for the keys actually sent to the game.
-    final_offsets = [tuple(positions_xyz[i][a] - focus_points[i][a]
-                           for a in range(3))
-                     for i in range(len(key_times))]
-    limited, distance_diag = limit_effective_distances(
-        key_times, [_norm(o) for o in final_offsets], kill_times,
-        kill_distance_floor=kill_distance_floor)
-    final_offsets = [_rescale(final_offsets[i], limited[i])
-                     for i in range(len(key_times))]
-    # fix59 A6/A7: cap orbit/yaw rate (25 deg/s, 8 deg/s in the
-    # kill stillness window) by rotating the final offsets
-    # around their focus points; distance/elevation are
-    # preserved exactly, so the limiter guarantees above hold.
-    final_offsets, yaw_diag = _limit_offset_yaw(
-        key_times, final_offsets, kill_times)
-    # fix59: cap elevation rate on the final keys (floor
-    # re-raised inside, distance/azimuth preserved).
-    # fix59: absolute height floor for normal-height takes,
-    # expressed as a per-key elevation floor at the key's
-    # distance (distance preserved by the elevation limiter).
-    height_min_elevations = []
-    for i, off in enumerate(final_offsets):
-        floor_elev = min_elevations[i]
-        if min_elevation_deg:
-            norm = math.sqrt(sum(c * c for c in off))
-            if norm > MIN_CAM_HEIGHT_ABS:
-                height_elev = math.degrees(math.asin(
-                    MIN_CAM_HEIGHT_ABS / norm))
-                floor_elev = max(floor_elev or 0.0, height_elev)
-        height_min_elevations.append(floor_elev)
-    final_offsets, elevation_diag = _limit_offset_elevation(
-        key_times, final_offsets, kill_times,
-        min_elevations=height_min_elevations)
-    elevation_diag["min_cam_height_abs"] = (
-        MIN_CAM_HEIGHT_ABS if min_elevation_deg else None)
-    elevation_diag["min_offset_height"] = round(
-        min((o[1] for o in final_offsets), default=0.0), 1)
-    positions_xyz = [
-        tuple(focus_points[i][a] + final_offsets[i][a]
-              for a in range(3))
-        for i in range(len(key_times))]
-    if diagnostics is not None:
-        diagnostics.update(distance_diag)
-        diagnostics.update(yaw_diag)
-        diagnostics.update(elevation_diag)
-        diagnostics.update({
-            "framing_solve_max_factor": round(
-                framing_solve_max_factor, 4),
-            "framing_required_distance_max": round(
-                framing_required_max, 1),
-            "framing_inner_fraction": FRAMING_INNER_FRACTION,
-            "look_at_offset_rate_max_units_per_sec": round(
-                look_at_rate, 1),
-            "focus_height_offset": FOCUS_HEIGHT_OFFSET,
-        })
-        # Occupancy / centre-offset estimates at the kill key
-        # (diagnostics only; see constants for the trade-off).
-        kill_key = min(
-            range(len(key_times)),
-            key=lambda i: abs(key_times[i] - kill_times[0])) \
-            if kill_times else len(key_times) // 2
-        kill_dist = math.sqrt(sum(
-            c * c for c in final_offsets[kill_key]))
-        kill_fov = raw_fovs[kill_key] if raw_fovs else 60.0
-        if kill_dist > 1e-9 and 1.0 < kill_fov < 179.0:
-            tan_v = math.tan(math.radians(kill_fov) / 2.0)
-            diagnostics["subject_occupancy_estimate"] = round(
-                SUBJECT_HEIGHT_UNITS
-                / (2.0 * kill_dist * tan_v), 4)
-            diagnostics["occupancy_target_normal"] = list(
-                OCCUPANCY_TARGET_NORMAL)
-            diagnostics["occupancy_target_kill"] = list(
-                OCCUPANCY_TARGET_KILL)
-            rel = tuple(targets[kill_key][a]
-                        - focus_points[kill_key][a]
-                        for a in range(3))
-            diagnostics["center_offset_estimate"] = round(
-                math.sqrt(sum(c * c for c in rel))
-                / (2.0 * kill_dist * tan_v * FRAME_ASPECT), 4)
-            diagnostics["center_offset_target_max"] = (
-                CENTER_OFFSET_TARGET_MAX)
-    # fix58: rotation recomputed AFTER position smoothing /
-    # limiting, from the smoothed position toward the focus
-    # point, so facing matches the keys actually sent (the
-    # plan rotation was computed from pre-limit offsets).
-    raw_rotations = []
-    rotation_recompute_fallbacks = 0
-    for index in sorted(plan_rotations):
-        rotation = plan_rotations[index]
-        if aim_at_focus:
-            try:
-                from core.camera_tuning import target_center_rotation
-                # fix59: aim at chest height, not the ground.
-                aim = (focus_points[index][0],
-                       focus_points[index][1]
-                       + FOCUS_HEIGHT_OFFSET,
-                       focus_points[index][2])
-                off = tuple(positions_xyz[index][a] - aim[a]
-                            for a in range(3))
-                rot = target_center_rotation(off)
-                rotation = (rot["x"], rot["y"], rot["z"]) \
-                    if isinstance(rot, dict) else rot
-            except Exception:
-                # Stale plan rotation would be sent; count it
-                # in diagnostics instead of hiding it.
-                rotation_recompute_fallbacks += 1
-        raw_rotations.append((index, rotation))
-    # fix40 (lolnam lolnamFov idea): FOV gets its own, gentler
-    # interpolation than position/rotation -- stronger zero-phase
-    # smoothing plus smoothStep on every key, so a push-in eases
-    # continuously instead of following the dense linear keys.
-    # FOV range is small, so the per-interval easing that would
-    # pulse camera velocity only softens the zoom.
-    # fix41: the preset scales the FOV swing around its mean
-    # (push_in amplifies, linger/smooth damp) before smoothing.
+        fovs.append(fov)
+        framing_points.append(points)
+        victim_points.append(victim_point)
+    # FOV: gentle zero-phase smoothing, preset swing scaling.
     fov_gain = curve_preset["fov_gain"]
-    if fov_gain != 1.0 and raw_fovs:
-        mean_fov = sum(raw_fovs) / len(raw_fovs)
-        raw_fovs = [mean_fov + (v - mean_fov) * fov_gain
-                    for v in raw_fovs]
+    if fov_gain != 1.0 and fovs:
+        mean_fov = sum(fovs) / len(fovs)
+        fovs = [mean_fov + (v - mean_fov) * fov_gain for v in fovs]
     fov_rows = _smooth_key_channel(
-        [(v, 0.0, 0.0) for v in raw_fovs], key_times,
+        [(v, 0.0, 0.0) for v in fovs], key_times,
         curve_preset["fov_sigma"])
+    fovs = [row[0] for row in fov_rows]
     if narrow_fov_deg:
-        cap = float(narrow_fov_deg)
-        fov_rows = [(min(row[0], cap), row[1], row[2])
-                    for row in fov_rows]
-    rotation_xyz = {}
-    if raw_rotations:
-        rot_times = [key_times[i] for i, _v in raw_rotations]
-        columns = [_unwrap_degrees([v[a] for _i, v in raw_rotations])
-                   for a in range(3)]
-        rows = [tuple(columns[a][k] for a in range(3))
-                for k in range(len(raw_rotations))]
-        rows = _smooth_key_channel(
-            rows, rot_times, curve_preset["rotation_sigma"])
-        # fix59 A6/A7: rotation yaw (x = azimuth in the replay
-        # Euler convention) gets the same rate caps as the
-        # offset orbit, for plans whose rotation is not
-        # recomputed from the (already capped) offsets.
-        yaw_column, _step = _limit_angle_steps(
-            [row[0] for row in rows],
-            _yaw_interval_caps(rot_times, kill_times))
-        elev_column, _step = _limit_angle_steps(
-            [row[1] for row in rows],
-            _rate_caps(rot_times, kill_times,
-                       ELEVATION_RATE_MAX_DEG_PER_SEC,
-                       KILL_STILLNESS_ELEVATION_RATE_MAX_DEG_PER_SEC))
-        rows = [(yaw_column[k], elev_column[k], rows[k][2])
-                for k in range(len(rows))]
-        rotation_xyz = {raw_rotations[k][0]: rows[k]
-                        for k in range(len(rows))}
+        fovs = [min(v, float(narrow_fov_deg)) for v in fovs]
 
+    # Anchor delay (below) shifts the displayed curve one
+    # key later; solve with kill times one step earlier so
+    # stillness/occupancy windows align on screen.
+    solver_kill_times = (
+        [k - step for k in kill_times]
+        if kill_times and step <= 0.05 else kill_times)
+
+    def attempt(pitch_bonus, yaw_offset):
+        return solve_camera(
+            key_times, targets, focus_points, offsets, fovs,
+            kill_times=solver_kill_times,
+            min_pitch_deg=min_elevation_deg,
+            kill_distance_floor=kill_distance_floor,
+            framing_points=framing_points,
+            victim_points=victim_points,
+            pitch_bonus_deg=pitch_bonus,
+            yaw_offset_deg=yaw_offset,
+            smooth_sigma=max(0.04, curve_preset["position_sigma"]))
+
+    solved_offsets, rotations, rows, solver_diag = attempt(0.0, None)
+    gate = camera_qa_gate(rows)
+    attempts = 1
+    if not gate["passed"]:
+        # One safer re-solve within budget: higher pitch and a
+        # different occlusion yaw candidate; keep the better.
+        base_yaw = solver_diag["occlusion_yaw_offset_deg"]
+        alt_yaw = base_yaw + 22.5 if base_yaw <= 0 else base_yaw - 22.5
+        try:
+            o2, r2, rows2, diag2 = attempt(8.0, alt_yaw)
+            gate2 = camera_qa_gate(rows2)
+            attempts = 2
+            if gate2["violation_count"] < gate["violation_count"]:
+                solved_offsets, rotations, rows = o2, r2, rows2
+                solver_diag, gate = diag2, gate2
+                solver_diag["qa_resolve_kept"] = True
+        except Exception:
+            pass
+    positions_xyz = [
+        tuple(focus_points[i][a] + solved_offsets[i][a]
+              for a in range(3)) for i in range(len(key_times))]
+    # Segment-start anchor (Gemini source review): hold the
+    # direct-set first pose for one 30Hz key interval
+    # (t and t+0.033s same pose) so game-side interpolation
+    # cannot ease in from a previous cut pose.
+    anchor_applied = False
+    if len(key_times) >= 3 and step <= 0.05:
+        # Delay the solved curve by one key instead of only
+        # duplicating key 1: duplicating alone doubles the
+        # velocity of the following interval (measured yaw
+        # rate 50deg/s vs cap 25 on a fast orbit).
+        positions_xyz = [positions_xyz[0]] + positions_xyz[:-1]
+        rotations = [dict(rotations[0])] + rotations[:-1]
+        anchor_applied = True
     if diagnostics is not None:
-        diagnostics["rotation_recompute_fallbacks"] = (
-            rotation_recompute_fallbacks)
-        # Self-check: angle between each rotation key's
-        # forward vector and the direction to the chest-height
-        # aim point; a large value means stale/misaimed keys.
-        max_aim_error = 0.0
-        for index, xyz in rotation_xyz.items():
-            yaw = math.radians(xyz[0])
-            pitch = math.radians(xyz[1])
-            forward = (math.sin(yaw) * math.cos(pitch),
-                       -math.sin(pitch),
-                       math.cos(yaw) * math.cos(pitch))
-            aim = (focus_points[index][0],
-                   focus_points[index][1] + FOCUS_HEIGHT_OFFSET,
-                   focus_points[index][2])
-            to_aim = tuple(aim[a] - positions_xyz[index][a]
-                           for a in range(3))
-            norm = math.sqrt(sum(c * c for c in to_aim))
-            if norm > 1e-9:
-                cosang = max(-1.0, min(1.0, sum(
-                    forward[a] * to_aim[a] for a in range(3))
-                    / norm))
-                max_aim_error = max(
-                    max_aim_error,
-                    math.degrees(math.acos(cosang)))
-        diagnostics["rotation_aim_error_max_deg"] = round(
-            max_aim_error, 3)
+        diagnostics.update(solver_diag)
+        diagnostics.update({
+            "qa_gate": {k: gate[k] for k in (
+                "passed", "violation_count", "violations",
+                "keys_checked", "dark_ratio")},
+            "qa_gate_csv": gate["csv"],
+            "qa_attempts": attempts,
+            "qa_failed": not gate["passed"],
+            "effective_distance_start": rows[0]["distance"],
+            "effective_distance_min": min(r["distance"] for r in rows),
+            "subject_occupancy_estimate": rows[len(rows) // 2]["occupancy"],
+            "first_key_direct_set": True,
+            "segment_start_anchor": anchor_applied,
+            "first_key_pitch_deg": rows[0]["pitch_deg"],
+            "first_key_distance": rows[0]["distance"],
+            "first_key_occupancy": rows[0]["occupancy"],
+        })
+        if kill_times:
+            kill_key = min(range(len(key_times)),
+                           key=lambda i: abs(key_times[i] - kill_times[0]))
+            diagnostics["effective_distance_kill"] = rows[kill_key]["distance"]
+            diagnostics["kill_occupancy"] = rows[kill_key]["occupancy"]
+    # Direct-set first key: linear blend everywhere except the
+    # final key ease-out; no smoothStep ease-in from a prior pose.
+    def blend(index, total):
+        return "smoothStep" if index == total - 1 else "linear"
     positions = [{
         "time": round(t, 6),
         "value": {"x": xyz[0], "y": xyz[1], "z": xyz[2]},
         "blend": blend(index, len(key_times)),
     } for index, (t, xyz) in enumerate(zip(key_times, positions_xyz))]
-    rotations = [{
-        "time": round(key_times[index], 6),
-        "value": {"x": xyz[0], "y": xyz[1], "z": xyz[2]},
-        "blend": blend(pos, len(raw_rotations)),
-    } for pos, (index, xyz) in enumerate(sorted(rotation_xyz.items()))]
-    fovs = [{
-        "time": round(t, 6),
-        "value": row[0],
-        "blend": "smoothStep",
-    } for t, row in zip(key_times, fov_rows)]
-
+    # Unwrap rotation yaw for game-side interpolation.
+    yaw_column = _unwrap_degrees([r["x"] for r in rotations])
+    rotation_keys = [{
+        "time": round(key_times[i], 6),
+        "value": {"x": yaw_column[i], "y": rotations[i]["y"],
+                  "z": rotations[i]["z"]},
+        "blend": blend(i, len(key_times)),
+    } for i in range(len(key_times))]
+    fov_keys = [{
+        "time": round(t, 6), "value": fovs[i], "blend": "smoothStep",
+    } for i, t in enumerate(key_times)]
     return {
         "cameraPosition": positions,
-        "cameraRotation": rotations,
-        "fieldOfView": fovs,
+        "cameraRotation": rotation_keys,
+        "fieldOfView": fov_keys,
         "playbackSpeed": [
             {"time": round(start, 6), "value": 1.0, "blend": "smoothStep"},
             {"time": round(end, 6), "value": 1.0, "blend": "smoothStep"},

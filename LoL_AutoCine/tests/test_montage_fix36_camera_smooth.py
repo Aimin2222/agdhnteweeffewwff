@@ -118,14 +118,21 @@ class SequenceSmoothnessTests(unittest.TestCase):
                                    places=5)
 
     def test_yaw_wrap_does_not_spin(self):
-        # Rotation keys crossing +179 -> -179 must be unwrapped,
-        # not interpolated the long way around by the game.
-        samples = [(100.0 + i * 0.1, (i * 35.0, 0.0, 0.0))
+        # fix60: plan rotation is ignored (analytic look-at), so
+        # drive the wrap through the offset azimuth instead:
+        # camera azimuth -10 -> +10deg makes rotation x cross
+        # +179 -> -179; keys must unwrap, not spin the long way.
+        samples = [(100.0 + i * 0.1, (0.0, 0.0, 0.0))
                    for i in range(41)]
-        plan = FakePlan(rotation=lambda t: {
-            "x": ((170.0 + (t - 100.0) * 5.0 + 180.0) % 360.0) - 180.0,
-            "y": 40.0, "z": 0.0})
-        seq = build_sequence_keyframes(samples, plan, 100.0, 104.0)
+
+        class OrbitPlan(FakePlan):
+            def offset_at(self, t):
+                az = math.radians(-10.0 + (t - 100.0) * 5.0)
+                return (700.0 * math.sin(az), 700.0,
+                        700.0 * math.cos(az))
+
+        seq = build_sequence_keyframes(samples, OrbitPlan(),
+                                       100.0, 104.0)
         yaws = [k["value"]["x"] for k in seq["cameraRotation"]]
         steps = [abs(b - a) for a, b in zip(yaws, yaws[1:])]
         self.assertLess(max(steps), 2.0)

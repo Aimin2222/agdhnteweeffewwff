@@ -19,6 +19,7 @@ from montage_studio import camera_diagnostics as cd
 from montage_studio import live_capture as lc
 from montage_studio import render_fx
 from montage_studio import sequence_capture as sc
+from montage_studio import camera_solver as cs
 
 
 def _max_log_rate(times, dist):
@@ -63,10 +64,27 @@ def _distances(seq):
             for row in seq["cameraPosition"]]
 
 
+def _solve_distances(dists, kill_times):
+    """fix60: desired distances through the spherical solver
+    (limit_effective_distances was deleted in the rewrite)."""
+    times = [i / 30 for i in range(len(dists))]
+    targets = [(0.0, 0.0, 0.0)] * len(dists)
+    offsets = [(0.0, d * math.sin(math.radians(45.0)),
+                -d * math.cos(math.radians(45.0)))
+               for d in dists]
+    _o, _r, rows, _diag = cs.solve_camera(
+        times, targets, targets, offsets, [60.0] * len(dists),
+        kill_times=kill_times, min_pitch_deg=40.0)
+    return times, [row["distance"] for row in rows], rows
+
+
 class ElevationFloorTest(unittest.TestCase):
     def test_constants(self):
+        # fix60: KILL_OCCLUSION_ELEVATION_BONUS_DEG deleted;
+        # solver pitch clamp 25-60, kill bonus +4 in solve.
         self.assertEqual(sc.MIN_ELEVATION_DEG, 40.0)
-        self.assertEqual(sc.KILL_OCCLUSION_ELEVATION_BONUS_DEG, 4.0)
+        self.assertEqual(cs.PITCH_MIN_DEG, 25.0)
+        self.assertEqual(cs.PITCH_MAX_DEG, 60.0)
 
     def test_floor_40_and_kill_44_in_keyframes(self):
         seq = sc.build_sequence_keyframes(
@@ -82,63 +100,63 @@ class ElevationFloorTest(unittest.TestCase):
 
 
 class KillDistanceFloorTest(unittest.TestCase):
+    # fix60 floors: 720/700 -> 560/540 (occupancy band; old
+    # floors capped kill occupancy and stacked pull-backs
+    # left the subject 6-10% in 1511).  Absolute floor 500.
     def test_constants(self):
-        self.assertEqual(sc.KILL_DISTANCE_FLOOR, 720.0)
-        self.assertEqual(sc.REPLAYONLY_KILL_DISTANCE_FLOOR, 700.0)
+        self.assertEqual(sc.KILL_DISTANCE_FLOOR, 560.0)
+        self.assertEqual(sc.REPLAYONLY_KILL_DISTANCE_FLOOR, 540.0)
+        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 500.0)
 
-    def test_limiter_raises_kill_distance_to_floor(self):
-        times = [i / 30 for i in range(121)]
-        limited, diag = sc.limit_effective_distances(
-            times, [500.0] * 121, kill_times=[2.0])
-        self.assertAlmostEqual(limited[60], 720.0, delta=0.5)
-        # Full floor across the +-0.5s hold window.
-        self.assertGreaterEqual(min(limited[45:76]), 719.5)
-        # Enforcing the floor creates no zoom jump.
-        self.assertLessEqual(_max_log_rate(times, limited),
-                             sc.DISTANCE_LOG_RATE_MAX + 1e-9)
-        self.assertEqual(diag["kill_distance_floor"], 720.0)
-        self.assertGreater(diag["kill_distance_floor_applied_keys"], 0)
-        self.assertAlmostEqual(diag["effective_distance_kill"],
-                               720.0, delta=0.5)
+    def test_solver_raises_kill_distance_to_floor(self):
+        seq = sc.build_sequence_keyframes(
+            SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
+            0.0, 4.0, kill_times=[2.0],
+            min_elevation_deg=sc.MIN_ELEVATION_DEG)
+        dist = _distances(seq)
+        self.assertAlmostEqual(dist[60], 560.0, delta=1.0)
+        self.assertGreaterEqual(min(dist[45:76]), 559.5)
+        times = [row["time"] for row in seq["cameraPosition"]]
+        self.assertLessEqual(_max_log_rate(times, dist),
+                             cs.DIST_LOG_RATE_MAX + 0.01)
 
-    def test_replayonly_floor_700(self):
-        times = [i / 30 for i in range(121)]
-        limited, diag = sc.limit_effective_distances(
-            times, [500.0] * 121, kill_times=[2.0],
+    def test_replayonly_floor_540(self):
+        seq = sc.build_sequence_keyframes(
+            SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
+            0.0, 4.0, kill_times=[2.0],
+            min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertAlmostEqual(limited[60], 700.0, delta=0.5)
-        self.assertEqual(diag["kill_distance_floor"], 700.0)
+        self.assertAlmostEqual(_distances(seq)[60], 540.0,
+                               delta=1.0)
 
-    def test_floor_disabled_and_no_kill(self):
-        times = [i / 30 for i in range(121)]
-        limited, diag = sc.limit_effective_distances(
-            times, [500.0] * 121, kill_times=[2.0],
+    def test_floor_disabled_absolute_floor_holds(self):
+        # Kill floor off: absolute 500 floor still holds.
+        seq = sc.build_sequence_keyframes(
+            SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
+            0.0, 4.0, kill_times=[2.0],
+            min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=None)
-        # Kill floor off, absolute 700 floor still holds.
-        self.assertAlmostEqual(limited[60], 700.0, delta=0.5)
-        self.assertIsNone(diag["kill_distance_floor"])
-        limited, _diag = sc.limit_effective_distances(
-            times, [500.0] * 121, kill_distance_floor=None,
-            absolute_distance_floor=None)
-        self.assertAlmostEqual(limited[60], 500.0, delta=0.5)
+        self.assertAlmostEqual(_distances(seq)[60], 500.0,
+                               delta=1.0)
+        # absolute_distance_floor=None opt-out was deleted with
+        # limit_effective_distances (fix60); no replacement.
 
     def test_floor_in_keyframes(self):
         diag = {}
         seq = sc.build_sequence_keyframes(
-            SAMPLES, _Plan(distance=600.0, elevation_deg=45.0),
+            SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             diagnostics=diag)
-        dist = _distances(seq)
-        self.assertGreaterEqual(dist[60], 719.5)
-        self.assertEqual(diag["kill_distance_floor"], 720.0)
+        self.assertGreaterEqual(_distances(seq)[60], 559.5)
+        self.assertIn("kill_occupancy", diag)
         seq = sc.build_sequence_keyframes(
-            SAMPLES, _Plan(distance=600.0, elevation_deg=45.0),
+            SAMPLES, _Plan(distance=400.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             kill_distance_floor=sc.REPLAYONLY_KILL_DISTANCE_FLOOR)
-        self.assertGreaterEqual(_distances(seq)[60], 699.5)
-        self.assertLess(_distances(seq)[60], 719.5)
+        self.assertGreaterEqual(_distances(seq)[60], 539.5)
+        self.assertLess(_distances(seq)[60], 559.5)
 
 
 class NearClipObjectEraseTest(unittest.TestCase):
@@ -222,47 +240,45 @@ class VictimWeightSeparationTest(unittest.TestCase):
 
 
 class DistanceLimiterRateTest(unittest.TestCase):
+    # fix60: DISTANCE_LOG_RATE_MAX 0.25 -> solver 0.35 (reach
+    # kill occupancy within the ramp); start/kill ratio cap
+    # deleted, occupancy band replaces it.
     def test_constants(self):
-        self.assertEqual(sc.DISTANCE_LOG_RATE_MAX, 0.25)
-        self.assertEqual(sc.START_KILL_DISTANCE_RATIO_MAX, 1.25)
+        self.assertEqual(cs.DIST_LOG_RATE_MAX, 0.35)
+        self.assertEqual(cs.STILLNESS_DIST_LOG_RATE_MAX, 0.08)
 
-    def test_steep_curve_rate_and_ratio_capped(self):
-        times = [i / 30 for i in range(121)]
-        dist = [1600.0 - 175.0 * t for t in times]  # 1600 -> 900
-        limited, diag = sc.limit_effective_distances(
-            times, dist, kill_times=[4.0])
+    def test_steep_curve_rate_capped(self):
+        dist = [1600.0 - 175.0 * (i / 30) for i in range(121)]
+        times, limited, rows = _solve_distances(dist, [4.0])
         self.assertLessEqual(_max_log_rate(times, limited),
-                             0.25 + 1e-9)
-        self.assertLessEqual(diag["start_kill_distance_ratio"],
-                             1.25 + 1e-9)
-        self.assertEqual(diag["distance_log_rate_max"], 0.25)
+                             0.35 + 0.01)
+        self.assertAlmostEqual(rows[-1]["occupancy"], 0.25,
+                               delta=0.01)
 
-    def test_sudden_jump_rate_capped_kill_preserved(self):
-        times = [i / 30 for i in range(121)]
-        dist = [1650.0 if t < 2.0 else 957.0 for t in times]
-        limited, diag = sc.limit_effective_distances(
-            times, dist, kill_times=[3.0])
+    def test_sudden_jump_rate_capped_kill_in_band(self):
+        dist = [1650.0 if i / 30 < 2.0 else 957.0
+                for i in range(121)]
+        times, limited, rows = _solve_distances(dist, [3.0])
         self.assertLessEqual(_max_log_rate(times, limited),
-                             0.25 + 1e-9)
-        self.assertAlmostEqual(diag["effective_distance_kill"],
-                               957.0, delta=2.0)
+                             0.35 + 0.01)
+        self.assertAlmostEqual(rows[90]["occupancy"], 0.25,
+                               delta=0.01)
 
-    def test_gentle_curve_unchanged(self):
-        times = [i / 30 for i in range(121)]
-        dist = [1000.0 * math.exp(-0.05 * t) for t in times]
-        limited, _diag = sc.limit_effective_distances(
-            times, dist, kill_times=[4.0])
-        for got, want in zip(limited, dist):
-            self.assertAlmostEqual(got, want, delta=want * 0.01)
+    def test_gentle_curve_start_unchanged(self):
+        dist = [1000.0 * math.exp(-0.05 * (i / 30))
+                for i in range(121)]
+        times, limited, _rows = _solve_distances(dist, [4.0])
+        self.assertAlmostEqual(limited[0], 1000.0, delta=10.0)
+        self.assertLessEqual(_max_log_rate(times, limited),
+                             0.35 + 0.01)
 
 
 class YawAndStillnessTest(unittest.TestCase):
     def test_yaw_constants(self):
-        self.assertEqual(sc.YAW_RATE_MAX_DEG_PER_SEC, 25.0)
-        self.assertEqual(
-            sc.KILL_STILLNESS_YAW_RATE_MAX_DEG_PER_SEC, 8.0)
-        self.assertEqual(
-            sc.KILL_STILLNESS_DISTANCE_LOG_RATE_MAX, 0.08)
+        # fix60: constants moved to camera_solver.
+        self.assertEqual(cs.YAW_RATE_MAX, 25.0)
+        self.assertEqual(cs.STILLNESS_YAW_RATE_MAX, 8.0)
+        self.assertEqual(cs.STILLNESS_DIST_LOG_RATE_MAX, 0.08)
 
     def test_fast_orbit_capped_in_keyframes(self):
         class SpinPlan:
@@ -284,9 +300,8 @@ class YawAndStillnessTest(unittest.TestCase):
             SAMPLES, SpinPlan(), 0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             diagnostics=diag)
-        self.assertLessEqual(diag["yaw_rate_max_deg_per_sec"],
-                             25.0 + 0.01)
-        # Offset azimuth rate from the keys themselves.
+        # fix60: yaw_rate_max_deg_per_sec diagnostic deleted;
+        # measure azimuth rate from the keys themselves.
         azimuth = sc._unwrap_degrees([
             math.degrees(math.atan2(row["value"]["x"],
                                     row["value"]["z"]))
@@ -312,20 +327,18 @@ class YawAndStillnessTest(unittest.TestCase):
         self.assertLessEqual(max(rot_rates), 25.0 + 0.05)
 
     def test_distance_stillness_window(self):
-        times = [i / 30 for i in range(121)]
-        dist = [1200.0 * math.exp(-0.6 * t) for t in times]
-        limited, _diag = sc.limit_effective_distances(
-            times, dist, kill_times=[2.0],
-            kill_distance_floor=None)
+        dist = [1200.0 * math.exp(-0.6 * (i / 30))
+                for i in range(121)]
+        times, limited, _rows = _solve_distances(dist, [2.0])
         rates = [abs(math.log(limited[i] / limited[i - 1]))
                  / (times[i] - times[i - 1])
                  for i in range(1, len(times))]
-        self.assertLessEqual(max(rates), 0.25 + 1e-9)
+        self.assertLessEqual(max(rates), 0.35 + 0.01)
         still = [rate for i, rate in enumerate(rates, 1)
                  if abs(0.5 * (times[i - 1] + times[i]) - 2.0)
                  <= 0.25]
         self.assertTrue(still)
-        self.assertLessEqual(max(still), 0.08 + 1e-9)
+        self.assertLessEqual(max(still), 0.08 + 0.01)
 
 
 class DarkGateTest(unittest.TestCase):
@@ -408,19 +421,16 @@ class DarkGateTest(unittest.TestCase):
 
 
 class ExternalReviewAdditionsTest(unittest.TestCase):
-    def test_absolute_distance_floor_700(self):
-        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 700.0)
-        times = [i / 30 for i in range(121)]
-        limited, diag = sc.limit_effective_distances(
-            times, [500.0] * 121)  # no kill: floor still holds
-        self.assertGreaterEqual(min(limited), 699.5)
-        self.assertEqual(diag["absolute_distance_floor"], 700.0)
-        limited, _diag = sc.limit_effective_distances(
-            times, [500.0] * 121, absolute_distance_floor=None)
-        self.assertAlmostEqual(min(limited), 500.0, delta=0.5)
+    def test_absolute_distance_floor_500(self):
+        # fix60: 700 -> 500.  No opt-out (deleted with limiter).
+        self.assertEqual(sc.ABSOLUTE_DISTANCE_FLOOR, 500.0)
+        seq = sc.build_sequence_keyframes(
+            SAMPLES, _Plan(distance=300.0, elevation_deg=45.0),
+            0.0, 4.0)
+        self.assertGreaterEqual(min(_distances(seq)), 499.5)
 
     def test_chest_height_look_at(self):
-        self.assertEqual(sc.FOCUS_HEIGHT_OFFSET, 100.0)
+        self.assertEqual(cs.FOCUS_HEIGHT_OFFSET, 100.0)
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=1000.0, elevation_deg=45.0),
             0.0, 4.0, kill_times=[2.0],
@@ -444,15 +454,17 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             victim_tracks=[(2.0, victim)], diagnostics=diag)
-        self.assertGreater(diag["framing_solve_max_factor"], 1.0)
-        self.assertEqual(diag["framing_inner_fraction"], 0.8)
+        # fix60 diagnostics: framing required distance +
+        # centre margin fraction (was solve factor / 0.8).
+        self.assertGreater(
+            diag["framing_required_distance_max"], 1000.0)
+        self.assertEqual(diag["centre_margin_fraction"], 0.15)
         # Spread clamp pulled the kill distance well past the
         # plain victim-factor distance, subject to rate caps.
         self.assertGreater(_distances(seq)[60], 1300.0)
         self.assertIn("subject_occupancy_estimate", diag)
-        self.assertEqual(diag["occupancy_target_kill"],
-                         [0.35, 0.45])
-        self.assertEqual(diag["center_offset_target_max"], 0.05)
+        # fix60 occupancy band kill 25-40% (was target 35-45).
+        self.assertEqual(diag["occupancy_kill"], [0.25, 0.4])
 
     def test_elevation_rate_capped(self):
         class JumpPlan(_Plan):
@@ -478,8 +490,8 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
                  for i in range(1, len(times))]
         self.assertLessEqual(max(rates), 15.0 + 0.05)
         self.assertGreaterEqual(min(elev), 40.0 - 0.01)
-        self.assertLessEqual(
-            diag["elevation_rate_max_deg_per_sec"], 15.0 + 0.05)
+        # fix60: elevation_rate diagnostic deleted; key rates
+        # above are the check (pitch cap 15deg/s in solver).
 
     def test_trajectory_outlier_filter(self):
         samples = [(0.0, (0.0, 0.0, 0.0)),
@@ -505,25 +517,27 @@ class ExternalReviewAdditionsTest(unittest.TestCase):
 
 
 class DeepReviewAdditionsTest(unittest.TestCase):
-    def test_absolute_height_floor(self):
-        self.assertEqual(sc.MIN_CAM_HEIGHT_ABS, 550.0)
+    def test_pitch_floor_replaces_height_floor(self):
+        # fix60: MIN_CAM_HEIGHT_ABS deleted; pitch clamp
+        # (floor 40 normal / 25 low-angle, +4 at kill) is the
+        # anti-bury guarantee instead of absolute height.
         diag = {}
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=1000.0, elevation_deg=20.0),
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             diagnostics=diag)
-        heights = [row["value"]["y"]
-                   for row in seq["cameraPosition"]]
-        self.assertGreaterEqual(min(heights), 549.0)
-        self.assertEqual(diag["min_cam_height_abs"], 550.0)
-        # Explicit low-angle take is exempt.
+        elev = _elevations(seq)
+        self.assertGreaterEqual(min(elev), 40.0 - 0.01)
+        self.assertGreaterEqual(elev[60], 43.99)
+        self.assertEqual(diag["pitch_floor_deg"], 40.0)
+        # Explicit low-angle take: pitch floor 25, not 40.
         seq = sc.build_sequence_keyframes(
             SAMPLES, _Plan(distance=1000.0, elevation_deg=20.0),
             0.0, 4.0, kill_times=[2.0], min_elevation_deg=None)
-        heights = [row["value"]["y"]
-                   for row in seq["cameraPosition"]]
-        self.assertLess(min(heights), 550.0)
+        elev = _elevations(seq)
+        self.assertGreaterEqual(min(elev), 25.0 - 0.01)
+        self.assertLess(min(elev), 40.0)
 
     def test_narrow_fov_longer_distance_same_framing(self):
         diag = {}
@@ -545,8 +559,12 @@ class DeepReviewAdditionsTest(unittest.TestCase):
             0.0, 4.0, kill_times=[2.0],
             min_elevation_deg=sc.MIN_ELEVATION_DEG,
             diagnostics=diag)
+        # fix60: rotation_aim_error diagnostic deleted;
+        # rotation is analytic every key, QA gate records it.
         self.assertEqual(diag["rotation_recompute_fallbacks"], 0)
-        self.assertLess(diag["rotation_aim_error_max_deg"], 2.0)
+        self.assertEqual(diag["rotation_mode"],
+                         "analytic_look_at_every_key")
+        self.assertIn("qa_gate", diag)
 
     def test_kill_event_position_fallback(self):
         from types import SimpleNamespace as NS

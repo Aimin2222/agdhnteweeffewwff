@@ -11,7 +11,7 @@ from montage_studio.music import refine_beat_attacks
 from montage_studio.planner import Impact, Sync, make_plan
 from montage_studio.production_render import callout_text
 from montage_studio.sequence_capture import (
-    build_sequence_keyframes, victim_distance_factor,
+    build_sequence_keyframes, framing_required_distance,
     victim_focus_weight, victim_framing_stats)
 
 
@@ -28,14 +28,22 @@ class _Plan:
 
 class VictimFramingTests(unittest.TestCase):
     def test_weight_midpoint_at_kill(self):
+        # fix59 A4 (kept in fix60): unknown separation keeps the
+        # hero-centred 0.35; a far victim eases to the 0.5 midpoint.
         self.assertEqual(victim_focus_weight(8.0, 10.0), 0.0)
-        self.assertEqual(victim_focus_weight(10.0, 10.0), 0.5)
+        self.assertEqual(victim_focus_weight(10.0, 10.0), 0.35)
+        self.assertEqual(victim_focus_weight(10.0, 10.0, 1200.0), 0.5)
         self.assertEqual(victim_focus_weight(12.5, 10.0), 0.0)
 
     def test_distance_factor_grows_with_separation(self):
-        self.assertEqual(victim_distance_factor(300, 0.5), 1.0)
-        self.assertGreater(victim_distance_factor(1400, 0.5), 1.8)
-        self.assertEqual(victim_distance_factor(1400, 0.0), 1.0)
+        # fix60: victim_distance_factor deleted; the solver's
+        # framing pull-back (15% margin) replaces it.
+        def required(sep):
+            return framing_required_distance(
+                (0.0, 600.0, -800.0), (sep / 2.0, 0.0, 0.0),
+                [(0.0, 0.0, 0.0), (float(sep), 0.0, 0.0)], 58.0)
+        self.assertLess(required(300), required(900))
+        self.assertLess(required(900), required(1400))
 
     def test_sequence_focus_moves_to_midpoint_and_pulls_back(self):
         target = [(float(t), (0.0, 0.0, 0.0)) for t in range(0, 21)]
@@ -51,7 +59,9 @@ class VictimFramingTests(unittest.TestCase):
         self.assertAlmostEqual(pos[10]["x"], 600.0, delta=60)
         dist = math.sqrt(pos[10]["y"] ** 2
                          + (pos[10]["z"]) ** 2)
-        self.assertGreater(dist, 1000 * 1.5)
+        # fix60 framing pull-back, capped by occupancy band:
+        # pulled past the plain 1000 plan distance, not 1.5x.
+        self.assertGreater(dist, 1000.0)
         # Elevation floor 40deg.
         elev = math.degrees(math.atan2(
             pos[10]["y"], abs(pos[10]["z"])))

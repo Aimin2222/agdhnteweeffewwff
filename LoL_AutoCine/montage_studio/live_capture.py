@@ -941,6 +941,10 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
         kill_distance_floor=floor,
         narrow_fov_deg=NARROW_FOV_DEG,
         distance_scale=distance_scale)
+    if distance_diag.get("qa_failed"):
+        progress(f"警告：{req.shot_id}カメラQAゲート不合格"
+                 f"（違反{distance_diag['qa_gate']['violation_count']}件、"
+                 "再解決済み・診断に記録）。撮影は続行します")
     progress(f"{req.shot_id}：キーフレームを準備しました"
              f"（位置{len(sequence.get('cameraPosition') or [])}点、"
              f"カメラ曲線："
@@ -1422,10 +1426,14 @@ def _record_game_side_scored(api,player,tpl,req,raw,stop,progress,
     return info
 
 
-def capture_selection(plan,scope,shot_ids=None,handoff=None):
+def capture_selection(plan,scope,shot_ids=None,handoff=None,film_all=False):
     """Per-shot filming decision shared by production and preview.
 
-    ``auto`` （おまかせ) films only the finale and the single
+    ``film_all`` (fix60, multiangle+replayonly production): every
+    filmable shot is 3D-filmed; direction angles stay on the
+    finale+highlight only.  This was the 1511 cause: auto filmed
+    only finale+highlight, so shot-001/003 leaked recording/HUD
+    into multiangle.  ``auto`` otherwise films only finale and the single
     biggest highlight shot (most kills; earliest on a tie),
     among shots whose capture proposal is ready
     (WAIT_LIVE_EVIDENCE) and which have a cutaway range outside
@@ -1492,6 +1500,9 @@ def capture_selection(plan,scope,shot_ids=None,handoff=None):
             pool=[i for i in filmable_idx if i!=finale_idx] or filmable_idx
             highlight_idx=max(pool,key=lambda i:(kill_count(i),-i))
             auto_roles.setdefault(highlight_idx,"highlight")
+            if film_all:
+                for i in filmable_idx:
+                    auto_roles.setdefault(i,"all_3d")
             # fix50 (Aimin 2026-12-13): mixed version back.
             # Normal = recording main + 3D accent (finale +
             # highlight only, cutaway ranges); replay-only is
@@ -1616,7 +1627,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     if opts["scope"]=="changed":
         if not shot_ids:raise PlanError("部分撮影範囲なし")
     elif shot_ids is not None:raise PlanError("部分撮影にはscope=changedが必要")
-    selection=capture_selection(plan,opts["scope"],shot_ids,handoff)
+    selection=capture_selection(plan,opts["scope"],shot_ids,handoff,
+        film_all=bool(unified_multiangle and unified_replayonly))
     # fix51: game-side recording is the primary filming path
     # (lolnam方式, Aimin 2026-12-13).  Per-take failure falls
     # back to conventional capture; outcomes are recorded in
@@ -1675,6 +1687,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             if row["selected"]:
                 role_label=("フィナーレ" if row.get("capture_role")=="finale"
                             else "一番の見せ場" if row.get("capture_role")=="highlight"
+                            else "全ショット3D" if row.get("capture_role")=="all_3d"
                             else "HUDなし通常版のため")
                 progress(f"撮影おまかせ：{row['shot_id']}を3D撮影"
                          f"（{role_label}のため）")
@@ -1837,6 +1850,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
             # by all of that shot's takes either way.
             normal_requests={req.shot_id:(req,entry)
                              for req,entry in requests}
+            _angle_roles={row["shot_id"]:row.get("capture_role")
+                          for row in selection}
             interleaved=[];angle_total=0
             for shot in shots:
                 sid=shot["shot_id"]
@@ -1849,7 +1864,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 angles=(extra_angles(
                     req.style,approved_union,
                     is_finale=(sid==last_shot_id))
-                    if unified_multiangle else [])
+                    if unified_multiangle and _angle_roles.get(sid)
+                    in ("finale","highlight",None) else [])
                 if unified_multiangle and session_info is not None:
                     session_info["shots"][sid]={
                         "normal_style":req.style,"angles":angles}

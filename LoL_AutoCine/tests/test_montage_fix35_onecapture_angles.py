@@ -213,16 +213,17 @@ class BlendAndSmoothingTests(unittest.TestCase):
         def fov_at(self, t):
             return 55.0
 
-    def test_interior_keys_linear_ends_smooth(self):
+    def test_interior_keys_linear_anchor_start_smooth_end(self):
         samples = [(100.0, (0.0, 0.0, 0.0)),
                    (102.0, (200.0, 0.0, -100.0))]
         seq = build_sequence_keyframes(samples, self.FakePlan(),
                                        100.0, 102.0, step=0.5)
-        # Position/rotation keep interior-linear (fix35); FOV eases on
-        # every key (fix40) for a smooth push-in.
+        # fix60: first key direct-set with linear blend (no
+        # ease-in from a previous cut pose); interior linear;
+        # final key smoothStep. FOV eases on every key (fix40).
         for channel in ("cameraPosition", "cameraRotation"):
             blends = [k["blend"] for k in seq[channel]]
-            self.assertEqual(blends[0], "smoothStep", channel)
+            self.assertEqual(blends[0], "linear", channel)
             self.assertEqual(blends[-1], "smoothStep", channel)
             self.assertTrue(all(b == "linear" for b in blends[1:-1]),
                             channel)
@@ -455,7 +456,8 @@ class OneScanSessionTests(unittest.TestCase):
         for sequence in api.sequences:
             blends = [k["blend"]
                       for k in sequence["cameraPosition"]]
-            self.assertEqual(blends[0], "smoothStep")
+            # fix60 direct-set first key: linear, not smoothStep.
+            self.assertEqual(blends[0], "linear")
             self.assertEqual(blends[-1], "smoothStep")
             self.assertTrue(all(b == "linear" for b in blends[1:-1]))
         # Opposite take really is on the other side: normal camera

@@ -264,23 +264,40 @@ class CameraPresetTests(unittest.TestCase):
         self.assertGreater(fovs[-1] - fovs[0], 10.0)
 
     def test_linger_pulls_back_and_damps_fov(self):
+        # fix60 occupancy clamp: FOV rises 50->60 in FakePlan, so
+        # the occupancy ceiling pulls every preset closer by the
+        # end; linger still ends farther than standard.
         seq = build_sequence_keyframes(
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="linger")
+        standard = build_sequence_keyframes(
+            SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
+            preset="standard")
         distances = _distances(seq)
-        self.assertGreater(distances[-1], distances[0] * 1.02)
+        self.assertGreater(distances[-1],
+                           _distances(standard)[-1] * 1.01)
+        self.assertEqual(
+            CAMERA_CURVE_PRESETS["linger"]["dist_end"], 1.03)
         fovs = [k["value"] for k in seq["fieldOfView"]]
         self.assertLess(fovs[-1] - fovs[0], 10.0)
         self.assertEqual(
             CAMERA_CURVE_PRESETS["linger"]["target_sigma"], 0.22)
 
     def test_smooth_keeps_distance(self):
+        # fix60: dist_end=1.0 preset; end distance tracks the
+        # standard preset (occupancy ceiling), no extra dolly.
         seq = build_sequence_keyframes(
             SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
             preset="smooth")
+        standard = build_sequence_keyframes(
+            SAMPLES, FakePlan(), 100.0, 102.0, step=0.1,
+            preset="standard")
         distances = _distances(seq)
-        self.assertAlmostEqual(distances[-1], distances[0],
+        self.assertAlmostEqual(distances[-1],
+                               _distances(standard)[-1],
                                delta=distances[0] * 0.02)
+        self.assertEqual(
+            CAMERA_CURVE_PRESETS["smooth"]["dist_end"], 1.0)
 
     def test_unknown_preset_rejected(self):
         with self.assertRaises(ValueError):
