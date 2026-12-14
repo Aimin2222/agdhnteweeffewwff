@@ -43,7 +43,7 @@ def auto_replay_action(found):
 class RoastMaterialApp:
     def __init__(self, root):
         self.root = root
-        root.title("酷評解説用ハイライト素材")
+        root.title("酷評・フル解説用素材")
         root.geometry("780x640")
         self.messages = queue.Queue()
         self.stop = threading.Event()
@@ -72,15 +72,19 @@ class RoastMaterialApp:
         self.player_list.pack(fill="x", pady=(2, 8))
         self.player_list.bind("<<ListboxSelect>>", self.on_player)
 
-        ttk.Label(frame, text="3. ハイライト素材を作る"
+        ttk.Label(frame, text="3. 素材を作る"
                               "（スキャン→撮影→出力まで全自動）",
                   font=("", 11, "bold")).pack(anchor="w")
         self.scan_label = ttk.Label(frame, text="まだスキャンしていません",
                                     wraplength=700)
         self.scan_label.pack(anchor="w", pady=(2, 4))
         row = ttk.Frame(frame); row.pack(fill="x", pady=(2, 4))
+        self.full_btn = ttk.Button(
+            row, text="フル解説素材を作成（全自動）",
+            command=self.start_full_create, state="disabled")
+        self.full_btn.pack(side="left", padx=(0, 8))
         self.create_btn = ttk.Button(
-            row, text="ハイライト素材を作成（全自動）",
+            row, text="ハイライト素材を作成",
             command=self.start_create, state="disabled")
         self.create_btn.pack(side="left", padx=(0, 8))
         self.test_btn = ttk.Button(
@@ -97,6 +101,20 @@ class RoastMaterialApp:
             row, text="撮影済みクリップの結合だけ再試行",
             command=self.start_retry_assemble)
         self.retry_btn.pack(side="left")
+        srow = ttk.Frame(frame); srow.pack(fill="x", pady=(2, 4))
+        ttk.Label(srow, text="フル撮影速度：").pack(side="left")
+        self.speed_var = tk.StringVar(value="8倍速（実効7.5fps）")
+        self.speed_box = ttk.Combobox(
+            srow, textvariable=self.speed_var, state="readonly",
+            width=22,
+            values=("1倍速（実効60fps）", "2倍速（実効30fps）",
+                    "4倍速（実効15fps）", "8倍速（実効7.5fps）"))
+        self.speed_box.pack(side="left", padx=(0, 8))
+        ttk.Label(
+            srow,
+            text="速いほど撮影は短いが動きは粗くなります。"
+                 "出力は等速に戻します（動画時刻＝試合時刻）",
+            wraplength=420).pack(side="left")
         # 保存先は既定フォルダを自動作成。選択操作は挟まない。
         self.output_dir = tk.StringVar(value=str(default_output_dir()))
         ttk.Label(frame, textvariable=self.output_dir,
@@ -141,6 +159,7 @@ class RoastMaterialApp:
         state = ("normal"
                  if (not self.busy and self.selected is not None)
                  else "disabled")
+        self.full_btn.configure(state=state)
         self.create_btn.configure(state=state)
         self.test_btn.configure(state=state)
 
@@ -257,11 +276,22 @@ class RoastMaterialApp:
             self.output_dir.set(path)
             self.refresh_buttons()
 
+    def capture_speed(self):
+        text = self.speed_var.get()
+        for value in (1.0, 2.0, 4.0, 8.0):
+            if text.startswith(f"{value:g}倍速"):
+                return value
+        return 8.0
+
+    def start_full_create(self):
+        """フル解説用: スキャン→試合全体を倍速撮影→出力。"""
+        self.start_create(full_mode=True)
+
     def start_test_create(self):
         """テスト用: 最初の1場面だけ撮影してカメラ固定を確認する。"""
         self.start_create(test_mode=True)
 
-    def start_create(self, test_mode=False):
+    def start_create(self, test_mode=False, full_mode=False):
         """キャラ選択後ワンボタン: スキャン→撮影→出力まで全自動。
 
         test_mode=True のときは最初の1場面だけ撮影する
@@ -273,7 +303,15 @@ class RoastMaterialApp:
             messagebox.showwarning(
                 "酷評素材", "対象プレイヤーを1人選んでから押してください")
             return
-        if test_mode:
+        speed = self.capture_speed()
+        if full_mode:
+            confirm = (
+                "フル解説用に、スキャン後に試合全体を撮影します"
+                f"（{speed:g}倍速撮影、出力は等速に戻します。"
+                "動画時刻＝試合時刻）。"
+                "LoLのリプレイを開いたままにしてください。"
+                "\n続けますか？")
+        elif test_mode:
             confirm = (
                 "テスト用に、最初の1場面だけ撮影します。"
                 "カメラ固定が効いて対象を追い続けるか確認できます。"
@@ -292,15 +330,18 @@ class RoastMaterialApp:
         self.set_busy(True)
         self._progress_started = None
         self.set_progress(0.0)
-        self.status.set("テスト作成中…（1場面だけ撮影）" if test_mode
-                        else "作成中…（スキャン→撮影→出力、全自動）")
+        self.status.set(
+            "テスト作成中…（1場面だけ撮影）" if test_mode else
+            "フル解説素材を作成中…（スキャン→全試合撮影→出力）"
+            if full_mode else
+            "作成中…（スキャン→撮影→出力、全自動）")
         player, players = self.selected, list(self.players)
         scan_result, rofl_path = self.scan_result, self.rofl_path
         output_dir = self.output_dir.get().strip() or str(default_output_dir())
 
         def create():
             from .replay_api import ReplayAPI, scan_match
-            from .material import produce_material
+            from .material import produce_full_material, produce_material
             Path(output_dir).mkdir(parents=True, exist_ok=True)
             api = ReplayAPI()
             try:
@@ -315,6 +356,14 @@ class RoastMaterialApp:
                         stop=self.stop)
                     self.messages.put(("scan_done_auto", result))
                 self.messages.put(("log", "撮影中…"))
+                if full_mode:
+                    return produce_full_material(
+                        api, player, players, result, output_dir,
+                        progress=lambda line: self.messages.put(
+                            ("log", line)),
+                        stop=self.stop, capture_speed=speed,
+                        progress_percent=lambda pct: self.messages.put(
+                            ("progress", pct)))
                 return produce_material(
                     api, player, players, result, output_dir,
                     progress=lambda line: self.messages.put(("log", line)),
@@ -360,7 +409,7 @@ class RoastMaterialApp:
             self.player_list.insert("end", player.label())
         self.set_busy(False)
         self.status.set("対象プレイヤーを1人選んで、"
-                        "「ハイライト素材を作成（全自動）」を押してください")
+                        "「フル解説素材を作成（全自動）」を押してください")
         self.append(message)
         if warning:
             self.append(warning)
@@ -418,11 +467,14 @@ class RoastMaterialApp:
                     self.set_busy(False)
                     self.set_progress(100.0)
                     head = ("テスト素材（1場面）ができました"
-                            if data.get("test_mode")
+                            if data.get("test_mode") else
+                            "フル解説素材ができました"
+                            if data.get("mode") == "full"
                             else "酷評素材ができました")
                     msg = (f"{head}：{data['kills']}キル"
                            f"{data['deaths']}デス{data['assists']}アシスト／"
-                           f"{data['segments']}場面\n"
+                           f"{data['segments']}"
+                           f"{'分割' if data.get('mode') == 'full' else '場面'}\n"
                            f"素材MP4：{data['material']}\n"
                            f"イベントJSON：{data['events']}\n"
                            "この2つをClaudeチャットに投げてください。"

@@ -35,6 +35,99 @@ PRE_SECONDS = 10.0    # context before the event (skill usage etc.)
 POST_SECONDS = 6.0    # aftermath
 FPS = 60
 
+# Full-match material (Aimin 2026-12-14): scan first, then film
+# the whole replay in chunks so progress / black-frame checks /
+# camera re-apply happen per chunk and one failure does not lose
+# a 30-minute take.  Filming may run at replay speed > 1 (Aimin:
+# 8x is fine); the recorded chunk is then stretched back to match
+# duration (setpts by the *measured* duration ratio), so in the
+# exported material video_time == match_time always.  The cost
+# of speed is temporal resolution: at speed N the source holds
+# one distinct frame per N/60 match-seconds (effective FPS =
+# 60/N; 8x -> 7.5fps), which no post-processing can undo.  The
+# speed used is recorded in the events JSON.
+FULL_CHUNK_SECONDS = 180.0
+CAPTURE_SPEEDS = (1.0, 2.0, 4.0, 8.0)
+DEFAULT_CAPTURE_SPEED = 8.0
+
+# HUD needed for commentary: skill icons/cooldowns + HP/MP +
+# items (bottom bar), minimap, top score/gold bar, team frames,
+# champion/minion/structure/ward health bars.  Chat, replay
+# timeline bar and the big scoreboard overlay only hide the
+# game, so they are turned off.  Applied best-effort in its own
+# render call (unknown fields must never break the proven
+# camera call) and read back into the log / JSON.
+HUD_FIELDS = {
+    "interfaceAll": True,
+    "interfaceMinimap": True,
+    "interfaceFrames": True,
+    "interfaceTarget": True,
+    "interfaceScoreboard": False,
+    "interfaceChat": False,
+    "interfaceTimeline": False,
+    "interfaceReplay": False,
+    "interfaceAnnounce": False,
+    "healthBarChampions": True,
+    "healthBarMinions": True,
+    "healthBarStructures": True,
+    "healthBarWards": True,
+}
+
+
+def apply_hud(api, progress=lambda line: None):
+    """Apply commentary HUD settings; never fail filming on it."""
+    try:
+        api.set_render(**HUD_FIELDS)
+        state = api.render()
+        shown = {k: state.get(k) for k in HUD_FIELDS
+                 if isinstance(state, dict) and k in state}
+        progress(f"HUD設定：{shown if shown else '読み戻しなし'}")
+        return shown
+    except Exception as exc:
+        progress(f"HUD設定を適用できませんでした（撮影は続行）：{exc}")
+        return {}
+
+
+def effective_fps(speed):
+    return FPS / float(speed)
+
+
+def plan_full_chunks(match_length, chunk_seconds=FULL_CHUNK_SECONDS):
+    """Whole-match filming segments [0, length] in chunks."""
+    length = float(match_length or 0)
+    if length <= 0:
+        raise RoastMaterialError("試合の長さが分かりませんでした")
+    segments = []
+    start = 0.0
+    while start < length - 0.01:
+        end = min(length, start + float(chunk_seconds))
+        segments.append({"index": len(segments), "start": start,
+                         "end": end, "duration": end - start,
+                         "video_start": start, "scenes": []})
+        start = end
+    return segments
+
+
+def normalize_vf(measured_duration, target_duration):
+    """ffmpeg vf stretching a filmed chunk to match duration.
+
+    Uses the measured container duration, so it corrects both
+    speed filming (measured ~= target/speed) and stretched
+    frame-stepped timestamps (measured >> target).
+    """
+    base = f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1"
+    try:
+        measured = float(measured_duration)
+        target = float(target_duration)
+    except (TypeError, ValueError):
+        return base
+    if measured <= 0 or target <= 0:
+        return base
+    ratio = target / measured
+    if abs(ratio - 1.0) < 0.02:
+        return base
+    return f"setpts=PTS*{ratio:.6f}," + base
+
 
 class RoastMaterialError(RuntimeError):
     """Material export failed."""
@@ -242,6 +335,55 @@ def events_document(scenes, segments, player, match_length,
         ],
         "note": ("この素材MP4とこのJSONをClaudeチャットに投げると、"
                  "映像を見て酷評台本・声・字幕付き最終動画を作ります。"),
+    }
+
+
+def full_events_document(scenes, segments, player, match_length,
+                         material_name, *, capture_speed,
+                         scan_events=None, hud=None,
+                         filming_methods=None):
+    """Events JSON for full-match material (video_time=match_time)."""
+    totals = {"kills": 0, "deaths": 0, "assists": 0}
+    for scene in scenes:
+        totals[{"kill": "kills", "death": "deaths",
+                "assist": "assists"}[scene["kind"]]] += 1
+        scene["video_time"] = scene["time"]
+    return {
+        "schema": SCHEMA,
+        "mode": "full",
+        "test_mode": False,
+        "material_video": material_name,
+        "target": {
+            "name": _field(player, "name"),
+            "riot_id": _field(player, "riot_id"),
+            "champion": _field(player, "champion"),
+            "team": _field(player, "team"),
+        },
+        "match_length_seconds": match_length,
+        "totals": totals,
+        "capture": {
+            "speed": float(capture_speed),
+            "effective_fps": effective_fps(capture_speed),
+            "video_time_equals_match_time": True,
+            "note": ("倍速撮影後に実測尺で等速へ引き伸ばし済み。"
+                     "動画時刻＝試合時刻。実効fpsは撮影速度で決まる"),
+        },
+        "hud": hud or dict(HUD_FIELDS),
+        "filming_methods": filming_methods or [],
+        "chunks": [
+            {"index": s["index"], "match_start": s["start"],
+             "match_end": s["end"], "video_start": s["video_start"],
+             "duration": s["duration"]}
+            for s in segments
+        ],
+        "scenes": [
+            {**scene, "label": scene_label(scene)} for scene in scenes
+        ],
+        "scan_events": scan_events or [],
+        "note": ("フル試合素材。動画時刻＝試合時刻。この素材MP4と"
+                 "このJSONをClaudeチャットに投げると、映像を見て"
+                 "フル解説（酷評＋プロアドバイス、ペン入れ・一時停止"
+                 "解説込み）の最終動画を作ります。"),
     }
 
 
@@ -511,7 +653,9 @@ def _plan_path(work_dir):
 
 
 def write_plan(work_dir, *, material, events, segments, scenes,
-               player, match_length, clips, test_mode=False):
+               player, match_length, clips, test_mode=False,
+               mode="highlight", capture_speed=1.0,
+               scan_events=None):
     """Persist everything the join needs, before filming ends, so a
     failed join can be retried without re-filming."""
     plan = {
@@ -522,6 +666,8 @@ def write_plan(work_dir, *, material, events, segments, scenes,
                    for k in ("name", "riot_id", "champion", "team")},
         "clips": [Path(c).name for c in clips],
         "segments": segments, "scenes": scenes,
+        "mode": mode, "capture_speed": float(capture_speed),
+        "scan_events": scan_events or [],
     }
     _plan_path(work_dir).write_text(
         json.dumps(plan, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -545,10 +691,17 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
         events_path = Path(plan["events"])
         assemble(clips, segments, material, ffmpeg, work,
                  ffprobe=ffprobe, progress=progress)
-        document = events_document(plan["scenes"], segments,
-                                   plan["player"],
-                                   plan["match_length"], material.name,
-                                   test_mode=plan.get("test_mode", False))
+        if plan.get("mode") == "full":
+            document = full_events_document(
+                plan["scenes"], segments, plan["player"],
+                plan["match_length"], material.name,
+                capture_speed=plan.get("capture_speed", 1.0),
+                scan_events=plan.get("scan_events"))
+        else:
+            document = events_document(
+                plan["scenes"], segments, plan["player"],
+                plan["match_length"], material.name,
+                test_mode=plan.get("test_mode", False))
         events_path.write_text(
             json.dumps(document, ensure_ascii=False, indent=1),
             encoding="utf-8")
@@ -590,6 +743,8 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
     return {"material": str(material), "events": str(events_path),
             "folder": str(root), "scenes": len(scenes),
             "segments": len(segments),
+            "mode": plan.get("mode", "highlight") if plan_file.is_file()
+                    else "highlight",
             "kills": sum(1 for s in scenes if s.get("kind") == "kill"),
             "deaths": sum(1 for s in scenes if s.get("kind") == "death"),
             "assists": sum(1 for s in scenes
@@ -1112,7 +1267,7 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                              progress, stop=None,
                              popen=subprocess.Popen, mode="fps_attach",
                              on_fraction=None, players=None,
-                             key_sender=None):
+                             key_sender=None, speed=1.0):
     """Film one segment by realtime capture (fallback path).
 
     ``mode`` comes from probe_camera_follow(): "lock" re-applies
@@ -1188,12 +1343,12 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
     #    resume), never derived from total elapsed time: the old
     #    derivation absorbed the 15s ffmpeg-stop timeout and
     #    trimmed 15s of real footage.
-    api.set_playback(paused=False, speed=1.0)
+    api.set_playback(paused=False, speed=float(speed))
     preroll = max(0.0, time.monotonic() - capture_started)
     progress(f"録画開始：{start:.1f}秒から{end:.1f}秒まで"
-             f"（{duration:.1f}秒、実時間、"
+             f"（試合{duration:.1f}秒を{float(speed):g}倍速、"
              f"エンコーダ{encoder_label(encoder)}）")
-    deadline = time.monotonic() + duration + 30.0
+    deadline = time.monotonic() + duration / float(speed) + 30.0
     camera_samples = []
     try:
         while True:
@@ -1238,13 +1393,18 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
     # 5. Trim only the measured pre-roll and normalize to exactly
     #    the segment duration.  GPU encode when available.
     progress(f"録画完了：頭{preroll:.1f}秒を切って{clip_path.name}へ")
+    # Captured wall duration is preroll + duration/speed; trim
+    # the preroll, then stretch by speed back to match duration.
+    stretch = (f"setpts=PTS*{float(speed):.6f},"
+               if abs(float(speed) - 1.0) >= 0.02 else "")
     _run_ffmpeg(
         [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin", "-y",
          "-ss", f"{preroll:.3f}", "-i", str(raw_path),
          "-t", f"{duration:.3f}",
-         "-vf", f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1",
+         "-vf", stretch + f"fps={FPS},scale=1920:1080,"
+                           "format=yuv420p,setsar=1",
          *encoder_args(encoder, crf=16, ffmpeg=ffmpeg),
-         "-r", str(FPS), "-an", str(clip_path)], timeout=600)
+         "-r", str(FPS), "-an", str(clip_path)], timeout=900)
     try:
         raw_path.unlink()
     except OSError:
@@ -1255,7 +1415,7 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
 def record_segment_game_side(api, player, segment, clip_path,
                              ffmpeg, ffprobe, progress, stop=None,
                              players=None, key_sender=None,
-                             mode="fps_attach"):
+                             mode="fps_attach", speed=1.0):
     """Film one segment with /replay/recording (primary).
 
     The game renders this itself, so it cannot come back black
@@ -1293,13 +1453,14 @@ def record_segment_game_side(api, player, segment, clip_path,
         "endTime": end,
         "enforceFrameRate": True,
         "framesPerSecond": FPS,
-        "replaySpeed": 1.0,
+        "replaySpeed": float(speed),
     }
     progress(f"ゲーム側録画開始：{start:.1f}秒から{end:.1f}秒"
-             f"（{duration:.1f}秒）")
+             f"（試合{duration:.1f}秒、replaySpeed={float(speed):g}）")
     api.set_recording(request)
     started = time.monotonic()
-    hard_deadline = started + max(90.0, duration * 6.0 + 45.0)
+    hard_deadline = started + max(
+        90.0, duration / float(speed) * 6.0 + 45.0)
     last_size = -1
     last_growth = started
     seen_recording = False
@@ -1368,12 +1529,12 @@ def record_segment_game_side(api, player, segment, clip_path,
             f"（移動量{moved:.0f}）。固定カメラ素材は破棄します")
     got = probe_duration(webm, ffprobe)
     progress(f"ゲーム側録画完了：実測{got:.1f}秒"
-             f"（期待{duration:.1f}秒）、MP4へ変換します")
-    # Frame-stepped output can carry stretched timestamps; if the
-    # container is far longer than the segment, repack at 60fps.
-    vf = f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1"
-    if got > duration + 1.0:
-        vf = f"setpts=N/({FPS}*TB)," + vf
+             f"（試合{duration:.1f}秒／撮影{float(speed):g}倍速）、"
+             "等速へ引き伸ばしてMP4へ変換します")
+    # Normalize by measured duration: speed filming yields
+    # got ~= duration/speed, stretched frame-stepped timestamps
+    # yield got >> duration; both are corrected by the ratio.
+    vf = normalize_vf(got, duration)
     _run_ffmpeg(
         [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin", "-y",
          "-i", str(webm), "-t", f"{duration:.3f}", "-vf", vf,
@@ -1384,7 +1545,8 @@ def record_segment_game_side(api, player, segment, clip_path,
 
 def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
                  progress, stop=None, mode="fps_attach",
-                 on_fraction=None, players=None, key_sender=None):
+                 on_fraction=None, players=None, key_sender=None,
+                 speed=1.0):
     """Film one segment; log which path was used.
 
     Game-side recording first (the game renders it, with the
@@ -1400,11 +1562,11 @@ def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
         ("ゲーム側録画", lambda: record_segment_game_side(
             api, player, segment, clip_path, ffmpeg, ffprobe,
             progress, stop=stop, players=players,
-            key_sender=key_sender, mode=mode)),
+            key_sender=key_sender, mode=mode, speed=speed)),
         ("画面キャプチャ", lambda: capture_segment_realtime(
             api, player, segment, clip_path, ffmpeg, progress,
             stop=stop, mode=mode, on_fraction=on_fraction,
-            players=players, key_sender=key_sender)),
+            players=players, key_sender=key_sender, speed=speed)),
     ]
     for label, fn in attempts:
         try:
@@ -1503,6 +1665,7 @@ def produce_material(api, player, players, scan_result, output_dir,
             mode = probe_camera_follow(api, player, segments[0],
                                        progress, stop=stop,
                                        players=players)
+        apply_hud(api, progress)
         report_percent(0.0)
         for segment in segments:
             if stop is not None and stop.is_set():
@@ -1564,4 +1727,150 @@ def produce_material(api, player, players, scan_result, output_dir,
     return {"material": str(material), "events": str(events_path),
             "folder": str(root), "scenes": len(scenes),
             "segments": len(segments), "test_mode": bool(test_mode),
+            "kills": kills, "deaths": deaths, "assists": assists}
+
+
+def produce_full_material(api, player, players, scan_result,
+                          output_dir, *, progress=lambda line: None,
+                          stop=None, recorder=None, ffmpeg=None,
+                          ffprobe=None, now=None,
+                          progress_percent=None,
+                          capture_speed=DEFAULT_CAPTURE_SPEED,
+                          chunk_seconds=FULL_CHUNK_SECONDS):
+    """Film the whole match for full commentary; MP4 + JSON.
+
+    Scan must already be done (events are written into the JSON
+    alongside the footage).  The match is filmed in chunks at
+    ``capture_speed`` replay speed and each chunk is stretched
+    back to match duration, so video_time == match_time in the
+    exported material.  Camera probe, HUD, NVENC preference and
+    black-frame checks match the highlight path.
+    """
+    if player is None:
+        raise RoastMaterialError("対象を選んでください")
+    if scan_result is None or not getattr(scan_result, "complete", False):
+        raise RoastMaterialError(
+            "先にスキャンしてください（イベント取得後に撮影します）")
+    speed = float(capture_speed)
+    if speed not in CAPTURE_SPEEDS:
+        raise RoastMaterialError(
+            f"撮影速度は{CAPTURE_SPEEDS}のどれかにしてください：{speed}")
+    scenes = extract_scenes(scan_result.events, player, players)
+    match_length = float(scan_result.length)
+    segments = plan_full_chunks(match_length, chunk_seconds)
+    kills = sum(1 for s in scenes if s["kind"] == "kill")
+    deaths = sum(1 for s in scenes if s["kind"] == "death")
+    assists = sum(1 for s in scenes if s["kind"] == "assist")
+    progress(
+        f"フル解説素材：試合{match_length / 60:.1f}分を"
+        f"{len(segments)}分割、{speed:g}倍速で撮影します"
+        f"（実効{effective_fps(speed):g}fps、出力は等速に"
+        f"引き伸ばし、動画時刻＝試合時刻）／"
+        f"{kills}キル{deaths}デス{assists}アシスト")
+
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+    champion = re.sub(r"[^\w\-]+", "_",
+                      _field(player, "champion_raw")
+                      or _field(player, "champion") or "target")
+    root = Path(output_dir) / f"{stamp}_{champion}_roast_full"
+    suffix = 1
+    while root.exists():
+        suffix += 1
+        root = (Path(output_dir)
+                / f"{stamp}_{champion}_roast_full-{suffix}")
+    work = root / ".autocine" / "roast"
+    work.mkdir(parents=True)
+    material = root / f"{stamp}_{champion}_roast_full_material.mp4"
+    events_path = root / f"{stamp}_{champion}_roast_full_events.json"
+    ffmpeg, ffprobe = find_ffmpeg_tools(ffmpeg, ffprobe)
+
+    clips = []
+    methods = []
+    total_duration = sum(s["duration"] for s in segments) or 1.0
+    filmed_duration = 0.0
+    hud_shown = {}
+
+    def report_percent(fraction_of_filming):
+        if progress_percent is not None:
+            progress_percent(10.0 + 80.0 * fraction_of_filming)
+
+    try:
+        api.set_playback(paused=True, speed=1.0)
+        _enc, _reason, _chosen = detect_encoder_report(ffmpeg)
+        progress(f"エンコーダ判定：{encoder_label(_enc)}"
+                 f"（{_reason}）")
+        if recorder is not None:
+            mode = "fps_attach"
+        else:
+            mode = probe_camera_follow(api, player, segments[0],
+                                       progress, stop=stop,
+                                       players=players)
+        hud_shown = apply_hud(api, progress)
+        report_percent(0.0)
+        for segment in segments:
+            if stop is not None and stop.is_set():
+                raise RoastMaterialError("停止しました")
+            index = segment["index"]
+            progress(
+                f"撮影中 {index + 1}/{len(segments)}："
+                f"試合{segment['start'] / 60:.1f}〜"
+                f"{segment['end'] / 60:.1f}分")
+            clip = work / f"scene-{index:03d}.mp4"
+            if recorder is not None:
+                recorder(api, player, segment, clip, progress, stop)
+                methods.append("test")
+            else:
+                base = filmed_duration
+
+                def on_fraction(frac, base=base, segment=segment):
+                    report_percent(
+                        (base + frac * segment["duration"])
+                        / total_duration)
+
+                methods.append(film_segment(
+                    api, player, segment, clip, ffmpeg, ffprobe,
+                    progress, stop=stop, mode=mode,
+                    on_fraction=on_fraction, players=players,
+                    speed=speed))
+            filmed_duration += segment["duration"]
+            report_percent(filmed_duration / total_duration)
+            if not clip.is_file() or clip.stat().st_size == 0:
+                raise RoastMaterialError(
+                    f"分割{index + 1}のクリップが残りませんでした")
+            clips.append(clip)
+            write_plan(work, material=material, events=events_path,
+                       segments=segments, scenes=scenes,
+                       player=player, match_length=match_length,
+                       clips=clips, mode="full",
+                       capture_speed=speed,
+                       scan_events=list(scan_result.events or []))
+    finally:
+        try:
+            api.set_playback(paused=True, speed=1.0)
+        except Exception:
+            pass
+
+    progress("素材動画を結合しています…")
+    if progress_percent is not None:
+        progress_percent(90.0)
+    assemble(clips, segments, material, ffmpeg, work,
+             ffprobe=ffprobe, progress=progress)
+    verify_clip_not_black(material, ffmpeg, progress)
+    if progress_percent is not None:
+        progress_percent(100.0)
+    document = full_events_document(
+        scenes, segments, player, match_length, material.name,
+        capture_speed=speed,
+        scan_events=list(scan_result.events or []),
+        hud=hud_shown or dict(HUD_FIELDS),
+        filming_methods=methods)
+    events_path.write_text(
+        json.dumps(document, ensure_ascii=False, indent=1),
+        encoding="utf-8")
+    progress("フル解説素材ができました。素材MP4とイベントJSONの"
+             "2つをClaudeチャットに投げてください")
+    return {"material": str(material), "events": str(events_path),
+            "folder": str(root), "scenes": len(scenes),
+            "segments": len(segments), "test_mode": False,
+            "mode": "full", "capture_speed": speed,
             "kills": kills, "deaths": deaths, "assists": assists}
