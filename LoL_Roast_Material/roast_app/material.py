@@ -1327,7 +1327,67 @@ def _wait_seek_settled(api, stop=None, timeout=20.0):
     return wait(api, stop=stop, timeout=timeout)
 
 
-def _capture_argv(ffmpeg, source, raw_path, encoder="libx264"):
+def game_window_client_rect(user32=None):
+    """Client-area rect (x, y, w, h) of the LoL game window.
+
+    Windows only.  The window is brought to the front first so
+    a region capture of the desktop shows the game, not
+    whatever overlaps it.  Raises when the window is missing
+    or minimized/tiny, so capture never silently widens to
+    the whole desktop (Aimin 2026-12-14: 全画面録画している).
+    """
+    import ctypes
+    import os
+    if user32 is None:
+        if os.name != "nt":
+            raise RoastMaterialError(
+                "画面キャプチャ撮影はWindowsでのみ使えます")
+        user32 = ctypes.windll.user32
+        try:
+            # Physical pixels, matching gdigrab offsets, even
+            # when Windows display scaling is not 100%.
+            user32.SetProcessDPIAware()
+        except Exception:
+            pass
+    hwnd = user32.FindWindowW(None, GAME_WINDOW_TITLE)
+    if not hwnd:
+        raise RoastMaterialError(
+            f"LoLのゲームウィンドウ（{GAME_WINDOW_TITLE}）が"
+            "見つかりません。リプレイ画面を開いたままにしてください")
+    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.3)
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long)]
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+    rect = RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        raise RoastMaterialError(
+            "LoLウィンドウの領域を取得できませんでした")
+    origin = POINT(0, 0)
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        raise RoastMaterialError(
+            "LoLウィンドウの位置を取得できませんでした")
+    width = int(rect.right - rect.left)
+    height = int(rect.bottom - rect.top)
+    # Even dimensions for yuv420p encoders.
+    width -= width % 2
+    height -= height % 2
+    if width < 320 or height < 240:
+        raise RoastMaterialError(
+            f"LoLウィンドウが小さすぎます（{width}x{height}）。"
+            "リプレイ画面を大きく表示してください")
+    return int(origin.x), int(origin.y), width, height
+
+
+def _capture_argv(ffmpeg, source, raw_path, encoder="libx264",
+                  region=None):
     # NOTE: no -nostdin here.  Capture is stopped by sending
     # "q" on stdin; with -nostdin ffmpeg ignores it, the wait
     # times out, the process is killed and the MP4 has no moov
@@ -1335,9 +1395,17 @@ def _capture_argv(ffmpeg, source, raw_path, encoder="libx264"):
     # wasting ~15s per scene and falling back to fixed-camera
     # game-side recording).  Raw capture goes to Matroska,
     # which stays readable even if the stop is rough.
+    region_args = []
+    if region is not None:
+        x, y, width, height = region
+        # gdigrab region capture: only the LoL client area of
+        # the desktop, never the whole screen.
+        region_args = ["-offset_x", str(int(x)),
+                       "-offset_y", str(int(y)),
+                       "-video_size", f"{int(width)}x{int(height)}"]
     return [str(ffmpeg), "-hide_banner", "-v", "error",
             "-y", "-f", "gdigrab", "-framerate", str(FPS),
-            "-draw_mouse", "0", "-i", source,
+            "-draw_mouse", "0", *region_args, "-i", source,
             "-vf", f"fps={FPS},scale=1920:1080:flags=lanczos,"
                    "format=yuv420p,setsar=1",
             *encoder_args(encoder, crf=16, ffmpeg=ffmpeg),
@@ -1354,10 +1422,12 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
 
     ``mode`` comes from probe_camera_follow(): "lock" re-applies
     the champion lock key before the take; "attach" uses the
-    overhead API attach.  Desktop capture is tried before window
-    capture: gdigrab title capture of the GPU-rendered game
-    window came back pure black on the PC.  Camera movement
-    during the take is measured and logged either way.
+    overhead API attach.  Only the LoL window is captured:
+    gdigrab region capture of the game client area first
+    (title capture of the GPU-rendered game window came back
+    pure black on the PC), title capture second.  The whole
+    desktop is never captured (Aimin 2026-12-14).  Camera
+    movement during the take is measured and logged either way.
     """
     import os
     if os.name != "nt" and popen is subprocess.Popen:
@@ -1388,26 +1458,39 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
                           key_sender=key_sender)
     else:
         set_auto_overhead_camera(api, player, progress)
-    # 3. Start capture (game window first, desktop as fallback).
-    #    GPU encode when available: CPU x264 at 1080p60 competes
-    #    with the game itself.
+    # 3. Start capture of the LoL window only (client-area
+    #    region first, title capture second; never the whole
+    #    desktop).  GPU encode when available: CPU x264 at
+    #    1080p60 competes with the game itself.
     encoder = detect_encoder(ffmpeg)
-    sources = ["desktop",
-               "title=League of Legends (TM) Client"]
+    sources = []
+    try:
+        rect = game_window_client_rect()
+        sources.append((
+            f"LoLウィンドウ領域 {rect[2]}x{rect[3]}"
+            f"（位置 {rect[0]},{rect[1]}）",
+            "desktop", rect))
+    except Exception as exc:
+        progress(f"LoLウィンドウ領域を取得できませんでした：{exc}"
+                 "。タイトル指定キャプチャを試します")
+    sources.append((f"title={GAME_WINDOW_TITLE}",
+                    f"title={GAME_WINDOW_TITLE}", None))
     proc = None
     last_error = ""
     capture_started = None
-    for source in sources:
+    for label, source, region in sources:
         if raw_path.exists():
             raw_path.unlink()
         capture_started = time.monotonic()
-        proc = popen(_capture_argv(ffmpeg, source, raw_path, encoder),
-                     stdin=subprocess.PIPE,
-                     stdout=subprocess.DEVNULL,
-                     stderr=subprocess.PIPE)
+        proc = popen(
+            _capture_argv(ffmpeg, source, raw_path, encoder,
+                          region=region),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE)
         time.sleep(0.8)
         if proc.poll() is None:
-            progress(f"画面キャプチャ開始（{source}）")
+            progress(f"画面キャプチャ開始（{label}）")
             break
         last_error = ""
         try:
@@ -1416,7 +1499,7 @@ def capture_segment_realtime(api, player, segment, clip_path, ffmpeg,
         except Exception:
             pass
         proc = None
-        progress(f"画面キャプチャ開始失敗（{source}）：{last_error}")
+        progress(f"画面キャプチャ開始失敗（{label}）：{last_error}")
     if proc is None:
         raise RoastMaterialError(
             f"画面キャプチャを開始できませんでした：{last_error}")
@@ -1643,7 +1726,7 @@ def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
 
     Game-side recording first (the game renders it, with the
     champion lock key applied, so no black frames and the
-    overhead camera stays on the target), realtime desktop
+    overhead camera stays on the target), realtime LoL-window
     capture as fallback.  Every accepted clip must pass the
     brightness check and the camera-movement check inside its
     path; black or fixed-camera footage is discarded and the
