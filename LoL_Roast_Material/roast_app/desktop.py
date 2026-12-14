@@ -98,7 +98,11 @@ class RoastMaterialApp:
         self.stop_btn.pack(side="left", padx=(0, 8))
         self.out_btn = ttk.Button(row, text="保存先を変更（任意）",
                                   command=self.choose_output)
-        self.out_btn.pack(side="left")
+        self.out_btn.pack(side="left", padx=(0, 8))
+        self.retry_btn = ttk.Button(
+            row, text="撮影済みクリップの結合だけ再試行",
+            command=self.start_retry_assemble)
+        self.retry_btn.pack(side="left")
         # 保存先は既定フォルダを自動作成。選択操作は挟まない。
         self.output_dir = tk.StringVar(value=str(default_output_dir()))
         ttk.Label(frame, textvariable=self.output_dir,
@@ -126,6 +130,7 @@ class RoastMaterialApp:
         self.auto_btn.configure(state=state)
         self.rofl_btn.configure(state=state)
         self.out_btn.configure(state=state)
+        self.retry_btn.configure(state=state)
         self.stop_btn.configure(state="normal" if busy else "disabled")
         self.refresh_buttons()
 
@@ -318,6 +323,30 @@ class RoastMaterialApp:
                 api.close()
 
         self.worker(create, "produced")
+
+    def start_retry_assemble(self):
+        """結合で失敗した撮影済みクリップを、再撮影なしで結合だけ再試行。"""
+        if self.busy:
+            return
+        self.stop.clear()
+        self.set_busy(True)
+        self.status.set("撮影済みクリップを探して結合を再試行中…")
+        output_dir = self.output_dir.get().strip() or str(default_output_dir())
+
+        def retry():
+            from .material import find_retry_folder, reassemble
+            root = find_retry_folder(output_dir)
+            if root is None:
+                raise RuntimeError(
+                    "結合待ちの撮影済みクリップが見つかりませんでした"
+                    f"（{output_dir} の *_roast フォルダを確認してください）")
+            self.messages.put(
+                ("log", f"撮影済みクリップを結合します：{root}"))
+            return reassemble(
+                root,
+                progress=lambda line: self.messages.put(("log", line)))
+
+        self.worker(retry, "produced")
 
     # 旧名（互換）
     start_produce = start_create

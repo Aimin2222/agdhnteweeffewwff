@@ -148,7 +148,7 @@ class ProduceMaterialTest(unittest.TestCase):
                 Path(dst).write_bytes(b"mp4"))
             lc._prepare_capture_state = lambda *a, **k: None
             lc._leave_paused = lambda api: None
-            rm.assemble = lambda clips, segments, output, ffmpeg, work: (
+            rm.assemble = lambda clips, segments, output, ffmpeg, work, **kw: (
                 Path(output).write_bytes(b"material"))
             with tempfile.TemporaryDirectory() as tmp:
                 result = produce_material(
