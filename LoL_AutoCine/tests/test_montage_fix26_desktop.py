@@ -145,7 +145,7 @@ class BuildPreviewTests(unittest.TestCase):
         self.assertEqual(captured["snap"]["instruction"],
                          "synthetic instruction")
         self.assertEqual(captured["snap"]["effects"], {"flash": 0.5})
-        self.assertTrue(captured["snap"]["callout"])
+        self.assertFalse(captured["snap"]["callout"])  # fix59 abolished
         self.assertFalse(captured["snap"]["effects_auto"])
 
     def assert_restored(self, studio, play_state="disabled"):
@@ -460,7 +460,7 @@ class LaunchSnapshotTests(unittest.TestCase):
                           lambda *a, **kw: seen.update(kw)):
             captured["job"](threading.Event(), lambda s: None)
         self.assertEqual(seen["effects"], {"flash": 0.5})
-        self.assertTrue(seen["callout"])
+        self.assertFalse(seen["callout"])  # fix59 abolished
         self.assertFalse(seen["effects_auto"])
 
 

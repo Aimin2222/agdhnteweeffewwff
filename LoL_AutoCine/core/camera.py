@@ -261,7 +261,7 @@ def live_side_profile(team: str, choice: str = 'auto', *, style: str | None = No
 
 
 MIN_CLEARANCE = 350.0     # FPS風: 地面(キャラ位置)よりカメラが最低これだけ上
-MIN_CAM_HEIGHT = 300.0    # 三人称: 常にこの高さ以上
+MIN_CAM_HEIGHT = 450.0    # fix59: was 300 (inside tree-canopy height, 1055 bury); 三人称: 常にこの高さ以上
 HEARTBEAT = 1.0           # 追従設定の再送間隔(秒)
 TRY_TPS = __import__("os").environ.get("AUTOCINE_TRY_TPS", "0") == "1"
 
@@ -570,7 +570,7 @@ class CameraPlan:
             if self.team in ("CHAOS", "RED") and self.style == "third_cinema":
                 # RED QA #2: kill became an extreme close-up; keep combat visible.
                 dist = max(dist, self.third_dist * 0.92)
-            sin_e = max(math.sin(math.radians(max(10.0, elev))), MIN_CAM_HEIGHT / max(dist, 1.0))
+            sin_e = max(math.sin(math.radians(max(20.0, elev))), MIN_CAM_HEIGHT / max(dist, 1.0))  # fix59: elev floor 10->20
             sin_e = min(0.98, sin_e)
             e = math.asin(sin_e)
             hx, hz = self.rig.h if self.rig else (0.0, -1.0)
@@ -645,7 +645,7 @@ class CameraPlan:
         extra_yaw, zoom, _ = self.keyframe_values(t)
         dist *= max(0.7, min(1.3, 1.0 - zoom / 100.0))
         dist *= max(0.87, min(1.30, float(getattr(self, "_live_dist_factor", 1.0))))
-        elev = max(12.0, min(58.0, elev))
+        elev = max(20.0, min(58.0, elev))  # fix59: elev clamp floor 12->20 (anti-bury)
         if self.smart_composition:
             dist = max(dist, self.third_dist * 0.88)
             elev = max(elev, 34.0)
@@ -686,7 +686,7 @@ class CameraPlan:
                     raise ValueError("Invalid target-relative pose")
                 # Keep the existing pitch guard's interval geometrically true.
                 horizontal = math.hypot(pose[0], pose[2])
-                pose = (pose[0], max(horizontal*math.tan(math.radians(14.0)),
+                pose = (pose[0], max(horizontal*math.tan(math.radians(20.0)),  # fix59: pitch guard 14->20
                                     min(horizontal*math.tan(math.radians(72.0)), pose[1])), pose[2])
             return pose
         except (ValueError, TypeError, OverflowError):

@@ -56,7 +56,7 @@ class LimiterTest(unittest.TestCase):
             times, dist, kill_times=[4.0])
         for got, want in zip(limited, dist):
             self.assertAlmostEqual(got, want, delta=want * 0.01)
-        self.assertEqual(diag["distance_log_rate_max"], 0.35)
+        self.assertEqual(diag["distance_log_rate_max"], 0.25)  # fix59
 
     def test_diagnostics_keys(self):
         times = [0.0, 1.0, 2.0]
@@ -152,8 +152,8 @@ class ConstantsTest(unittest.TestCase):
     def test_kill_push_and_elevation_floor(self):
         self.assertEqual(sc.KILL_PUSH_IN_FACTOR, 0.82)
         self.assertEqual(sc.KILL_PUSH_IN_RAMP, (-1.6, -0.2))
-        self.assertEqual(sc.MIN_ELEVATION_DEG, 36.0)
-        self.assertEqual(sc.KILL_OCCLUSION_ELEVATION_BONUS_DEG, 2.0)
+        self.assertEqual(sc.MIN_ELEVATION_DEG, 40.0)  # fix59
+        self.assertEqual(sc.KILL_OCCLUSION_ELEVATION_BONUS_DEG, 4.0)  # fix59
         # Push-in already partly applied 1.2s before the kill
         # (old ramp started at -0.8).
         factor, weight = sc.kill_distance_factor(1.8, [3.0])

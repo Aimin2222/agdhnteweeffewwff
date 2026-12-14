@@ -31,7 +31,8 @@ from .dor_clips import safe_folder_path, validate_dor_filename
 from .project import output_mode_of, prepare, revise_plan
 from .capture_bridge import draft_handoff
 from .production_render import (ASPECT_HORIZONTAL, ASPECT_VERTICAL,
-                                RENDERER_VERSION, assemble, cutaway_ranges,
+                                RECORDING_CROP_ZOOM, RENDERER_VERSION,
+                                assemble, cutaway_ranges,
                                 render_checked, resolve_encoder, verify_segment)
 
 SCHEMA="AC_MONTAGE_PRODUCTION_V1"
@@ -191,6 +192,16 @@ def _capture_head_offset(capture):
     if spare is not None:
         offset=min(offset,max(0.,spare))
     return offset
+
+
+def _multiangle_base(capture):
+    """True when a capture record is a multiangle composite
+    whose base picture is the 3D take (fix59: recording only
+    for audio).  The marker lives in the capture QA, so it is
+    part of the segment cache key and survives revise/remake."""
+    qa=(capture or {}).get("qa") or {}
+    return (qa.get("multiangle") or {}).get("base") == \
+        "3d_takes_recording_audio"
 
 
 def _scaled_progress(progress,base,span):
@@ -620,7 +631,7 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
     if not any(takes for _,takes,_,_ in planned.values()):
         diag["status"]="no_extra_angles"
         progress("複数視点：追加視点が撮影できなかったため、"
-                 "複数視点版は作らず通常版だけで制作します")
+                 "複数視点版は作りません")
         return None,diag
     multi_root.mkdir()
     raw={};composited=0
@@ -648,6 +659,7 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                     "duration_overhead_seconds":0.0,
                     "multiangle":{
                         "status":"composited",
+                        "base":"3d_takes_recording_audio",
                         "angles":[t.get("label") for t in takes],
                         "windows":diag["shots"][sid]["windows"]},
                 })
@@ -665,6 +677,7 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                            multi_root/record["video"],
                            record["video_info"])
             qa["multiangle"]={"status":"normal_take_fallback",
+                              "base":"3d_takes_recording_audio",
                               "angles":[],
                               "windows":diag["shots"][sid]["windows"]}
             diag["shots"][sid]["composite"]="normal_take_fallback"
@@ -676,9 +689,10 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
         diag["status"]="composite_failed"
         shutil.rmtree(multi_root,ignore_errors=True)
         progress("複数視点：合成できたショットがないため、"
-                 "複数視点版は作らず通常版だけで制作します")
+                 "複数視点版は作りません")
         return None,diag
     diag["status"]="ready"
+    diag["base"]="3d_takes_recording_audio"
     diag["composited_shots"]=composited
     return _capture_record(multi_root,raw),diag
 
@@ -787,7 +801,7 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
     if not planned:
         diag["status"]="no_filmed_shots"
         progress("リプレイのみ版：3D撮影できたショットがないため、"
-                 "リプレイのみ版は作らず通常版だけで制作します")
+                 "リプレイのみ版は作りません")
         return None,diag
     replay_root.mkdir()
     raw={}
@@ -1014,13 +1028,125 @@ def _verify_capture_entries(root,entries,ids):
 
 
 
-def _segment_workers(count):
-    """Parallel segment renders (fix44). Default 2, cap 4."""
-    try:
-        workers=int(os.environ.get("MONTAGE_SEGMENT_WORKERS","2"))
-    except ValueError:
-        workers=2
-    return max(1,min(workers,4,count))
+def _segment_workers(count,encoder=None):
+    """Parallel segment renders (fix44; fix59 default 2 -> 3).
+
+    Each worker runs at most one FFmpeg encode at a time (the
+    stabilisation intermediate, when used, finishes before the
+    segment encode starts), so the worker count is also the
+    concurrent NVENC session count.  GeForce NVENC session limits
+    are driver-dependent (2 on old drivers, 3+ on current ones;
+    GTX 1070 Ti included), so the NVENC cap is 3 -- and if a
+    driver still refuses a third session, render_checked retries
+    that one segment with libx264 and records encoder_fallback,
+    so production completes instead of dying.  CPU (libx264,
+    -threads 4 per segment) keeps the old cap of 4.
+    MONTAGE_SEGMENT_WORKERS overrides the default within the cap;
+    =1 restores the sequential path."""
+    cap=3 if encoder=="h264_nvenc" else 4
+    raw=os.environ.get("MONTAGE_SEGMENT_WORKERS")
+    if raw is None:
+        workers=3
+    else:
+        try:
+            workers=int(raw)
+        except ValueError:
+            workers=3
+    return max(1,min(workers,cap,count))
+
+
+# --- fix59 B: kill text abolished --------------------------------
+# Aimin 2026-12-14: no kill callout text, ever.  The drawtext/ASS
+# code path stays in production_render (old manifests still
+# validate), but production strips the flag from every style and
+# forces callout=False at every entry point, and the auto
+# presentation no longer creates one (presentation intensity 0).
+def _callout_diag():
+    return {"enabled":False,"status":"disabled_fix59",
+            "reason":"キル表示は廃止しました（fix59）"}
+
+
+def _style_has_callout(style):
+    if not isinstance(style,dict):
+        return False
+    if style.get("callout"):
+        return True
+    pres=style.get("presentation")
+    return isinstance(pres,dict) and bool(pres.get("callout"))
+
+
+def _strip_callout_style(style):
+    """Copy of a style with every kill-callout marker removed."""
+    out=copy.deepcopy(style)
+    if isinstance(out,dict):
+        out.pop("callout",None)
+        pres=out.get("presentation")
+        if isinstance(pres,dict):
+            pres.pop("callout",None)
+            selection=pres.get("selection")
+            if isinstance(selection,dict):
+                for key in ("chosen","dropped"):
+                    if isinstance(selection.get(key),list):
+                        selection[key]=[name for name in selection[key]
+                                        if name!="callout"]
+    return out
+
+
+def _strip_callout_styles(styles):
+    return {sid:_strip_callout_style(style)
+            for sid,style in styles.items()}
+
+
+# --- fix59 C: only multiangle + replayonly -----------------------
+def _version_mode(project,opts):
+    """Which versions produce() makes (fix59).
+
+    "two_versions": combined filming production -- ONLY the
+    multiangle and replayonly versions; the normal mixed
+    (recording + 3D cutaway) bundle is not rendered and the
+    plain <stem>.mp4 is not produced.  The primary result
+    (output/manifest/qa) points at the replayonly version, or
+    at multiangle when replayonly failed.
+    "replay_only_input": input_mode=replay_only -- the primary
+    bundle already IS the replay-only version, plus multiangle.
+    "single": no filming (recording-only / dor-only / scan) --
+    neither 3D version can exist, so the one recording version
+    is produced as before; this is the documented exception."""
+    filming=opts is not None and opts.get("scope")!="scan"
+    if not filming:
+        return "single"
+    if project.get("input_mode")=="replay_only":
+        return "replay_only_input"
+    if project.get("input_mode")=="recording_only":
+        return "single"  # produce() rejects filming here anyway
+    return "two_versions"
+
+
+def _versions_diag(mode,primary_version,produced):
+    return {"schema":"AC_MONTAGE_VERSIONS_FIX59","mode":mode,
+            "normal_mixed_produced":mode=="single",
+            "primary_version":primary_version,
+            "produced":list(produced),
+            "filming":"撮影テイクは従来どおり（通常テイク＋追加視点＋"
+                      "リプレイのみ用テイク）。リプレイのみ用テイクを"
+                      "複数視点版の角度0に流用するのは、キル窓の保護と"
+                      "寄りカメラの構図が変わるため行いません",
+            "callout":_callout_diag()}
+
+
+def _phase_summary(phase):
+    labels=(("scan_seconds","イベント取得"),
+            ("prepare_seconds","計画"),
+            ("capture_seconds","撮影（録画・変換・検証の合計）"),
+            ("multiangle_composite_seconds","複数視点の合成"),
+            ("replayonly_prepare_seconds","リプレイのみ版の準備"),
+            ("normal_render_seconds","通常版の書き出し"),
+            ("multiangle_render_seconds","複数視点版の書き出し"),
+            ("replayonly_render_seconds","リプレイのみ版の書き出し"),
+            ("total_seconds","合計"))
+    parts=[f"{label} {phase[key]:.1f}秒" for key,label in labels
+           if isinstance(phase.get(key),(int,float))]
+    return "所要時間："+"／".join(parts) if parts else ""
 
 
 def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
@@ -1043,6 +1169,11 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     ids=[s["shot_id"] for s in shots]
     _verify_capture_entries(root,captures,ids)
     if set(styles)!=set(ids):raise PlanError("演出計画の対応不一致")
+    # fix59 B: kill text abolished -- strip it here as the last
+    # guard, whatever the caller passed.  A parent segment that
+    # still has the text baked in then fails the cache-key check
+    # below instead of being silently reused with the text.
+    styles=_strip_callout_styles(styles)
     # NVENC: the encoder policy lives in the project dict (kept by
     # _snapshot), so it is read here instead of a new parameter --
     # _render_bundle's signature must stay exactly as before, because
@@ -1068,9 +1199,9 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     encode_progress=EncodeProgress(progress,shots,tag)
     audio_probe={}
     # fix44 speed: segments render in parallel (FFmpeg subprocess
-    # work; NVENC on Pascal handles 2 sessions, CPU x264 is
-    # thread-capped per segment).  MONTAGE_SEGMENT_WORKERS=1
-    # restores the old sequential path.
+    # work; fix59: 3 workers by default, NVENC-capped -- see
+    # _segment_workers).  MONTAGE_SEGMENT_WORKERS=1 restores the
+    # old sequential path.
     def render_one(index_shot):
         i,shot=index_shot
         _stop(stop);sid=shot["shot_id"];name=f"segment-{i:04d}.mov"
@@ -1152,6 +1283,61 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                 row["replayonly_fallback_reason"]=str(exc)
             encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
+        elif capture is not None and _multiangle_base(capture):
+            # fix59: multiangle base picture is the 3D composite
+            # take for the whole shot; the recording contributes
+            # only game audio.  Unfilmed shots (no capture) keep
+            # the recording picture at original size below, and
+            # a sustained-black composite falls back to the
+            # recording picture for that shot, recorded.
+            encode_progress.segment_start(i,len(shots))
+            shot_source=shot.get("source_file") or project["recording"]
+            has_audio=True
+            if shot.get("source_file"):
+                if shot_source not in audio_probe:
+                    try:
+                        media.stream(media.probe(
+                            media.local_file(shot_source),ffprobe),
+                            "audio")
+                        audio_probe[shot_source]=True
+                    except Exception:
+                        audio_probe[shot_source]=False
+                has_audio=audio_probe[shot_source]
+            try:
+                row=render_checked(
+                    shot_source,shot,root,name,ffmpeg,ffprobe,style,
+                    capture=root/capture["video"],
+                    capture_offset=_capture_head_offset(capture),
+                    capture_duplicate_ratio=
+                        _capture_duplicate_ratio(capture),
+                    encoder_policy=encoder_policy,aspect=aspect,
+                    source_has_audio=has_audio,
+                    video_from_capture=True,
+                    progress_fraction=
+                        encode_progress.segment_fraction(
+                            i,len(shots),n))
+                row["multiangle_base"]="3d_takes_recording_audio"
+            except media.MediaError as exc:
+                if "sustained black" not in str(exc):
+                    raise
+                progress(f"複数視点版 {sid} の3D映像が黒いため"
+                         f"録画映像で補います（{exc}）")
+                row=render_checked(
+                    shot_source,shot,root,name,ffmpeg,ffprobe,style,
+                    capture=None,encoder_policy=encoder_policy,
+                    aspect=aspect,source_has_audio=has_audio,
+                    progress_fraction=
+                        encode_progress.segment_fraction(
+                            i,len(shots),n))
+                row["multiangle_base"]="recording_fallback_black"
+                row["multiangle_fallback_reason"]=str(exc)
+            encode_progress.segment_done(i,len(shots),n)
+            row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False,
+                        "source_file":shot.get("source_file"),
+                        "source_kind":shot.get("source_kind"),
+                        "source_clip":shot.get("source_clip"),
+                        "sync_basis":shot.get("sync_basis"),
+                        "source_has_audio":has_audio})
         else:
             encode_progress.segment_start(i,len(shots))
             shot_source=shot.get("source_file") or project["recording"]
@@ -1180,21 +1366,43 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         "sync_basis":shot.get("sync_basis"),
                         "source_has_audio":has_audio})
         row["aspect"]=aspect
-        row["cutaway_ranges"]=([] if replay_bundle and capture
+        row["cutaway_ranges"]=([] if capture and (
+                                   replay_bundle
+                                   or _multiangle_base(capture))
                                else cutaway_ranges(shot) if capture
                                else [])
         return row
-    workers=_segment_workers(len(shots))
+    # fix59 D4: default 3 workers, capped by encoder (NVENC
+    # session limit); fix59 D3: phase timers for segments and
+    # assemble+final QA, recorded in qa["phase_seconds"].
+    workers=_segment_workers(len(shots),current_encoder)
+    _t0=time.monotonic()
     if workers>1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             rows=list(pool.map(render_one,enumerate(shots)))
     else:
         rows=[render_one(pair) for pair in enumerate(shots)]
+    segment_seconds=time.monotonic()-_t0
     _stop(stop)
+    _t0=time.monotonic()
     candidate,qa=assemble(root,[r["filename"] for r in rows],project["music"],plan,start,ffmpeg,ffprobe,
                           encode_progress.assemble_message,aspect=aspect,
                           progress_fraction=encode_progress.assemble_fraction())
+    assemble_seconds=time.monotonic()-_t0
     encode_progress.bundle_done()
+    qa["phase_seconds"]={
+        "segment_seconds":round(segment_seconds,3),
+        "assemble_qa_seconds":round(assemble_seconds,3),
+        "segment_workers":workers,
+        "segment_encoder":current_encoder}
+    qa["callout"]=_callout_diag()
+    qa["recording_crop_zoom"]=RECORDING_CROP_ZOOM
+    if any(_multiangle_base(c) for c in captures.values()):
+        qa["multiangle_base"]="3d_takes_recording_audio"
+        qa["multiangle_recording_fallback_shots"]=[
+            r["shot_id"] for r in rows
+            if r.get("multiangle_base")
+            == "recording_fallback_black"]
     qa["segment_count"]=len(rows)
     qa["reused_segments"]=sum(r["reused"] for r in rows)
     qa["repaired_segments"]=sum(bool(r["automatic_repair"]) and not r["reused"] for r in rows)
@@ -1322,26 +1530,44 @@ _MUSIC_ONLY_IGNORE = {"music", "music_start", "music_duration",
 
 def _music_only_parent(out, project, effects, callout,
                        effects_auto, exclude_event_ids,
-                       progress=None):
+                       progress=None, two_versions=False):
     """Newest sibling bundle reusable for a music-only change.
 
     fix55: the bundle must also carry the current app
     fingerprint.  A bundle produced before an app update holds
     the old plan/camera/color in its segments; reusing it would
-    silently keep the old look (Aimin 2026-12-14)."""
+    silently keep the old look (Aimin 2026-12-14).
+    fix59 C: a two-version production has no normal bundle, so
+    the reusable parent is a _replayonly (preferred) or
+    _multiangle sibling bundle; produce() then re-makes only
+    those two versions.  A legacy normal-only bundle is NOT
+    reused in two-version mode (its segments are the abolished
+    mixed version), so that case films fresh once."""
     if exclude_event_ids:
         return None
     stale_app = False
     candidates = []
     for root in out.parent.glob("*.autocine"):
         manifest = root / "manifest.json"
-        if root.is_dir() and manifest.is_file() \
-                and not (root / "hold.json").exists() \
-                and "_multiangle" not in root.name \
-                and "_replayonly" not in root.name \
-                and "_shorts" not in root.name:
-            candidates.append((manifest.stat().st_mtime, manifest))
-    for _mtime, manifest in sorted(candidates, reverse=True):
+        if not (root.is_dir() and manifest.is_file()
+                and not (root / "hold.json").exists()):
+            continue
+        if two_versions:
+            if root.name.endswith("_replayonly.autocine"):
+                rank = 2
+            elif root.name.endswith("_multiangle.autocine"):
+                rank = 1
+            else:
+                continue
+        else:
+            if "_multiangle" in root.name \
+                    or "_replayonly" in root.name \
+                    or "_shorts" in root.name:
+                continue
+            rank = 0
+        candidates.append((rank, manifest.stat().st_mtime, manifest))
+    for _rank, _mtime, manifest in sorted(
+            candidates, key=lambda c: (c[0], c[1]), reverse=True):
         try:
             old = _json_read(manifest)
         except Exception:
@@ -1442,7 +1668,11 @@ def _remake_bundle(parent_manifest, out, root, project, ffmpeg,
                 "status": "PASS_LOCAL_MEDIA_CANDIDATE",
                 "project": mproject, "assets": assets,
                 "engine": old["engine"], "plan": plan,
-                "styles": old["styles"], "segments": rows,
+                # fix59 B: never carry a kill-callout marker into
+                # a new manifest (segments with the text baked in
+                # already failed the cache-key check above).
+                "styles": _strip_callout_styles(old["styles"]),
+                "segments": rows,
                 "captures": captures, "music_start": start,
                 "direction": old["direction"], "qa": qa,
                 "parent": {"manifest_sha256": _sha(parent_manifest),
@@ -1504,7 +1734,29 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
         if opts["scope"] not in ("first","all"):
             raise PlanError("リプレイモードでは撮影 scope は first / all にしてください（scan だけでは映像ができません）")
     if opts is not None and opts["scope"]=="changed":raise PlanError("新規制作はfirst/all/autoのみ")
+    # fix59 B: kill text abolished entirely.  The argument stays
+    # for signature compatibility but is always forced off.
+    if callout:
+        progress("キル表示は廃止したため、指定があっても出しません")
+    callout=False
     project=_snapshot(project)
+    # fix59 C: combined filming makes ONLY multiangle +
+    # replayonly; replay-only input makes replayonly (primary)
+    # + multiangle.  The old checkboxes can no longer turn the
+    # versions off in those modes -- they are the production.
+    version_mode=_version_mode(project,opts)
+    two_versions=version_mode=="two_versions"
+    if two_versions or version_mode=="replay_only_input":
+        if project.get("multiangle",True) is not True or (
+                two_versions
+                and project.get("replayonly",True) is not True):
+            progress("制作するのは複数視点版とリプレイのみ版の"
+                     "2本だけです（通常の混合版は作りません）")
+        project["multiangle"]=True
+        if two_versions:
+            project["replayonly"]=True
+    phase={}
+    _produce_t0=time.monotonic()
     if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
     # Shorts: which orientations to render. Validated here (before
     # _output_paths), so a bad output_mode fails fast. "both"
@@ -1515,12 +1767,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
     shorts_out=shorts_root=None
     if mode=="both":
         shorts_out,shorts_root=_shorts_paths(out)
-    # Multi-angle: fix53 default ON again (Aimin 2026-12-13:
-    # 3 versions), direction takes filmed unless explicitly
-    # disabled.  A name clash
-    # on <stem>_multiangle.mp4 disables only the multi-angle
-    # version -- a failed extra viewpoint never stops the
-    # normal montage.
+    # Multi-angle + replay-only versions.  fix59 C: in combined
+    # filming these two are the ONLY versions (no normal mixed
+    # bundle, no plain <stem>.mp4); a name clash disables only
+    # that one version, and production stops before filming
+    # only when both output paths are unusable.  In replay_only
+    # input mode the primary bundle already is replay-only, so
+    # no duplicate _replayonly file is made.
     multi_enabled=project.get("multiangle",True)
     multi_out=multi_root=None;multi_path_error=None
     if multi_enabled and opts is not None and opts["scope"]!="scan":
@@ -1528,14 +1781,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             multi_out,multi_root=_multiangle_paths(out)
         except PlanError as exc:
             multi_path_error=str(exc)
-            progress("複数視点版の出力先が使えないため、通常版だけ"
-                     f"制作します（{exc}）")
-    # Replay-only version (Aimin 2026-12-12): default ON
-    # whenever 3D filming happens, beside the normal and
-    # multi-angle versions; the checkbox turns it off.  In
-    # replay_only input mode the normal version already is
-    # replay-only, so no duplicate is made.  A name clash
-    # disables only this version.
+            progress("複数視点版の出力先が使えないため、複数視点版"
+                     f"なしで制作します（{exc}）")
     replay_enabled=project.get("replayonly",True)
     replay_out=replay_root=None;replay_path_error=None
     if replay_enabled and not replay_only and opts is not None \
@@ -1546,14 +1793,26 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             replay_path_error=str(exc)
             progress("リプレイのみ版の出力先が使えないため、"
                      f"リプレイのみ版なしで制作します（{exc}）")
+    if two_versions and multi_root is None and replay_root is None:
+        raise PlanError(
+            "複数視点版とリプレイのみ版の両方の出力先が使えないため"
+            "制作を開始しません（通常の混合版は廃止しました）。"
+            f"複数視点版：{multi_path_error}／"
+            f"リプレイのみ版：{replay_path_error}")
     with production_lock():
         # fix44: music-only change -> reuse the previous bundle
         # (plan, takes, segments); no scan, no filming.  Any
         # mismatch falls through to the normal production below.
         parent_manifest=_music_only_parent(
             out,project,effects,callout,effects_auto,
-            exclude_event_ids,progress=progress)
-        if parent_manifest is not None and mode!="both":
+            exclude_event_ids,progress=progress,
+            two_versions=two_versions)
+        # fix59 C: in two-version mode there is no normal bundle
+        # to re-make (and no vertical normal bundle either), so a
+        # music-only change re-makes only the multiangle /
+        # replayonly siblings -- also for output_mode="both".
+        if parent_manifest is not None and (mode!="both"
+                                            or two_versions):
             try:
                 rffmpeg,rffprobe=media.tools(
                     ffmpeg,ffprobe,
@@ -1561,16 +1820,27 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         "encoder_policy","auto")!="cpu")
                 progress("音楽だけの変更として、前回の映像を"
                          "再利用します（再スキャン・再撮影なし）")
-                base=_remake_bundle(parent_manifest,out,root,project,
-                                    rffmpeg,rffprobe,stop,progress)
-                result={**base,"multiangle_output":None,
+                result={"multiangle_output":None,
                         "multiangle_manifest":None,
                         "multiangle_qa":None,"multiangle_error":None,
                         "replayonly_output":None,
                         "replayonly_manifest":None,
                         "replayonly_qa":None,"replayonly_error":None,
                         "music_only_remake":True}
-                stem=parent_manifest.parent.name[:-len(".autocine")]
+                extras={}
+                if two_versions:
+                    progress("通常の混合版は作らず、複数視点版と"
+                             "リプレイのみ版だけ作り直します")
+                    stem=parent_manifest.parent.name[:-len(".autocine")]
+                    for suffix in ("_multiangle","_replayonly"):
+                        if stem.endswith(suffix):
+                            stem=stem[:-len(suffix)]
+                else:
+                    base=_remake_bundle(parent_manifest,out,root,
+                                        project,rffmpeg,rffprobe,
+                                        stop,progress)
+                    result={**base,**result}
+                    stem=parent_manifest.parent.name[:-len(".autocine")]
                 for suffix,extra_out,extra_root,key in (
                         ("_multiangle",multi_out,multi_root,
                          "multiangle"),
@@ -1581,10 +1851,14 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     if extra_out is None or not sibling.is_file():
                         continue
                     try:
+                        _t0=time.monotonic()
                         extra=_remake_bundle(
                             sibling,extra_out,extra_root,project,
                             rffmpeg,rffprobe,stop,progress,
                             replay_bundle=(key=="replayonly"))
+                        phase[key+"_render_seconds"]=round(
+                            time.monotonic()-_t0,3)
+                        extras[key]=extra
                         result[key+"_output"]=extra["output"]
                         result[key+"_manifest"]=extra["manifest"]
                         result[key+"_qa"]=extra["qa"]
@@ -1593,6 +1867,41 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         if extra_root is not None \
                                 and extra_root.exists():
                             _hold(extra_root,exc)
+                if two_versions:
+                    primary_key=("replayonly" if "replayonly" in extras
+                                 else "multiangle"
+                                 if "multiangle" in extras else None)
+                    if primary_key is None:
+                        raise PlanError(
+                            "前回の複数視点版・リプレイのみ版を"
+                            "再利用できませんでした")
+                    # Primary output/manifest/qa point at the
+                    # replayonly version (multiangle if that is
+                    # the only one remade); plain <stem>.mp4 is
+                    # not produced.
+                    result={**extras[primary_key],**result}
+                    produced=[k for k in ("multiangle","replayonly")
+                              if k in extras]
+                    result["primary_version"]=primary_key
+                    result["normal_output"]=None
+                    result["versions"]=_versions_diag(
+                        version_mode,primary_key,produced)
+                else:
+                    result["primary_version"]=(
+                        "replayonly" if replay_only else "normal")
+                    result["normal_output"]=result.get("output")
+                    result["versions"]=_versions_diag(
+                        version_mode,result["primary_version"],
+                        [result["primary_version"]]
+                        +[k for k in ("multiangle","replayonly")
+                          if k in extras])
+                phase["total_seconds"]=round(
+                    time.monotonic()-_produce_t0,3)
+                result["phase_seconds"]=dict(phase)
+                result["callout"]=_callout_diag()
+                summary=_phase_summary(phase)
+                if summary:
+                    progress(summary)
                 return result
             except Exception as exc:
                 if str(exc)=="CANCELLED_NO_RETRY":
@@ -1602,8 +1911,11 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 for r in (root,multi_root,replay_root):
                     if r is not None and r.exists():
                         shutil.rmtree(r,ignore_errors=True)
+        # fix59 C: root (<stem>.autocine) stays the filming /
+        # evidence workspace even in two-version mode; only the
+        # plain <stem>.mp4 and its manifest are not produced.
         root.mkdir()
-        if shorts_root is not None:
+        if shorts_root is not None and not two_versions:
             shorts_root.mkdir()
         # Roots that finished _finish() (a valid output exists): a
         # later aspect failure must NOT _hold() them. See the except
@@ -1617,7 +1929,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 preexisting=_fingerprints(project,require_events=False)
                 # Deposit the generated source evidence in this immutable bundle.
                 events_path=root/"source-events.json"
+                _t0=time.monotonic()
                 collect_event_export(project,opts,events_path,stop=stop,progress=progress)
+                phase["scan_seconds"]=round(time.monotonic()-_t0,3)
                 project["events_json"]=str(events_path.resolve())
                 assets=_fingerprints(project)
                 if not _same({k:v for k,v in assets.items() if k!="events_json"},preexisting):
@@ -1626,8 +1940,10 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 raise PlanError("イベント取得のみモードではイベントJSON欄を空にしてください")
             else:
                 assets=_fingerprints(project)
+            _t0=time.monotonic()
             source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress,
                                                       exclude_event_ids=exclude_event_ids)
+            phase["prepare_seconds"]=round(time.monotonic()-_t0,3)
             # Music scope (Aimin): the whole track never has to be
             # used -- assemble() trims the music to the video length.
             # When the music ends first, the video ends there too:
@@ -1666,11 +1982,14 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     progress(ALL_KILL_SCENES_DROPPED_WARNING)
             # fix26-10: check the disk BEFORE any 3D filming, with
             # the plan's real length and aspect count.
+            # fix59 C: count only bundles actually rendered --
+            # two-version mode renders no normal/shorts bundle.
             ensure_disk_space(out.parent,estimate_production_bytes(
                 plan["duration_frames"],
-                aspects=len(_aspects_for_mode(mode))
+                aspects=max(1,(0 if two_versions
+                               else len(_aspects_for_mode(mode)))
                         +(1 if multi_root is not None else 0)
-                        +(1 if replay_root is not None else 0),
+                        +(1 if replay_root is not None else 0)),
                 capture=opts is not None))
             engine=_engine(ffmpeg,ffprobe)
             # NVENC: resolve the encoder before any 3D filming. An
@@ -1710,8 +2029,16 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 plan,style,effects=effects,callout=callout,
                 effects_auto=effects_auto,
                 presentation_model=model if effects_auto else None)
-            style=with_effects(style,None if effects_auto else effects,
-                               callout)
+            # fix59 B: strip any kill-callout marker the auto
+            # judgment may still carry; it is never drawn.
+            styles=_strip_callout_styles(styles)
+            style=_strip_callout_style(with_effects(
+                style,None if effects_auto else effects,callout))
+            plan["callout"]=_callout_diag()
+            plan["versions"]=_versions_diag(
+                version_mode,
+                "replayonly" if two_versions or replay_only
+                else "normal",[])
             if effects_auto:
                 progress(auto_judgment_summary(judgment))
             _stop(stop)
@@ -1724,6 +2051,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # exception here is a normal-take/session failure and
             # propagates exactly as capture_shots did.
             extra=None;replay_extra=None
+            _capture_t0=time.monotonic()
             if opts and ((multi_enabled and multi_root is not None)
                          or replay_root is not None):
                 unified=capture_shots_with_multiangle(
@@ -1740,6 +2068,15 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 raw=capture_shots(project,plan,opts,root,ffmpeg,ffprobe,stop=stop,progress=progress,hp_bars=project.get("hp_bars",False))
             else:
                 raw={}
+            if opts:
+                # fix59 D3: record/convert/verify happen inside
+                # the capture session (other modules); from the
+                # production side only their total is measurable.
+                phase["capture_seconds"]=round(
+                    time.monotonic()-_capture_t0,3)
+                phase["capture_breakdown"]=(
+                    "record+convert+verify combined; per-phase "
+                    "split is inside the capture session")
             captures=_capture_record(root,raw)
             # Filming truncation (clip ran out / shot failed): the
             # plan tail was dropped inside capture_shots, so the
@@ -1773,9 +2110,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 if extra is None:
                     extra={"takes":{},"shots":{},"failures":[]}
                 try:
+                    _t0=time.monotonic()
                     multi_captures,multi_diag=_multiangle_composites(
                         root,multi_root,plan,captures,extra,ffmpeg,
                         progress)
+                    phase["multiangle_composite_seconds"]=round(
+                        time.monotonic()-_t0,3)
                 except Exception as exc:
                     if str(exc)=="CANCELLED_NO_RETRY" or (
                             stop is not None and stop.is_set()):
@@ -1789,7 +2129,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                                 "failures":list(extra.get("failures")
                                                 or [])}
                     progress("複数視点：合成に失敗したため複数視点版は"
-                             f"作らず通常版だけで制作します（{exc}）")
+                             f"作りません（{exc}）")
             plan["multiangle"]=multi_diag
             # Replay-only version: assemble its capture records
             # from the normal takes + the dedicated takes filmed
@@ -1803,7 +2143,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             elif replay_only:
                 replay_diag={"enabled":True,
                              "status":"skipped_already_replay_only",
-                             "reason":"通常版自体がリプレイのみのため"
+                             "reason":"主出力自体がリプレイのみ版のため"
                                       "別版は作りません",
                              "shots":{},"failures":[]}
             elif replay_root is None:
@@ -1818,9 +2158,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                              "shots":{},"failures":[]}
             else:
                 try:
+                    _t0=time.monotonic()
                     replay_captures,replay_diag=_replayonly_captures(
                         root,replay_root,plan,captures,
                         replay_extra,progress)
+                    phase["replayonly_prepare_seconds"]=round(
+                        time.monotonic()-_t0,3)
                 except Exception as exc:
                     if str(exc)=="CANCELLED_NO_RETRY" or (
                             stop is not None and stop.is_set()):
@@ -1835,8 +2178,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                                      (replay_extra or {})
                                      .get("failures") or [])}
                     progress("リプレイのみ版：準備に失敗したため"
-                             "リプレイのみ版は作らず通常版だけで"
-                             f"制作します（{exc}）")
+                             "リプレイのみ版は作りません"
+                             f"（{exc}）")
             plan["replayonly"]=replay_diag
             # "both": the filmed takes live in the horizontal root;
             # copy them into the vertical root so the vertical bundle
@@ -1844,7 +2187,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # like revise()). The copy is verified against the
             # recorded file info, like a parent reuse.
             shorts_captures={}
-            if mode=="both":
+            if mode=="both" and not two_versions:
                 for sid,record in captures.items():
                     _copy_verified(root/record["video"],shorts_root/record["video"],record["video_info"])
                     _copy_verified(root/record["audio"],shorts_root/record["audio"],record["audio_info"])
@@ -1862,6 +2205,19 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # the chosen path and vertical to <stem>_shorts.mp4.
             results={}
             aspects=_aspects_for_mode(mode)
+            if two_versions:
+                # fix59 C: the normal mixed bundle (and its
+                # Shorts variant) is not rendered at all; the
+                # plain <stem>.mp4 is not produced.  Primary
+                # output points at replayonly below.
+                progress("通常の混合版は作りません。複数視点版と"
+                         "リプレイのみ版の2本だけ制作します"
+                         "（主出力はリプレイのみ版です）")
+                if mode=="both":
+                    progress("縦版（Shorts）の通常版も作りません。"
+                             "2本とも横向きで制作します")
+                aspects=[]
+            _normal_t0=time.monotonic()
             for aspect_index,aspect in enumerate(aspects):
                 if aspect==ASPECT_HORIZONTAL:
                     aroot,aout,acaptures=root,out,captures
@@ -1881,7 +2237,11 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                           "formal_montage_acceptance":False}
                 results[aspect]=_finish(aroot,aout,candidate,manifest,assets,stop,ffmpeg=ffmpeg)
                 finished.add(aroot)
-            if mode=="both":
+            if two_versions:
+                base=None
+            elif mode=="both":
+                phase["normal_render_seconds"]=round(
+                    time.monotonic()-_normal_t0,3)
                 # Horizontal result shape is unchanged; the vertical
                 # result is added under "shorts_*" keys.
                 primary=results[ASPECT_HORIZONTAL]
@@ -1891,6 +2251,8 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                       "shorts_manifest":vertical["manifest"],
                       "shorts_qa":vertical["qa"]}
             else:
+                phase["normal_render_seconds"]=round(
+                    time.monotonic()-_normal_t0,3)
                 base=results[aspects[0]]
             # Multi-angle version last, in its own root/output:
             # its failure is logged and reported, never fatal to
@@ -1899,6 +2261,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             if multi_captures:
                 try:
                     progress("複数視点版を制作中")
+                    _t0=time.monotonic()
                     maspect=(ASPECT_VERTICAL if mode=="vertical"
                              else ASPECT_HORIZONTAL)
                     vproject=dict(project)
@@ -1907,10 +2270,19 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         multi_root,vproject,plan,styles,
                         multi_captures,assets,engine,ffmpeg,ffprobe,
                         start,stop,progress)
+                    phase["multiangle_render_seconds"]=round(
+                        time.monotonic()-_t0,3)
+                    plan["phase_seconds"]=dict(phase)
                     qa=dict(qa);qa["multiangle"]={
                         "status":multi_diag.get("status"),
                         "composited_shots":multi_diag.get(
                             "composited_shots")}
+                    qa["versions"]=_versions_diag(
+                        version_mode,
+                        "replayonly" if two_versions else "normal",
+                        ["multiangle"])
+                    qa["phase_seconds"]={
+                        **phase,**(qa.get("phase_seconds") or {})}
                     manifest={"schema":SCHEMA,
                               "status":"PASS_LOCAL_MEDIA_CANDIDATE",
                               "project":project,"assets":assets,
@@ -1934,16 +2306,18 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                                          candidate,manifest,assets,
                                          stop,ffmpeg=ffmpeg)
                     finished.add(multi_root)
+                    if two_versions:
+                        finished.add(root)
                     progress("複数視点版が完成しました: "
                              +multi_result["output"])
                 except Exception as exc:
                     multi_error=str(exc) or exc.__class__.__name__
                     _hold(multi_root,exc)
-                    progress("複数視点版は作れませんでしたが、通常版は"
-                             f"完成しています（理由：{multi_error}）")
-            elif multi_enabled and multi_diag is not None and \
-                    multi_diag.get("status") not in (
-                        "skipped_no_capture",):
+                    progress("複数視点版は作れませんでした"
+                             f"（理由：{multi_error}）")
+            elif multi_enabled and multi_diag is not None and (
+                    two_versions or multi_diag.get("status") not in (
+                        "skipped_no_capture",)):
                 multi_error=(multi_diag.get("reason")
                              or multi_diag.get("status"))
             # Replay-only version last, in its own root/output:
@@ -1953,6 +2327,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             if replay_captures:
                 try:
                     progress("リプレイのみ版を制作中")
+                    _t0=time.monotonic()
                     raspect=(ASPECT_VERTICAL if mode=="vertical"
                              else ASPECT_HORIZONTAL)
                     vproject=dict(project)
@@ -1963,12 +2338,19 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         replay_root,vproject,plan,replay_styles,
                         replay_captures,assets,engine,ffmpeg,
                         ffprobe,start,stop,progress)
+                    phase["replayonly_render_seconds"]=round(
+                        time.monotonic()-_t0,3)
+                    plan["phase_seconds"]=dict(phase)
                     qa=dict(qa);qa["replayonly"]={
                         "status":replay_diag.get("status"),
                         "filmed_shots":replay_diag.get(
                             "filmed_shots"),
                         "recording_fallback_shots":replay_diag.get(
                             "recording_fallback_shots")}
+                    qa["versions"]=_versions_diag(
+                        version_mode,"replayonly",["replayonly"])
+                    qa["phase_seconds"]={
+                        **phase,**(qa.get("phase_seconds") or {})}
                     manifest={"schema":SCHEMA,
                               "status":"PASS_LOCAL_MEDIA_CANDIDATE",
                               "project":project,"assets":assets,
@@ -1992,20 +2374,77 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                                           candidate,manifest,assets,
                                           stop,ffmpeg=ffmpeg)
                     finished.add(replay_root)
+                    if two_versions:
+                        finished.add(root)
                     progress("リプレイのみ版が完成しました: "
                              +replay_result["output"])
                 except Exception as exc:
                     replay_error=str(exc) or exc.__class__.__name__
                     _hold(replay_root,exc)
-                    progress("リプレイのみ版は作れませんでしたが、"
-                             "通常版は完成しています"
+                    progress("リプレイのみ版は作れませんでした"
                              f"（理由：{replay_error}）")
-            elif replay_enabled and replay_diag is not None and \
-                    replay_diag.get("status") not in (
+            elif replay_enabled and replay_diag is not None and (
+                    two_versions or replay_diag.get("status") not in (
                         "skipped_no_capture",
-                        "skipped_already_replay_only"):
+                        "skipped_already_replay_only")):
                 replay_error=(replay_diag.get("reason")
                               or replay_diag.get("status"))
+            produced=[]
+            if base is not None:
+                produced.append("replayonly" if replay_only
+                                else "normal")
+            if multi_result:
+                produced.append("multiangle")
+            if replay_result:
+                produced.append("replayonly")
+            if two_versions:
+                # Primary = replayonly, else multiangle.  Both
+                # failing is a production failure: no normal
+                # mixed fallback exists any more.
+                if replay_result:
+                    base=replay_result;primary_version="replayonly"
+                elif multi_result:
+                    base=multi_result;primary_version="multiangle"
+                    progress("リプレイのみ版が作れなかったため、"
+                             "複数視点版を主出力にします")
+                else:
+                    raise PlanError(
+                        "複数視点版もリプレイのみ版も作れませんでした。"
+                        "通常の混合版は廃止したため、代わりの動画は"
+                        f"出しません（複数視点版：{multi_error}／"
+                        f"リプレイのみ版：{replay_error}）")
+                base={**base,"shorts_output":None,
+                      "shorts_manifest":None,"shorts_qa":None}
+            elif replay_only:
+                primary_version="replayonly"
+            else:
+                primary_version="normal"
+            phase["total_seconds"]=round(
+                time.monotonic()-_produce_t0,3)
+            versions=_versions_diag(version_mode,primary_version,
+                                    produced)
+            plan["versions"]=versions
+            plan["phase_seconds"]=dict(phase)
+            if two_versions:
+                # Diagnostics in the filming workspace root, so
+                # the missing plain <stem>.mp4 is explained where
+                # a reader would look for its manifest.
+                try:
+                    _json_write(root/"versions.json",{
+                        **versions,
+                        "primary_output":base["output"],
+                        "multiangle_output":(multi_result or {})
+                            .get("output"),
+                        "replayonly_output":(replay_result or {})
+                            .get("output"),
+                        "multiangle_error":multi_error,
+                        "replayonly_error":replay_error,
+                        "phase_seconds":dict(phase)})
+                except (OSError,ValueError):
+                    pass
+            summary=_phase_summary(phase)
+            if summary:
+                progress(summary)
             return {**base,
                     "multiangle_output":(multi_result or {}).get("output"),
                     "multiangle_manifest":(multi_result or {}).get("manifest"),
@@ -2014,7 +2453,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     "replayonly_output":(replay_result or {}).get("output"),
                     "replayonly_manifest":(replay_result or {}).get("manifest"),
                     "replayonly_qa":(replay_result or {}).get("qa"),
-                    "replayonly_error":replay_error}
+                    "replayonly_error":replay_error,
+                    "primary_version":primary_version,
+                    "normal_output":(None if two_versions
+                                     else base.get("output")),
+                    "versions":versions,
+                    "phase_seconds":dict(phase),
+                    "callout":_callout_diag()}
         except Exception as exc:
             # A root that finished _finish() keeps its valid output:
             # only the unfinished roots are held (a shared-work
@@ -2169,8 +2614,9 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
             effects_auto = inherited_auto and effects is None
         if effects is None and not effects_auto:
             effects = inherited_effects
-        if not callout:
-            callout = inherited_callout
+        # fix59 B: kill text abolished -- never inherited,
+        # never requested.
+        callout = False
         auto_styles,judgment=styles_for_plan(
             plan,style,effects=effects,callout=callout,
             effects_auto=effects_auto)
@@ -2181,10 +2627,17 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         # Keep the structured auto judgment in step with the
         # revised plan/styles recorded in the new manifest.
         plan["auto_judgment"]=judgment
+        plan["callout"]=_callout_diag()
         styles=copy.deepcopy(old["styles"])
+        # fix59 B: a parent segment with kill text baked in must
+        # not be reused byte-identically; re-render those shots.
+        changed |= {sid for sid,st in styles.items()
+                    if _style_has_callout(st)}
         for s in plan["shots"]:
             if s["shot_id"] in changed:
                 styles[s["shot_id"]]=auto_styles[s["shot_id"]]
+        styles=_strip_callout_styles(styles)
+        style=_strip_callout_style(style)
         plan["revision"]={"changed_shots":sorted(changed),"requested_seconds":[begin,end],
                           "rendered":True,"parent_manifest_sha256":parent_sha}
         # NVENC: resolve the encoder before creating the output dir.
@@ -2319,16 +2772,19 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
             effects_auto = inherited_auto and effects is None
         if effects is None and not effects_auto:
             effects = inherited_effects
-        if not callout:
-            callout = inherited_callout
+        # fix59 B: kill text abolished -- never inherited,
+        # never requested.
+        callout = False
         # The re-planned plan carries a fresh auto_judgment; auto
         # styles are computed for every shot so the cache-key change
         # detection below compares shot + final style, as before.
         auto_styles,judgment=styles_for_plan(
             plan,style,effects=effects,callout=callout,
             effects_auto=effects_auto)
-        style = with_effects(style, None if effects_auto else effects,
-                             callout)
+        auto_styles=_strip_callout_styles(auto_styles)
+        style = _strip_callout_style(with_effects(
+            style, None if effects_auto else effects, callout))
+        plan["callout"]=_callout_diag()
         if effects_auto:
             progress(auto_judgment_summary(judgment))
         # NVENC: resolve the encoder before creating the output dir
@@ -2347,7 +2803,8 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
                 # Positional reuse: changed = shots whose cache key differs
                 # from the parent segment (computed with the carried-over
                 # style, before refreshing styles for changed shots).
-                styles=copy.deepcopy(old["styles"])
+                styles=_strip_callout_styles(
+                    copy.deepcopy(old["styles"]))
                 changed=set()
                 for i,shot in enumerate(new_shots):
                     sid=shot["shot_id"]

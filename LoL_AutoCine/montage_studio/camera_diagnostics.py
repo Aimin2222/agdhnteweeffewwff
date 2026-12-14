@@ -54,6 +54,16 @@ MOTION_DUPLICATE_RATIO_WARN = 0.10
 # fix48 take-QA acceptance: duplicate ratio under 5% (1610 was
 # 35-46% while frame COUNT looked fine).
 TAKE_DUPLICATE_RATIO_MAX = 0.05
+# fix59 E light quality gate (1055: camera buried in tree/wall,
+# dark frames, subject lost): a converted take whose sampled
+# mean luma stays under this for >=2 consecutive sampled
+# frames is treated as buried/dark and retaken once with safer
+# camera params.  Deliberately no subject detection -- mean
+# luma only, so a legitimately dark scene corner cannot fail
+# it, but a frame-filling tree/wall can.
+DARK_LUMA_THRESHOLD = 40.0        # mean luma, 0-255
+DARK_CONSECUTIVE_SAMPLES_MIN = 2  # consecutive sampled frames
+DARK_SAMPLE_FPS = 10              # sampling rate for the gate
 
 
 def _num(value):
@@ -421,6 +431,18 @@ def _suspected_causes(shot):
                "ゲーム側録画（enforceFrameRate）への切替か"
                "撮影負荷の低減が必要です。"
                if dup_qa.get("effective_fps", 60) < 30 else ""))
+    dark_qa = shot.get("dark_qa") or {}
+    if dark_qa.get("buried_dark"):
+        causes.append(
+            "撮影テイクに暗いフレームが連続しています"
+            f"（平均輝度{DARK_LUMA_THRESHOLD:.0f}未満が最大"
+            f"{dark_qa.get('max_consecutive_dark')}サンプル連続、"
+            f"最小平均輝度{dark_qa.get('min_mean_luma')}）。"
+            "カメラが木・壁などの地形に埋まって被写体が見えて"
+            "いない疑いがあります"
+            + ("。安全側パラメータで撮り直しても改善せず"
+               "受け入れています。"
+               if dark_qa.get("accepted_over_limit") else "。"))
     motion = shot.get("video_motion") or {}
     accel = motion.get("acceleration_px_per_frame2") or {}
     if accel.get("mean", 0) > MOTION_ACCEL_MEAN_WARN or \
@@ -517,6 +539,8 @@ def build_report(plan, captures, motion=None):
             # manifest but never reached diagnostics, so the
             # 1714 retake could not even be confirmed.
             "duplicate_qa": qa.get("duplicate_qa"),
+            # fix59 E: dark/buried-frame gate outcome per take.
+            "dark_qa": qa.get("dark_qa"),
             # fix51: game-side recording outcome per take
             # (used / fallback reason / probe), so the PC test
             # can prove which path filmed each shot.
@@ -660,5 +684,94 @@ def measure_duplicate_ratio(path, ffmpeg, start_frame=0,
                 "duplicate_longest_run": _longest_duplicate_run(
                     diffs.tolist()),
                 "effective_fps": round(FPS * (1.0 - ratio), 1)}
+    except Exception:
+        return None
+
+
+def dark_luma_stats(mean_lumas):
+    """Dark/buried verdict from sampled mean lumas (fix59 E).
+
+    Pure function (synthetic-testable).  ``buried_dark`` is
+    True when at least DARK_CONSECUTIVE_SAMPLES_MIN consecutive
+    sampled frames have mean luma under DARK_LUMA_THRESHOLD.
+    Non-numeric entries are skipped (they break a run)."""
+    values = []
+    longest = run = 0
+    dark = 0
+    for value in mean_lumas or []:
+        number = _num(value)
+        if number is None:
+            run = 0
+            continue
+        values.append(number)
+        if number < DARK_LUMA_THRESHOLD:
+            dark += 1
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 0
+    return {
+        "sampled_frames": len(values),
+        "dark_frames": dark,
+        "max_consecutive_dark": longest,
+        "min_mean_luma": round(min(values), 1) if values else None,
+        "mean_luma": (round(statistics.fmean(values), 1)
+                      if values else None),
+        "dark_luma_threshold": DARK_LUMA_THRESHOLD,
+        "dark_consecutive_samples_min":
+            DARK_CONSECUTIVE_SAMPLES_MIN,
+        "buried_dark": longest >= DARK_CONSECUTIVE_SAMPLES_MIN,
+    }
+
+
+def measure_dark_frames(path, ffmpeg, start_seconds=0.0,
+                        duration_seconds=None,
+                        sample_fps=DARK_SAMPLE_FPS):
+    """Sampled mean-luma dark gate for one converted take.
+
+    Extracts small grayscale frames at ``sample_fps`` over the
+    planned window (``start_seconds`` skips head-seek overhead)
+    and returns dark_luma_stats plus the sampling parameters,
+    or None on any failure -- QA measurement must never crash
+    filming, and an unmeasured take simply gets no dark retake.
+    """
+    import numpy as np
+    try:
+        width, height = 160, 90
+        fps = float(sample_fps)
+        if not math.isfinite(fps) or fps <= 0:
+            return None
+        cmd = [str(ffmpeg), "-hide_banner", "-v", "error",
+               "-nostdin", "-protocol_whitelist", "file,pipe"]
+        start = _num(start_seconds) or 0.0
+        if start > 0:
+            cmd += ["-ss", f"{start:.6f}"]
+        cmd += ["-i", str(path)]
+        duration = _num(duration_seconds)
+        if duration is not None and duration > 0:
+            cmd += ["-t", f"{duration:.6f}"]
+        cmd += ["-vf", f"fps={fps:g},scale={width}:{height},"
+                       "format=gray",
+                "-f", "rawvideo", "-"]
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+            timeout=300, check=False)
+        if proc.returncode:
+            return None
+        frame_bytes = width * height
+        count = len(proc.stdout) // frame_bytes
+        if count < 1:
+            return None
+        frames = np.frombuffer(
+            proc.stdout[:count * frame_bytes], dtype=np.uint8
+        ).reshape(count, height, width)
+        stats = dark_luma_stats(
+            frames.mean(axis=(1, 2)).tolist())
+        stats["sample_fps"] = fps
+        stats["window_start_seconds"] = round(start, 6)
+        stats["window_duration_seconds"] = (
+            round(duration, 6) if duration is not None else None)
+        return stats
     except Exception:
         return None

@@ -89,7 +89,7 @@ class KillLandingTests(unittest.TestCase):
                 or "beat_motion" in pres
                 or "speed" in pres,
                 (tier, chosen))
-            self.assertIn("callout", pres)
+            self.assertNotIn("callout", pres)  # fix59 abolished
             self.assertGreater(pres["glow"]["kill_boost"], 0.0)
 
     def test_zoom_peak_on_kill_frame(self):
@@ -118,7 +118,8 @@ class KillLandingTests(unittest.TestCase):
         self.assertIn("\\an2\\pos(960,1026)", doc)
         self.assertIn(",1,4,2,2,", doc)  # border/outline/shadow/centre-align
         pres = _pres()
-        self.assertGreaterEqual(pres["callout"]["scale"], 1.05)
+        # fix59: kill text abolished; presentation has none.
+        self.assertNotIn("callout", pres)
 
 
 class ColourTests(unittest.TestCase):

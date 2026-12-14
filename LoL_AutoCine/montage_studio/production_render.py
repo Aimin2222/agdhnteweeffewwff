@@ -380,13 +380,13 @@ def cutaway_ranges(shot):
     return [(a,b) for a,b in shrunk if b-a>=MIN_CUTAWAY_FRAMES] or out[:1]
 
 
-# fix56 recording crop (0153: HUD/minimap/chat/cursor burned
-# into the recording, subject 5-12% of frame height; Claude P0
-# proposed a ~1.5x crop).  The recording branch is centre-cropped
-# and enlarged so the bottom HUD bar, minimap and most of the
-# chat leave the frame and the subject grows by the zoom factor.
-# The zoom is capped at 1.5x to bound the upscale softness
-# (1920/1.42 = a 1352px-wide source window at 1080p).  The shot
+# fix59 D5: recording footage keeps its ORIGINAL framing size.
+# The fix56 1.42x centre-crop zoom is removed (Aimin
+# 2026-12-14: recording sections at original size; replay/3D
+# sizing may still change).  RECORDING_CROP_ZOOM=1.0 makes
+# recording_crop_filter() return "" (no crop, no enlarge), so
+# the recording branch is only normalized to the output size
+# like the filmed branch.  The shot
 # carries no subject screen coordinates today, so the crop
 # centre defaults to horizontally centred and slightly above
 # vertical centre (the LoL action sits above the HUD); a future
@@ -397,7 +397,7 @@ def cutaway_ranges(shot):
 # branch is never cropped: its camera already frames the subject
 # (25-35% occupancy target; the 35-45% proposal was rejected
 # centrally as too tight for skill effects).
-RECORDING_CROP_ZOOM=1.42
+RECORDING_CROP_ZOOM=1.0
 RECORDING_CROP_MAX_ZOOM=1.50
 RECORDING_CROP_CENTER=(0.50,0.41)
 
@@ -1514,7 +1514,7 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
         trf.unlink(missing_ok=True)
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None,capture_duplicate_ratio=None):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None,capture_duplicate_ratio=None,video_from_capture=False):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -1633,7 +1633,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                     ass_path=str(ass_candidate),
                     stabilize_report=stabilize_report,
                 decode_report=decode_report,
-                capture_duplicate_ratio=capture_duplicate_ratio)
+                capture_duplicate_ratio=capture_duplicate_ratio,
+                    video_from_capture=video_from_capture)
             finally:
                 ass_candidate.unlink(missing_ok=True)
         except media.MediaError:
@@ -1650,7 +1651,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                 source_has_audio=source_has_audio,ass_path="",
                 stabilize_report=stabilize_report,
                     decode_report=decode_report,
-                    capture_duplicate_ratio=capture_duplicate_ratio)
+                    capture_duplicate_ratio=capture_duplicate_ratio,
+                    video_from_capture=video_from_capture)
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
     stabilized=None
@@ -1675,7 +1677,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
             font=font,normalize=normalize,encode=encode,size=size,
             aspect=aspect,progress_fraction=progress_fraction,
             source_has_audio=source_has_audio,ass_path=ass_path,n=n,d=d,
-            capture_duplicate_ratio=capture_duplicate_ratio)
+            capture_duplicate_ratio=capture_duplicate_ratio,
+            video_from_capture=video_from_capture)
         if decode_report is not None:
             decode_report.update({
                 "encoder":rendered,
@@ -1693,7 +1696,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
                           capture_offset,draft,encoder,font,normalize,
                           encode,size,aspect,progress_fraction,
                           source_has_audio,ass_path,n,d,
-                          capture_duplicate_ratio=None):
+                          capture_duplicate_ratio=None,
+                          video_from_capture=False):
     # fix35-A: GPU decode on video inputs only (never the WAV);
     # _call_with_gpu_decode retries CPU decode on failure.
     gpu=_gpu_decode_args(encoder,draft)
@@ -1731,6 +1735,56 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
             total_seconds=float(d) if progress_fraction is not None else None)
         media.verify_candidate(dst)
         return encoder,used
+    if video_from_capture:
+        # fix59: multiangle base is the 3D composite take; the
+        # recording contributes ONLY its game audio (same sync
+        # model the mixed cutaway already used).  No recording
+        # picture, no cutaway overlay.
+        if capture is None:
+            raise media.MediaError(
+                "3D映像を土台にする描画には撮影MP4が必要です")
+        source=media.local_file(source)
+        capture=media.local_file(capture)
+        args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
+              "-ss",sec(shot["source_start"]),
+              "-protocol_whitelist","file,pipe","-i",source,
+              "-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
+              "-protocol_whitelist","file,pipe","-i",capture]
+        points=_speed_points(style,n)
+        dedupe=_dedupe_blend_chain(
+            capture_duplicate_ratio,n,
+            interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
+        graph=(f"[1:v:0]{normalize},trim=end_frame={n},"
+               f"setpts=PTS-STARTPTS{dedupe}[rawv];")
+        graph+=(_warp_video(
+            "rawv",points,"v",
+            interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
+            if points else "[rawv]null[v];")
+        graph+=("[v]"+effect_filter(
+            style,shot,fontfile=font,size=size,
+            ass_path=ass_path or None,ffmpeg=ffmpeg)+"[outv];")
+        if source_has_audio:
+            graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,"
+                    f"aformat=channel_layouts=stereo,"
+                    f"apad,atrim=duration={d},"
+                    f"asetpts=PTS-STARTPTS[rawa];")
+            graph+=(_warp_audio("rawa",points,"outa")
+                    if points else "[rawa]anull[outa]")
+        else:
+            graph+=(f"anullsrc=channel_layout=stereo:"
+                    f"sample_rate=48000,atrim=duration={d},"
+                    f"asetpts=PTS-STARTPTS[outa]")
+        args+=["-filter_complex_threads","2",
+               "-filter_complex",graph,
+               "-map","[outv]","-map","[outa]",
+               "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
+        used=_call_with_gpu_decode(
+            args,dst,gpu_decode=bool(gpu),
+            progress_fraction=progress_fraction,
+            total_seconds=float(d)
+            if progress_fraction is not None else None)
+        media.verify_candidate(dst)
+        return encoder,used
     source=media.local_file(source)
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           *gpu,"-protocol_whitelist","file,pipe","-i",source]
@@ -1741,9 +1795,9 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
     # the protected kill window (kill moment stays on the
     # actual-match recording).  Replay-only (source None)
     # remains all-3D above.
-    # fix56: crop/enlarge the recording branch (HUD out of
-    # frame, subject bigger); the filmed 3D branch below keeps
-    # its own framing.  Recording-only shots get the same crop.
+    # fix59 D5: no crop/enlarge on the recording branch
+    # (original framing size, zoom 1.0); the filmed 3D branch
+    # below keeps its own framing.
     graph=(f"[0:v:0]{normalize}"
            f"{recording_crop_filter(shot,size,aspect)}"
            f",trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];")
@@ -1805,7 +1859,7 @@ def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
         raise media.MediaError("segment frame/codec/audio duration HOLD")
     q=media.call([ffmpeg,"-hide_banner","-v","info","-nostdin","-xerror","-protocol_whitelist","file,pipe",
                   "-i",path,"-map","0:v:0","-an","-vf",
-                  "fps=10,scale=160:90,blackdetect=d=0.3:pix_th=0.10:pic_th=0.98,freezedetect=n=-55dB:d=0.7",
+                  "fps=10,scale=160:90:flags=fast_bilinear,blackdetect=d=0.3:pix_th=0.10:pic_th=0.98,freezedetect=n=-55dB:d=0.7",
                   "-f","null","-"],timeout=1200)
     log=q.stderr.decode("utf-8","replace")
     intervals=_black_intervals(log)
@@ -1827,6 +1881,7 @@ def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
             "black_edge_intervals":[[round(s,3),round(e,3)]
                                     for s,e in intervals],
             "freeze_candidate":"freeze_start" in log,
+            "qa_proxy":"160x90@10fps",
             "visual_subject_qa":"NOT_RUN"}
 
 
@@ -1868,7 +1923,7 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,capture_duplicate_ratio=None):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,capture_duplicate_ratio=None,video_from_capture=False):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -1945,6 +2000,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                                         draft=draft,encoder=enc,aspect=aspect,
                                         source_has_audio=source_has_audio,
                                         capture_duplicate_ratio=capture_duplicate_ratio,
+                                        video_from_capture=video_from_capture,
                                         **segment_kwargs)
                 break
             except media.MediaError as exc:
@@ -1991,7 +2047,8 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                 "callout_skipped_no_font":bool(actual.get("callout")) and find_jp_font() is None,
                 "stabilization":stabilize_report or None,
                 "duplicate_repair":bool(_dedupe_blend_chain(capture_duplicate_ratio,n)),
-                "capture_duplicate_ratio":capture_duplicate_ratio}
+                "capture_duplicate_ratio":capture_duplicate_ratio,
+                "video_from_capture":bool(video_from_capture)}
     raise media.MediaError("segment HOLD")
 
 

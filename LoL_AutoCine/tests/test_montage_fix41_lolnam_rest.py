@@ -129,7 +129,7 @@ class SkyboxClipTests(unittest.TestCase):
             "nearClip": 10.0, "farClip": 1000.0,
             "skyboxRadius": 0.0, "skyboxRotation": 30.0,
             "skyboxOffset": 5.0, "skyboxPath": ""})
-        self.assertEqual(values["nearClip"], 90.0)
+        self.assertEqual(values["nearClip"], 300.0)  # fix59 object-erase
         self.assertEqual(values["farClip"], 6000.0)
         self.assertEqual(values["skyboxRadius"], 100.0)
         # Rotation/offset/path untouched by default.
@@ -139,7 +139,7 @@ class SkyboxClipTests(unittest.TestCase):
 
     def test_healthy_values_untouched(self):
         values = render_fx.modest_fx_values({
-            "nearClip": 100.0, "farClip": 100000.0,
+            "nearClip": 400.0, "farClip": 100000.0,  # fix59: healthy is above 300
             "skyboxRadius": 100.0})
         self.assertEqual(values, {})
 
@@ -181,7 +181,7 @@ class SkyboxClipTests(unittest.TestCase):
         api = FakeApi(before={"nearClip": 10.0,
                               "skyboxRadius": 0.0})
         session = render_fx.RenderFxSession(api).apply()
-        self.assertEqual(api.state["nearClip"], 90.0)
+        self.assertEqual(api.state["nearClip"], 300.0)  # fix59
         self.assertEqual(api.state["skyboxRadius"], 100.0)
         session.restore()
         self.assertEqual(api.state["nearClip"], 10.0)

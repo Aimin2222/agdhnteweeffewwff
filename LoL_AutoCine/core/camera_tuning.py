@@ -26,7 +26,7 @@ def target_center_rotation(camera_offset: tuple) -> dict:
     # atan2 wraps the 180-degree boundary stably, with no additional roll.
     return {
         "x": math.degrees(math.atan2(-dx, -dz)),
-        "y": max(14.0, min(72.0, math.degrees(math.atan2(dy, horizontal)))),
+        "y": max(20.0, min(72.0, math.degrees(math.atan2(dy, horizontal)))),  # fix59: clamp floor 14->20
         "z": 0.0,
     }
 

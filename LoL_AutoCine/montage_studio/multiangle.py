@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 import subprocess
+import time
 from pathlib import Path
 
 from .planner import FPS, PlanError
@@ -52,8 +53,8 @@ ANGLE_DEFS = (
      "params": {"third_yaw": 180.0, "motion_arc": 4.0}},
     # 低角度寄り: raised in priority (biggest visual difference).
     {"key": "low", "label": "低角度寄り", "style": "third",
-     "params": {"third_dist": 800.0, "third_elev": 24.0,
-                "elev_start": 26.0, "elev_end": 24.0,
+     "params": {"third_dist": 800.0, "third_elev": 36.0,
+                "elev_start": 38.0, "elev_end": 36.0,
                 "motion_arc": 4.0}},
     # 俯瞰: manual top view.  third_dist/elev describe the
     # measured top camera (~2260 units / 56deg) so the sequence
@@ -69,26 +70,26 @@ ANGLE_DEFS = (
     # 左→右: side tracking, azimuth sweeps across the side view.
     {"key": "side_lr", "label": "左から右へ", "style": "third",
      "params": {"third_yaw": 90.0, "yaw_sweep": 40.0,
-                "third_dist": 1050.0, "third_elev": 30.0,
-                "elev_start": 30.0, "elev_end": 30.0,
+                "third_dist": 1050.0, "third_elev": 36.0,
+                "elev_start": 36.0, "elev_end": 36.0,
                 "motion_arc": 0.0}},
     # 下→上: rising from low angle to overhead while pulling out.
     {"key": "rise", "label": "下から上へ", "style": "lolnam_cinema",
-     "params": {"elev_start": 24.0, "elev_end": 50.0,
+     "params": {"elev_start": 36.0, "elev_end": 50.0,
                 "dist_start": 0.80, "dist_end": 1.25,
                 "motion_arc": 4.0}},
     # 上→下: explicit falling shot, overhead down to low third
     # person while dollying in (the normal take descends too,
     # but shallower and from the normal side).
     {"key": "fall", "label": "上から下へ", "style": "lolnam_cinema",
-     "params": {"elev_start": 54.0, "elev_end": 24.0,
+     "params": {"elev_start": 54.0, "elev_end": 36.0,
                 "dist_start": 1.5, "dist_end": 0.9,
                 "motion_arc": 4.0}},
     # 右→左: side tracking from the other side.
     {"key": "side_rl", "label": "右から左へ", "style": "third",
      "params": {"third_yaw": -90.0, "yaw_sweep": -40.0,
-                "third_dist": 1050.0, "third_elev": 30.0,
-                "elev_start": 30.0, "elev_end": 30.0,
+                "third_dist": 1050.0, "third_elev": 36.0,
+                "elev_start": 36.0, "elev_end": 36.0,
                 "motion_arc": 0.0}},
     # 斜め反対: diagonal opposite, less extreme than 180.
     {"key": "diagonal", "label": "斜め反対側",
@@ -97,8 +98,8 @@ ANGLE_DEFS = (
     # 寄り: straight dolly-in from the normal side.
     {"key": "dolly_in", "label": "寄り", "style": "third",
      "params": {"dist_start": 1.6, "dist_end": 0.75,
-                "third_elev": 34.0, "elev_start": 34.0,
-                "elev_end": 34.0, "motion_arc": 0.0}},
+                "third_elev": 36.0, "elev_start": 36.0,
+                "elev_end": 36.0, "motion_arc": 0.0}},
     # 引き: straight dolly-out.
     {"key": "dolly_out", "label": "引き", "style": "third",
      "params": {"dist_start": 0.8, "dist_end": 1.6,
@@ -114,14 +115,21 @@ ANGLE_DEFS = (
 # closing shot's first extra angle.
 FINALE_ANGLE_DEF = {
     "key": "spiral", "label": "螺旋上昇", "style": "lolnam_cinema",
-    "params": {"elev_start": 26.0, "elev_end": 52.0,
+    "params": {"elev_start": 36.0, "elev_end": 52.0,
                "dist_start": 0.9, "dist_end": 1.5,
                "yaw_sweep": 30.0, "motion_arc": 6.0}}
 
 # One scan films every camera (Aimin 2026-12-12), so the extra
-# count is what one session can show: five direction takes per
-# shot rotate through the non-kill windows.
-MAX_EXTRA_ANGLES = 5
+# count is what one session can show.  fix59 speed: five
+# full-length direction takes per shot (each filmed, converted
+# and composited) helped make 3 videos take ~1h, so the cap is
+# three -- the highest-priority directions (opposite / low /
+# top; spiral / opposite / low on the finale).  slice_windows
+# tiles [0, duration] by TARGET_WINDOW_SECONDS chunks rotating
+# through whatever angles exist, independent of the count, so
+# fewer angles cannot leave a coverage gap: the same three
+# simply rotate sooner.
+MAX_EXTRA_ANGLES = 3
 KILL_WINDOW_SECONDS = 0.6
 # Non-kill windows aim for about this length: long enough to read
 # the new viewpoint, short enough to switch a few times per shot
@@ -274,8 +282,15 @@ def shot_kill_offsets(shot):
     return offsets
 
 
+#: fix59: NVENC quality for the composite intermediate
+#: (re-encoded again by the segment render, like the old
+#: libx264 CRF14 it replaces).
+COMPOSITE_NVENC_CQ = 18
+
+
 def composite_take(ffmpeg, take_paths, windows, out, *,
-                   offsets=None, width=1920, height=1080, fps=FPS):
+                   offsets=None, width=1920, height=1080, fps=FPS,
+                   encoder="auto", runner=None):
     """Splice per-angle takes into one composite take with FFmpeg.
 
     ``take_paths[i]`` is angle i's filmed take of the same shot;
@@ -292,7 +307,18 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
     count, so the composite duration equals the shot duration
     frame for frame.  Video only; the caller reuses the normal
     take's WAV.  Raises PlanError on any failure and leaves no
-    partial output behind."""
+    partial output behind.
+
+    fix59 speed: ``encoder="auto"`` (default) encodes the
+    composite with h264_nvenc cq18 resolved through media's
+    probe ladder (cached per ffmpeg) instead of libx264
+    CRF14 on CPU; NVENC unavailable or the NVENC attempt
+    failing retries once with the old libx264 CRF14 (partial
+    output removed first), and only that failure raises.
+    ``encoder="cpu"`` skips NVENC.  The result dict gains the
+    phase-timer record: encoder, nvenc_profile, cq,
+    composite_seconds and per-attempt {encoder, seconds, ok,
+    error} -- extra keys only, existing callers unaffected."""
     paths = [Path(p) for p in take_paths or ()]
     if not paths:
         raise PlanError("複数視点の合成素材がありません")
@@ -346,26 +372,83 @@ def composite_take(ffmpeg, take_paths, windows, out, *,
     out = Path(out)
     if out.exists():
         raise PlanError(f"複数視点の合成出力が既にあります: {out}")
-    cmd = [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
-           "-protocol_whitelist", "file,pipe", *inputs,
-           "-filter_complex", ";".join(filters),
-           "-map", "[out]", "-an", "-r", str(fps),
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", "14",
-           "-pix_fmt", "yuv420p", "-movflags", "+faststart",
-           str(out)]
-    try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=1200,
-                              check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise PlanError(f"複数視点の合成に失敗しました: {exc}") from exc
-    if proc.returncode or not out.is_file() or out.stat().st_size == 0:
-        tail = proc.stderr.decode("utf-8", "replace")[-500:]
+    if encoder not in ("auto", "nvenc", "cpu", "libx264"):
+        raise PlanError(f"複数視点のエンコーダ指定が不正です: {encoder!r}")
+    base = [str(ffmpeg), "-hide_banner", "-v", "error", "-nostdin",
+            "-protocol_whitelist", "file,pipe", *inputs,
+            "-filter_complex", ";".join(filters),
+            "-map", "[out]", "-an", "-r", str(fps)]
+    plan = []  # (encoder name, encode args)
+    nvenc_profile = None
+    cq = None
+    nvenc_unavailable = ""
+    if encoder in ("auto", "nvenc"):
+        nvenc = None
+        try:
+            from . import media as _media
+            nvenc = _media.nvenc_cq_encode_args(
+                ffmpeg, COMPOSITE_NVENC_CQ)
+            if nvenc is None:
+                _ok, nvenc_unavailable = _media.probe_nvenc(ffmpeg)
+        except Exception as exc:  # probe must not kill the shot
+            nvenc_unavailable = str(exc)
+        if nvenc is not None:
+            nvenc_profile = nvenc["profile_name"]
+            cq = nvenc["cq"]
+            # Adopted tail pins -pix_fmt; do not append yuv420p
+            # after it (could re-break an nv12-only adoption).
+            plan.append(("h264_nvenc", list(nvenc["args"])))
+    plan.append(("libx264", ["-c:v", "libx264", "-preset",
+                             "veryfast", "-crf", "14",
+                             "-pix_fmt", "yuv420p"]))
+    run = runner or subprocess.run
+    started = time.monotonic()
+    attempts = []
+    last_tail = ""
+    for name, encode_args in plan:
+        cmd = [*base, *encode_args,
+               "-movflags", "+faststart", str(out)]
+        attempt_started = time.monotonic()
+        try:
+            proc = run(cmd, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=1200,
+                       check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            # As before: a spawn failure / timeout is not an
+            # encoder-quality failure, and retrying a 1200s
+            # timeout with libx264 would only double the wait.
+            try:
+                out.unlink()
+            except OSError:
+                pass
+            raise PlanError(
+                f"複数視点の合成に失敗しました: {exc}") from exc
+        stderr = getattr(proc, "stderr", b"") or b""
+        if isinstance(stderr, (bytes, bytearray)):
+            stderr = bytes(stderr).decode("utf-8", "replace")
+        ok = not proc.returncode and out.is_file() \
+            and out.stat().st_size > 0
+        attempts.append({
+            "encoder": name,
+            "seconds": round(time.monotonic() - attempt_started, 3),
+            "ok": bool(ok),
+            "error": "" if ok else stderr[-500:]})
+        if ok:
+            return {"path": str(out),
+                    "duration_seconds": total_frames / fps,
+                    "frames": total_frames,
+                    "windows": [dict(w) for w in windows],
+                    "encoder": name,
+                    "nvenc_profile": nvenc_profile,
+                    "cq": cq if name == "h264_nvenc" else None,
+                    "composite_seconds": round(
+                        time.monotonic() - started, 3),
+                    "attempts": attempts,
+                    "nvenc_unavailable_reason": nvenc_unavailable}
+        last_tail = stderr[-500:]
         try:
             out.unlink()
         except OSError:
             pass
-        raise PlanError(f"複数視点の合成に失敗しました: {tail.strip()}")
-    return {"path": str(out), "duration_seconds": total_frames / fps,
-            "frames": total_frames,
-            "windows": [dict(w) for w in windows]}
+    raise PlanError(
+        f"複数視点の合成に失敗しました: {last_tail.strip()}")

@@ -124,13 +124,13 @@ class GlowCalloutTransitionTests(unittest.TestCase):
         self.assertNotIn("beat_motion", _pres())
         # fix44: at a climax the slow dip wins the one accent
         # slot, so the beat zoom is dropped, not stacked.
-        # fix48: callout marker always kept outside the budget.
+        # fix59: kill callout abolished.
         pres = _pres(climax_aligned=True)
         self.assertNotIn("beat_motion", pres)
         self.assertIn("zoom", pres["selection"]["dropped"])
         # fix54: kill flash (glow_boost) kept on every kill too.
         self.assertEqual(pres["selection"]["chosen"],
-                         ["slow", "callout", "glow_boost"])
+                         ["slow", "glow_boost"])  # fix59 no callout
         out = validate_presentation({"beat_motion": {
             "period": 0.5, "phase": 0.1, "zoom": 0.035,
             "shake_px": 5.0}})

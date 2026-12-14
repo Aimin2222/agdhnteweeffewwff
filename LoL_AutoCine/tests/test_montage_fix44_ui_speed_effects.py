@@ -42,10 +42,9 @@ class AccentSelectionTests(unittest.TestCase):
         pres = build_presentation(shot(2), row,
                                   beat_frames=(0, 60, 120, 180, 240))
         sel = pres["selection"]
-        # fix48: callout always kept outside the budget;
-        # fix50: highlight skill glow too.  Finale main
-        # accents still at most two.
-        self.assertIn("callout", sel["chosen"])
+        # fix59: kill callout abolished; fix50 highlight
+        # skill glow kept.  Finale main accents at most two.
+        self.assertNotIn("callout", sel["chosen"])
         self.assertLessEqual(
             len([c for c in sel["chosen"]
                  if c not in ("callout", "glow_boost")]), 2)
@@ -54,9 +53,8 @@ class AccentSelectionTests(unittest.TestCase):
         # Dropped accents are really gone from the render dict.
         if "zoom" in sel["dropped"]:
             self.assertNotIn("beat_motion", pres)
-        # Callout is the kill marker: never dropped (fix48).
-        self.assertNotIn("callout", sel["dropped"])
-        self.assertIn("callout", pres)
+        # fix59: kill text abolished, never in render dict.
+        self.assertNotIn("callout", pres)
         if "duck" in sel["dropped"]:
             self.assertTrue(all(
                 e["depth"] == 0 and not e["stop"]
@@ -68,15 +66,15 @@ class AccentSelectionTests(unittest.TestCase):
                "climax_aligned": True, "bpm": 160.0}
         pres = build_presentation(shot(2), row,
                                   beat_frames=(0, 60, 120, 180))
-        # One main accent + always-kept callout marker (fix48)
-        # + highlight skill glow (fix50, multi-kill shot).
+        # One main accent + highlight skill glow (fix50);
+        # fix59: kill callout abolished.
         chosen = pres["selection"]["chosen"]
-        self.assertIn("callout", chosen)
+        self.assertNotIn("callout", chosen)
         self.assertIn("glow_boost", chosen)
         self.assertEqual(
             len([c for c in chosen
                  if c not in ("callout", "glow_boost")]), 1)
-        self.assertEqual(pres["selection"]["budget"], 3)
+        self.assertEqual(pres["selection"]["budget"], 2)  # fix59 no callout
 
     def test_quiet_keeps_one_accent(self):
         row = {"tier": "quiet", "energy": 0.1, "index": 0,
@@ -169,7 +167,7 @@ class SpeedReuseTests(unittest.TestCase):
             self.assertEqual(_segment_workers(8), 4)
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MONTAGE_SEGMENT_WORKERS", None)
-            self.assertEqual(_segment_workers(8), 2)
+            self.assertEqual(_segment_workers(8), 3)  # fix59 workers 2->3
             self.assertEqual(_segment_workers(1), 1)
 
     def test_music_only_parent_detection(self):

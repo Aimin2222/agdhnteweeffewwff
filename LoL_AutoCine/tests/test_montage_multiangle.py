@@ -61,9 +61,9 @@ def _values(**over):
 class ExtraAnglesTests(unittest.TestCase):
     def test_duplicate_plain_style_dropped_variants_kept(self):
         # Direction takes (2026-12-12): opposite side first, then
-        # low, top, side sweep, rise -- genuinely different
-        # directions, at most five.
-        expected = ["opposite", "low", "top", "side_lr", "rise"]
+        # low, top -- genuinely different directions.
+        # fix59: extra angles 5 -> 3 (speed).
+        expected = ["opposite", "low", "top"]
         for style in ("lolnam_cinema", "third", "cinema_top"):
             keys = [a["key"] for a in extra_angles(style)]
             self.assertEqual(keys, expected)
@@ -71,10 +71,9 @@ class ExtraAnglesTests(unittest.TestCase):
     def test_approved_filter_and_limit(self):
         angles = extra_angles("lolnam_cinema", ["third"])
         self.assertEqual([a["key"] for a in angles],
-                         ["low", "side_lr", "side_rl",
-                          "dolly_in", "dolly_out"])
+                         ["low", "side_lr", "side_rl"])  # fix59: 3
         self.assertEqual(extra_angles("third", []), [])
-        self.assertLessEqual(len(extra_angles(None)), 5)
+        self.assertLessEqual(len(extra_angles(None)), 3)  # fix59
 
     def test_params_are_copies(self):
         angles = extra_angles("third")
@@ -489,10 +488,20 @@ class ProduceMultiangleTests(unittest.TestCase):
                       **kw):
         normal = self._fake_normal(project, plan_, opts, root, ffmpeg,
                                    ffprobe)
+        # fix59: combined filming also makes the replayonly
+        # version; give it a dedicated take like fix59 tests.
+        self._write_take(root, "shot-001-replayonly-capture.mp4",
+                         "yellow")
         return {"normal": normal,
                 "multiangle": self._fake_extra(
                     project, plan_, opts, root, ffmpeg, ffprobe,
-                    normal_captures=normal)}
+                    normal_captures=normal),
+                "replayonly": {
+                    "takes": {"shot-001": {
+                        "video": "shot-001-replayonly-capture.mp4",
+                        "audio": "shot-001-replayonly-capture.wav",
+                        "qa": self._qa("lolnam_cinema")}},
+                    "failures": []}}
 
     def _fake_extra(self, project, plan_, opts, root, ffmpeg, ffprobe,
                     *, normal_captures, **kw):
@@ -519,6 +528,11 @@ class ProduceMultiangleTests(unittest.TestCase):
                              self.ff, self.fp,
                              capture=self.opts, preset="clean")
         unified.assert_called_once()
+        # fix59: only multiangle + replayonly; no plain
+        # normal mixed MP4, primary output is replayonly.
+        self.assertFalse(out.exists())
+        self.assertEqual(result["output"],
+                         result["replayonly_output"])
         self.assertTrue(Path(result["output"]).is_file())
         self.assertTrue(Path(result["multiangle_output"]).is_file())
         self.assertTrue(result["multiangle_output"].endswith(
@@ -541,14 +555,22 @@ class ProduceMultiangleTests(unittest.TestCase):
         self.assertEqual(report["multiangle"]["status"], "ready")
         self.assertTrue(all(result["multiangle_qa"]["checks"].values()))
 
-    def test_all_angles_failed_normal_still_succeeds(self):
+    def test_all_angles_failed_replayonly_still_succeeds(self):
         out = self.root / "normal-only.mp4"
 
         def unified_fail(project, plan_, opts, root, ffmpeg, ffprobe,
                          **kw):
             normal = self._fake_normal(project, plan_, opts, root,
                                        ffmpeg, ffprobe)
+            self._write_take(root, "shot-001-replayonly-capture.mp4",
+                             "yellow")
             return {"normal": normal,
+                    "replayonly": {
+                        "takes": {"shot-001": {
+                            "video": "shot-001-replayonly-capture.mp4",
+                            "audio": "shot-001-replayonly-capture.wav",
+                            "qa": self._qa("lolnam_cinema")}},
+                        "failures": []},
                     "multiangle": {"takes": {}, "shots": {},
                                    "failures": [{
                                        "shot_id": None, "key": None,
@@ -563,6 +585,11 @@ class ProduceMultiangleTests(unittest.TestCase):
                              self.ff, self.fp,
                              capture=self.opts, preset="clean",
                              progress=logs.append)
+        # fix59: no normal bundle; replayonly is primary and
+        # still succeeds when every extra angle failed.
+        self.assertFalse(out.exists())
+        self.assertEqual(result["output"],
+                         result["replayonly_output"])
         self.assertTrue(Path(result["output"]).is_file())
         self.assertIsNone(result["multiangle_output"])
         self.assertTrue(result["multiangle_error"])
@@ -571,15 +598,15 @@ class ProduceMultiangleTests(unittest.TestCase):
         self.assertTrue(any("複数視点" in m for m in logs))
 
     def test_multiangle_off_never_films_extra(self):
+        # fix59: in combined filming the two versions cannot
+        # be turned off; "off" now means no filming at all
+        # (single recording version, extra never filmed).
         out = self.root / "off.mp4"
-        with patch.object(production, "capture_shots",
-                          side_effect=self._fake_normal), \
-                patch.object(production,
+        with patch.object(production,
                              "capture_shots_with_multiangle") as extra:
             result = produce(dict(self.project, multiangle=False,
                                   replayonly=False), out,
-                             self.ff, self.fp, capture=self.opts,
-                             preset="clean")
+                             self.ff, self.fp, preset="clean")
         extra.assert_not_called()
         self.assertTrue(Path(result["output"]).is_file())
         self.assertIsNone(result["multiangle_output"])

@@ -594,10 +594,12 @@ class ProduceReviseTests(unittest.TestCase):
         self.assertTrue(all(result["qa"]["checks"].values()))
         manifest = _json_read(result["manifest"])
         self.assertEqual(manifest["direction"]["requested"]["effects"], effects)
-        self.assertTrue(manifest["direction"]["requested"]["callout"])
+        # fix59: kill text abolished -- callout=True is forced
+        # off in produce(), never rendered.
+        self.assertFalse(manifest["direction"]["requested"]["callout"])
         for row in manifest["segments"]:
             self.assertEqual(row["style_rendered"]["effects"], effects)
-            self.assertTrue(row["style_rendered"]["callout"])
+            self.assertFalse(row["style_rendered"].get("callout"))
             self.assertFalse(row["callout_skipped_no_font"])
         self.assertEqual(result["qa"]["callout_skipped_no_font_segments"], [])
 
@@ -619,7 +621,7 @@ class ProduceReviseTests(unittest.TestCase):
         self.assertTrue(newer["segments"][0]["reused"])
         # Changed shots are re-rendered with the inherited effects.
         self.assertEqual(newer["direction"]["requested"]["effects"], effects)
-        self.assertTrue(newer["direction"]["requested"]["callout"])
+        self.assertFalse(newer["direction"]["requested"]["callout"])  # fix59
         self.assertEqual(newer["styles"]["shot-002"]["effects"], effects)
         self.assertEqual(_sha(out), before)
 

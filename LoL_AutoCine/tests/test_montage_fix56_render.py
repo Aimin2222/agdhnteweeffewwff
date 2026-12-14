@@ -61,23 +61,19 @@ class HighlightCutawayTests(unittest.TestCase):
 
 class RecordingCropTests(unittest.TestCase):
     def test_crop_zoom_capped_and_centred_above_middle(self):
-        self.assertLessEqual(pr.RECORDING_CROP_ZOOM,
-                             pr.RECORDING_CROP_MAX_ZOOM)
+        # fix59: recording footage stays at original size
+        # (Aimin) -- zoom 1.0, no crop chain at all.
+        self.assertEqual(pr.RECORDING_CROP_ZOOM, 1.0)
         self.assertLessEqual(pr.RECORDING_CROP_MAX_ZOOM, 1.50)
         chain = pr.recording_crop_filter(_shot(), (1920, 1080))
-        self.assertIn("crop=w='trunc(iw*0.7042/2)*2'", chain)
-        self.assertIn("scale=1920:1080", chain)
-        # Crop window bottom leaves the HUD bar outside: the
-        # window ends at ~76% of frame height.
-        frac = 1.0 / pr.RECORDING_CROP_ZOOM
-        cy = pr.RECORDING_CROP_CENTER[1]
-        self.assertLess(cy + frac / 2, 0.80)
+        self.assertEqual(chain, "")
 
     def test_subject_center_honoured_and_clamped(self):
+        # fix59: no crop, so subject_center cannot push the
+        # action out of frame; chain stays empty.
         shot = _shot(subject_center=[0.0, 1.0])
         chain = pr.recording_crop_filter(shot, (1920, 1080))
-        self.assertIn("(iw-ow)*0.0000", chain)
-        self.assertIn("(ih-oh)*1.0000", chain)
+        self.assertEqual(chain, "")
 
     def test_vertical_not_double_cropped(self):
         self.assertEqual(

@@ -331,6 +331,11 @@ class ProduceReplayonlyTests(unittest.TestCase):
                              capture=self.opts, preset="clean")
         unified.assert_called_once()
         self.assertTrue(self.unified_kwargs.get("replayonly"))
+        # fix59: only multiangle + replayonly; no plain
+        # normal mixed MP4, primary output is replayonly.
+        self.assertFalse(out.exists())
+        self.assertEqual(result["output"],
+                         result["replayonly_output"])
         self.assertTrue(Path(result["output"]).is_file())
         self.assertTrue(Path(result["replayonly_output"]).is_file())
         self.assertTrue(result["replayonly_output"].endswith(
@@ -375,6 +380,9 @@ class ProduceReplayonlyTests(unittest.TestCase):
             result = produce(dict(self.project), out, self.ff, self.fp,
                              capture=self.opts, preset="clean",
                              progress=logs.append)
+        self.assertFalse(out.exists())  # fix59: no normal MP4
+        self.assertEqual(result["output"],
+                         result["replayonly_output"])
         self.assertTrue(Path(result["output"]).is_file())
         self.assertTrue(Path(result["replayonly_output"]).is_file())
         manifest = _json_read(result["replayonly_manifest"])
@@ -388,25 +396,16 @@ class ProduceReplayonlyTests(unittest.TestCase):
         self.assertTrue(any("リプレイのみ版" in m for m in logs))
 
     def test_replayonly_off_never_films_extra(self):
+        # fix59: in combined filming the two versions cannot
+        # be turned off; "off" now means no filming at all
+        # (single recording version, extra never filmed).
         out = self.root / "off.mp4"
-
-        def fake_normal(project, plan_, opts, root, ffmpeg, ffprobe,
-                        **kw):
-            self._write_take(root, "shot-001-capture.mp4", "red", 3)
-            return {"shot-001": {
-                "video": "shot-001-capture.mp4",
-                "audio": "shot-001-capture.wav",
-                "qa": self._qa("lolnam_cinema", 180)}}
-
-        with patch.object(production, "capture_shots",
-                          side_effect=fake_normal), \
-                patch.object(production,
+        with patch.object(production,
                              "capture_shots_with_multiangle") as extra:
             result = produce(
                 dict(self.project, multiangle=False,
                      replayonly=False),
-                out, self.ff, self.fp, capture=self.opts,
-                preset="clean")
+                out, self.ff, self.fp, preset="clean")
         extra.assert_not_called()
         self.assertTrue(Path(result["output"]).is_file())
         self.assertIsNone(result["replayonly_output"])
@@ -419,7 +418,10 @@ class ProduceReplayonlyTests(unittest.TestCase):
             result = produce(dict(self.project, multiangle=False),
                              out, self.ff, self.fp,
                              capture=self.opts, preset="clean")
-        self.assertFalse(self.unified_kwargs.get("multiangle"))
+        # fix59: multiangle checkbox off no longer stops the
+        # multiangle version in combined filming (forced on);
+        # with no extra takes it simply produces no file.
+        self.assertTrue(self.unified_kwargs.get("multiangle"))
         self.assertTrue(self.unified_kwargs.get("replayonly"))
         self.assertIsNone(result["multiangle_output"])
         self.assertTrue(Path(result["replayonly_output"]).is_file())

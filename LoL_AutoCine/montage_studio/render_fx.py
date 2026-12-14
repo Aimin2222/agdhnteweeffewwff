@@ -37,10 +37,12 @@ Safety rules (filming must never stop or break over FX):
   skyboxRadius that is missing-sized (<=0 or <20) is set to
   100, a reported farClip under 6000 (closer than the filming
   distance itself) is raised to 6000, and a reported nearClip
-  under 60 is raised to 60 so geometry right at the camera
-  (bush/terrain edge the camera sits inside) clips away
-  instead of filling the frame.  All gated on the client
-  reporting the field, all restored afterwards.
+  under 300 is raised to 300 (fix59 A3 object-erase: geometry
+  within 300 units of the camera -- the tree/wall the camera
+  is buried in, 1055 -- clips away instead of filling the
+  frame; the kill-time distance floor is 700+, so the subject
+  itself is never inside the erased shell).  All gated on the
+  client reporting the field, all restored afterwards.
 * Fog/DOF/sun are keyframed per take (fix40): ``fx_keyframes``
   describes the time-varying values and ``apply_take(finale)``
   sends the finale state (slightly denser fog, wider DOF) for
@@ -86,10 +88,10 @@ MODEST_FX = {
     "depthOfFieldEnabled": True,
     "depthOfFieldDebug": False,
     "depthOfFieldCircle": 2.5,  # fix46: was 6.0, edges melted
-    "depthOfFieldMid": 1250.0,
-    "depthOfFieldWidth": 1600.0,  # fix46: wider sharp band
-    "depthOfFieldNear": 450.0,
-    "depthOfFieldFar": 3800.0,
+    "depthOfFieldMid": 1500.0,  # fix59: follows narrow-FOV longer distance
+    "depthOfFieldWidth": 1900.0,  # fix46 wider band; fix59 scaled with distance
+    "depthOfFieldNear": 600.0,  # fix59: scaled with distance
+    "depthOfFieldFar": 4500.0,  # fix59: scaled with distance
 }
 
 # Modest sun direction to lean toward (fix40): high and slightly
@@ -120,10 +122,12 @@ VISIBILITY_BOOL_FIELDS = PARTICLE_BOOL_FIELDS + (
     "minions", "fogOfWar")
 
 # fix41 modest clip/skybox repairs (see module docstring).
-# Filming distance is ~950-1600 units, so a nearClip of 60
-# only removes geometry essentially at the camera, and a
+# fix59 A3: nearClip 90 -> 300 (object-erase).  Filming
+# distance is ~950-1600 units and the fix59 kill-time floor
+# is 700+, so a 300 near shell erases foreground geometry the
+# camera sits inside without ever reaching the subject; a
 # farClip under 6000 would clip the subject's own backdrop.
-NEAR_CLIP_MODEST = 90.0
+NEAR_CLIP_MODEST = 300.0
 FAR_CLIP_MINIMUM = 6000.0
 SKYBOX_RADIUS_MODEST = 100.0
 SKYBOX_RADIUS_MINIMUM = 20.0
@@ -231,9 +235,10 @@ def _valid_value(key, value) -> bool:
     if key == "skyboxRadius":
         return _is_number(value) and 0.0 < value <= 10000.0
     if key == "nearClip":
-        # Cap well under the filming distance: an explicit
-        # extra must never clip the subject itself.
-        return _is_number(value) and 0.0 < value <= 300.0
+        # Cap at the object-erase shell, well under the
+        # 700+ kill-time filming distance: an explicit extra
+        # must never clip the subject itself.
+        return _is_number(value) and 0.0 < value <= NEAR_CLIP_MODEST
     if key == "farClip":
         return _is_number(value) and 0.0 < value <= 1000000.0
     if key.endswith("Color"):
@@ -291,6 +296,11 @@ def modest_fx_values(before, extra=None, particles=None) -> dict:
             values["particles"] = particles
     # fix41 clip/skybox repairs, only for reported numbers.
     # Rotation/offset stay untouched without an explicit extra.
+    # fix59 A3: any reported nearClip under 300 is raised to
+    # the object-erase shell (restore/readback unchanged: the
+    # original is saved and restored like every other field,
+    # and numeric clip values stay exempt from readback
+    # mismatch disabling in RenderFxSession.apply).
     near = before.get("nearClip")
     if _is_number(near) and 0.0 <= near < NEAR_CLIP_MODEST:
         values["nearClip"] = NEAR_CLIP_MODEST

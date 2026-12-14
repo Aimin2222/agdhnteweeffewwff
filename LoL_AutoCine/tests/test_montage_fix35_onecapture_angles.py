@@ -43,13 +43,17 @@ ALL_STYLES = ["lolnam_cinema", "third", "cinema_top"]
 class ExtraAnglesDirectionTests(unittest.TestCase):
     def test_direction_angles_in_priority_order(self):
         angles = extra_angles("lolnam_cinema", ALL_STYLES)
+        # fix59: default extra angles 5 -> 3 (speed); priority
+        # order of the full catalogue is unchanged.
         self.assertEqual([a["key"] for a in angles],
-                         ["opposite", "low", "top", "side_lr", "rise"])
+                         ["opposite", "low", "top"])
         self.assertEqual(angles[0]["params"]["third_yaw"], 180.0)
-        self.assertEqual(angles[3]["params"]["third_yaw"], 90.0)
-        self.assertGreater(angles[3]["params"]["yaw_sweep"], 0)
-        self.assertLess(angles[4]["params"]["elev_start"],
-                        angles[4]["params"]["elev_end"])
+        by_key = {a["key"]: a for a in extra_angles(
+            "lolnam_cinema", ALL_STYLES, limit=20)}
+        self.assertEqual(by_key["side_lr"]["params"]["third_yaw"], 90.0)
+        self.assertGreater(by_key["side_lr"]["params"]["yaw_sweep"], 0)
+        self.assertLess(by_key["rise"]["params"]["elev_start"],
+                        by_key["rise"]["params"]["elev_end"])
 
     def test_all_direction_variants_exist(self):
         angles = extra_angles("lolnam_cinema", ALL_STYLES, limit=20)

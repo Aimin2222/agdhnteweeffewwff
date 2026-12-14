@@ -92,7 +92,7 @@ class DuplicateTests(unittest.TestCase):
 
 class ForegroundTests(unittest.TestCase):
     def test_elevation_floor_44(self):
-        self.assertEqual(MIN_ELEVATION_DEG, 36.0)  # fix58
+        self.assertEqual(MIN_ELEVATION_DEG, 40.0)  # fix59
 
     def test_victim_pullback_starts_earlier(self):
         # fix58: free separation 550; pullback starts beyond it.

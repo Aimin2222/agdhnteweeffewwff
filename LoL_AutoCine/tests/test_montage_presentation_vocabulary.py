@@ -115,12 +115,12 @@ class PresentationBuildTests(unittest.TestCase):
             # selection is recorded and dropped accents are gone.
             sel = pres["selection"]
             self.assertLessEqual(len(sel["chosen"]), sel["budget"])
-            # fix48: callout name-plate is always kept outside
-            # the accent budget; fix50: highlight glow boost
-            # too, so budget may reach 4 (finale two accents +
-            # callout marker + skill glow).
-            self.assertLessEqual(sel["budget"], 4)
-            if "callout" in sel["chosen"]:
+            # fix59: kill callout abolished; fix50 highlight
+            # glow boost kept, so budget may reach 3 (finale
+            # two accents + skill glow).
+            self.assertLessEqual(sel["budget"], 3)
+            self.assertNotIn("callout", sel["chosen"])
+            if True:
                 self.assertLessEqual(
                     len([c for c in sel["chosen"]
                          if c not in ("callout", "glow_boost")]), 2)
@@ -144,24 +144,24 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertTrue(finale_event["stop"])
         self.assertLessEqual(finale_event["depth"], 0.35)
         self.assertEqual(finale_event["sfx_volume"], 0.0)
-        # Beat zoom only at a section boundary, and only when it
-        # wins an accent slot: on the finale slow + music stop
-        # outrank it (fix44), so it is dropped, not stacked.
-        self.assertNotIn("beat_motion", quiet)
+        # Beat zoom only when it wins an accent slot: on the
+        # finale slow + music stop outrank it (fix44), so it
+        # is dropped, not stacked.  fix59: with the kill
+        # callout abolished the quiet shot's accent is zoom.
+        self.assertIn("beat_motion", quiet)
         self.assertNotIn("beat_motion", hot)
         self.assertIn("zoom", hot["selection"]["dropped"])
         # Finale main accents: speed ramp + music duck/stop,
-        # plus always-kept callout marker (fix48) and skill
-        # glow boost (fix50).
+        # plus skill glow boost (fix50); no callout (fix59).
         self.assertEqual(hot["selection"]["chosen"],
-                         ["slow", "duck", "callout", "glow_boost"])
+                         ["slow", "duck", "glow_boost"])
         self.assertIn("speed", hot)
-        self.assertIn("callout", hot)
-        # The quiet shot's one accent is the small callout,
-        # plus the fix54 kill flash kept outside the budget.
+        self.assertNotIn("callout", hot)
+        # The quiet shot's one accent is beat zoom, plus the
+        # fix54 kill flash kept outside the budget.
         self.assertEqual(quiet["selection"]["chosen"],
-                         ["callout", "glow_boost"])
-        self.assertLessEqual(quiet["callout"]["scale"], 1.4)
+                         ["zoom", "glow_boost"])
+        self.assertNotIn("callout", quiet)
         # Recording <-> 3D cutaway crossfade is 0.30s (fix44:
         # long dissolves read as mosaic double-exposure).
         self.assertAlmostEqual(CUTAWAY_CROSSFADE_SECONDS, 0.30)
@@ -180,14 +180,13 @@ class PresentationBuildTests(unittest.TestCase):
         styles, _ = styles_for_plan(plan, BASE_STYLE, effects_auto=True)
         for style in styles.values():
             self.assertIn("presentation", style)
-            # Callout rides only where it won the accent budget
-            # (fix44); it is no longer stacked on every shot.
+            # fix59: kill callout abolished on every shot.
             chosen = style["presentation"]["selection"]["chosen"]
-            self.assertEqual(bool(style.get("callout")),
-                             "callout" in chosen)
+            self.assertNotIn("callout", chosen)
+            self.assertFalse(style.get("callout"))
             validate_style(style)
-        self.assertTrue(any(s.get("callout")
-                            for s in styles.values()))
+        self.assertFalse(any(s.get("callout")
+                             for s in styles.values()))
         # Manual mode unchanged: no presentation injected.
         manual, _ = styles_for_plan(plan, BASE_STYLE)
         for style in manual.values():
@@ -240,13 +239,13 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertIn("mode=backward", vf)
         # fix44 accent budget: the finale's main accents are
         # slow + music stop, so flash / beat zoom are pruned
-        # instead of stacked.  fix48: callout marker always
-        # kept; fix50: skill glow boost kept too (below).
+        # instead of stacked.  fix59: no kill callout;
+        # fix50: skill glow boost kept (below).
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
         self.assertNotIn("mod(t-", vf)            # no beat zoom
-        self.assertIn("fontsize=84", vf)          # callout kept, fix56 a step smaller
-        self.assertIn("DOUBLE KILL", vf)
+        self.assertNotIn("fontsize=84", vf)       # fix59 kill text abolished
+        self.assertNotIn("DOUBLE KILL", vf)
         self.assertIn("0.0900*exp(-(t-2.100000000)", vf)  # fix50 skill glow
         # Finale tail: fog fade after the fix56 afterglow
         # (brightness -0.12 max, never true black) at shot end.

@@ -38,7 +38,8 @@ PRESENTATION_INTENSITY = {
     # No "sfx" intensity: Aimin 2026-12-12 rejected synthesized
     # kill sounds ("pon" etc.) -- never add them back.
     "grade": 1.0,        # unified colour grade (same every scene)
-    "callout": 1.0,      # small name-plate kill callout
+    "callout": 0.0,      # fix59 B: kill text abolished (Aimin
+                         # 2026-12-14) -- never auto-created
     "beat_motion": 1.0,  # section-boundary zoom punch (no shake)
     "glow": 1.0,         # highlight glow + bright haze
     "structure": 1.0,    # energy-curve intensity scaling
@@ -1035,9 +1036,9 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             "shake_px": 0.0,
         }
 
-    # 4. Small name-plate kill callout (auto mode turns it on):
-    # bottom-centre (fix56), fade only, no pop.
-    # scale is relative to that base size.
+    # 4. Kill callout: abolished in fix59 (intensity 0 above),
+    # so this never runs in auto production.  The branch stays
+    # only so the vocabulary shape is documented in one place.
     if PRESENTATION_INTENSITY["callout"] > 0.01 and kill_frames:
         # fix43: base size is 6% of frame height now, so the
         # scale centres on 1.0 instead of pushing past it.

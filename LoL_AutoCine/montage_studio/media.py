@@ -1308,6 +1308,52 @@ def nvenc_encode_args(ffmpeg):
     return _nvenc_args_for(profile)
 
 
+def nvenc_cq_encode_args(ffmpeg,cq):
+    """NVENC encode args at a caller-chosen CQ (fix59 speed).
+
+    Intermediate encodes (game-recording WebM->MP4 conversion,
+    multi-angle composite) used libx264 CRF12/14 on CPU and
+    dominated production time.  They now encode on the GPU at
+    their own quality target (cq16 / cq18) while keeping the
+    adopted profile's preset / rate-control form / tail -- the
+    exact combination the probe ladder proved this GPU+driver
+    accepts (a hand-written ``-preset p5 -tune hq`` would die
+    again on the Pascal card the ladder exists for).  Only the
+    quality value is rewritten (-cq, or -qp on the constqp
+    rung) and the production bitrate cap (-maxrate/-bufsize)
+    is dropped: these are temporary intermediates that get
+    re-encoded, so the CQ alone must decide quality, exactly
+    like the uncapped libx264 CRF they replace.  The minimal
+    fixed-bitrate rung has no CQ knob; it is returned unchanged
+    with ``cq_applied`` False rather than inventing options
+    that rung's adoption proved the GPU rejects.
+
+    Returns {"args": [...], "profile_name": str,
+    "cq": int|None, "cq_applied": bool}, or None when no
+    profile could be adopted (caller falls back to libx264
+    and can quote probe_nvenc's cached reason)."""
+    if isinstance(cq,bool) or not isinstance(cq,int) \
+            or not 0<=cq<=51:
+        raise ValueError(f"NVENC cq が不正です: {cq!r}")
+    profile=_adopted_nvenc_profile(ffmpeg)
+    if profile is None:
+        return None
+    name,head=profile[0],list(profile[1])
+    tail=profile[2] if len(profile)>2 else _NVENC_VIDEO_TAIL
+    out=[];applied=False;i=0
+    while i<len(head):
+        arg=head[i]
+        if arg in ("-maxrate","-bufsize") and i+1<len(head):
+            i+=2;continue
+        if arg in ("-cq","-qp") and i+1<len(head):
+            out+=[arg,str(cq)];applied=True;i+=2;continue
+        out.append(arg);i+=1
+    return {"args":["-c:v","h264_nvenc",*out,*tail],
+            "profile_name":name,
+            "cq":cq if applied else None,
+            "cq_applied":applied}
+
+
 def nvenc_profile_name(ffmpeg):
     """Adopted NVENC profile name for QA/logs, or None.
 

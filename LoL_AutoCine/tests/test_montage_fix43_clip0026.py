@@ -50,11 +50,15 @@ class CloserCameraCalloutTests(unittest.TestCase):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080))
         self.assertIn(",73,", doc)  # fix56: 1080 * 0.068 = 73
         self.assertIn("\\an2\\pos(960,1026)", doc)
+        # fix59: presentation never carries a kill callout
+        # (abolished); the manual drawtext path stays at the
+        # base 73px with no presentation scale.
+        self.assertNotIn("callout", _pres())
         style = {"style": "cinematic", "grade": 0.28, "accent": 0.0,
                  "callout": True, "presentation": _pres()}
         vf = effect_filter(style, SHOT, fontfile="/tmp/font.ttf",
                            size=(1920, 1080), ass_path="")
-        self.assertIn("fontsize=84", vf)  # fix56 smaller, scale>1
+        self.assertIn("fontsize=73", vf)  # fix59: no callout scale
 
     def test_low_angles_raised(self):
         angles = {a["key"]: a for a in extra_angles(
@@ -95,9 +99,9 @@ class WeakerHazeTests(unittest.TestCase):
         self.assertEqual(MODEST_FX["heightFogIntensity"], 0.0)
         self.assertFalse(MODEST_FX["heightFogEnabled"])
         self.assertEqual(FINALE_FX["depthFogIntensity"], 0.12)
-        self.assertEqual(NEAR_CLIP_MODEST, 90.0)
+        self.assertEqual(NEAR_CLIP_MODEST, 300.0)  # fix59 object-erase
         values = modest_fx_values({"nearClip": 10.0})
-        self.assertEqual(values["nearClip"], 90.0)
+        self.assertEqual(values["nearClip"], 300.0)  # fix59
 
 
 class ShotLengthTests(unittest.TestCase):

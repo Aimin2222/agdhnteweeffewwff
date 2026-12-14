@@ -57,6 +57,8 @@ __all__ = [
     "score_game_recording_take",
     "normalize_recording_path",
     "convert_game_recording",
+    "CONVERT_NVENC_CQ",
+    "parse_freezedetect",
 ]
 
 _ENV_VAR = "MONTAGE_GAME_RECORDING"
@@ -622,8 +624,41 @@ class GameRecordingSession:
 # only the real-machine output shape (webm path semantics);
 # fix51: wired as primary; probe_game_recording() is the
 # measured gate before a game-recorded take is accepted.
+def _header_frames_trusted(frames, duration, rate, *,
+                           expected_seconds, fps):
+    """Whether header ``nb_frames`` may replace -count_frames.
+
+    fix59 speed: -count_frames decodes the whole take just to
+    count it.  A header count is trusted ONLY to pass, and
+    only when everything cross-checks: frames/duration/rate
+    mutually consistent (within max(12, 2%) frames) AND the
+    shape is exactly one the gate accepts -- normal
+    (duration/rate/frames all on expectation) or the fix56
+    retime shape (duration stretched long, frames within
+    +/-2% of expectation; the retime decision needs that
+    exactness, so nothing looser is trusted).  Any doubt --
+    missing/inconsistent header, or a header that would FAIL
+    the gate -- falls back to the exact -count_frames decode,
+    so a lying header can neither pass a bad take nor reject
+    a good one.  (WebM carries no nb_frames, so game webm
+    still counts exactly; MP4 re-probes skip the decode.)"""
+    if not frames or frames <= 0 or not rate or rate <= 0 \
+            or not duration or duration <= 0:
+        return False
+    if abs(frames - duration * rate) > max(12, frames * 0.02):
+        return False
+    want = expected_seconds * fps
+    if abs(frames - want) > max(12, want * 0.02):
+        return False
+    if abs(duration - expected_seconds) <= 0.35:
+        return abs(rate - fps) <= 1.0
+    # Retime shape only: stretched long, never short.
+    return duration > expected_seconds + 0.35
+
+
 def probe_game_recording(path, ffprobe, *, expected_seconds,
-                         fps=60, width=1920, height=1080):
+                         fps=60, width=1920, height=1080,
+                         runner=None):
     """ffprobe evidence for a game-recorded file, or raise.
 
     Returns evidence when the file really is a full-size
@@ -636,28 +671,53 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
     long, the take is accepted with ``retime_required=True``
     so convert repacks it to 60fps from frame 0.  A frame
     count far from expectation still fails -- never a
-    guessed pass."""
+    guessed pass.
+
+    fix59 speed: a cheap header probe runs first; when its
+    ``nb_frames`` passes _header_frames_trusted (consistent
+    normal/retime shape) the full-decode -count_frames probe
+    is skipped.  Otherwise the exact count probe runs as
+    before.  Evidence records ``frames_source``
+    ("header_nb_frames" / "count_frames"), ``header_nb_frames``
+    and ``probe_seconds`` for phase timers."""
     import json as _json
     import subprocess as _sp
     from fractions import Fraction as _Frac
     expected = _finite(expected_seconds, "expected_seconds")
     if expected <= 0:
         raise ValueError("expected_seconds が不正です")
-    proc = _sp.run(
-        [str(ffprobe), "-hide_banner", "-v", "error",
-         "-protocol_whitelist", "file,pipe",
-         "-select_streams", "v:0", "-count_frames",
-         "-show_entries",
-         "stream=codec_name,width,height,avg_frame_rate,nb_read_frames",
-         "-show_entries", "format=duration",
-         "-of", "json", str(path)],
-        capture_output=True, text=True, timeout=300)
+    run = runner or _sp.run
+    probe_started = time.monotonic()
     want_frames = expected * fps
     base = {"expected_seconds": expected,
             "expected_frames": want_frames,
             "expected_fps": fps,
             "expected_width": width, "expected_height": height,
             "path": str(path)}
+
+    def _probe(count):
+        entries = ("stream=codec_name,width,height,"
+                   "avg_frame_rate,nb_frames"
+                   + (",nb_read_frames" if count else ""))
+        return run(
+            [str(ffprobe), "-hide_banner", "-v", "error",
+             "-protocol_whitelist", "file,pipe",
+             "-select_streams", "v:0"]
+            + (["-count_frames"] if count else [])
+            + ["-show_entries", entries,
+               "-show_entries", "format=duration",
+               "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=300)
+
+    def _parse(proc, frames_key):
+        info = _json.loads(proc.stdout)
+        stream = info["streams"][0]
+        return (stream, float(info["format"]["duration"]),
+                int(stream[frames_key]),
+                int(stream["width"]), int(stream["height"]),
+                float(_Frac(stream["avg_frame_rate"])))
+
+    proc = _probe(count=False)
     if proc.returncode:
         raise GameRecordingProbeError(
             "ゲーム側録画をffprobeで読めません: "
@@ -665,19 +725,40 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             + f"（期待 {expected:.2f}秒/約{want_frames:.0f}フレーム"
               f"/{fps}fps/{width}x{height}）",
             evidence={**base, "ffprobe_returncode": proc.returncode})
+    header_frames = None
+    frames_source = "count_frames"
     try:
-        info = _json.loads(proc.stdout)
-        stream = info["streams"][0]
-        duration = float(info["format"]["duration"])
-        frames = int(stream["nb_read_frames"])
-        w, h = int(stream["width"]), int(stream["height"])
-        rate = float(_Frac(stream["avg_frame_rate"]))
-    except Exception as exc:
-        raise GameRecordingProbeError(
-            f"ゲーム側録画のprobe結果が不正です: {exc}"
-            f"（期待 {expected:.2f}秒/約{want_frames:.0f}フレーム"
-            f"/{fps}fps/{width}x{height}）",
-            evidence=dict(base)) from exc
+        stream, duration, header_frames, w, h, rate = _parse(
+            proc, "nb_frames")
+    except Exception:
+        header_frames = None
+    if header_frames is not None and (w, h) == (width, height) \
+            and _header_frames_trusted(
+                header_frames, duration, rate,
+                expected_seconds=expected, fps=fps):
+        frames = header_frames
+        frames_source = "header_nb_frames"
+    else:
+        proc = _probe(count=True)
+        if proc.returncode:
+            raise GameRecordingProbeError(
+                "ゲーム側録画をffprobeで読めません: "
+                + (proc.stderr or "")[-300:]
+                + f"（期待 {expected:.2f}秒/約{want_frames:.0f}"
+                  f"フレーム/{fps}fps/{width}x{height}）",
+                evidence={**base,
+                          "ffprobe_returncode": proc.returncode,
+                          "header_nb_frames": header_frames})
+        try:
+            stream, duration, frames, w, h, rate = _parse(
+                proc, "nb_read_frames")
+        except Exception as exc:
+            raise GameRecordingProbeError(
+                f"ゲーム側録画のprobe結果が不正です: {exc}"
+                f"（期待 {expected:.2f}秒/約{want_frames:.0f}"
+                f"フレーム/{fps}fps/{width}x{height}）",
+                evidence={**base,
+                          "header_nb_frames": header_frames}) from exc
     evidence = {**base,
                 "duration": duration, "frames": frames,
                 "width": w, "height": h, "fps": rate,
@@ -685,6 +766,10 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
                 "duration_ratio": (duration / expected
                                    if expected else None),
                 "frame_delta": frames - want_frames,
+                "frames_source": frames_source,
+                "header_nb_frames": header_frames,
+                "probe_seconds": round(
+                    time.monotonic() - probe_started, 3),
                 "retime_required": False}
     detail = (f"実測 duration={duration:.2f}秒 frames={frames} "
               f"fps={rate:.3f} codec={evidence['codec']} "
@@ -777,7 +862,37 @@ def plan_game_recording_takes(requests, root):
             "blockers_ja": GAME_RECORDING_BLOCKERS_JA}
 
 
-def convert_args(ffmpeg, src, dst, *, retime=False, fps=60):
+def parse_freezedetect(stderr, *, fps=60):
+    """Duplicate-frame estimate from freezedetect log lines.
+
+    fix59: sums ``freeze_duration`` intervals (each frozen
+    frame contributes ~1/fps) into an estimated duplicate
+    count.  This is NOT equivalent to the take-QA measure
+    (camera_diagnostics.measure_duplicate_ratio: 320x180 gray
+    mean-abs-diff < 0.5) -- full-resolution freezedetect at
+    n=0.002 has different sensitivity -- so it is recorded
+    as an estimate with its basis, never as a gate verdict,
+    until the QA owner calibrates it against the real
+    measure.  Returns None when no freeze lines are present
+    (measurement did not run / log unavailable)."""
+    import re as _re
+    durations = [float(v) for v in _re.findall(
+        r"freeze_duration:\s*([0-9]*\.?[0-9]+)",
+        stderr or "")]
+    if not durations:
+        return None
+    freeze_seconds = sum(durations)
+    return {"duplicate_frames_est": int(round(
+                freeze_seconds * fps)),
+            "freeze_seconds": round(freeze_seconds, 3),
+            "freeze_intervals": len(durations),
+            "basis": "freezedetect_n0.002_d0.01_during_convert",
+            "equivalent_to_take_qa": False}
+
+
+def convert_args(ffmpeg, src, dst, *, retime=False, fps=60,
+                 encode_args=None, gpu_decode=False,
+                 duplicate_check=False):
     """FFmpeg argv converting a game-recorded webm to the
     h264 MP4 shape the renderer expects (60fps CFR).
 
@@ -786,23 +901,58 @@ def convert_args(ffmpeg, src, dst, *, retime=False, fps=60):
     effective ~16fps) back to 60fps.  Frame N=0 lands at
     t=0, so the sync point (start frame / kill offset) is
     preserved exactly; no frames are dropped or invented
-    beyond CFR rounding."""
-    args = [str(ffmpeg), "-hide_banner", "-v", "error",
-            "-nostdin", "-n", "-protocol_whitelist",
-            "file,pipe", "-i", str(src), "-an"]
+    beyond CFR rounding.
+
+    fix59 speed: ``encode_args`` splices a caller-resolved
+    encoder (media.nvenc_cq_encode_args cq16, tail included)
+    in place of the libx264 CRF12 default, and
+    ``gpu_decode`` puts ``-hwaccel cuda`` on the input
+    (NVDEC; frames download to system memory, so the retime
+    filter still runs on CPU).  The default argv is byte-for-
+    byte the old CPU conversion -- convert_game_recording
+    owns the NVENC-or-fallback decision.
+
+    ``duplicate_check=True`` folds a freezedetect pass into
+    this same decode (frames pass through unchanged) instead
+    of a separate full decode later; it needs info-level
+    logging for the freeze lines, hence -v info -nostats.
+    Opt-in only: see parse_freezedetect on why its estimate
+    must not replace the take-QA gate uncalibrated."""
+    args = [str(ffmpeg), "-hide_banner",
+            "-v", "info" if duplicate_check else "error"]
+    if duplicate_check:
+        args += ["-nostats"]
+    args += ["-nostdin", "-n", "-protocol_whitelist", "file,pipe"]
+    if gpu_decode:
+        args += ["-hwaccel", "cuda"]
+    args += ["-i", str(src), "-an"]
+    filters = []
     if retime:
-        args += ["-vf", f"setpts=N/({int(fps)}*TB),fps={int(fps)}"]
-    return args + [
-            "-r", "60", "-fps_mode", "cfr",
+        filters.append(f"setpts=N/({int(fps)}*TB),fps={int(fps)}")
+    if duplicate_check:
+        filters.append("freezedetect=n=0.002:d=0.01")
+    if filters:
+        args += ["-vf", ",".join(filters)]
+    args += ["-r", "60", "-fps_mode", "cfr"]
+    if encode_args:
+        # The adopted NVENC tail already pins -pix_fmt (the
+        # form this GPU proved it accepts); appending yuv420p
+        # after it could re-break an nv12-only adoption.
+        args += [str(a) for a in encode_args]
+    else:
+        args += [
             # fix53: near-lossless intermediate (was CRF16);
             # segments re-encode after this, so do not spend
             # quality here.  Temporary file, size is fine.
             "-c:v", "libx264", "-preset", "veryfast",
-            "-crf", "12",
+            "-crf", "12"]
+    args += [
             # fix56 perfect-10: tag Rec.709 explicitly.
             "-colorspace", "bt709", "-color_primaries", "bt709",
-            "-color_trc", "bt709",
-            "-pix_fmt", "yuv420p", str(dst)]
+            "-color_trc", "bt709"]
+    if not encode_args:
+        args += ["-pix_fmt", "yuv420p"]
+    return args + [str(dst)]
 
 
 def record_game_take(api, output, start, end, *, stop=None,
@@ -869,24 +1019,129 @@ def record_game_take(api, output, start, end, *, stop=None,
     return diag
 
 
+#: fix59: NVENC quality for the WebM->MP4 intermediate.
+#: Near-lossless like the libx264 CRF12 it replaces (segments
+#: re-encode after this); uncapped CQ, temporary file.
+CONVERT_NVENC_CQ = 16
+
+
 def convert_game_recording(ffmpeg, src, dst, *, runner=None,
-                           retime=False):
+                           retime=False, encoder="auto",
+                           diagnostics=None,
+                           duplicate_check=False):
     """Convert a game-recorded webm to renderer MP4, or raise.
 
     ``retime=True`` is the fix56 rescue for stretched
-    timestamps (see convert_args)."""
+    timestamps (see convert_args).
+
+    fix59 speed: the conversion was libx264 CRF12 on CPU for
+    every take (normal + direction angles, ~1h for 3 videos
+    with the composite).  ``encoder="auto"`` (default) now
+    resolves NVENC through media's probe ladder (cached per
+    ffmpeg, so at most one probe per process -- usually
+    already paid by tool/encoder resolution) and tries, in
+    order: h264_nvenc cq16 with GPU decode (-hwaccel cuda),
+    h264_nvenc cq16 with CPU decode (a VP9/NVDEC quirk must
+    not cost the GPU encode), then the old libx264 CRF12.
+    NVENC unavailable or any attempt failing falls through to
+    the next; only the last failure raises, with every
+    attempt recorded.  ``encoder="cpu"`` skips NVENC
+    entirely; ``encoder="nvenc"`` still falls back (a take
+    must never die for an encoder preference here -- the
+    fallback is recorded, not silent).
+
+    The return value stays the destination path string the
+    callers already use; pass ``diagnostics={}`` to receive
+    the timing/encoder record for phase timers:
+    {encoder, nvenc_profile, cq, gpu_decode, convert_seconds,
+    attempts: [{encoder, gpu_decode, seconds, ok, error}]}.
+    The same record rides on the raised error's diagnostics.
+    A pre-existing ``dst`` is never deleted or overwritten
+    (the argv is -n, as before): the first attempt's failure
+    then raises immediately instead of retrying into it.
+
+    ``duplicate_check=True`` (opt-in, default off) folds a
+    freezedetect estimate into the conversion decode and
+    records it as diagnostics["duplicate_qa"]; it is not
+    equivalent to the take-QA duplicate gate (see
+    parse_freezedetect), so callers must not skip that gate
+    on it until calibrated."""
     import subprocess as _sp
     from pathlib import Path as _Path
+    if encoder not in ("auto", "nvenc", "cpu", "libx264"):
+        raise ValueError(f"変換エンコーダ指定が不正です: {encoder!r}")
     run = runner or _sp.run
-    proc = run(convert_args(ffmpeg, src, dst, retime=retime),
-               capture_output=True, text=True, timeout=1200)
     dst_path = _Path(dst)
-    if proc.returncode or not dst_path.is_file() or \
-            dst_path.stat().st_size <= 0:
-        raise GameRecordingError(
-            "ゲーム側録画のMP4変換に失敗しました: "
-            + ((getattr(proc, "stderr", "") or "")[-300:]),
-            diagnostics={"retime": bool(retime),
-                         "convert_source": str(src),
-                         "convert_destination": str(dst)})
-    return str(dst)
+    existed_before = dst_path.exists()
+    started = time.monotonic()
+    attempts = []
+    record = {"encoder": None, "nvenc_profile": None,
+              "cq": None, "gpu_decode": False,
+              "convert_seconds": 0.0, "attempts": attempts,
+              "retime": bool(retime),
+              "convert_source": str(src),
+              "convert_destination": str(dst)}
+    plan = []  # (encoder name, encode_args|None, gpu_decode)
+    if encoder in ("auto", "nvenc"):
+        nvenc = None
+        try:
+            from . import media as _media
+            nvenc = _media.nvenc_cq_encode_args(
+                ffmpeg, CONVERT_NVENC_CQ)
+            if nvenc is None:
+                _ok, reason = _media.probe_nvenc(ffmpeg)
+                record["nvenc_unavailable_reason"] = reason
+        except Exception as exc:  # probe/import must not kill a take
+            record["nvenc_unavailable_reason"] = str(exc)
+        if nvenc is not None:
+            record["nvenc_profile"] = nvenc["profile_name"]
+            record["cq"] = nvenc["cq"]
+            plan.append(("h264_nvenc", nvenc["args"], True))
+            plan.append(("h264_nvenc", nvenc["args"], False))
+    plan.append(("libx264", None, False))
+    last_error = ""
+    for name, encode_args, gpu_decode in plan:
+        attempt_started = time.monotonic()
+        proc = run(convert_args(
+                       ffmpeg, src, dst, retime=retime,
+                       encode_args=encode_args,
+                       gpu_decode=gpu_decode,
+                       duplicate_check=duplicate_check),
+                   capture_output=True, text=True, timeout=1200)
+        seconds = round(time.monotonic() - attempt_started, 3)
+        ok = not proc.returncode and dst_path.is_file() \
+            and dst_path.stat().st_size > 0
+        stderr = getattr(proc, "stderr", "") or ""
+        if isinstance(stderr, (bytes, bytearray)):
+            stderr = bytes(stderr).decode("utf-8", "replace")
+        attempts.append({"encoder": name,
+                         "gpu_decode": bool(gpu_decode),
+                         "seconds": seconds, "ok": bool(ok),
+                         "error": "" if ok else stderr[-300:]})
+        if ok:
+            record.update(
+                encoder=name, gpu_decode=bool(gpu_decode),
+                convert_seconds=round(
+                    time.monotonic() - started, 3))
+            if duplicate_check:
+                record["duplicate_qa"] = parse_freezedetect(
+                    stderr)
+            if diagnostics is not None:
+                diagnostics.update(record)
+            return str(dst)
+        last_error = stderr[-300:]
+        if existed_before:
+            # -n refused the pre-existing file; it is not ours
+            # to delete, and retrying would refuse identically.
+            break
+        try:
+            dst_path.unlink()
+        except OSError:
+            pass
+    record["convert_seconds"] = round(
+        time.monotonic() - started, 3)
+    if diagnostics is not None:
+        diagnostics.update(record)
+    raise GameRecordingError(
+        "ゲーム側録画のMP4変換に失敗しました: " + last_error,
+        diagnostics=record)

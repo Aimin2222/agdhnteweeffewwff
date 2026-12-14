@@ -26,7 +26,10 @@ class FakePlan:
             if rotation is None else rotation
 
     def offset_at(self, t):
-        return (10.0, 20.0, 30.0)
+        # fix59: realistic offset above the 700 absolute
+        # distance floor / height floor (was (10, 20, 30),
+        # which the floors now push out along its direction).
+        return (0.0, 800.0, -600.0)
 
     def rotation_at(self, t):
         return self._rotation(t) if callable(self._rotation) else self._rotation
@@ -44,13 +47,13 @@ class BuildKeyframesTests(unittest.TestCase):
         positions = seq["cameraPosition"]
         self.assertEqual([p["time"] for p in positions],
                          [100.0, 100.5, 101.0, 101.5, 102.0])
-        # t=101: 対象は線形補間で (100, 0, -50)、+offset (10, 20, 30)
+        # t=101: 対象は線形補間で (100, 0, -50)、+offset
         self.assertEqual(positions[2]["value"],
-                         {"x": 110.0, "y": 20.0, "z": -20.0})
+                         {"x": 100.0, "y": 800.0, "z": -650.0})
         self.assertEqual(positions[0]["value"],
-                         {"x": 10.0, "y": 20.0, "z": 30.0})
+                         {"x": 0.0, "y": 800.0, "z": -600.0})
         self.assertEqual(positions[-1]["value"],
-                         {"x": 210.0, "y": 20.0, "z": -70.0})
+                         {"x": 200.0, "y": 800.0, "z": -700.0})
         # Position/rotation: ends ease (smoothStep), interior keys are
         # linear so the dense trajectory is followed without
         # lag/overshoot. FOV eases on every key (fix40) so a push-in
@@ -87,9 +90,9 @@ class BuildKeyframesTests(unittest.TestCase):
             self.SAMPLES, FakePlan(), 99.0, 103.0, step=1.0)
         positions = seq["cameraPosition"]
         self.assertEqual(positions[0]["value"],
-                         {"x": 10.0, "y": 20.0, "z": 30.0})
+                         {"x": 0.0, "y": 800.0, "z": -600.0})
         self.assertEqual(positions[-1]["value"],
-                         {"x": 210.0, "y": 20.0, "z": -70.0})
+                         {"x": 200.0, "y": 800.0, "z": -700.0})
 
     def test_rotation_none_times_omitted(self):
         plan = FakePlan(rotation=lambda t: None if t < 101.0

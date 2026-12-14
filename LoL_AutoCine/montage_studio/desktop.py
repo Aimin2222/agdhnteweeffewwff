@@ -279,18 +279,17 @@ def project_from_fields(values):
     if mode not in ("horizontal","vertical","both"):
         raise ValueError("出力モードが不正です")
     project["output_mode"]=mode
-    # Multi-angle version (step 5 checkbox). fix53: default
-    # ON again (Aimin 2026-12-13: make 3 versions -- normal
-    # mixed + multiangle + replayonly). Explicit saved
-    # values are honored.
+    # Multi-angle version (step 5 checkbox). fix59 C: combined
+    # filming makes ONLY multiangle + replayonly (no normal
+    # mixed version); produce() forces both on in that mode.
+    # The saved values still round-trip through presets.
     multiangle=values.get("multiangle",True)
     if type(multiangle) is not bool:
         raise ValueError("複数視点版の指定が不正です")
     project["multiangle"]=multiangle
-    # Replay-only version (step 5 checkbox). Default ON: beside
-    # the normal montage, a _replayonly version made from the
-    # in-game replay alone (every shot 3D-filmed in the same
-    # one-scan session); unchecking turns it off.
+    # Replay-only version (step 5 checkbox). fix59 C: with the
+    # multiangle version, one of the only two versions made;
+    # it is also the primary output.
     replayonly=values.get("replayonly",True)
     if type(replayonly) is not bool:
         raise ValueError("リプレイのみ版の指定が不正です")
@@ -453,6 +452,8 @@ class Studio:
             value=beat_this_env.display_text())
         self._beat_setup_running=False
         self._beat_last_used=None
+        self._roast_running=False
+        self.roast_status=tk.StringVar(value="酷評素材：リプレイを読み込んで対象を選び、スキャンしてから押してください")
         # Main-screen music summary (step 4): filled automatically
         # when a song is selected.
         self.music_auto_status=tk.StringVar(
@@ -1276,9 +1277,9 @@ class Studio:
         ttk.Checkbutton(ori,text="体力バーを残す（全員分）",
                         variable=self.hp_bars).pack(side="left",padx=(8,0))
         ttk.Label(step5,
-            text="「リプレイのみ版も作る」は、通常版に加えて録画映像を使わず"
-            "3Dカメラ撮影だけで作った版も一緒に出力します"
-            "（dor.ggフォルダと同じ試合のリプレイが必要です）。",
+            text="制作するのは複数視点版とリプレイのみ版の2本だけです"
+            "（通常の混合版は作りません。主出力はリプレイのみ版です）。"
+            "dor.ggフォルダと同じ試合のリプレイが必要です。",
             wraplength=740).pack(anchor="w",pady=(2,0))
         ttk.Label(step5,
             text="体力バーは対象だけ残す設定がリプレイAPIにないため、"
@@ -1290,8 +1291,12 @@ class Studio:
             values=list(EFFECT_PRESETS)+[EffectsState.CUSTOM],state="readonly",width=14)
         self._simple_effects_combo.pack(side="left",padx=(0,8))
         self._simple_effects_combo.bind("<<ComboboxSelected>>",self._on_effects_preset)
-        ttk.Checkbutton(eff,text="キル表示を出す",variable=self.effects_callout,
-                        command=self._on_effects_callout).pack(side="left")
+        # fix59 B: kill text abolished -- checkbox stays visible
+        # (so its absence is not a mystery) but disabled and off.
+        ttk.Checkbutton(eff,text="キル表示（廃止）",
+                        variable=self.effects_callout,
+                        command=self._on_effects_callout,
+                        state="disabled").pack(side="left")
         ttk.Label(step5,
             text="エフェクト「おまかせ」は、音楽の盛り上がり・BPM・キル数から"
             "ショットごとに自動で決めます。楽曲の区間も、盛り上がりを含む"
@@ -1305,6 +1310,18 @@ class Studio:
         self.simple_cancel_btn=ttk.Button(btns,text="停止予約",command=self.cancel,state="disabled")
         self.simple_cancel_btn.pack(side="left")
         ttk.Label(step5,textvariable=self.oneclick_status,wraplength=740).pack(anchor="w",pady=(2,0))
+        # fix59: roast-commentary material export.  The app only
+        # films kill/death/assist scenes + event JSON; Muse writes
+        # the roast from the footage in chat (no template/TTS here).
+        roast_row=ttk.Frame(step5);roast_row.pack(fill="x",pady=(8,0))
+        self.roast_btn=ttk.Button(
+            roast_row,text="酷評解説用ハイライト素材を作る（ROFL）",
+            command=self.start_roast_material)
+        self.roast_btn.pack(side="left",padx=(0,6))
+        ttk.Label(roast_row,
+            text="キル／デス／アシスト全場面を撮影して素材MP4＋イベントJSONを出します",
+            wraplength=520).pack(side="left")
+        ttk.Label(step5,textvariable=self.roast_status,wraplength=740).pack(anchor="w",pady=(2,0))
         # dor sync basis line (design 4.2 step 5): packed only while
         # the dor material is loaded; see _refresh_simple_material.
         self._simple_dor_sync_label=ttk.Label(step5,text="",wraplength=740)
@@ -2363,6 +2380,60 @@ class Studio:
                 text="Beat This!を導入（無料・約200MB超）",
                 state="normal")
 
+    def start_roast_material(self):
+        """Export kill/death/assist highlight material + event JSON.
+
+        fix59: no template script and no TTS in the app.  Aimin
+        drops the material MP4 and the JSON into the Muse,
+        which watches the footage and makes the voiced roast.
+        """
+        if self.running or self._roast_running or self._scanning:
+            return False
+        flow=self.replay_flow
+        if flow.selected is None or flow.scan_result is None:
+            messagebox.showwarning(
+                "酷評素材",
+                "リプレイを読み込んで対象を選び、スキャンしてから"
+                "押してください")
+            return False
+        output_dir=self.output_dir.get().strip()
+        if not output_dir:
+            messagebox.showwarning(
+                "酷評素材","保存先フォルダを選択してください")
+            return False
+        if not messagebox.askyesno(
+                "酷評素材の撮影",
+                "リプレイのカメラを対象追従に設定して、"
+                "キル／デス／アシスト全場面を撮影します。"
+                "LoLのリプレイを開いたままにしてください。\n"
+                "続けますか？"):
+            return False
+        self._roast_running=True
+        self.roast_btn.configure(state="disabled")
+        self.roast_status.set("酷評素材：撮影中…")
+        player=flow.selected
+        players=list(flow.players)
+        scan_result=flow.scan_result
+
+        def progress(line):
+            self.messages.put(("roast_progress",line))
+
+        def worker():
+            try:
+                from core.replay_api import ReplayAPI
+                from .roast_material import produce_material
+                api=ReplayAPI()
+                try:
+                    result=produce_material(
+                        api,player,players,scan_result,output_dir,
+                        progress=progress,stop=self.stop)
+                finally:
+                    api.close()
+                self.messages.put(("roast_done",result))
+            except Exception as e:
+                self.messages.put(("roast_failed",str(e)))
+        threading.Thread(target=worker,daemon=True).start()
+        return True
 
     def start_beat_this_setup(self):
         """One-click Beat This! setup in a worker thread.
@@ -2624,7 +2695,9 @@ class Studio:
         self.effects_preset.set(self.effects_state.preset_name)
 
     def _on_effects_callout(self):
-        self.effects_state.callout = self.effects_callout.get()
+        # fix59 B: kill text abolished, always off.
+        self.effects_callout.set(False)
+        self.effects_state.callout = False
 
     def _time_label(self):
         """The clock the manual-kill input uses: match time in replay-only
@@ -3329,7 +3402,7 @@ class Studio:
         # model / capture scope are already snapshotted into opts
         # by settings() above, on this thread.)
         effects_snapshot=dict(self.effects_state.effects_dict())
-        callout_snapshot=self.effects_state.callout
+        callout_snapshot=False  # fix59 B: kill text abolished
         effects_auto_snapshot=self.effects_state.is_auto
         self._launch(lambda stop,progress:produce(project,values["output"],stop=stop,progress=progress,
                                                   exclude_event_ids=excluded,
@@ -3460,7 +3533,7 @@ class Studio:
             "mode":self.mode.get(),"project_preset":self.selected_preset.get(),
             "effects_preset":self.effects_state.preset_name,
             "effects":self.effects_state.effects_dict(),
-            "callout":self.effects_state.callout})
+            "callout":False})  # fix59 B: kill text abolished
         return values
 
     def _apply_preset_values(self,values,analyze_music=True):
@@ -3551,7 +3624,8 @@ class Studio:
                 {k:round(v,2) for k,v in EFFECT_PRESETS[saved_preset].items()} \
                 == self.effects_state.effects_dict():
             self.effects_state.set_preset(saved_preset)
-        self.effects_state.callout=bool(values["callout"])
+        self.effects_state.callout=False  # fix59 B: abolished,
+        # even when an old preset saved it on
         self._refresh_effect_widgets()
         self.approved_blue.set(False)
         self.approved_red.set(False)
@@ -4116,7 +4190,7 @@ class Studio:
                 "instruction": self.instruction.get(),
                 "preset": self.preset.get(),
                 "effects": dict(self.effects_state.effects_dict()),
-                "callout": self.effects_state.callout,
+                "callout": False,  # fix59 B: kill text abolished
                 "effects_auto": self.effects_state.is_auto,
             }
             # A rebuild discards the previous draft: its plan is stale now.
@@ -4578,6 +4652,26 @@ class Studio:
                 self.append("従来推定で制作できます。"
                             "ボタンでもう一度試せます")
             self._refresh_beat_engine()
+        elif tag=="roast_progress":
+            self.roast_status.set(data);self.append(data)
+        elif tag=="roast_done":
+            self._roast_running=False
+            self.roast_btn.configure(state="normal")
+            msg=(f"酷評素材ができました：{data['kills']}キル"
+                 f"{data['deaths']}デス{data['assists']}アシスト／"
+                 f"{data['segments']}場面\n"
+                 f"素材MP4：{data['material']}\n"
+                 f"イベントJSON：{data['events']}\n"
+                 "この2つをClaudeチャットに投げてください。"
+                 "映像を見て酷評台本・声・字幕付き最終動画を作ります")
+            self.roast_status.set(msg);self.append(msg)
+            messagebox.showinfo("酷評素材",msg)
+        elif tag=="roast_failed":
+            self._roast_running=False
+            self.roast_btn.configure(state="normal")
+            self.roast_status.set(f"酷評素材に失敗しました：{data}")
+            self.append(f"酷評素材に失敗しました：{data}")
+            messagebox.showwarning("酷評素材",str(data))
         elif tag=="sync_detected":
             self._detecting=False
             pass
@@ -4771,6 +4865,24 @@ class Studio:
                     self.encoder_status.set("エンコーダ：libx264 で書き出しました"
                                             +(f"（{reason}）" if reason else ""))
                 self.append(json.dumps(data["qa"],ensure_ascii=False,indent=2))
+                # fix59 C: primary output is the replayonly
+                # version in combined filming (no plain mixed
+                # MP4); say which file is the main one.
+                if data.get("output"):
+                    self.append("主出力: "+data["output"])
+                phase=data.get("phase_seconds") or {}
+                if phase.get("total_seconds") is not None:
+                    self.append(
+                        f"所要時間 合計 {phase['total_seconds']:.1f}秒"
+                        + "".join(
+                            f"／{label} {phase[key]:.1f}秒"
+                            for key,label in (
+                                ("capture_seconds","撮影"),
+                                ("multiangle_render_seconds",
+                                 "複数視点版"),
+                                ("replayonly_render_seconds",
+                                 "リプレイのみ版"))
+                            if phase.get(key) is not None))
                 self.append("制作履歴: "+data["manifest"])
                 # Shorts: the vertical file (and its manifest)
                 # when the production rendered one; the 60s
@@ -4788,14 +4900,14 @@ class Studio:
                     self.append("複数視点版の制作履歴: "
                                 +data["multiangle_manifest"])
                 elif data.get("multiangle_error"):
-                    self.append("複数視点版は作れませんでした（通常版は完成）: "
+                    self.append("複数視点版は作れませんでした: "
                                 +str(data["multiangle_error"]))
                 if data.get("replayonly_output"):
                     self.append("リプレイのみ版: "+data["replayonly_output"])
                     self.append("リプレイのみ版の制作履歴: "
                                 +data["replayonly_manifest"])
                 elif data.get("replayonly_error"):
-                    self.append("リプレイのみ版は作れませんでした（通常版は完成）: "
+                    self.append("リプレイのみ版は作れませんでした: "
                                 +str(data["replayonly_error"]))
                 if data["qa"].get("freeze_candidate_shots"):
                     self.append("停止画候補の目視確認が必要です。")
