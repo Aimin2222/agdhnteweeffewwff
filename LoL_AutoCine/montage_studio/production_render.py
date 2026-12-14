@@ -14,6 +14,7 @@ import re
 from . import media
 from .direction import (ADOPTED_EFFECTS, EFFECT_ORDER, EFFECT_TAIL,
                         KILL_MOMENT_EFFECTS, validate_style)
+from .presentation import impact_filter_fragments
 from .planner import FPS, PlanError
 
 # fix33 (PC 2026-12-12): pad rejects a frame whose size/format
@@ -427,6 +428,33 @@ def cutaway_ranges(shot):
         else:
             shrunk.append((a,a+keep_len))
     return [(a,b) for a,b in shrunk if b-a>=MIN_CUTAWAY_FRAMES] or out[:1]
+
+
+def _validated_capture_ranges(ranges,n):
+    """Normalize explicit filmed-3D overlay ranges, or None.
+
+    fix64: the multiangle contrast structure passes its climax
+    ranges explicitly (multiangle.contrast_3d_ranges) instead of
+    the accent cutaway_ranges above.  None means "derive the
+    accent ranges as before"; an explicit list (possibly empty:
+    recording-only shot) must tile inside [0, n] in order
+    without overlap, so the overlay can never show an instant
+    twice or out of order.  Invalid ranges fail loudly."""
+    if ranges is None:
+        return None
+    out=[]
+    cursor=0
+    for item in ranges:
+        try:
+            a,b=item
+        except (TypeError,ValueError) as exc:
+            raise media.MediaError(
+                "3D表示区間の指定が不正です") from exc
+        if type(a) is not int or type(b) is not int \
+                or not cursor<=a<b<=n:
+            raise media.MediaError("3D表示区間の指定が不正です")
+        out.append((a,b));cursor=b
+    return out
 
 
 # fix59 D5: recording footage keeps its ORIGINAL framing size.
@@ -1092,9 +1120,21 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
             vf+=(",huesaturation=colors=g+y:saturation=-0.7"
                  ",huesaturation=colors=g+y:saturation=-0.7"
                  ",huesaturation=colors=r+m:saturation=0.15")
+    # fix64 impact envelope fragments (presentation.py): one
+    # shared hill drives eq / zoom / glow pulse / vignette.
+    # Computed before the direction accent so a present impact
+    # eq can replace the accent's triangular brightness pulse
+    # instead of stacking on the same moment.  An old plan
+    # without impact yields all-empty fragments and the chain
+    # below stays byte-identical to before.
+    pres=settings.get("presentation") or {}
+    frag=impact_filter_fragments(
+        pres.get("impact"),_event_times(shot),size=size,
+        glow_boost=(pres.get("glow") or {}).get("kill_boost"))
     if name!="clean" and accent>0:
         t=(shot["anchor_output"]-shot["output_start"])/FPS
-        vf+=f",eq=brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
+        if not frag["eq"]:
+            vf+=f",eq=brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
     if name=="cinematic":
         vf+=",unsharp=5:5:0.18:5:5:0.0"
     if name=="impact" and accent>0:
@@ -1106,12 +1146,19 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     extra=_effect_filters(settings.get("effects",{}),shot,size)
     if extra:
         vf+=","+",".join(extra)
+    # fix64: impact eq right after the adopted effects and
+    # before the glow split, so the glow source is boosted too.
+    if frag["eq"]:
+        vf+=","+frag["eq"]
     # Presentation vocabulary (auto mode, presentation.py).  The
     # unified grade is already in the base chain above; the
     # recorded pres["grade"] is not applied a second time.
-    pres=settings.get("presentation") or {}
     beat=pres.get("beat_motion")
-    if beat and _event_times(shot):
+    if frag["zoom"]:
+        # fix64: the impact zoom punch replaces the beat_motion
+        # Gaussian zoom -- never stack two scale/crop punches.
+        vf+=","+frag["zoom"]
+    elif beat and _event_times(shot):
         # fix56 kill zoom (perfect-10: in over 120-220ms, no
         # abrupt punch, no abrupt stop).  The old exp(-5*mod)
         # pulse jumped to full zoom in one frame at the phase
@@ -1164,6 +1211,11 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 for t in _event_times(shot)]
         pulse=(pulses[0] if len(pulses)==1 else
                "max("+",".join(pulses)+")") if pulses else "0"
+        # fix64: the smooth impact hill replaces the old
+        # kill+0.10s step-decay glow pulse (peaks ON the
+        # moment, same envelope as eq/zoom/vignette).
+        if frag["glow_pulse"]:
+            pulse=frag["glow_pulse"]
         # fix56: corner lift strengthened (0153 corners at half
         # centre brightness); haze 0.15 -> angle 0.407.
         # fix63: the glow branch runs at half resolution
@@ -1228,6 +1280,12 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                f"setsar=1,format=yuv420p[finshrunk];"
                f"[finblack][finshrunk]overlay=x='(W-w)/2':y='(H-h)/2'"
                f":eval=frame,setsar=1,format=yuv420p")
+    # fix64: peak-only impact vignette after the glow/haze
+    # (and after the finale pull-back, so it stays frame-fixed
+    # instead of shrinking with the foreground) and before the
+    # finale fade / edge dips below.
+    if frag["vignette"]:
+        vf+=","+frag["vignette"]
     if extra or shot.get("finale_tail"):
         n_frames = shot["output_end"] - shot["output_start"]
         if shot.get("finale_tail") and n_frames > 60:
@@ -1579,7 +1637,7 @@ def _stabilized_capture(capture,ffmpeg,dst,encoder="libx264",report=None):
         trf.unlink(missing_ok=True)
 
 
-def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None,capture_duplicate_ratio=None,video_from_capture=False):
+def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder="libx264",fontfile=None,aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,ass_path=None,stabilize_report=None,decode_report=None,capture_duplicate_ratio=None,video_from_capture=False,capture_ranges=None):
     """Render one shot segment. Two paths:
 
     Recording path (source given): the recording is input [0] for video
@@ -1605,6 +1663,13 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
     repeat).  Cutaway ranges and the protected recording range
     partition the shot, so with the offset removed the timeline is
     one continuous stretch of match time.
+
+    fix64: `capture_ranges` explicitly sets the filmed-3D overlay
+    ranges (multiangle contrast climax: recording opening /
+    transition, 3D kill / finale); None derives the accent
+    cutaway ranges as before, [] renders the recording alone.
+    The recording branch keeps its original framing size either
+    way (recording_crop_filter is a no-op at zoom 1.0).
 
     Draft preview (draft=True): same shots, same effects, same audio
     mix as the full render, but at 960x540 with ultrafast/CRF 28
@@ -1699,7 +1764,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                     stabilize_report=stabilize_report,
                 decode_report=decode_report,
                 capture_duplicate_ratio=capture_duplicate_ratio,
-                    video_from_capture=video_from_capture)
+                    video_from_capture=video_from_capture,
+                    capture_ranges=capture_ranges)
             finally:
                 ass_candidate.unlink(missing_ok=True)
         except media.MediaError:
@@ -1717,11 +1783,19 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
                 stabilize_report=stabilize_report,
                     decode_report=decode_report,
                     capture_duplicate_ratio=capture_duplicate_ratio,
-                    video_from_capture=video_from_capture)
+                    video_from_capture=video_from_capture,
+                    capture_ranges=capture_ranges)
     n=shot["output_end"]-shot["output_start"];d=sec(n)
     if n<1:raise media.MediaError("invalid segment length")
+    # fix64: explicit 3D overlay ranges (multiangle contrast
+    # climax); validated once here so every path below and the
+    # render_checked record agree.  An explicit empty list is a
+    # recording-only shot: the filmed take is not even decoded
+    # or stabilized.
+    capture_ranges=_validated_capture_ranges(capture_ranges,n)
     stabilized=None
-    if capture is not None and not draft:
+    if capture is not None and not draft \
+            and capture_ranges!=[]:
         stab_detail={}
         stabilized,method=_stabilized_capture(
             media.local_file(capture),ffmpeg,dst,encoder=encoder,
@@ -1743,7 +1817,8 @@ def render_segment(source,shot,dst,ffmpeg,style,*,capture=None,capture_audio=Non
             aspect=aspect,progress_fraction=progress_fraction,
             source_has_audio=source_has_audio,ass_path=ass_path,n=n,d=d,
             capture_duplicate_ratio=capture_duplicate_ratio,
-            video_from_capture=video_from_capture)
+            video_from_capture=video_from_capture,
+            capture_ranges=capture_ranges)
         if decode_report is not None:
             decode_report.update({
                 "encoder":rendered,
@@ -1762,7 +1837,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
                           encode,size,aspect,progress_fraction,
                           source_has_audio,ass_path,n,d,
                           capture_duplicate_ratio=None,
-                          video_from_capture=False):
+                          video_from_capture=False,
+                          capture_ranges=None):
     # fix35-A: GPU decode on video inputs only (never the WAV);
     # _call_with_gpu_decode retries CPU decode on failure.
     gpu=_gpu_decode_args(encoder,draft)
@@ -1861,12 +1937,22 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
     args=[ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-ss",sec(shot["source_start"]),
           *gpu,"-protocol_whitelist","file,pipe","-i",source]
     points=_speed_points(style,n)
-    use_camera=bool(capture is not None)
+    # fix64: explicit ranges=[] is a recording-only shot (the
+    # contrast structure's no-climax case); do not decode the
+    # filmed take at all then.
+    use_camera=bool(capture is not None) and capture_ranges!=[]
     # fix50 mixed version: recording is the main footage and
     # the filmed 3D camera accents the cutaway ranges outside
     # the protected kill window (kill moment stays on the
     # actual-match recording).  Replay-only (source None)
     # remains all-3D above.
+    # fix64 multiangle contrast: capture_ranges carries the
+    # climax ranges instead -- recording opening/transition
+    # underneath, 3D overlaid on the kill/finale.  Both inputs
+    # are seeked to the same match instant (source_start /
+    # capture head offset) and warped identically, and the
+    # ranges partition the shot, so match time moves forward
+    # across every switch and no instant repeats.
     # fix59 D5: no crop/enlarge on the recording branch
     # (original framing size, zoom 1.0); the filmed 3D branch
     # below keeps its own framing.
@@ -1881,7 +1967,8 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
         graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawcam];"
         graph+=_warp_video("rawcam",points,"cam",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawcam]null[cam];"
-        ranges=cutaway_ranges(shot)
+        ranges=(capture_ranges if capture_ranges is not None
+                else cutaway_ranges(shot))
         if ranges:
             graph+=_cutaway_graph(ranges,n)
         else:
@@ -1995,7 +2082,7 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
             "visual_subject_qa":"NOT_RUN"}
 
 
-def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,capture_duplicate_ratio=None,video_from_capture=False):
+def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None,capture_audio=None,capture_audio_offset=0.,capture_offset=0.,draft=False,encoder_policy="auto",aspect=ASPECT_HORIZONTAL,progress_fraction=None,source_has_audio=True,capture_duplicate_ratio=None,video_from_capture=False,capture_ranges=None):
     """One bounded conservative FX retry; never hide capture or final QA failure.
 
     Filming-only (source is None, replay-only mode): `capture` (filmed
@@ -2073,6 +2160,7 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                                         source_has_audio=source_has_audio,
                                         capture_duplicate_ratio=capture_duplicate_ratio,
                                         video_from_capture=video_from_capture,
+                                        capture_ranges=capture_ranges,
                                         **segment_kwargs)
                 break
             except media.MediaError as exc:
@@ -2120,7 +2208,13 @@ def render_checked(source,shot,root,filename,ffmpeg,ffprobe,style,*,capture=None
                 "stabilization":stabilize_report or None,
                 "duplicate_repair":bool(_dedupe_blend_chain(capture_duplicate_ratio,n)),
                 "capture_duplicate_ratio":capture_duplicate_ratio,
-                "video_from_capture":bool(video_from_capture)}
+                "video_from_capture":bool(video_from_capture),
+                # fix64: explicit 3D overlay ranges actually
+                # requested (None = accent cutaway derivation).
+                "capture_ranges":(
+                    [[a,b] for a,b in _validated_capture_ranges(
+                        capture_ranges,n)]
+                    if capture_ranges is not None else None)}
     raise media.MediaError("segment HOLD")
 
 

@@ -61,7 +61,9 @@ TAKE_DUPLICATE_RATIO_MAX = 0.05
 # sampled frames is buried/dark.  fix63: this is deterministic
 # (same camera, same terrain), so it never retakes the same
 # shot -- the game-side path falls back to conventional filming
-# and a conventional take is accepted with the verdict recorded.
+# (fix64: game-side duplicate/dark/freeze are hard rejects);
+# only the final conventional fallback accepts duplicate/dark
+# with the verdict recorded, so production can still finish.
 # Mean luma only, so a legitimately dark scene corner cannot
 # fail it, but a frame-filling tree/wall can.
 DARK_LUMA_THRESHOLD = 40.0        # mean luma, 0-255
@@ -74,14 +76,35 @@ DARK_SAMPLE_FPS = 10              # sampling rate for the gate
 #   d(i-1,i) > 15 and d(i,i+1) > 15
 #   and d(i-1,i+1) < 0.5 * min(d(i-1,i), d(i,i+1))
 # (mean abs luma diff, 0-255, small grayscale).  Detected
-# frames are repaired in place (prev/next blend); acceptance
-# is by COUNT after repair (must be 0), never by ratio, and a
+# frames are repaired in place as insurance only, by
+# NEIGHBOUR REPLACEMENT (previous frame duplicated, fix64):
+# the old prev/next blend ghosted two camera poses into one
+# frame, which is itself visible flicker.  Acceptance is by
+# COUNT after repair (must be 0), never by ratio, and a
 # count so large it cannot be isolated glitches is rejected
 # instead of being masked by repair.
 SINGLE_FRAME_GLITCH_DIFF_MIN = 15.0
 SINGLE_FRAME_GLITCH_SPAN_RATIO = 0.5
 SINGLE_FRAME_GLITCH_REPAIR_MAX_RATIO = 0.08
 SINGLE_FRAME_GLITCH_REPAIR_MAX_COUNT = 90
+#: Default (and take-QA) glitch repair mode: duplicate the
+#: previous frame.  "blend" remains available only when a
+#: caller explicitly asks for the legacy behaviour.
+GLITCH_REPAIR_DEFAULT_MODE = "duplicate"
+# fix64 flicker gate: a raw take has no transitions/effects,
+# a normal diff1 median is ~1, and a mean-luma jump >25 in
+# one frame is a camera teleport, not subject motion.  More
+# than 2% such jump frames in the measured (kill-localised)
+# window is flicker -- the old 20% bound let clearly jumping
+# takes through.
+FLICKER_DIFF1_MEDIAN_MAX = 6.0
+FLICKER_JUMP_DIFF_MIN = 25.0
+FLICKER_JUMP_RATIO_MAX = 0.02
+# fix64 strict (game-side) freeze gate: this many identical
+# consecutive frames in a raw take is a freeze (fix49:
+# 21-28 frames froze visibly), not slow motion -- raw takes
+# carry no hit-stop effect yet.
+TAKE_FREEZE_RUN_MAX = 20
 
 
 def _num(value):
@@ -440,11 +463,12 @@ def _suspected_causes(shot):
             f"（{dup_qa['duplicate_ratio']:.0%}、最長"
             f"{dup_qa.get('duplicate_longest_run')}フレーム静止、"
             f"実効約{dup_qa.get('effective_fps')}fps"
-            + ("、決定的欠陥のため撮り直さず受け入れ"
+            + ("、最終フォールバック（従来方式）として"
+               "撮り直さず受け入れ"
                if dup_qa.get("accepted_over_limit") else "")
             + "）。撮影側（ゲーム描画／キャプチャ）の"
             "フレーム供給不足が疑われます。描画時に"
-            "重複除去＋ブレンド補間で滑らかにしています。"
+            "重複除去して使います。"
             + ("実効30fps未満は質の門として不合格水準です。"
                "ゲーム側録画（enforceFrameRate）への切替か"
                "撮影負荷の低減が必要です。"
@@ -458,14 +482,22 @@ def _suspected_causes(shot):
             f"最小平均輝度{dark_qa.get('min_mean_luma')}）。"
             "カメラが木・壁などの地形に埋まって被写体が見えて"
             "いない疑いがあります"
-            + ("。決定的欠陥のため撮り直さず受け入れています。"
+            + ("。最終フォールバック（従来方式）として"
+               "撮り直さず受け入れています。"
                if dark_qa.get("accepted_over_limit") else "。"))
     glitch_qa = shot.get("glitch_qa") or {}
     if glitch_qa.get("detected_count"):
+        # Wording follows the recorded repair mode (fix64:
+        # neighbour replacement by default; blend only in
+        # legacy records that explicitly used it).
+        repair_ja = {
+            "duplicate": "前フレーム複写（近傍置換）",
+            "blend": "前後ブレンド",
+        }.get(glitch_qa.get("mode"), "近傍置換")
         causes.append(
             "単発ゴミフレーム（前後と食い違う1フレーム）を"
             f"{glitch_qa['detected_count']}枚検出し、"
-            f"{glitch_qa.get('repaired_count', 0)}枚を前後ブレンドで"
+            f"{glitch_qa.get('repaired_count', 0)}枚を{repair_ja}で"
             f"修復しました（修復後の残り"
             f"{glitch_qa.get('remaining_count')}枚）。"
             "同じ時刻に再現する決定的な現象のため撮り直しでは"
@@ -679,9 +711,11 @@ def measure_duplicate_ratio(path, ffmpeg, start_frame=0,
     Small grayscale frames, mean abs diff < 0.5/255 counts as a
     duplicate (same threshold as measure_motion_frames).  Returns
     {duplicate_frames, frames_measured, duplicate_ratio} or None
-    on failure -- QA measurement must never crash filming, but a
-    measured ratio over TAKE_DUPLICATE_RATIO_MAX is recorded
-    and accepted (fix63: deterministic, no retake).
+    on failure -- QA measurement must never crash filming.
+    fix64: a measured ratio over TAKE_DUPLICATE_RATIO_MAX
+    rejects a game-side take (caller falls back to
+    conventional filming); only the final conventional
+    fallback accepts it with the verdict recorded.
     """
     import numpy as np
     try:
@@ -814,9 +848,16 @@ def analyze_frame_flicker(frames):
     frames: list of equal-length grayscale byte strings.
     Two interleaved cameras give huge consecutive diffs but
     small diffs two frames apart (A B A B...).  Normal motion
-    has diff2 >= diff1.  Returns stats + flicker verdict."""
+    has diff2 >= diff1.  Returns stats + flicker verdict.
+    fix64: the verdict also trips on jump-frame excess
+    (>2% of diffs over FLICKER_JUMP_DIFF_MIN), not only on
+    a high median -- a mostly-calm take with repeated camera
+    teleports is flicker too, and the old 20% bound passed
+    it.  Jump count/ratio/thresholds are recorded so the
+    rejection reason is auditable."""
     if len(frames) < 8:
-        return {"frames_measured": len(frames), "flicker": False}
+        return {"frames_measured": len(frames), "flicker": False,
+                "jump_frame_count": 0, "jump_frame_ratio": 0.0}
     def diff(a, b):
         return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
     d1 = sorted(diff(frames[i], frames[i - 1])
@@ -825,7 +866,9 @@ def analyze_frame_flicker(frames):
                 for i in range(2, len(frames)))
     med1 = d1[len(d1) // 2]
     med2 = d2[len(d2) // 2]
-    jump_ratio = sum(1 for v in d1 if v > 25.0) / len(d1)
+    jump_count = sum(1 for v in d1
+                     if v > FLICKER_JUMP_DIFF_MIN)
+    jump_ratio = jump_count / len(d1)
     # fix62: 1725 flicker was NOT pure A/B alternation
     # (shot medians diff1 35.7/diff2 37.0, whole-video
     # 12.5/18.8) so the fix61 med2<med1/2 signature missed
@@ -837,8 +880,14 @@ def analyze_frame_flicker(frames):
     return {"frames_measured": len(frames),
             "diff1_median": round(med1, 2),
             "diff2_median": round(med2, 2),
+            "jump_frame_count": jump_count,
             "jump_frame_ratio": round(jump_ratio, 4),
-            "flicker": bool(med1 > 6.0 or jump_ratio > 0.2)}
+            "jump_diff_threshold": FLICKER_JUMP_DIFF_MIN,
+            "jump_ratio_max": FLICKER_JUMP_RATIO_MAX,
+            "diff1_median_max": FLICKER_DIFF1_MEDIAN_MAX,
+            "flicker": bool(
+                med1 > FLICKER_DIFF1_MEDIAN_MAX
+                or jump_ratio > FLICKER_JUMP_RATIO_MAX)}
 
 
 def measure_frame_flicker(path, ffmpeg, frame_count=None,
@@ -1057,10 +1106,18 @@ def _probe_video_shape(path, ffmpeg):
             float(match.group(3)))
 
 
-def repair_single_frame_glitches(path, ffmpeg, indices,
-                                 output=None, mode="blend",
-                                 fps=None, verify=True):
-    """Replace glitch frames by prev/next blend (or duplicate).
+def repair_single_frame_glitches(
+        path, ffmpeg, indices, output=None,
+        mode=GLITCH_REPAIR_DEFAULT_MODE, fps=None, verify=True):
+    """Replace glitch frames by neighbour replacement.
+
+    fix64: the default ``mode="duplicate"`` copies the
+    previous frame over the glitch (近傍置換).  The old
+    prev/next ``"blend"`` default ghosted two camera poses
+    into one frame -- itself visible flicker -- so blend is
+    now legacy opt-in only.  Repair is insurance for isolated
+    glitches; it never makes a QA-failed take acceptable
+    (callers still gate on remaining count / flicker).
 
     Streams the video through raw pipes frame by frame (one
     frame in memory), re-encodes h264 CRF12 like the take
@@ -1084,11 +1141,11 @@ def repair_single_frame_glitches(path, ffmpeg, indices,
               "glitch_frame_indices": wanted,
               "repaired_count": 0, "mode": mode,
               "output": str(output or src)}
+    if mode not in ("blend", "duplicate"):
+        raise ValueError(f"repair mode が不正です: {mode!r}")
     if not wanted:
         result["remaining_count"] = 0
         return result
-    if mode not in ("blend", "duplicate"):
-        raise ValueError(f"repair mode が不正です: {mode!r}")
     shape = _probe_video_shape(src, ffmpeg)
     if shape is None:
         raise RuntimeError(
@@ -1127,7 +1184,7 @@ def repair_single_frame_glitches(path, ffmpeg, indices,
     started = time.monotonic()
     try:
         prev = None
-        pending = None  # (index, frame) held for blend lookahead
+        pending = None  # (index, frame) held one frame back
         index = -1
         while True:
             frame = decode.stdout.read(frame_bytes)
@@ -1149,7 +1206,7 @@ def repair_single_frame_glitches(path, ffmpeg, indices,
                     repaired += 1
                 encode.stdin.write(p_frame)
                 # prev for the next repair is the ORIGINAL
-                # previous frame, not the repaired blend.
+                # previous frame, not the repaired copy.
                 prev = pending[1]
                 pending = None
             pending = (index, frame)
@@ -1195,14 +1252,16 @@ def repair_single_frame_glitches(path, ffmpeg, indices,
     return result
 
 
-def detect_and_repair_single_frame_glitches(path, ffmpeg,
-                                            start_frame=0,
-                                            frame_count=None,
-                                            mode="blend"):
+def detect_and_repair_single_frame_glitches(
+        path, ffmpeg, start_frame=0, frame_count=None,
+        mode=GLITCH_REPAIR_DEFAULT_MODE):
     """One-call glitch detect + repair for a take / final MP4.
 
-    Public API for production: measure the whole window
-    cheaply, repair in place when the count is repairable,
+    fix64: repair defaults to neighbour replacement
+    (``mode="duplicate"``, previous frame copied), never the
+    ghosting prev/next blend.  Public API for production:
+    measure the whole window cheaply, repair in place when
+    the count is repairable,
     and return the QA dict to record in diagnostics
     ({detected_count, repaired_count, remaining_count,
     repairable, ...}).  Raises RuntimeError when glitches are

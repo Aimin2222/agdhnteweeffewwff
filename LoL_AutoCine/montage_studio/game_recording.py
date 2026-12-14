@@ -30,6 +30,18 @@ Still unverified on the real machine: webm path semantics,
 the completion signal shape, whether POST blocks, and exact
 event alignment.  MONTAGE_GAME_RECORDING=0 disables the
 primary path and restores conventional-only filming.
+
+fix64 (flicker root-cause): a take whose measured
+``duration_ratio`` is outside 1.0 +/- 2% (real-machine takes
+measured 4.0-4.5x) is DISCARDED, never retime-compressed
+into shape -- compressing a 4x-stretched take was shipping
+the flicker.  probe_game_recording() raises, the caller
+falls back to conventional filming for that shot, and the
+circuit breaker opens after ONE such failure because the
+ratio abnormality is deterministic for the session, not a
+per-take accident.  Retime survives only as a small
+correction when the ratio is already within +/-2% (and the
+frame count is within +/-2%).
 """
 from __future__ import annotations
 
@@ -39,6 +51,9 @@ import time
 
 __all__ = [
     "DUPLICATE_TARGET_RATIO",
+    "DURATION_RATIO_TOLERANCE",
+    "DETERMINISTIC_FAILURE_CATEGORIES",
+    "duration_ratio_within_tolerance",
     "GAME_RECORDING_BLOCKERS_JA",
     "GameRecordingSession",
     "GameRecordingCircuitBreaker",
@@ -69,8 +84,12 @@ GAME_RECORDING_BLOCKERS_JA = (
     "ゲーム側録画（/replay/recording、enforceFrameRate）は"
     "fix51で撮影の本命になりました（lolnam方式）。"
     "失敗したテイクは従来の画面キャプチャ撮影へ自動で"
-    "フォールバックします。音声はゲーム側録画では取れない"
-    "ため、dor.gg録画の音声を同期位置から切り出して使い、"
+    "フォールバックします。長さの比（duration_ratio）が"
+    "1.00±0.02倍の外のテイクは、retimeで圧縮して使わず"
+    "破棄して従来方式へ切り替えます（fix64、実測4.0〜"
+    "4.5倍の圧縮がチラつきの原因でした）。音声はゲーム側"
+    "録画では取れないため、dor.gg録画の音声を同期位置から"
+    "切り出して使い、"
     "取れない場合は無音WAVで補います（記録に明示）。"
     "出力形式（webmのパス意味論・完了通知の形）は実機未検証"
     "です。probeで実測できたテイクだけを合格とし、"
@@ -85,6 +104,32 @@ _CODECS = frozenset({"webm", "png"})
 #: in QA/diagnostics as a target + within-target flag; it is
 #: not (yet) a hard rejection gate on its own.
 DUPLICATE_TARGET_RATIO = 0.005
+
+#: fix64: the ONLY duration ratio a game-side take may ship
+#: with.  Outside 1.0 +/- this, the take is discarded and
+#: conventional filming takes over; retime is a small
+#: correction inside the band, never a 4x compression.
+DURATION_RATIO_TOLERANCE = 0.02
+
+#: Failure categories that are deterministic for the whole
+#: session, so the circuit breaker opens on the FIRST one
+#: instead of wasting two more takes proving it (fix64).
+DETERMINISTIC_FAILURE_CATEGORIES = frozenset(
+    {"duration_ratio_mismatch"})
+
+
+def duration_ratio_within_tolerance(ratio) -> bool:
+    """True when ``ratio`` is within 1.0 +/- 2% (fix64).
+
+    The 1e-9 epsilon keeps an exactly-on-the-boundary ratio
+    (30.6s / 30.0s = 1.020000000000000018 in float) inside
+    the band it mathematically belongs to."""
+    try:
+        value = float(ratio)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(value) and abs(value - 1.0) \
+        <= DURATION_RATIO_TOLERANCE + 1e-9
 
 
 def game_recording_enabled(env=None) -> bool:
@@ -211,12 +256,56 @@ class GameRecordingProbeError(ValueError):
                             "reason": str(message)}
 
 
+def _evidence_duration_ratio(reason):
+    """Measured duration_ratio carried on an exception, or None.
+
+    Checks the probe ``evidence`` first, then the merged
+    ``game_recording_diagnostics`` / ``diagnostics`` probe, so
+    classification works even when the message text is generic.
+    A ratio is also derived from duration/expected_seconds
+    when only those were recorded."""
+    for attr in ("evidence", "game_recording_diagnostics",
+                 "diagnostics"):
+        value = getattr(reason, attr, None)
+        if not isinstance(value, dict):
+            continue
+        probe = value.get("probe") if isinstance(
+            value.get("probe"), dict) else value
+        ratio = probe.get("duration_ratio")
+        if ratio is None:
+            try:
+                ratio = (float(probe["duration"])
+                         / float(probe["expected_seconds"]))
+            except (KeyError, TypeError, ValueError,
+                    ZeroDivisionError):
+                ratio = None
+        try:
+            ratio = float(ratio)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(ratio):
+            return ratio
+    return None
+
+
 def classify_game_recording_failure(reason) -> str:
     """Stable failure category for the circuit breaker.
 
     Numbers differ every take (14.55s, 18.69s, ...), so the
-    breaker must compare categories, not raw messages."""
+    breaker must compare categories, not raw messages.
+    fix64: a duration_ratio outside 1.0 +/- 2% is its own
+    category (``duration_ratio_mismatch``) -- deterministic
+    for the session, so the breaker opens on the first one.
+    It is recognised from the probe evidence when present,
+    not only from the message wording."""
+    ratio = _evidence_duration_ratio(reason)
+    if ratio is not None and not \
+            duration_ratio_within_tolerance(ratio):
+        return "duration_ratio_mismatch"
     text = str(reason or "")
+    if "duration_ratio異常" in text \
+            or "duration_ratio_mismatch" in text:
+        return "duration_ratio_mismatch"
     if "長さが違います" in text or "duration" in text.lower():
         return "duration_mismatch"
     if "フレーム数" in text:
@@ -248,7 +337,14 @@ class GameRecordingCircuitBreaker:
     consecutive failures of the same category in one session
     the breaker opens and the caller goes straight to the
     conventional take.  A success (or a different failure
-    category) resets the streak."""
+    category) resets the streak.
+
+    fix64: DETERMINISTIC_FAILURE_CATEGORIES (duration_ratio
+    outside 1.0 +/- 2%, measured 4.0-4.5x on the PC) open the
+    breaker on the FIRST failure -- the client stamps every
+    take the same wrong way in a session, so two more wasted
+    game-side takes would only re-prove it before the same
+    conventional fallback."""
 
     def __init__(self, threshold=3):
         self.threshold = max(1, int(threshold))
@@ -256,6 +352,7 @@ class GameRecordingCircuitBreaker:
         self.category = ""
         self.last_reason = ""
         self.open = False
+        self.opened_immediately = False
         self.total_failures = 0
         self.total_successes = 0
 
@@ -269,7 +366,10 @@ class GameRecordingCircuitBreaker:
             self.consecutive = 1
         self.last_reason = str(reason or "")
         self.total_failures += 1
-        if self.consecutive >= self.threshold:
+        if category in DETERMINISTIC_FAILURE_CATEGORIES:
+            self.open = True
+            self.opened_immediately = True
+        elif self.consecutive >= self.threshold:
             self.open = True
         return self.open
 
@@ -289,7 +389,10 @@ class GameRecordingCircuitBreaker:
                 "failure_category": self.category,
                 "last_reason": self.last_reason,
                 "total_failures": self.total_failures,
-                "total_successes": self.total_successes}
+                "total_successes": self.total_successes,
+                "opened_immediately": self.opened_immediately,
+                "deterministic_categories": sorted(
+                    DETERMINISTIC_FAILURE_CATEGORIES)}
 
 
 def preserve_failed_webm(webm):
@@ -380,10 +483,16 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
               (width, height) == (1920, 1080), 1.0)
     if duration is None or not expected_seconds:
         check("duration", duration, "expected±0.35s", None, 1.0)
+        check("duration_ratio", None, "1.00±0.02", None, 2.0)
     else:
         check("duration", duration,
               f"{expected_seconds:.2f}±0.35s",
               abs(duration - expected_seconds) <= 0.35, 1.0)
+        # fix64: the ratio is the hard gate.  A 4x take must
+        # score as failed here too, not merely "long".
+        ratio = duration / expected_seconds
+        check("duration_ratio", round(ratio, 4), "1.00±0.02",
+              duration_ratio_within_tolerance(ratio), 2.0)
     if audio_seconds is None or duration is None:
         check("av_length_diff_ms", None, "<=100ms(take)", None, 1.0)
     else:
@@ -413,15 +522,24 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
 
 
 def retime_eligible(evidence, *, fps=60) -> bool:
-    """True when only timestamps stretched (fix56 rescue).
+    """True only for a SMALL timestamp correction (fix64).
 
-    Frame count matches expectation within +/-2% but the
-    container duration is longer than expected: the client
-    rendered frame-stepped at an effective ~15-18fps and
-    stamped wall-clock time.  Repacking frames at 60fps
-    (setpts=N/(60*TB)) restores the intended timing with the
-    first frame still at t=0.  A frame count far from
-    expectation is a different failure and is never rescued."""
+    All of these must hold: frame count within +/-2% of
+    expectation, ``duration_ratio`` within 1.0 +/- 2%, and
+    the absolute duration error large enough to matter
+    (>0.35s, i.e. a long take slightly stretched/compressed;
+    inside 0.35s the normal gate already passes it without
+    retime).  Repacking frames at 60fps
+    (setpts=N/(60*TB)) then restores the intended timing
+    with the first frame still at t=0.
+
+    fix56 rescued ANY stretched duration this way, including
+    the real-machine 4.0-4.5x takes; compressing those into
+    shape shipped the flicker, so a ratio outside +/-2% is
+    now never eligible -- probe_game_recording() discards
+    the take and the caller falls back to conventional
+    filming.  A frame count far from expectation is likewise
+    never rescued."""
     try:
         frames = float(evidence["frames"])
         want = float(evidence["expected_frames"])
@@ -431,9 +549,15 @@ def retime_eligible(evidence, *, fps=60) -> bool:
         return False
     if want <= 0 or expected <= 0:
         return False
+    if not all(math.isfinite(v)
+               for v in (frames, want, duration, expected)):
+        return False
     if abs(frames - want) > want * 0.02:
         return False
-    return duration > expected + 0.35
+    if not duration_ratio_within_tolerance(
+            duration / expected):
+        return False
+    return abs(duration - expected) > 0.35
 
 
 class GameRecordingSession:
@@ -635,28 +759,38 @@ def _header_frames_trusted(frames, duration, rate, *,
     count it.  A header count is trusted ONLY to pass, and
     only when everything cross-checks: frames/duration/rate
     mutually consistent (within max(12, 2%) frames) AND the
-    shape is exactly one the gate accepts -- normal
-    (duration/rate/frames all on expectation) or the fix56
-    retime shape (duration stretched long, frames within
-    +/-2% of expectation; the retime decision needs that
-    exactness, so nothing looser is trusted).  Any doubt --
+    shape is exactly one the gate accepts.  fix64 aligns
+    that shape with retime_eligible(): duration_ratio within
+    1.0 +/- 2% AND frames within +/-2% of expectation --
+    the old "stretched long" retime shape (4x takes trusted
+    from the header alone) is gone; such a header now falls
+    back to the exact -count_frames decode and the probe
+    then discards the take on the ratio gate.  Any doubt --
     missing/inconsistent header, or a header that would FAIL
-    the gate -- falls back to the exact -count_frames decode,
-    so a lying header can neither pass a bad take nor reject
-    a good one.  (WebM carries no nb_frames, so game webm
+    the gate -- likewise falls back to the exact count, so a
+    lying header can neither pass a bad take nor reject a
+    good one.  (WebM carries no nb_frames, so game webm
     still counts exactly; MP4 re-probes skip the decode.)"""
     if not frames or frames <= 0 or not rate or rate <= 0 \
-            or not duration or duration <= 0:
+            or not duration or duration <= 0 \
+            or not expected_seconds or expected_seconds <= 0:
         return False
     if abs(frames - duration * rate) > max(12, frames * 0.02):
         return False
+    if not duration_ratio_within_tolerance(
+            duration / expected_seconds):
+        return False
     want = expected_seconds * fps
-    if abs(frames - want) > max(12, want * 0.02):
+    if abs(frames - want) > want * 0.02:
         return False
     if abs(duration - expected_seconds) <= 0.35:
         return abs(rate - fps) <= 1.0
-    # Retime shape only: stretched long, never short.
-    return duration > expected_seconds + 0.35
+    # Small-retime shape only (ratio already within +/-2%
+    # above, frames within +/-2%): convert repacks to fps.
+    return retime_eligible(
+        {"frames": frames, "expected_frames": want,
+         "duration": duration,
+         "expected_seconds": expected_seconds}, fps=fps)
 
 
 def probe_game_recording(path, ffprobe, *, expected_seconds,
@@ -665,22 +799,27 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
     """ffprobe evidence for a game-recorded file, or raise.
 
     Returns evidence when the file really is a full-size
-    ~60fps video of the expected length (tolerance 0.35s /
-    max(12, 2%) frames).  fix56: (a) every mismatch raises
-    GameRecordingProbeError whose message AND ``evidence``
-    carry duration/frames/fps/codec/resolution plus the
-    expected values -- evidence is never discarded; (b) when
-    frames match within +/-2% and only duration stretched
-    long, the take is accepted with ``retime_required=True``
-    so convert repacks it to 60fps from frame 0.  A frame
-    count far from expectation still fails -- never a
-    guessed pass.
+    ~60fps video of the expected length.  fix64 hard gate:
+    ``duration_ratio`` must be within 1.0 +/- 2%; outside
+    that (the real-machine 4.0-4.5x takes) this raises
+    GameRecordingProbeError and the take is discarded --
+    never retime-compressed -- so the caller falls back to
+    conventional filming (live_capture records the reason
+    and the circuit breaker opens after this one failure).
+    Inside the ratio band, an absolute error >0.35s with
+    frames within +/-2% is accepted with
+    ``retime_required=True`` as a small correction only.
+    fix56: every mismatch raises with message AND
+    ``evidence`` carrying duration/frames/fps/codec/
+    resolution plus the expected values -- evidence is
+    never discarded.  A frame count far from expectation
+    still fails -- never a guessed pass.
 
     fix59 speed: a cheap header probe runs first; when its
     ``nb_frames`` passes _header_frames_trusted (consistent
-    normal/retime shape) the full-decode -count_frames probe
-    is skipped.  Otherwise the exact count probe runs as
-    before.  Evidence records ``frames_source``
+    ratio/frames shape, fix64) the full-decode -count_frames
+    probe is skipped.  Otherwise the exact count probe runs
+    as before.  Evidence records ``frames_source``
     ("header_nb_frames" / "count_frames"), ``header_nb_frames``
     and ``probe_seconds`` for phase timers."""
     import json as _json
@@ -773,7 +912,14 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
                 "header_nb_frames": header_frames,
                 "probe_seconds": round(
                     time.monotonic() - probe_started, 3),
+                "duration_ratio_tolerance":
+                    DURATION_RATIO_TOLERANCE,
+                "duration_ratio_within_tolerance": bool(
+                    expected and duration_ratio_within_tolerance(
+                        duration / expected)),
                 "retime_required": False}
+    evidence["retime_eligible"] = retime_eligible(
+        evidence, fps=fps)
     detail = (f"実測 duration={duration:.2f}秒 frames={frames} "
               f"fps={rate:.3f} codec={evidence['codec']} "
               f"{w}x{h}（期待 {expected:.2f}秒/"
@@ -785,13 +931,31 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"ゲーム側録画の解像度が違います: {w}x{h}"
             f"（期待 {width}x{height}）。{detail}",
             evidence=evidence)
+    if not evidence["duration_ratio_within_tolerance"]:
+        # fix64 root-cause gate: discard, do not compress.
+        # The caller (live_capture) catches this, records the
+        # evidence, opens the breaker after this one failure,
+        # and films the shot conventionally instead.
+        evidence["deterministic_failure"] = True
+        raise GameRecordingProbeError(
+            f"ゲーム側録画の長さが違います"
+            f"（duration_ratio異常）: {duration:.2f}秒"
+            f"（期待 {expected:.2f}秒、duration比="
+            f"{evidence['duration_ratio']:.2f}倍、許容"
+            f"1.00±{DURATION_RATIO_TOLERANCE:.2f}倍）。"
+            "retimeで圧縮して使わず破棄し、従来方式へ"
+            f"切り替えます。{detail}",
+            evidence=evidence)
     if abs(duration - expected) > 0.35:
-        if retime_eligible(evidence, fps=fps):
-            # fix56 rescue: frames are right, timestamps
-            # stretched.  Convert repacks from frame 0.
+        if evidence["retime_eligible"]:
+            # fix64 small correction only: ratio and frames
+            # both already within +/-2%.  Convert repacks
+            # from frame 0.
             evidence.update(
                 retime_required=True,
-                retime_basis="frames_within_2pct_duration_long",
+                retime_basis=(
+                    "duration_ratio_within_2pct_"
+                    "frames_within_2pct"),
                 retime_target_fps=fps,
                 original_duration=duration,
                 original_fps=rate)
@@ -899,12 +1063,13 @@ def convert_args(ffmpeg, src, dst, *, retime=False, fps=60,
     """FFmpeg argv converting a game-recorded webm to the
     h264 MP4 shape the renderer expects (60fps CFR).
 
-    fix56 retime rescue: ``setpts=N/(60*TB),fps=60`` repacks
-    frames whose timestamps stretched (wall-clock stamps at
-    effective ~16fps) back to 60fps.  Frame N=0 lands at
-    t=0, so the sync point (start frame / kill offset) is
-    preserved exactly; no frames are dropped or invented
-    beyond CFR rounding.
+    fix64 retime (small correction only, probe-gated to
+    duration_ratio within 1.0 +/- 2%): ``setpts=N/(60*TB),
+    fps=60`` repacks frames back to 60fps.  It must never
+    be used to compress a multi-x stretched take -- probe
+    discards those.  Frame N=0 lands at t=0, so the sync
+    point (start frame / kill offset) is preserved exactly;
+    no frames are dropped or invented beyond CFR rounding.
 
     fix59 speed: ``encode_args`` splices a caller-resolved
     encoder (media.nvenc_cq_encode_args cq16, tail included)
@@ -1034,8 +1199,10 @@ def convert_game_recording(ffmpeg, src, dst, *, runner=None,
                            duplicate_check=False):
     """Convert a game-recorded webm to renderer MP4, or raise.
 
-    ``retime=True`` is the fix56 rescue for stretched
-    timestamps (see convert_args).
+    ``retime=True`` is the fix64 small timestamp correction
+    (probe-gated to duration_ratio within +/-2%; see
+    convert_args).  Callers must not pass it for a discarded
+    ratio-abnormal take.
 
     fix59 speed: the conversion was libx264 CRF12 on CPU for
     every take (normal + direction angles, ~1h for 3 videos

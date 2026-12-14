@@ -595,15 +595,21 @@ class ProbeHeaderFramesTests(unittest.TestCase):
         self.assertFalse(evidence["retime_required"])
 
     def test_retime_shape_header_trusted(self):
-        # Frames right, timestamps stretched ~3.8x (fix56).
-        runner = _ProbeRunner(_probe_payload(
-            frames_key="nb_frames", frames=120,
-            duration=7.6, rate="300/19"))
-        evidence = self.probe(runner)
-        self.assertEqual(len(runner.calls), 1)
-        self.assertTrue(evidence["retime_required"])
-        self.assertEqual(evidence["frames_source"],
-                         "header_nb_frames")
+        # fix64: timestamps stretched ~3.8x is no longer a
+        # trusted retime shape; the header is not trusted, the
+        # exact count runs, and the take is discarded
+        # (duration_ratio outside 1.0+-2%).
+        from montage_studio.game_recording import (
+            GameRecordingProbeError)
+        runner = _ProbeRunner(
+            _probe_payload(frames_key="nb_frames", frames=120,
+                           duration=7.6, rate="300/19"),
+            _probe_payload(frames_key="nb_read_frames",
+                           frames=120, duration=7.6,
+                           rate="300/19"))
+        with self.assertRaises(GameRecordingProbeError):
+            self.probe(runner)
+        self.assertEqual(len(runner.calls), 2)
 
     def test_missing_header_frames_falls_back_to_count(self):
         # WebM shape: no nb_frames at all.

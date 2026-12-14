@@ -61,30 +61,66 @@ EVENT_SYNC_CORRECTION_MAX=1.0
 # fix63: dark / duplicate / flicker / single-frame-glitch
 # defects are deterministic for the same shot and camera
 # (1842: identical glitch timestamps in both takes), so they
-# NEVER retake the same shot.  Glitches are repaired in place
-# by count, dark game-side takes switch to conventional
-# filming, and everything else is accepted with the verdict
-# recorded.  The only remaining retake is an event-sync offset
-# head-seek correction cannot fix (recorder overhead, not a
-# deterministic picture defect), once per shot.
+# NEVER retake the same shot/mode.  The only remaining retake
+# is an event-sync offset head-seek correction cannot fix
+# (recorder overhead, not a deterministic picture defect),
+# once per shot.
+#
+# fix64 QA tiers (a QA-failed take never ships silently):
+# * game-side take: duration_ratio outside 1.0+/-2% discarded
+#   at probe; camera-solve qa_failed, buried-dark, duplicate
+#   >5%, freeze run >=20, flicker (median/jump excess), and
+#   glitches unrepairable/remaining all raise PlanError and
+#   the shot falls back to conventional filming.  Glitch
+#   repair is insurance only, by neighbour replacement
+#   (previous-frame duplicate), never prev/next blend ghost.
+# * sequence conventional take: qa_failed raises before
+#   filming, so _record_with_sequence falls back to plain
+#   per-frame conventional filming; flicker/glitch-remaining
+#   in validation likewise forces that one conventional
+#   retake (existing PlanError handling in capture loop).
+# * FINAL fallback (per-frame conventional): duplicate/dark
+#   only are accepted with warnings + accepted_over_limit
+#   recorded (_accept_defect_warnings), so a deterministic
+#   capture-load/terrain defect cannot make production
+#   impossible.  Flicker, glitch-remaining, and unmeasured QA
+#   still raise PlanError there too; the capture loop then
+#   truncates to completed shots / skips a tolerant angle /
+#   stops on the first shot -- it never ships the flickering
+#   take as if it had passed.
 
 
 def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
                         kill_frames,progress,label,
-                        reject_dark=False):
-    """Combined take QA + single-frame glitch repair (fix63).
+                        reject_dark=False,strict=False):
+    """Combined take QA + single-frame glitch repair.
 
     One cheap whole-window decode measures duplicate / dark /
     glitch counts and kill-localised flicker.  Detected
-    glitches are repaired in place (prev/next blend) and the
-    take is re-measured; acceptance is by remaining COUNT
-    (must be 0).  Raises PlanError when QA cannot be measured,
-    flicker remains after repair, glitches are unrepairable /
-    remain, or (game-side only) the take is buried-dark -- the
-    caller then switches filming mode, never retakes the same
-    mode.  Returns the QA dict plus phase timings."""
-    from .camera_diagnostics import (measure_take_qa,
-                                     repair_single_frame_glitches)
+    glitches are repaired in place by neighbour replacement
+    (previous-frame duplicate, fix64 -- never blend ghost)
+    and the take is re-measured; acceptance is by remaining
+    COUNT (must be 0).  Raises PlanError when QA cannot be
+    measured, flicker (median or jump excess) remains after
+    repair, or glitches are unrepairable / remain -- in
+    every mode.  ``strict=True`` (game-side takes) additionally
+    rejects buried-dark, duplicate ratio over
+    TAKE_DUPLICATE_RATIO_MAX, and a freeze run of
+    TAKE_FREEZE_RUN_MAX identical frames, so the caller
+    switches to conventional filming instead of accepting
+    the defect; ``reject_dark`` is kept for compatibility and
+    implies the dark part of strict.  Duplicate/freeze are
+    judged on the PRE-repair measurement, because neighbour
+    replacement itself creates one duplicate per repaired
+    glitch and must not fail its own insurance.  The final
+    conventional fallback (strict=False) leaves duplicate/
+    dark to _accept_defect_warnings.  Returns the QA dict
+    plus phase timings and the strict-gate record."""
+    from .camera_diagnostics import (
+        GLITCH_REPAIR_DEFAULT_MODE, TAKE_DUPLICATE_RATIO_MAX,
+        TAKE_FREEZE_RUN_MAX, measure_take_qa,
+        repair_single_frame_glitches)
+    repair_mode=GLITCH_REPAIR_DEFAULT_MODE
     timings={}
     qa=measure_take_qa(raw,ffmpeg,start_frame=start_frame,
                        frame_count=frame_count,
@@ -95,12 +131,32 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
             "ゴミフレーム）が測れなかったためこのテイクは"
             "採用しません")
     timings["qa_measure_seconds"]=qa.pop("qa_measure_seconds",None)
-    if reject_dark and (qa.get("dark_qa") or {}).get("buried_dark"):
+    # Pre-repair duplicate/freeze: the strict gate basis
+    # (neighbour-replacement repair adds duplicates itself).
+    pre_duplicate=dict(qa.get("duplicate_qa") or {})
+    if (reject_dark or strict) and \
+            (qa.get("dark_qa") or {}).get("buried_dark"):
         raise PlanError(
             f"{label}暗フレーム検出（カメラが地形に埋まった疑い、"
             f"最大{qa['dark_qa'].get('max_consecutive_dark')}"
-            "サンプル連続）。決定的欠陥のため撮り直さず"
-            "従来方式へ切り替えます")
+            "サンプル連続）。QA不合格のためこのテイクは"
+            "採用せず、撮り直さず従来方式へ切り替えます")
+    if strict:
+        dup=pre_duplicate.get("duplicate_ratio")
+        if dup is not None and dup>TAKE_DUPLICATE_RATIO_MAX:
+            raise PlanError(
+                f"{label}重複フレーム過多（{dup:.0%}、許容"
+                f"{TAKE_DUPLICATE_RATIO_MAX:.0%}、実効約"
+                f"{pre_duplicate.get('effective_fps')}fps）。"
+                "QA不合格のためこのテイクは採用せず、"
+                "従来方式へ切り替えます")
+        freeze=pre_duplicate.get("duplicate_longest_run")
+        if freeze is not None and freeze>=TAKE_FREEZE_RUN_MAX:
+            raise PlanError(
+                f"{label}静止フレーム連続（最長{freeze}フレーム、"
+                f"許容{TAKE_FREEZE_RUN_MAX}未満）。QA不合格の"
+                "ためこのテイクは採用せず、従来方式へ"
+                "切り替えます")
     glitch=qa["glitch_qa"]
     if glitch.get("detected_count"):
         if not glitch.get("repairable"):
@@ -112,7 +168,7 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
                   for i in glitch["glitch_frame_indices"]]
         try:
             repair=repair_single_frame_glitches(
-                raw,ffmpeg,absolute,mode="blend",verify=False)
+                raw,ffmpeg,absolute,mode=repair_mode,verify=False)
         except Exception as exc:
             raise PlanError(
                 f"{label}ゴミフレーム修復に失敗しました（{exc}）")
@@ -120,7 +176,8 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
             "repair_seconds")
         progress(
             f"{label}単発ゴミフレーム{glitch['detected_count']}枚を"
-            "前後ブレンドで修復しました（撮り直しでは直らない"
+            "前フレーム複写（近傍置換）で修復しました"
+            "（ブレンドのゴースト回避、撮り直しでは直らない"
             "決定的な現象のため）")
         qa2=measure_take_qa(raw,ffmpeg,start_frame=start_frame,
                             frame_count=frame_count,
@@ -136,50 +193,98 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
         qa["glitch_qa"]={**glitch,
                          "repaired_count":repair["repaired_count"],
                          "remaining_count":remaining,
-                         "mode":"blend",
+                         "mode":repair_mode,
                          "repair_seconds":repair.get(
                              "repair_seconds")}
         if remaining:
             raise PlanError(
                 f"{label}ゴミフレーム修復後も{remaining}枚"
-                "残っています")
+                "残っています。QA不合格のためこのテイクは"
+                "採用しません")
     else:
         qa["glitch_qa"]={**glitch,"repaired_count":0,
-                         "remaining_count":0,"mode":"blend"}
+                         "remaining_count":0,"mode":repair_mode}
     flicker=qa.get("flicker_qa") or {}
     if flicker.get("flicker"):
         raise PlanError(
             f"{label}チラつき検出（カメラ跳ね）"
-            f"diff1中央値{flicker.get('diff1_median')}／"
-            f"跳ねフレーム率{flicker.get('jump_frame_ratio')}")
+            f"diff1中央値{flicker.get('diff1_median')}"
+            f"（許容{flicker.get('diff1_median_max')}以下）／"
+            f"跳ねフレーム{flicker.get('jump_frame_count')}枚"
+            f"（率{flicker.get('jump_frame_ratio')}、許容"
+            f"{flicker.get('jump_ratio_max')}以下）。"
+            "QA不合格のためこのテイクは採用しません")
+    qa["strict_gate"]={
+        "strict":bool(strict),
+        "reject_dark":bool(reject_dark or strict),
+        "duplicate_basis":"pre_repair",
+        "pre_repair_duplicate_qa":pre_duplicate,
+        "repair_mode":repair_mode}
     qa["phase_timings"]=timings
     return qa
 
 
-def _accept_defect_warnings(info,shot_id,progress):
-    """Accept deterministic defects with a warning (fix63).
+def _accept_defect_warnings(info,shot_id,progress,
+                            final_fallback=True):
+    """Final-fallback acceptance of duplicate/dark only.
 
-    Duplicate/dark verdicts are recorded as accepted_over_limit
-    instead of retaking the same shot; the renderer already
-    dedupes/blends duplicate frames."""
+    fix64: this must NOT be used to pass a game-side take --
+    game-side duplicate/dark/freeze already raised PlanError
+    in _qa_and_repair_take(strict=True) and fell back to
+    conventional filming.  It exists solely for the final
+    conventional fallback, where rejecting duplicate/dark
+    too would make production impossible for a deterministic
+    capture-load/terrain defect; the verdict is recorded as
+    accepted_over_limit + final_fallback_accepted and warned
+    in the log, never silent.  Flicker / glitch-remaining /
+    unmeasured QA are not accepted here at all (they raise
+    in _qa_and_repair_take before this is reached)."""
+    if not final_fallback:
+        # Defensive: a non-final caller asking to accept is a
+        # wiring bug; refuse instead of shipping the defect.
+        dup_qa=info.get("duplicate_qa") or {}
+        dup=dup_qa.get("duplicate_ratio")
+        freeze=dup_qa.get("duplicate_longest_run")
+        if (dup is not None and dup>0.05) or \
+                (freeze is not None and freeze>=20) or \
+                (info.get("dark_qa") or {}).get("buried_dark"):
+            raise PlanError(
+                f"{shot_id}：QA不合格（重複/暗フレーム）の"
+                "テイクは最終フォールバック以外では"
+                "受け入れません")
+        return
     dup_qa=info.get("duplicate_qa") or {}
     dup=dup_qa.get("duplicate_ratio")
     if dup is not None and dup>0.05:
         eff=dup_qa.get("effective_fps")
         dup_qa["accepted_over_limit"]=True
+        dup_qa["final_fallback_accepted"]=True
         if eff is not None and eff<30:
             dup_qa["below_30fps"]=True
         progress(
             f"警告：{shot_id}の重複フレームが{dup:.0%}あります"
-            f"（実効約{eff}fps）。決定的欠陥のため撮り直さず、"
-            "描画時の重複除去＋ブレンドで使います")
+            f"（実効約{eff}fps）。最終フォールバック"
+            "（従来方式）のため撮り直さず、描画時の"
+            "重複除去で使います（QA不合格として記録）")
+    from .camera_diagnostics import TAKE_FREEZE_RUN_MAX
+    freeze=dup_qa.get("duplicate_longest_run")
+    if freeze is not None and freeze>=TAKE_FREEZE_RUN_MAX:
+        dup_qa["freeze_accepted_over_limit"]=True
+        dup_qa["final_fallback_accepted"]=True
+        progress(
+            f"警告：{shot_id}に静止フレームが最長{freeze}"
+            "フレーム連続しています。最終フォールバック"
+            "（従来方式）のためこのまま使います"
+            "（QA不合格として記録）")
     dark_qa=info.get("dark_qa") or {}
     if dark_qa.get("buried_dark"):
         dark_qa["accepted_over_limit"]=True
+        dark_qa["final_fallback_accepted"]=True
         progress(
             f"警告：{shot_id}に暗いフレームが連続しています"
-            "（カメラが地形に埋まった疑い）。決定的欠陥のため"
-            "撮り直さずこのまま使います")
+            "（カメラが地形に埋まった疑い）。最終"
+            "フォールバック（従来方式）のため撮り直さず"
+            "このまま使います（QA不合格として記録）")
 
 
 def take_overhead_allowance(expected_seconds):
@@ -613,9 +718,12 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
         if not 0<=off<=3 or audio_seconds<off+d-.10:raise PlanError("LoL専用音声の収録時間不足")
     # fix63 combined QA: one cheap decode for duplicate /
     # dark / kill-localised flicker / whole-window glitch
-    # count, glitches repaired in place by count.  No retake
-    # for these deterministic defects, and no separate full
-    # decode check (the QA decode covers the used window).
+    # count, glitches repaired by neighbour replacement.
+    # fix64: conventional validation is NOT strict -- this
+    # is the final fallback tier for duplicate/dark (accepted
+    # with warnings by the caller), while flicker/glitch-
+    # remaining/unmeasured still raise PlanError.  No
+    # separate full decode check (QA decode covers window).
     kill_frames=[int(round((float(k.time)-float(request.start))
                            *FPS)) for k in request.kills]
     qa=_qa_and_repair_take(
@@ -644,6 +752,7 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None):
             "dark_qa":dark_qa,
             "flicker_qa":flicker_qa,
             "glitch_qa":glitch_qa,
+            "strict_gate":qa.get("strict_gate"),
             "phase_timings":qa["phase_timings"]}
 
 
@@ -858,9 +967,48 @@ def _kill_event_position(kill):
     return None
 
 
+def _raise_if_camera_qa_failed(distance_diag,shot_id):
+    """PlanError when the camera solve failed its QA gate.
+
+    fix64: qa_failed (distance_diag from the sequence solve,
+    after its internal re-solves) used to warn and film
+    anyway.  A known-bad solve is exactly the flicker/close-
+    camera take QA exists to stop, so it now raises before
+    filming: game-side falls back to conventional, sequence
+    conventional falls back to per-frame conventional (the
+    final fallback, which builds no sequence and so cannot
+    re-trip this gate).  The gate summary rides on the
+    exception as ``camera_qa`` for diagnostics."""
+    if not isinstance(distance_diag,dict) or \
+            not distance_diag.get("qa_failed"):
+        return
+    gate=distance_diag.get("qa_gate") or {}
+    violations=gate.get("violations") or []
+    kinds={}
+    for row in violations:
+        if isinstance(row,dict):
+            kinds[row.get("check")]=kinds.get(
+                row.get("check"),0)+1
+    kind_text="／".join(f"{k}×{v}" for k,v in kinds.items()
+                        if k) or "詳細不明"
+    exc=PlanError(
+        f"{shot_id}：カメラQAゲート不合格"
+        f"（違反{gate.get('violation_count')}件：{kind_text}、"
+        "再解決済み）。QA不合格のキーフレームでは撮影せず、"
+        "従来方式へ切り替えます")
+    exc.camera_qa={"qa_failed":True,
+                   "qa_gate":{k:gate.get(k) for k in (
+                       "passed","violation_count","violations",
+                       "keys_checked","dark_ratio")},
+                   "qa_attempts":distance_diag.get(
+                       "qa_attempts")}
+    raise exc
+
+
 def _build_take_sequence(api,player,tpl,req,stop,progress,
                          trajectory_cache=None,finale=False,
-                         players=None,kill_distance_floor=None):
+                         players=None,kill_distance_floor=None,
+                         shot=None):
     """Sample trajectory and build sequence keyframes.
 
     Shared by conventional sequence filming and game-side
@@ -871,17 +1019,27 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
     or another angle of the same shot never re-runs the
     realtime sampling pass or the keyframe solve for identical
     parameters.  Phase timings are recorded in the info.
-    Raises on failure; callers decide the fallback.
+    fix64: a qa_failed solve raises PlanError (cached solves
+    included, so a mode switch does not re-solve or slip
+    through); callers fall back to conventional filming.
+    ``shot`` is the planner shot dict when the caller has it:
+    its AA windows are passed to build_sequence_keyframes so
+    the camera pushes in only during AA rushes in the actual
+    filming.  Paths without a shot pass shot=None, which
+    keeps the conventional (no-AA) solve.
     Returns (sequence, info_partial)."""
     from .sequence_capture import (
         CAMERA_CURVE_PRESETS,
         SEQUENCE_FOV_MAX_DEG, SEQUENCE_FOV_MIN_DEG,
         SEQUENCE_UNVERIFIED_NOTE_JA,
+        aa_windows_from_plan_shot,
         build_sequence_keyframes, choose_camera_curve_preset,
         keyframe_smoothness, make_camera_plan,
         sample_target_trajectory,
         victim_framing_stats, KILL_DISTANCE_FLOOR,
         MIN_ELEVATION_DEG)
+    aa_windows=(aa_windows_from_plan_shot(shot)
+                if shot is not None else None)
     started=time.monotonic()
     cache=trajectory_cache if trajectory_cache is not None else {}
     cache_key=(req.shot_id,round(req.start,6),round(req.end,6))
@@ -1002,10 +1160,15 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
              getattr(tpl,"yaw_sweep",None),
              getattr(tpl,"elev_start",None),
              getattr(tpl,"elev_end",None),
-             bool(finale))
+             bool(finale),
+             repr(aa_windows))
     cached_seq=entry["sequences"].get(seq_key)
     if cached_seq is not None:
         sequence,info=cached_seq
+        # fix64: a cached QA-failed solve must raise again,
+        # not slip through on the mode switch.
+        _raise_if_camera_qa_failed(
+            info.get("effective_distance"),req.shot_id)
         info=dict(info)
         info["trajectory_shared"]=True
         info["sequence_cache_hit"]=True
@@ -1029,12 +1192,13 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
         kill_times=[float(k.time) for k in req.kills
                     if getattr(k,"role",None)=="kill"] or None,
         diagnostics=distance_diag,
-        kill_distance_floor=floor)
+        kill_distance_floor=floor,
+        aa_windows=aa_windows)
     build_seconds=round(time.monotonic()-build_started,3)
-    if distance_diag.get("qa_failed"):
-        progress(f"警告：{req.shot_id}カメラQAゲート不合格"
-                 f"（違反{distance_diag['qa_gate']['violation_count']}件、"
-                 "再解決済み・診断に記録）。撮影は続行します")
+    # fix64: qa_failed raises below, after caching, so the
+    # conventional-sequence retry hits the cache and raises
+    # immediately into per-frame filming instead of re-solving.
+    qa_failed=bool(distance_diag.get("qa_failed"))
     eff=distance_diag.get("effective_distance") or {}
     occ=distance_diag.get("effective_occupancy") or {}
     progress(f"{req.shot_id}：キーフレームを準備しました"
@@ -1062,6 +1226,7 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
           "fov_band_deg":[SEQUENCE_FOV_MIN_DEG,
                           SEQUENCE_FOV_MAX_DEG],
           "victim_sampling_fallback":victim_fallback,
+          "aa_windows":aa_windows,
           "effective_distance":distance_diag,
           "phase_timings":{
               "trajectory_sampling_seconds":sampling_seconds,
@@ -1069,12 +1234,15 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
               "sequence_build_total_seconds":round(
                   time.monotonic()-started,3)}}
     entry["sequences"][seq_key]=(sequence,info)
+    if qa_failed:
+        _raise_if_camera_qa_failed(distance_diag,req.shot_id)
     return sequence,info
 
 
 def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
                           progress,trajectory_cache=None,finale=False,
-                          players=None,kill_distance_floor=None):
+                          players=None,kill_distance_floor=None,
+                          shot=None):
     """Film one shot, preferring keyframe (sequence) camera.
 
     The proxy clears the selection and POSTs the sequence
@@ -1104,7 +1272,7 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
             api,player,tpl,req,stop,progress,
             trajectory_cache=trajectory_cache,finale=finale,
             players=players,
-            kill_distance_floor=kill_distance_floor)
+            kill_distance_floor=kill_distance_floor,shot=shot)
         proxy=SequenceApiProxy(api,sequence)
         record_started=time.monotonic()
         try:
@@ -1162,9 +1330,14 @@ def _record_with_sequence(api,backend,source,player,tpl,req,raw,stop,
         take=backend.record(api,source,player,tpl,req.start,req.end,
                             list(req.kills),raw,stop,progress,
                             backend.audio_factory)
-        return take,{"mode":"conventional_fallback","unverified":True,
-                     "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
-                     "reason":str(exc)}
+        fallback={"mode":"conventional_fallback","unverified":True,
+                  "note_ja":SEQUENCE_UNVERIFIED_NOTE_JA,
+                  "reason":str(exc)}
+        if isinstance(getattr(exc,"camera_qa",None),dict):
+            # fix64: qa_failed solve -> this per-frame take is
+            # the final fallback; keep the gate verdict.
+            fallback["camera_qa"]=exc.camera_qa
+        return take,fallback
 
 
 def _write_game_take_wav(wav,seconds,ffmpeg,recording,sync,
@@ -1233,14 +1406,16 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             f"ゲーム側録画フレーム数/速度HOLD：実測{frames}フレーム／"
             f"期待{n}フレーム前後、{fps:.3f}fps（期待60fps）、"
             f"コーデック{v.get('codec_name')}（期待h264）")
-    # fix63 combined QA + glitch repair by count; buried-dark
-    # rejects to conventional filming (mode switch, no retake).
+    # fix64 strict QA: buried-dark / duplicate>5% / freeze /
+    # flicker / glitch-remaining all reject to conventional
+    # filming (mode switch, no same-mode retake).  A game-side
+    # take is never accepted over limit.
     kill_frames=[int(round((float(k.time)-float(req.start))*FPS))
                  for k in req.kills]
     qa=_qa_and_repair_take(
         raw,ffmpeg,start_frame=0,frame_count=min(n,frames),
         kill_frames=kill_frames,progress=progress,
-        label="ゲーム側録画",reject_dark=True)
+        label="ゲーム側録画",reject_dark=True,strict=True)
     duplicate_qa=qa["duplicate_qa"];dark_qa=qa["dark_qa"]
     flicker_qa=qa["flicker_qa"];glitch_qa=qa["glitch_qa"]
     wav=raw.with_suffix(".wav")
@@ -1288,6 +1463,7 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "dark_qa":dark_qa,
             "flicker_qa":flicker_qa,
             "glitch_qa":glitch_qa,
+            "strict_gate":qa.get("strict_gate"),
             "phase_timings":qa["phase_timings"],
             "duplicate_target_ratio":DUPLICATE_TARGET_RATIO,
             "duplicate_within_target":(
@@ -1301,7 +1477,8 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
 def _record_game_side(api,player,tpl,req,raw,stop,progress,
                       ffmpeg,ffprobe,trajectory_cache=None,
                       finale=False,players=None,recording=None,
-                      sync=None,kill_distance_floor=None):
+                      sync=None,kill_distance_floor=None,
+                      shot=None):
     """Film one take game-side (lolnam方式, fix51 primary).
 
     Sequence keyframes (same camera work as conventional
@@ -1309,11 +1486,15 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     records frame-stepped at 1920x1080/60.  The webm is
     probed and converted to the renderer's MP4 shape; audio
     WAV comes from the dor recording extract or silence.
-    Raises on any failure -- the caller falls back to the
-    conventional take and records the reason.  State
-    (sequence, recording, manual camera) is always restored.
-    Returns the validate info dict."""
-    from .game_recording import (classify_game_recording_failure,
+    Raises on any failure -- camera qa_failed, probe
+    duration_ratio outside 1.0+/-2% (discarded, never
+    retime-compressed, fix64), strict take QA -- and the
+    caller falls back to the conventional take and records
+    the reason.  State (sequence, recording, manual camera)
+    is always restored.  Returns the validate info dict."""
+    from .game_recording import (DURATION_RATIO_TOLERANCE,
+                                 duration_ratio_within_tolerance,
+                                 classify_game_recording_failure,
                                  convert_game_recording,
                                  preserve_failed_webm,
                                  probe_game_recording,
@@ -1330,7 +1511,8 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     sequence,seq_info=_build_take_sequence(
         api,player,tpl,req,stop,progress,
         trajectory_cache=trajectory_cache,finale=finale,
-        players=players,kill_distance_floor=kill_distance_floor)
+        players=players,kill_distance_floor=kill_distance_floor,
+        shot=shot)
     webm=raw.with_name(raw.stem+"-game.webm")
     for partial in (webm,raw,raw.with_suffix(".wav")):
         try:partial.unlink()
@@ -1372,6 +1554,29 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
             webm,ffprobe,expected_seconds=expected)
         timings["probe_seconds"]=round(
             time.monotonic()-probe_started,3)
+        # fix64 defence in depth: probe already discards a
+        # ratio-abnormal take, but never let any evidence
+        # shape (stale/mocked/other caller) reach convert
+        # with retime compression of a multi-x take.
+        ratio=evidence.get("duration_ratio")
+        if ratio is None:
+            try:
+                ratio=(float(evidence["duration"])
+                       /float(evidence.get(
+                           "expected_seconds") or expected))
+            except (KeyError,TypeError,ValueError,
+                    ZeroDivisionError):
+                ratio=None
+        if not duration_ratio_within_tolerance(ratio):
+            exc=PlanError(
+                "ゲーム側録画の長さが違います"
+                "（duration_ratio異常）: duration比="
+                f"{ratio}倍（許容1.00±"
+                f"{DURATION_RATIO_TOLERANCE:.2f}倍）。"
+                "retimeで圧縮して使わず破棄し、従来方式へ"
+                "切り替えます")
+            exc.evidence=dict(evidence)
+            raise exc
         retime=bool(evidence.get("retime_required"))
         # fix63 pipeline: conversion and the audio WAV are
         # independent, so they run in parallel; validation
@@ -1431,6 +1636,8 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
                     "output_bytes"):
             failed_diag.setdefault(
                 key,"" if key=="completion_basis" else 0)
+        if isinstance(getattr(exc,"camera_qa",None),dict):
+            failed_diag["camera_qa"]=exc.camera_qa
         failed_webm=preserve_failed_webm(webm)
         failed_diag.update(
             status="failed",reason=str(exc),
@@ -1464,9 +1671,11 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
         pass
     dup=(info.get("duplicate_qa") or {}).get("duplicate_ratio")
     if evidence.get("retime_required"):
-        progress(f"{req.shot_id}：ゲーム側録画の長さが伸びていましたが"
-                 f"フレーム数が合っていたため60fpsへ詰め直して"
-                 f"使います（実測{evidence.get('duration')}秒/"
+        progress(f"{req.shot_id}：ゲーム側録画の長さの比が"
+                 f"{evidence.get('duration_ratio')}倍"
+                 "（許容1.00±0.02倍内）のため、60fpsへ"
+                 "小さく詰め直して使います"
+                 f"（実測{evidence.get('duration')}秒/"
                  f"{evidence.get('frames')}フレーム、"
                  f"期待{expected:.2f}秒）")
     progress(f"{req.shot_id}：ゲーム側録画で撮影しました"
@@ -1697,7 +1906,9 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                  game_recording_enabled)
     game_primary=game_recording_enabled()
     # fix56: 3 same-reason failures open the breaker for the
-    # rest of this session (0153 wasted 16 takes).
+    # rest of this session (0153 wasted 16 takes).  fix64:
+    # a duration_ratio abnormality is deterministic, so it
+    # opens after ONE failure (see game_recording).
     game_breaker=GameRecordingCircuitBreaker(threshold=3)
     if session_info is not None:
         session_info["game_recording"]={
@@ -2072,14 +2283,20 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 info=None
                 game_fallback=None
                 if game_primary and game_breaker.open:
-                    # fix56 circuit breaker: same failure 3x in
-                    # this session -- do not waste another take.
+                    # Circuit breaker open (3x same failure, or
+                    # 1x deterministic duration_ratio abnormality
+                    # in fix64): do not waste another take.
                     game_fallback={
                         "status":"circuit_open_fallback_to_conventional",
-                        "reason":("ゲーム側録画が同じ理由で"
-                                  f"{game_breaker.consecutive}回続けて"
-                                  "失敗したため、このセッションでは"
-                                  "以降試さず従来方式で撮影します"
+                        "reason":("ゲーム側録画が"
+                                  +("決定的な理由（長さの比の異常）で"
+                                    "失敗したため"
+                                    if game_breaker.opened_immediately
+                                    else "同じ理由で"
+                                    f"{game_breaker.consecutive}回"
+                                    "続けて失敗したため")
+                                  +"、このセッションでは以降試さず"
+                                  "従来方式で撮影します"
                                   f"（直近：{game_breaker.last_reason}）"),
                         "circuit_breaker":game_breaker.diagnostics,
                         "unverified_on_real_machine":True}
@@ -2094,25 +2311,38 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             players=roster_players,
                             recording=project.get("recording"),
                             sync=sync,
-                            kill_distance_floor=kill_distance_floor)
+                            kill_distance_floor=kill_distance_floor,
+                            shot=by_id.get(req.shot_id))
                         game_breaker.record_success()
                         if isinstance(info.get("game_recording"),dict):
                             info["game_recording"][
                                 "circuit_breaker"]=\
                                 game_breaker.diagnostics
                         _cancel(stop)
-                        # fix63: duplicate/dark are deterministic
-                        # -- accept with verdict recorded, never
-                        # retake (dark game takes already switched
-                        # to conventional inside validation).
+                        # fix64: a game-side take is NEVER
+                        # accepted over limit.  Strict QA in
+                        # _validate_game_take already rejected
+                        # duplicate/dark/freeze/flicker; this
+                        # guard only trips on a wiring bug.
                         _accept_defect_warnings(
-                            info,req.shot_id,progress)
+                            info,req.shot_id,progress,
+                            final_fallback=False)
                     except Exception as exc:
                         if str(exc)=="CANCELLED_NO_RETRY" or (
                                 stop is not None and stop.is_set()):
                             raise
                         info=None
-                        opened=game_breaker.record_failure(exc)
+                        # A camera-solve qa_failed is not a
+                        # game-recording failure: do not count
+                        # it toward the breaker (the next shot's
+                        # solve may pass).  Everything else,
+                        # including one deterministic
+                        # duration_ratio abnormality, counts --
+                        # and that one opens the breaker now.
+                        camera_qa=getattr(exc,"camera_qa",None)
+                        opened=False if isinstance(
+                            camera_qa,dict) else \
+                            game_breaker.record_failure(exc)
                         # fix56: probe/completion/failed-webm
                         # evidence rides into the fallback record.
                         game_fallback={
@@ -2121,6 +2351,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             "circuit_breaker":
                                 game_breaker.diagnostics,
                             "unverified_on_real_machine":True}
+                        if isinstance(camera_qa,dict):
+                            game_fallback["camera_qa"]=camera_qa
                         exc_diag=getattr(
                             exc,"game_recording_diagnostics",None)
                         if isinstance(exc_diag,dict):
@@ -2134,9 +2366,14 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             f"ため従来方式で撮影します（理由：{exc}）")
                         if opened:
                             progress(
-                                "ゲーム側録画：同じ理由の失敗が"
-                                f"{game_breaker.consecutive}回続いた"
-                                "ため、このセッションでは以降"
+                                "ゲーム側録画："
+                                +("決定的な失敗（長さの比の異常）"
+                                  "のため"
+                                  if game_breaker.opened_immediately
+                                  else "同じ理由の失敗が"
+                                  f"{game_breaker.consecutive}回"
+                                  "続いたため")
+                                +"、このセッションでは以降"
                                 "ゲーム側録画を試さず従来方式で"
                                 "撮影します")
                         # *-game-failed.webm is evidence: keep it.
@@ -2164,14 +2401,23 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                 trajectory_cache=trajectory_cache,
                                 finale=(req.shot_id==last_shot_id),
                                 players=roster_players,
-                                kill_distance_floor=kill_distance_floor)
+                                kill_distance_floor=kill_distance_floor,
+                                shot=by_id.get(req.shot_id))
                         _cancel(stop)
                         info=validate_take(take,raw,req,ffmpeg,ffprobe,progress)
                         info["sequence_camera"]=sequence_info
-                        # fix63: accept deterministic defects
-                        # with warnings; no dark/duplicate retake.
+                        # fix64 FINAL fallback tier: conventional
+                        # filming accepts duplicate/dark/freeze
+                        # only, with warnings + verdict recorded,
+                        # so production cannot die on a
+                        # deterministic defect.  Flicker/glitch-
+                        # remaining already raised in
+                        # validate_take (sequence mode then
+                        # retakes per-frame once below; per-frame
+                        # failure truncates/skips/stops).
                         _accept_defect_warnings(
-                            info,req.shot_id,progress)
+                            info,req.shot_id,progress,
+                            final_fallback=True)
                         timings=dict(info.get("phase_timings") or {})
                         seq_timings=(sequence_info.get(
                             "phase_timings") or {})

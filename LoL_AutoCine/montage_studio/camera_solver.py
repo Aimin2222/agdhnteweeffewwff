@@ -62,6 +62,24 @@ STILLNESS_YAW_RATE_MAX = 4.0
 STILLNESS_PITCH_RATE_MAX = 3.0
 STILLNESS_DIST_LOG_RATE_MAX = 0.05
 ANGULAR_VELOCITY_MAX = 12.0  # combined yaw+pitch, deg/s
+# fix64 AA強調: during an AA-rush window (planner
+# detect_aa_rush) the desired distance is capped at the
+# occupancy for 12% + 6%*emphasis -- inside the kill band
+# (12-20%), near but above the 800 kill floor, never closer.
+# Outside the window the fix63 bands are untouched (pulled
+# back).  Framing / floors still override the cap via max().
+AA_OCCUPANCY_BASE = 0.12
+AA_OCCUPANCY_SPAN = 0.06
+AA_RAMP_IN_SECONDS = 0.90
+AA_RAMP_OUT_SECONDS = 0.40
+# Distance log-rate while pushing in for AA: only slightly
+# above the normal 0.20 cap.  Smoothness outranks travel
+# (Aimin): the zero-phase limiter anticipates the push, so
+# it begins inside the normal occupancy band before the
+# window and reaches kill-band framing during the rush
+# instead of lunging.  The +-0.25s kill stillness cap is
+# unchanged.
+AA_DIST_LOG_RATE_MAX = 0.22
 
 
 def subject_occupancy(distance, fov_deg):
@@ -95,6 +113,68 @@ def kill_weight(t, kill_times):
         else:
             w = 0.0
         best = max(best, w)
+    return best
+
+
+def normalize_aa_windows(aa_windows):
+    """[(start, end, emphasis), ...] from planner records.
+
+    Accepts dicts (start_s/end_s or start/end, emphasis or
+    strength; planner aa_window records as-is) or
+    (start, end[, emphasis]) tuples, on the same clock as the
+    solve times.  Malformed entries raise ValueError -- a
+    silently dropped window would silently lose the AA
+    emphasis.  None/empty -> []."""
+    if not aa_windows:
+        return []
+    out = []
+    for raw in aa_windows:
+        if isinstance(raw, dict):
+            start = raw.get("start_s", raw.get("start"))
+            end = raw.get("end_s", raw.get("end"))
+            emphasis = raw.get("emphasis",
+                               raw.get("strength", 0.75))
+        else:
+            try:
+                values = tuple(raw)
+            except TypeError:
+                raise ValueError(
+                    f"AA区間が不正です: {raw!r}") from None
+            if len(values) not in (2, 3):
+                raise ValueError(f"AA区間が不正です: {raw!r}")
+            start, end = values[0], values[1]
+            emphasis = values[2] if len(values) == 3 else 0.75
+        try:
+            start, end, emphasis = (float(start), float(end),
+                                    float(emphasis))
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"AA区間が数値ではありません: {raw!r}") from None
+        if not all(math.isfinite(v)
+                   for v in (start, end, emphasis)) \
+                or end < start:
+            raise ValueError(f"AA区間が不正です: {raw!r}")
+        out.append((start, end, max(0.0, min(1.0, emphasis))))
+    return sorted(out)
+
+
+def aa_weight(t, aa_windows):
+    """0 outside, emphasis inside an AA window (smoothstep
+    ramp in before the first hit, hold through the kill,
+    ramp out after).  ``aa_windows`` is the normalized
+    [(start, end, emphasis)] form."""
+    best = 0.0
+    for start, end, emphasis in aa_windows or ():
+        if start - AA_RAMP_IN_SECONDS <= t < start:
+            w = _ease01((t - (start - AA_RAMP_IN_SECONDS))
+                        / AA_RAMP_IN_SECONDS)
+        elif start <= t <= end:
+            w = 1.0
+        elif end < t <= end + AA_RAMP_OUT_SECONDS:
+            w = 1.0 - _ease01((t - end) / AA_RAMP_OUT_SECONDS)
+        else:
+            w = 0.0
+        best = max(best, emphasis * w)
     return best
 
 
@@ -256,7 +336,7 @@ def _rate_capped_majorant(values, caps):
     return f
 
 
-def _caps(times, kill_times, normal, still):
+def _caps(times, kill_times, normal, still, aa_windows=None):
     caps = []
     for i in range(len(times) - 1):
         dt = max(0.0, times[i + 1] - times[i])
@@ -266,6 +346,13 @@ def _caps(times, kill_times, normal, still):
         rate = still if any(
             abs(mid - k) <= STILLNESS_HALF_WINDOW + dt / 2.0
             for k in (kill_times or ())) else normal
+        if aa_windows and rate == normal \
+                and normal == DIST_LOG_RATE_MAX:
+            # AA push-in travel (distance channel only; the
+            # caller passes aa_windows only there).  Kill
+            # stillness above still wins.
+            if aa_weight(mid, aa_windows) > 0.0:
+                rate = AA_DIST_LOG_RATE_MAX
         caps.append(rate * dt)
     return caps
 
@@ -275,11 +362,18 @@ def solve_camera(times, targets, focus_points, desired_offsets,
                  kill_distance_floor=KILL_DISTANCE_FLOOR,
                  framing_points=None, victim_points=None,
                  pitch_bonus_deg=0.0, yaw_offset_deg=None,
-                 smooth_sigma=0.20):
+                 smooth_sigma=0.20, aa_windows=None):
     """Solve spherical camera keys. Returns (offsets, rotations,
     qa_rows, diagnostics).  Offsets are focus-relative; rotations
-    are analytic look-at Euler dicts per key."""
+    are analytic look-at Euler dicts per key.
+
+    fix64: ``aa_windows`` (planner aa_window records or
+    (start, end, emphasis) tuples, same clock as ``times``)
+    caps the desired distance at AA occupancy only while a
+    window is active; framing/floors still override, and
+    None keeps the fix63 solve bit-for-bit."""
     from core.camera_tuning import target_center_rotation
+    aa_windows = normalize_aa_windows(aa_windows)
     n = len(times)
     # fix61 anti-flicker: zero-phase smooth the focus path
     # (Kalista hops made camera speed spike to 1791 u/s and
@@ -335,6 +429,18 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         #    in frame beats subject size.
         occ_max = OCCUPANCY_NORMAL[1] + w * (
             OCCUPANCY_KILL[1] - OCCUPANCY_NORMAL[1])
+        # fix64 AA: raise the occupancy ceiling to the AA
+        # target while the window is active and cap the
+        # desired distance there (push in only then).  The
+        # cap is a ceiling on desire, not a floor: framing,
+        # dist_min and the kill floor below still win.
+        aa_w = aa_weight(times[i], aa_windows)
+        if aa_w > 0.0:
+            aa_occ = AA_OCCUPANCY_BASE + AA_OCCUPANCY_SPAN * aa_w
+            occ_max = max(occ_max, aa_occ)
+            dists[i] = min(
+                dists[i],
+                occupancy_distance(aa_occ, fovs[i]))
         dist_min = occupancy_distance(occ_max, fovs[i])
         floor = max(ABSOLUTE_DISTANCE_FLOOR,
                     (kill_distance_floor or 0.0) if w > 0 else 0.0)
@@ -351,7 +457,8 @@ def solve_camera(times, targets, focus_points, desired_offsets,
     logd = _rate_limit(
         _smooth([math.log(d) for d in dists], smooth_sigma, step),
         _caps(times, kill_times, DIST_LOG_RATE_MAX,
-              STILLNESS_DIST_LOG_RATE_MAX))
+              STILLNESS_DIST_LOG_RATE_MAX,
+              aa_windows=aa_windows))
     # Re-apply the hard constraints to the smoothed curve as
     # a rate-capped majorant: the result is >= the hard floor
     # (framing / 800 kill floor / occupancy upper bound) at
@@ -365,6 +472,10 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         w = kill_weight(times[i], kill_times)
         occ_max = OCCUPANCY_NORMAL[1] + w * (
             OCCUPANCY_KILL[1] - OCCUPANCY_NORMAL[1])
+        aa_w = aa_weight(times[i], aa_windows)
+        if aa_w > 0.0:
+            occ_max = max(occ_max, AA_OCCUPANCY_BASE
+                          + AA_OCCUPANCY_SPAN * aa_w)
         return max(framing_required[i],
                    occupancy_distance(occ_max, fovs[i]),
                    ABSOLUTE_DISTANCE_FLOOR,
@@ -374,7 +485,8 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         [max(logd[i], math.log(hard_floors[i]))
          for i in range(n)],
         _caps(times, kill_times, DIST_LOG_RATE_MAX,
-              STILLNESS_DIST_LOG_RATE_MAX))
+              STILLNESS_DIST_LOG_RATE_MAX,
+              aa_windows=aa_windows))
     final_dists = [max(math.exp(logd[i]), hard_floors[i])
                    for i in range(n)]
     offsets, rotations, rows = [], [], []
@@ -417,6 +529,7 @@ def solve_camera(times, targets, focus_points, desired_offsets,
             "occupancy": round(occ, 4),
             "centre_offset": round(centre, 4),
             "kill_weight": round(kill_weight(times[i], kill_times), 3),
+            "aa_weight": round(aa_weight(times[i], aa_windows), 3),
         })
     # angular velocity per interval
     for i in range(1, n):
@@ -450,6 +563,7 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         return {"min": round(min(values), 4),
                 "mean": round(sum(values) / len(values), 4),
                 "max": round(max(values), 4)}
+    aa_rows = [r for r in rows if r.get("aa_weight", 0.0) > 0.5]
     kill_rows = [r for r in rows if r["kill_weight"] > 0.5]
     normal_rows = [r for r in rows if r["kill_weight"] <= 0.5]
     diag = {
@@ -470,6 +584,13 @@ def solve_camera(times, targets, focus_points, desired_offsets,
             "absolute": ABSOLUTE_DISTANCE_FLOOR,
             "kill": kill_distance_floor},
         "distance_ceiling": None,
+        # fix64 AA emphasis actually applied in this solve.
+        "aa_windows": [{"start": s, "end": e, "emphasis": em}
+                       for s, e, em in aa_windows],
+        "effective_distance_aa": _band(
+            [r["distance"] for r in aa_rows]),
+        "effective_occupancy_aa": _band(
+            [r["occupancy"] for r in aa_rows]),
         "pitch_floor_deg": pitch_floor,
         "pitch_range_deg": [PITCH_MIN_DEG, PITCH_MAX_DEG],
         "occupancy_normal": list(OCCUPANCY_NORMAL),
@@ -507,6 +628,12 @@ def camera_qa_gate(rows, dark_ratio=None):
             OCCUPANCY_KILL[0] - OCCUPANCY_NORMAL[0])
         occ_hi = OCCUPANCY_NORMAL[1] + w * (
             OCCUPANCY_KILL[1] - OCCUPANCY_NORMAL[1])
+        # fix64: AA push-in may legitimately reach the AA
+        # occupancy target inside its window.
+        aa_w = row.get("aa_weight", 0.0) or 0.0
+        if aa_w > 0.0:
+            occ_hi = max(occ_hi, AA_OCCUPANCY_BASE
+                         + AA_OCCUPANCY_SPAN * aa_w)
         # fix63: occupancy is an upper bound only (too
         # close).  Below-band occupancy means framing pulled
         # back for the victim, which outranks subject size,

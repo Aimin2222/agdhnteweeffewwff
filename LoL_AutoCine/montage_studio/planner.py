@@ -81,6 +81,33 @@ SCENE_SCOPES = ("auto", "kill", "kill_assist")
 # scoring can actually reach the standard lengths instead of
 # always rounding down to the shorter beat.
 BEAT_QUANTIZATION_ALLOWANCE_SECONDS = 0.2
+# fix64 尺: when scene_scope="auto" still falls short of the
+# 25s floor after every assist scene is adopted, shot margins
+# (pre/post rolls) grow instead of shipping a ~12s montage.
+# The growth is capped per shot so a genuinely short match is
+# reported as material shortage, never padded with dead time:
+# a single kill tops out near the 3.8s/kill ceiling of the
+# perfect-10 spec (estimate 2.6 + 1.2), an assist-only scene
+# near 3.0s (2.1 + 0.9), a chained multi-event scene gets
+# less because its span is already long.
+STRETCH_EXTRA_MAX_KILL_SECONDS = 1.2
+STRETCH_EXTRA_MAX_ASSIST_SECONDS = 0.9
+STRETCH_EXTRA_MAX_CHAIN_SECONDS = 0.8
+# Beat quantisation shaves ~0.1-0.15s off most shots versus
+# the estimate (measured: estimate 26.0s cut to 24.5s), so
+# auto filling aims this far past the floor, inside the
+# 25-30s band, instead of stopping exactly on it.
+DURATION_ESTIMATE_BUFFER_SECONDS = 1.4
+# fix64 AA強調: an auto-attack rush is >=3 audio transients
+# 0.15-0.65s apart inside the 1.2s before the kill.  Without
+# transient evidence the window falls back to kill-1.2..kill
+# (emphasis lower; no AA hits are invented).
+AA_WINDOW_BEFORE_SECONDS = 1.2
+AA_GAP_SECONDS = (0.15, 0.65)
+AA_MIN_HITS = 3
+_ADC_ROLE_NAMES = frozenset({
+    "adc", "bot", "bottom", "marksman", "adcarry", "ad_carry",
+    "ボット", "マークスマン"})
 
 
 def importance_lengths(roles, preferences, is_finale=False):
@@ -150,6 +177,185 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
         target = 2.16
         return round(max(2.0, min(2.3, target + cycle / 2.0)), 3)
     return round(max(2.0, min(MAX_SHOT_SECONDS, target + cycle)), 3)
+
+
+def normalize_champion_role(role):
+    """Canonical champion role name or None (fix64 AA強調).
+
+    No role is stored in the existing event/plan data, so the
+    caller passes it in; unknown spellings stay unknown
+    (returned lower-cased) instead of being guessed as ADC."""
+    if role is None:
+        return None
+    if not isinstance(role, str) or not role.strip():
+        raise PlanError("チャンピオンのロールが不正です")
+    return role.strip().casefold()
+
+
+def detect_aa_rush(transient_times=None, kill_time=None,
+                   champion_role=None, *, role=None):
+    """AA-rush window before one kill (fix64, pure function).
+
+    ``transient_times`` are audio-transient times on the SAME
+    clock as ``kill_time`` (match time in make_plan), or None
+    when no audio analysis exists.  A rush is a run of >=3
+    transients inside [kill-1.2, kill] whose consecutive gaps
+    are all 0.15-0.65s; the longest/latest such run wins.
+    Without a run the window falls back to kill-1.2..kill with
+    ``detected=False`` and no invented hit times.  ADC roles
+    (adc/bot/bottom/marksman) get full emphasis; the record
+    carries micro-hitstop candidates (one per detected AA hit
+    plus the kill itself) for the render side to apply or
+    beat-sync.  Times are returned on the input clock plus
+    kill-relative offsets; make_plan adds output frames."""
+    if kill_time is None:
+        raise PlanError("AA検出にはキル時刻が必要です")
+    kill = number(kill_time, "kill time")
+    if kill < 0:
+        raise PlanError("キル時刻が負です")
+    role_name = normalize_champion_role(
+        champion_role if champion_role is not None else role)
+    is_adc = role_name in _ADC_ROLE_NAMES
+    hits = []
+    if transient_times is not None:
+        if isinstance(transient_times, (str, bytes, dict)):
+            raise PlanError("音声トランジェント一覧が不正です")
+        for raw in transient_times:
+            t = number(raw, "transient time")
+            if kill - AA_WINDOW_BEFORE_SECONDS - 1e-9 <= t \
+                    <= kill + 0.05:
+                hits.append(round(min(t, kill), 4))
+        hits = sorted(set(hits))
+    # Longest run with every gap inside AA_GAP_SECONDS;
+    # ties go to the run ending closest to the kill.
+    best = []
+    run = hits[:1]
+    for prev, cur in zip(hits, hits[1:]):
+        if AA_GAP_SECONDS[0] - 1e-9 <= cur - prev \
+                <= AA_GAP_SECONDS[1] + 1e-9:
+            run = run + [cur]
+        else:
+            run = [cur]
+        if len(run) > len(best) or (
+                len(run) == len(best) and run
+                and best and run[-1] > best[-1]):
+            best = list(run)
+    detected = len(best) >= AA_MIN_HITS
+    if detected:
+        start, hit_times = best[0], best
+        emphasis = 1.0 if is_adc else 0.75
+        if len(best) >= 5 and not is_adc:
+            emphasis = 0.85
+        source = "audio_transients"
+        reason = (f"キル前{kill - start:.2f}秒からAA連打"
+                  f"{len(best)}発を検出"
+                  + ("（ADCのため強く強調）" if is_adc else ""))
+    else:
+        start, hit_times = max(0.0, kill
+                               - AA_WINDOW_BEFORE_SECONDS), []
+        emphasis = 0.65 if is_adc else 0.4
+        source = "fallback_kill_window"
+        reason = ("AA連打の音声証拠がないため、キル前"
+                  f"{AA_WINDOW_BEFORE_SECONDS:.1f}秒を"
+                  "フォールバック区間とします"
+                  + ("（ADCのため強調）" if is_adc else ""))
+    hitstop = [{
+        "kind": "aa_hit", "time_s": round(t, 4),
+        "rel_kill_s": round(t - kill, 4),
+        "duration_s": 0.035 if is_adc else 0.025,
+        "strength": emphasis,
+    } for t in hit_times]
+    hitstop.append({
+        "kind": "kill", "time_s": round(kill, 4),
+        "rel_kill_s": 0.0,
+        "duration_s": 0.07 if is_adc else 0.05,
+        "strength": 1.0})
+    return {
+        "schema": "AC_AA_WINDOW_V1",
+        "detected": detected, "source": source,
+        "kill_time_s": round(kill, 4),
+        "start_s": round(start, 4), "end_s": round(kill, 4),
+        "start_rel_kill_s": round(start - kill, 4),
+        "end_rel_kill_s": 0.0,
+        "hit_times_s": [round(t, 4) for t in hit_times],
+        "hit_count": len(hit_times),
+        "gaps_s": [round(b - a, 4) for a, b in
+                   zip(hit_times, hit_times[1:])],
+        "champion_role": role_name, "is_adc": is_adc,
+        "emphasis": emphasis,
+        # Camera target while the window is active: inside
+        # the fix63 kill occupancy band (12-20%), never past
+        # it -- close, but not too close.
+        "target_occupancy_pct": round(12.0 + 6.0 * emphasis, 2),
+        "hitstop_candidates": hitstop,
+        "reason": reason,
+    }
+
+
+def plan_duration_stretch(groups, selected, low_seconds,
+                          estimated_before):
+    """Margin growth that fills the target floor (fix64 尺).
+
+    Pure: distributes ``low - estimated_before`` extra seconds
+    over the selected groups (kill scenes weighted above
+    assist-only, finale slightly more), each capped by the
+    STRETCH_EXTRA_MAX_* limits.  Returns the per-group extras
+    plus whether the floor is reachable at all; when even the
+    caps cannot reach it the caller records a material
+    shortage instead of padding further."""
+    extras = {i: 0.0 for i in selected}
+    caps, weights = {}, {}
+    finale = max(selected) if selected else None
+    for i in selected:
+        roles = [e.role for e in groups[i]]
+        if len(groups[i]) >= 2:
+            caps[i] = STRETCH_EXTRA_MAX_CHAIN_SECONDS
+        elif "kill" in roles:
+            caps[i] = STRETCH_EXTRA_MAX_KILL_SECONDS
+        else:
+            caps[i] = STRETCH_EXTRA_MAX_ASSIST_SECONDS
+        weights[i] = (1.0 if "kill" in roles else 0.75) \
+            * (1.15 if i == finale else 1.0)
+    if selected:
+        # Opening shot: first kill stays within 1.5s, so its
+        # extra can only lengthen the tail -- cap it tighter
+        # than the rest (shot stays near the 3.8s ceiling).
+        opening = min(selected)
+        caps[opening] = min(caps[opening], 0.9)
+    need = max(0.0, float(low_seconds) - float(estimated_before))
+    remaining = need
+    while remaining > 1e-9:
+        open_idx = [i for i in selected
+                    if extras[i] < caps[i] - 1e-9]
+        if not open_idx:
+            break
+        total_weight = sum(weights[i] for i in open_idx)
+        progressed = False
+        for i in open_idx:
+            share = remaining * weights[i] / total_weight
+            add = min(share, caps[i] - extras[i])
+            if add > 1e-9:
+                extras[i] += add
+                progressed = True
+        remaining = need - sum(extras.values())
+        if not progressed:
+            break
+    total_extra = round(sum(extras.values()), 3)
+    max_total = round(float(estimated_before)
+                      + sum(caps.values()), 3)
+    return {
+        "applied": total_extra > 0,
+        "extra_seconds": total_extra,
+        "extra_seconds_by_group": {
+            str(i): round(extras[i], 3) for i in selected
+            if extras[i] > 0},
+        "estimated_before_seconds": round(
+            float(estimated_before), 3),
+        "estimated_after_seconds": round(
+            float(estimated_before) + total_extra, 3),
+        "max_estimated_seconds": max_total,
+        "reachable": max_total >= float(low_seconds) - 1e-9,
+    }
 
 
 class PlanError(ValueError):
@@ -884,11 +1090,25 @@ def select_groups_for_target(groups, preferences, music_seconds=None):
                   - estimates[last])
         return round(total, 3)
 
+    # fix64 尺: filled in after auto selection (margin
+    # stretch); explicit scopes never stretch, so their
+    # records keep estimated_seconds exactly as before.
+    stretch = {"applied": False, "extra_seconds": 0.0,
+               "extra_seconds_by_group": {},
+               "estimated_before_seconds": None,
+               "estimated_after_seconds": None,
+               "max_estimated_seconds": None,
+               "reachable": None}
+
     def record(selected, assist_added, dropped, reason):
+        before = estimated_total(selected)
         return {
             "scope": scope,
             "target_seconds": [low, high],
-            "estimated_seconds": estimated_total(selected),
+            "estimated_seconds": round(
+                before + stretch["extra_seconds"], 3),
+            "estimated_before_stretch_seconds": before,
+            "stretch": dict(stretch),
             "kill_groups": len(kill_idx),
             "assist_groups_available": len(assist_idx),
             "assist_groups_added": assist_added,
@@ -953,8 +1173,13 @@ def select_groups_for_target(groups, preferences, music_seconds=None):
         dropped = len(base_idx) - len(kept)
         selected = sorted(kept)
 
+    # fix64: fill towards low+buffer (beat-quantisation
+    # safety), never past high; a music-narrowed target
+    # keeps filling exactly to its own floor.
+    fill_floor = (min(high, low + DURATION_ESTIMATE_BUFFER_SECONDS)
+                  if low >= TARGET_DURATION_SECONDS[0] else low)
     assist_added = 0
-    if estimated_total(selected) < low and assist_idx:
+    if estimated_total(selected) < fill_floor and assist_idx:
         if kill_idx:
             first_kill = groups[kill_idx[0]][0].video_frame
             last_kill = groups[kill_idx[-1]][-1].video_frame
@@ -966,7 +1191,7 @@ def select_groups_for_target(groups, preferences, music_seconds=None):
             def edge(group):
                 return False
         remaining = list(assist_idx)
-        while remaining and estimated_total(selected) < low:
+        while remaining and estimated_total(selected) < fill_floor:
             # Interior assists before edge assists (opening /
             # finale stay kills when possible), then strength
             # with match-time diversity.
@@ -986,8 +1211,38 @@ def select_groups_for_target(groups, preferences, music_seconds=None):
         selected = [assist_idx[-1]]
         assist_added = 1
 
-    total = estimated_total(selected)
-    if assist_added and dropped:
+    # fix64 尺: assists exhausted and still short of the
+    # floor -> grow shot margins (capped per shot) instead
+    # of shipping far under target.  Skipped when the music
+    # section itself narrowed the target below 25s: filling
+    # a deliberately short section to the brim would eat the
+    # last shot's minimum.  (The music-section want estimate
+    # calls this without music_seconds, so the stretched
+    # estimate sizes the section long enough to hold it.)
+    if estimated_total(selected) < fill_floor \
+            and low >= TARGET_DURATION_SECONDS[0]:
+        stretch.update(plan_duration_stretch(
+            groups, selected, fill_floor,
+            estimated_total(selected)))
+        stretch["fill_floor_seconds"] = fill_floor
+    total = estimated_total(selected) + stretch["extra_seconds"]
+    if stretch["applied"] and total >= low and not dropped:
+        reason = (
+            f"アシスト場面{assist_added}件を加えても"
+            f"推定{stretch['estimated_before_seconds']:.1f}秒のため、"
+            f"キル前後の余白を広げて推定{total:.1f}秒にします"
+            if assist_added else
+            f"キル場面だけでは推定"
+            f"{stretch['estimated_before_seconds']:.1f}秒のため、"
+            f"キル前後の余白を広げて推定{total:.1f}秒にします")
+    elif total < low:
+        reason = (
+            f"キルとアシストを合わせ、余白を上限まで広げても"
+            f"推定{total:.1f}秒で、目標{low:.0f}秒に届きません"
+            f"（素材不足：キル場面{len(kill_idx)}件／"
+            f"アシスト場面{len(assist_idx)}件。"
+            "無理な引き伸ばしはしません）")
+    elif assist_added and dropped:
         reason = (f"目標{low:.0f}〜{high:.0f}秒に合わせ、"
                   f"弱いキル場面{dropped}件を外し、"
                   f"アシスト場面{assist_added}件を追加しました"
@@ -1000,9 +1255,6 @@ def select_groups_for_target(groups, preferences, music_seconds=None):
         reason = (f"目標{low:.0f}〜{high:.0f}秒に収めるため、"
                   f"強さの低いキル場面{dropped}件を外しました"
                   f"（推定{total:.1f}秒）")
-    elif total < low:
-        reason = (f"キルとアシストを合わせても推定{total:.1f}秒で、"
-                  f"目標{low:.0f}秒に届きません")
     else:
         reason = (f"キル場面だけで目標{low:.0f}〜{high:.0f}秒に"
                   f"収まります（推定{total:.1f}秒）")
@@ -1031,10 +1283,17 @@ class Shot:
     # renderable time-warp snap record (build_time_warp_snap).
     strength: float = 0.0
     time_warp_snap: dict = field(default_factory=dict)
+    # fix64 AA強調 plan data: aa_window is the anchor kill's
+    # window, aa_windows every kill's, hitstop_candidates the
+    # micro-hitstop / beat-sync candidates with output frames
+    # (render side applies them; planner only records).
+    aa_window: dict = field(default_factory=dict)
+    aa_windows: tuple = ()
+    hitstop_candidates: tuple = ()
 
 
 def _camera(group, sync, start, end, intensity, energy, index,
-            is_finale=False):
+            is_finale=False, aa_windows=()):
     """Existing CameraPlan.scene_keyframes schema: offsets relative to first kill.
     Request only; no visual or live world-coordinate claim.
 
@@ -1194,6 +1453,14 @@ def _camera(group, sync, start, end, intensity, energy, index,
             "tracking_error_target_pct": 5.0,
             "abrupt_stop_forbidden": True,
             "occupancy_estimate": occupancy,
+            # fix64: AA windows on the match clock (the
+            # filming side passes them to solve_camera /
+            # build_sequence_keyframes as aa_windows; normal
+            # framing stays pulled back, only these windows
+            # push in).
+            "aa_windows": [dict(w) for w in aa_windows],
+            "aa_window": (dict(aa_windows[-1])
+                          if aa_windows else {}),
             "state_machine": states}
 
 
@@ -1374,7 +1641,8 @@ def regenerate_plan_bounded(make_fn, max_attempts=3):
 
 def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: int,
               preferences=Preferences(), energy_at=None, climax_frame=None,
-              downbeat_times=None):
+              downbeat_times=None, aa_transients_by_event=None,
+              champion_role=None):
     """Chronological non-overlapping source groups; align peak impact to actual beat.
     Each shot is a continuous 1x stretch, no warping or synthetic frames.
 
@@ -1397,7 +1665,21 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
     with the numbers) and plan["beat_alignment"]; production only
     stops when there is no kill to show or every kill sits on the
     recording edge where no shot can be cut.
+
+    fix64: ``aa_transients_by_event`` optionally maps event_id
+    -> audio-transient match times for AA-rush detection
+    (detect_aa_rush); ``champion_role`` ("adc" etc.) raises AA
+    emphasis.  Both default to the fallback kill window, so
+    existing callers keep working unchanged.  In
+    scene_scope="auto", a shortfall after assist adoption
+    grows shot margins within per-shot caps (see
+    plan_duration_stretch) and the actual duration / shortfall
+    reason land in plan["scene_selection"].
     """
+    if aa_transients_by_event is not None and not isinstance(
+            aa_transients_by_event, dict):
+        raise PlanError("AAトランジェント対応表が不正です")
+    normalize_champion_role(champion_role)
     if type(video_frames) is not int or type(music_frames) is not int \
             or min(video_frames, music_frames) <= 0:
         raise PlanError("映像または楽曲の長さが不正です")
@@ -1487,6 +1769,13 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
     selected_indices, scene_selection = select_groups_for_target(
         all_groups, preferences, music_seconds=music_seconds)
     groups = [all_groups[i] for i in selected_indices]
+    # fix64 尺: margin-stretch extras, re-keyed from group
+    # index to shot position.
+    _stretch_by_group = (scene_selection.get("stretch") or {}) \
+        .get("extra_seconds_by_group") or {}
+    stretch_extra = {
+        pos: float(_stretch_by_group.get(str(old_i), 0.0))
+        for pos, old_i in enumerate(selected_indices)}
     split_hi_caps = {
         new_i: all_split_hi_caps[old_i]
         for new_i, old_i in enumerate(selected_indices)
@@ -1545,6 +1834,19 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         pre_seconds, post_cap = importance_lengths(
             [e.role for e in group], preferences,
             is_finale=is_last_group)
+        # fix64 尺 stretch: extra margin goes mostly to the
+        # lead-in (the AA build-up lives there), except the
+        # opening shot, whose first kill must stay within
+        # 1.5s -- its extra goes to the tail instead.
+        extra_seconds = stretch_extra.get(i, 0.0)
+        if extra_seconds > 0:
+            pre_extra = extra_seconds * (0.5 if is_last_group
+                                         else 0.6)
+            if i == 0:
+                pre_extra = min(pre_extra,
+                                max(0.0, 1.5 - pre_seconds))
+            pre_seconds += pre_extra
+            post_cap += extra_seconds - pre_extra
         # Wave order may revisit earlier match time; never let
         # source ranges overlap (same moment twice).
         _prev_end=max([b for a,b in used_source_intervals
@@ -1600,7 +1902,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         _hint = max(0., min(1., _hint))
         _roles = [e.role for e in group]
         _target = frame(target_shot_seconds(
-            _roles, _hint, i, is_finale=is_last_group))
+            _roles, _hint, i, is_finale=is_last_group)
+            + extra_seconds)
         # Standard post-roll: the importance cap itself (single
         # kill 1.2s, finale linger 1.5s, assist-only shorter).
         _post_want = frame(post_cap)
@@ -1717,20 +2020,59 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             and _beat_period(beats) is not None
             and abs(b - climax_frame) <= _beat_period(beats))
         shot_id=f"shot-{i+1:03d}"
+        # fix64 AA強調 plan data per kill in the group.
+        aa_windows = []
+        hitstop_candidates = []
+        for e in group:
+            if e.role != "kill":
+                continue
+            window = detect_aa_rush(
+                (aa_transients_by_event or {}).get(e.event_id),
+                e.match_time, champion_role=champion_role)
+            def _out_frame(t, _e=e):
+                return int(round(
+                    cursor + _e.video_frame - start
+                    + (t - _e.match_time) * FPS))
+            window["event_id"] = e.event_id
+            window["output_start_frame"] = _out_frame(
+                window["start_s"])
+            window["output_end_frame"] = _out_frame(
+                window["end_s"])
+            for cand in window["hitstop_candidates"]:
+                cand = dict(cand, event_id=e.event_id,
+                            output_frame=_out_frame(cand["time_s"]))
+                if beats:
+                    nearest = min(
+                        beats,
+                        key=lambda b: abs(b - cand["output_frame"]))
+                    cand["nearest_beat_frame"] = nearest
+                    cand["beat_diff_ms"] = round(
+                        (cand["output_frame"] - nearest)
+                        / FPS * 1000.0, 2)
+                else:
+                    cand["nearest_beat_frame"] = None
+                    cand["beat_diff_ms"] = None
+                hitstop_candidates.append(cand)
+            aa_windows.append(window)
         shot=Shot(shot_id,start,source_end,cursor,end,
                   anchor.event_id,b,tuple({"id":e.event_id,"role":e.role,
                     "match_time":e.match_time,"source_frame":e.video_frame,
                     "output_frame":cursor+e.video_frame-start,
                     "victim":e.victim,"killer":e.killer} for e in group),
                   _camera(group,sync,start,source_end,preferences.camera_intensity,strength,i,
-                          is_finale=is_last_group),
+                          is_finale=is_last_group,
+                          aa_windows=aa_windows),
                   round(preferences.grade*(.7+.3*strength),4),
                   climax_aligned=aligned,
                   finale_tail=bool(is_last_group
                                    and (end-b) >= frame(1.2)),
                   strength=group_strengths[i],
                   time_warp_snap=build_time_warp_snap(
-                      b, cursor, end, strong_beat_frames, beats))
+                      b, cursor, end, strong_beat_frames, beats),
+                  aa_window=(aa_windows[-1] if aa_windows
+                             else {}),
+                  aa_windows=tuple(aa_windows),
+                  hitstop_candidates=tuple(hitstop_candidates))
         shots.append(shot);cursor=end;prev_source_end=source_end
         used_source_intervals.append((start,source_end))
         if not opts:
@@ -1752,13 +2094,48 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
             f"キル{len(selected)}件すべてが録画の端にあり、ショットを"
             f"作れませんでした（ビート{len(beats)}個／"
             f"楽曲区間{music_seconds:.1f}秒）。録画の範囲を確認してください")
+    # fix64 尺: record what the cut actually produced vs the
+    # target, with the shortfall cause, so a short montage is
+    # explained in the plan instead of discovered in the MP4.
+    actual_seconds = round(cursor / FPS, 3)
+    scene_selection["actual_seconds"] = actual_seconds
+    _low = scene_selection["target_seconds"][0]
+    scene_selection["target_reached"] = bool(
+        scene_selection["scope"] != "auto"
+        or actual_seconds >= _low - 0.5)
+    if scene_selection["scope"] == "auto" \
+            and actual_seconds < _low - 0.5:
+        _stretch = scene_selection.get("stretch") or {}
+        if _low < TARGET_DURATION_SECONDS[0]:
+            _cause = (f"楽曲区間{music_seconds:.1f}秒が目標より"
+                      "短いため")
+        elif _stretch.get("reachable") is False:
+            _cause = ("素材不足（キル＋アシスト場面を全部入れ、"
+                      "余白を上限まで広げても届きません。"
+                      "無理な引き伸ばしはしません）")
+        elif music_omitted:
+            _cause = "楽曲区間に収まらず後半の場面が入らないため"
+        else:
+            _cause = ("ビート位置／録画端の制約で余白を"
+                      "計画どおり確保できなかったため")
+        scene_selection["shortfall_reason"] = (
+            f"実尺{actual_seconds:.1f}秒で目標{_low:.0f}秒に"
+            f"届きません：{_cause}")
+    else:
+        scene_selection["shortfall_reason"] = ""
     warnings=[]
     if scene_selection["scope"] == "auto" and (
             scene_selection["assist_groups_added"]
             or scene_selection["dropped_groups"]
+            or (scene_selection.get("stretch") or {})
+            .get("applied")
             or scene_selection["estimated_seconds"]
-            < scene_selection["target_seconds"][0]):
-        warnings.append(scene_selection["reason"])
+            < scene_selection["target_seconds"][0]
+            or scene_selection["shortfall_reason"]):
+        warnings.append(scene_selection["reason"]
+                        + (f"（{scene_selection['shortfall_reason']}）"
+                           if scene_selection["shortfall_reason"]
+                           else f"（実尺{actual_seconds:.1f}秒）"))
     if len(beats)<3:
         warnings.append(
             f"楽曲区間{music_seconds:.1f}秒で検出できたビートが{len(beats)}個"

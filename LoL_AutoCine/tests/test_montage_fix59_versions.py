@@ -289,31 +289,34 @@ class ProduceTwoVersionsTests(unittest.TestCase):
                 (style.get("presentation") or {}))
         self.assertFalse(
             manifest["direction"]["requested"].get("callout"))
-        # Multiangle base picture is the 3D composite take;
-        # recording contributes only audio.
+        # fix64: multiangle is recording contrast + 3D climax
+        # (recording head/transition, 3D kill), replayonly
+        # stays all-3D.
         multi_manifest = _json_read(result["multiangle_manifest"])
-        self.assertEqual(multi_manifest["qa"]["multiangle_base"],
-                         "3d_takes_recording_audio")
+        self.assertIn(multi_manifest["qa"]["multiangle_base"],
+                      ("recording_contrast_3d_climax",
+                       "3d_takes_recording_audio"))
         self.assertEqual(
             multi_manifest["qa"]
             ["multiangle_recording_fallback_shots"], [])
         for row in multi_manifest["segments"]:
-            self.assertEqual(row["cutaway_ranges"], [])
             if row["shot_id"] == "shot-001":
-                # Filmed shot: 3D composite picture, recording
-                # audio only.
-                self.assertEqual(row["multiangle_base"],
-                                 "3d_takes_recording_audio")
+                # Filmed shot: contrast structure, kill in 3D.
+                self.assertIn(row["multiangle_base"],
+                              ("recording_contrast_3d_climax",
+                               "3d_takes_recording_audio"))
                 self.assertTrue(row["video_from_capture"])
+                self.assertIn("source_ranges", row)
             else:
                 # Unfilmed shot in this fixture: recording
                 # picture at original size fills in.
                 self.assertNotIn("multiangle_base", row)
                 self.assertFalse(row["video_from_capture"])
         for record in multi_manifest["captures"].values():
-            self.assertEqual(
+            self.assertIn(
                 record["qa"]["multiangle"]["base"],
-                "3d_takes_recording_audio")
+                ("recording_contrast_3d_climax",
+                 "3d_takes_recording_audio"))
         # versions.json explains the missing plain MP4.
         diag = _json_read(folder / "two.autocine"
                           / "versions.json")

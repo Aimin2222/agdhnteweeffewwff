@@ -88,12 +88,15 @@ class ProbeEvidenceTests(unittest.TestCase):
         ev = {"frames": 120, "expected_frames": 120,
               "duration": 1.0, "expected_seconds": 2.0}
         self.assertFalse(game_recording.retime_eligible(ev))
+        # fix64: stretched duration (ratio outside 1.0+-2%) is
+        # never retime-rescued; the take is discarded and
+        # conventional filming takes over (2144 glitch root).
         ev["duration"] = 7.6
-        self.assertTrue(game_recording.retime_eligible(ev))
+        self.assertFalse(game_recording.retime_eligible(ev))
         ev["frames"] = 123  # +2.5% > 2%
         self.assertFalse(game_recording.retime_eligible(ev))
         ev["frames"] = 122  # within 2% of 120 (2.4)
-        self.assertTrue(game_recording.retime_eligible(ev))
+        self.assertFalse(game_recording.retime_eligible(ev))
 
 
 class RetimeConvertTests(unittest.TestCase):

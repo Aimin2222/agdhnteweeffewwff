@@ -17,6 +17,21 @@ Pure planning (angle definitions, slice_windows) plus one FFmpeg
 composite step.  Filming lives in live_capture, production wiring
 in production.produce; a failed extra angle is skipped there and
 never stops the normal montage.
+
+fix64 contrast structure (Aimin: multiangle and replayonly both
+read as the same all-3D video): the multiangle (normal) version
+shows the original recording at the opening / transitions and
+the replay 3D composite at the climax (kill / finale), while
+replayonly stays all-3D.  contrast_source_ranges() partitions
+one shot into recording / 3D ranges that tile the shot exactly
+once, so match time only moves forward and no instant (in
+particular no kill) is ever shown twice; the recording head is
+the stretch BEFORE the climax, never a replay of it.  The
+render reuses the existing mixed cutaway overlay (recording
+underneath at original framing size, 3D overlaid on its ranges
+with the usual crossfade) with these ranges instead of the old
+accent cutaway_ranges.  Without recording material the shot
+falls back to all-3D and the fallback is recorded.
 """
 from __future__ import annotations
 
@@ -138,6 +153,114 @@ TARGET_WINDOW_SECONDS = 1.1
 MIN_WINDOW_SECONDS = 0.45
 
 
+# --- fix64 recording / 3D contrast ranges -----------------------
+# Recording head targets (frames at FPS): the opening shot gets
+# the longest recording scene so the video starts on the real
+# match; later shots get a shorter transition bridge; the finale
+# only a brief bridge so its 3D linger dominates.  The head is
+# additionally capped so the 3D climax always starts at least
+# CLIMAX_PRE_MIN_FRAMES before the first event (the 0.30s
+# crossfade centred on the boundary then ends >=0.45s before
+# the kill, so the kill itself is fully 3D, never a dissolve).
+CONTRAST_HEAD_FRAMES_FIRST = 54     # 0.90s opening
+CONTRAST_HEAD_FRAMES = 42           # 0.70s transition
+CONTRAST_HEAD_FRAMES_FINALE = 36    # 0.60s into the finale
+# A recording head shorter than this reads as a blink, not a
+# scene: the shot then stays 3D from the start (kill coverage
+# wins over a token recording insert).
+CONTRAST_MIN_RECORDING_HEAD_FRAMES = 24   # 0.40s
+# The 3D climax runs to this far past the last event; only a
+# longer linger returns to the recording as a transition out
+# (and only when that tail is long enough to read as a scene).
+# The finale never returns: its tail is the 3D ending.
+CONTRAST_CLIMAX_POST_FRAMES = 72          # 1.20s
+CONTRAST_MIN_RECORDING_TAIL_FRAMES = 27   # 0.45s
+CONTRAST_CLIMAX_PRE_MIN_FRAMES = 36       # 0.60s
+
+
+def contrast_source_ranges(shot, *, is_first=False,
+                           is_finale=False,
+                           recording_available=True):
+    """Partition one shot into recording / 3D source ranges.
+
+    Returns [{"source": "recording"|"3d", "role": str,
+    "start_frame": int, "end_frame": int,
+    "start_seconds": float, "end_seconds": float}, ...] in
+    shot-local frames, tiling [0, n] exactly once in order --
+    match time only moves forward across a source switch and
+    no instant is shown twice.  Structure: recording head
+    (opening / transition-in), one continuous 3D climax range
+    covering every event (multi-kill stays 3D between kills),
+    and a recording tail only when the post-event linger is
+    long (never on the finale).  A shot with no event has no
+    climax and stays recording.  ``recording_available=False``
+    is the all-3D fallback (no recording material); the caller
+    records that fallback in the diagnostics."""
+    if not isinstance(shot, dict) \
+            or type(shot.get("output_start")) is not int \
+            or type(shot.get("output_end")) is not int:
+        raise PlanError("対比構造のショット区間が不正です")
+    start = shot["output_start"]
+    n = shot["output_end"] - start
+    if n < 1:
+        raise PlanError("対比構造のショット区間が不正です")
+    finale = bool(is_finale or shot.get("finale_tail"))
+
+    def row(source, role, a, b):
+        return {"source": source, "role": role,
+                "start_frame": a, "end_frame": b,
+                "start_seconds": round(a / FPS, 6),
+                "end_seconds": round(b / FPS, 6)}
+
+    if not recording_available:
+        return [row("3d", "all_3d_no_recording", 0, n)]
+    ats = sorted(
+        e["output_frame"] - start
+        for e in shot.get("events") or ()
+        if isinstance(e, dict)
+        and type(e.get("output_frame")) is int
+        and 0 <= e["output_frame"] - start < n)
+    if not ats:
+        return [row("recording", "recording_no_climax", 0, n)]
+    head_target = (CONTRAST_HEAD_FRAMES_FINALE if finale
+                   else CONTRAST_HEAD_FRAMES_FIRST if is_first
+                   else CONTRAST_HEAD_FRAMES)
+    climax_start = min(head_target,
+                       ats[0] - CONTRAST_CLIMAX_PRE_MIN_FRAMES)
+    if climax_start < CONTRAST_MIN_RECORDING_HEAD_FRAMES:
+        climax_start = 0
+    if finale:
+        climax_end = n
+    else:
+        climax_end = min(n, ats[-1] + CONTRAST_CLIMAX_POST_FRAMES)
+        if n - climax_end < CONTRAST_MIN_RECORDING_TAIL_FRAMES:
+            climax_end = n
+    # The climax must contain every event even on degenerate
+    # geometry (event at the very edge).
+    climax_start = min(climax_start, ats[0])
+    climax_end = max(climax_end, min(n, ats[-1] + 1))
+    rows = []
+    if climax_start > 0:
+        rows.append(row(
+            "recording",
+            "opening" if is_first else "transition_in",
+            0, climax_start))
+    rows.append(row("3d", "finale_climax" if finale else "climax",
+                    climax_start, climax_end))
+    if climax_end < n:
+        rows.append(row("recording", "transition_out",
+                        climax_end, n))
+    return rows
+
+
+def contrast_3d_ranges(shot, **kwargs):
+    """The 3D ranges of contrast_source_ranges as (a, b) tuples,
+    in the shape the cutaway overlay graph consumes."""
+    return [(r["start_frame"], r["end_frame"])
+            for r in contrast_source_ranges(shot, **kwargs)
+            if r["source"] == "3d"]
+
+
 def extra_angles(normal_style, approved_styles=None,
                  limit=MAX_EXTRA_ANGLES, is_finale=False):
     """Extra angles to film for one shot, at most ``limit``.
@@ -168,7 +291,8 @@ def extra_angles(normal_style, approved_styles=None,
     return out
 
 
-def slice_windows(duration, kill_offsets, angle_count, finale=False):
+def slice_windows(duration, kill_offsets, angle_count, finale=False,
+                  visible_ranges=None):
     """Tile [0, duration] into viewpoint windows.
 
     Returns [{"start": s, "end": e, "angle": i}, ...] with
@@ -179,7 +303,18 @@ def slice_windows(duration, kill_offsets, angle_count, finale=False):
     remaining gaps rotate through the extra angles.  Boundaries
     are strictly increasing, the windows sum to ``duration`` and
     no instant repeats.  With no extra angle the whole shot is
-    one angle-0 window."""
+    one angle-0 window.
+
+    fix64: ``visible_ranges`` (seconds, [(a, b), ...]) is where
+    the composite picture is actually shown -- the 3D climax
+    ranges of the contrast structure; the recording covers the
+    rest.  Extra angles then rotate only inside the visible
+    ranges (concentrating the viewpoint changes where they can
+    be seen instead of spending them under the recording), the
+    hidden stretches stay angle 0, and a visible gap shorter
+    than MIN_WINDOW_SECONDS stays angle 0 too (a sub-0.45s
+    extra-angle blink right before the kill window would read
+    as a jerk).  None keeps the previous whole-shot rotation."""
     try:
         duration = float(duration)
     except (TypeError, ValueError):
@@ -229,11 +364,49 @@ def slice_windows(duration, kill_offsets, angle_count, finale=False):
     rotation = list(range(1, angle_count))
     if not protected:
         rotation.append(0)
+    # fix64: split each gap into visible (composite shown) and
+    # hidden (recording covers it) parts.  Hidden parts and
+    # too-short visible parts are fixed angle 0; only visible
+    # parts of at least MIN_WINDOW_SECONDS rotate.
+    if visible_ranges is None:
+        gap_events = [(a, b, None) for a, b in gaps]
+    else:
+        visible = []
+        for item in visible_ranges:
+            try:
+                va, vb = float(item[0]), float(item[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            va, vb = max(0.0, va), min(duration, vb)
+            if math.isfinite(va) and math.isfinite(vb) and vb > va:
+                visible.append((va, vb))
+        visible.sort()
+        merged_visible = []
+        for va, vb in visible:
+            if merged_visible and va <= merged_visible[-1][1]:
+                merged_visible[-1][1] = max(
+                    merged_visible[-1][1], vb)
+            else:
+                merged_visible.append([va, vb])
+        gap_events = []
+        for a, b in gaps:
+            cursor = a
+            for va, vb in merged_visible:
+                lo, hi = max(a, va), min(b, vb)
+                if hi <= lo:
+                    continue
+                if lo > cursor:
+                    gap_events.append((cursor, lo, 0))
+                gap_events.append(
+                    (lo, hi,
+                     None if hi - lo >= MIN_WINDOW_SECONDS else 0))
+                cursor = hi
+            if cursor < b:
+                gap_events.append((cursor, b, 0))
     windows = []
     turn = 0
     events = sorted(
-        [(a, b, 0) for a, b in protected]
-        + [(a, b, None) for a, b in gaps])
+        [(a, b, 0) for a, b in protected] + gap_events)
     for a, b, angle in events:
         if angle is not None:
             windows.append({"start": a, "end": b, "angle": 0})

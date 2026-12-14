@@ -24,7 +24,8 @@ from .direction import choose_direction, shot_style, validate_style, revision_ra
 from .live_capture import (capture_multiangle_shots, capture_shots,
                            capture_shots_with_multiangle,
                            collect_event_export, validate_capture_options)
-from .multiangle import composite_take, shot_kill_offsets, slice_windows
+from .multiangle import (composite_take, contrast_source_ranges,
+                         shot_kill_offsets, slice_windows)
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
                       Sync, number, truncate_plan)
 from .dor_clips import safe_folder_path, validate_dor_filename
@@ -194,14 +195,224 @@ def _capture_head_offset(capture):
     return offset
 
 
+# fix64: the multiangle (normal) version is a contrast
+# structure -- recording opening/transition, 3D climax -- not
+# the fix59 all-3D base.  The old marker value is still
+# accepted so bundles made before fix64 revise/remake through
+# the same branch (their segments are not reused: the planned
+# source_ranges differ, see _render_bundle).
+MULTIANGLE_CONTRAST_BASE="recording_contrast_3d_climax"
+MULTIANGLE_ALL_3D_BASE="3d_takes_recording_audio"
+
+
 def _multiangle_base(capture):
-    """True when a capture record is a multiangle composite
-    whose base picture is the 3D take (fix59: recording only
-    for audio).  The marker lives in the capture QA, so it is
-    part of the segment cache key and survives revise/remake."""
+    """True when a capture record is a multiangle composite.
+    The marker lives in the capture QA, so it is part of the
+    segment cache key and survives revise/remake."""
     qa=(capture or {}).get("qa") or {}
-    return (qa.get("multiangle") or {}).get("base") == \
-        "3d_takes_recording_audio"
+    return (qa.get("multiangle") or {}).get("base") in (
+        MULTIANGLE_CONTRAST_BASE,MULTIANGLE_ALL_3D_BASE)
+
+
+def _recording_source(project,shot):
+    """(source, available, reason) for a shot's recording.
+
+    The recording picture for the contrast structure comes from
+    the shot's own clip (dor) or the project recording, at its
+    original framing size.  Unavailable -- replay-only input,
+    no recording material, a missing file, or no source_start
+    to sync from -- means the multiangle shot falls back to
+    all-3D and the reason is recorded in the diagnostics."""
+    source=shot.get("source_file") or project.get("recording")
+    if project.get("input_mode")=="replay_only":
+        return source,False,"replay_only_input_no_recording"
+    if not source:
+        return source,False,"no_recording_material"
+    if type(shot.get("source_start")) is not int:
+        return source,False,"recording_sync_missing"
+    try:
+        path=Path(source).expanduser()
+        usable=path.is_file() and not path.is_symlink()
+    except (TypeError,ValueError,OSError):
+        usable=False
+    if not usable:
+        return source,False,"recording_file_missing"
+    return source,True,""
+
+
+def _enrich_source_ranges(shot,rows):
+    """Add output/match frame coordinates to source ranges.
+
+    Match frames are source_start + shot-local frame (the
+    recording timeline the 3D take is synced to), so the
+    diagnostics prove the ranges advance through match time
+    without repeating an instant across a source switch."""
+    base=(shot["source_start"]
+          if type(shot.get("source_start")) is int
+          else shot["output_start"])
+    out=[]
+    for row in rows:
+        out.append({**row,
+            "output_start_frame":
+                shot["output_start"]+row["start_frame"],
+            "output_end_frame":
+                shot["output_start"]+row["end_frame"],
+            "match_start_frame":base+row["start_frame"],
+            "match_end_frame":base+row["end_frame"]})
+    return out
+
+
+def _whole_source_range(shot,source,role):
+    n=shot["output_end"]-shot["output_start"]
+    return _enrich_source_ranges(shot,[{
+        "source":source,"role":role,"start_frame":0,
+        "end_frame":n,"start_seconds":0.0,
+        "end_seconds":round(n/FPS,6)}])
+
+
+def _planned_source_ranges(shot,*,kind,is_first,is_finale,
+                           recording_available):
+    """Per-shot source partition for the diagnostics.
+
+    kind: "multiangle" (fix64 contrast, or all-3D fallback
+    when no recording), "replayonly" (all 3D), "mixed" (the
+    old accent cutaway: recording main, 3D outer ranges) or
+    "recording" (no filmed take)."""
+    if kind=="multiangle":
+        return _enrich_source_ranges(
+            shot,contrast_source_ranges(
+                shot,is_first=is_first,is_finale=is_finale,
+                recording_available=recording_available))
+    if kind=="replayonly":
+        return _whole_source_range(shot,"3d","replayonly_all_3d")
+    if kind=="mixed":
+        n=shot["output_end"]-shot["output_start"]
+        rows=[];cursor=0
+        for a,b in cutaway_ranges(shot):
+            if a>cursor:
+                rows.append({"source":"recording",
+                             "role":"recording_main",
+                             "start_frame":cursor,"end_frame":a,
+                             "start_seconds":round(cursor/FPS,6),
+                             "end_seconds":round(a/FPS,6)})
+            rows.append({"source":"3d","role":"accent_cutaway",
+                         "start_frame":a,"end_frame":b,
+                         "start_seconds":round(a/FPS,6),
+                         "end_seconds":round(b/FPS,6)})
+            cursor=b
+        if cursor<n:
+            rows.append({"source":"recording",
+                         "role":"recording_main",
+                         "start_frame":cursor,"end_frame":n,
+                         "start_seconds":round(cursor/FPS,6),
+                         "end_seconds":round(n/FPS,6)})
+        return _enrich_source_ranges(shot,rows)
+    return _whole_source_range(
+        shot,"recording","recording_only")
+
+
+def _aa_intervals_for_shot(shot):
+    """Shot-local output-second AA intervals, or None.
+
+    fix64 wiring planner -> presentation: planner records
+    aa_windows on the match clock with output frames
+    (output_start_frame/output_end_frame); presentation's
+    impact envelope wants shot-local output seconds
+    (shot["aa_intervals"], honoured by build_presentation).
+    Only detected AA rushes become intervals -- the planner
+    fallback window (kill-1.2..kill, detected=False) is a
+    camera-emphasis guess, and turning it into an impact hill
+    would boost every approach with no AA evidence.  Returns
+    None when the shot carries no planner AA data at all (old
+    plan: leave any existing aa_intervals untouched)."""
+    windows=shot.get("aa_windows")
+    if not isinstance(windows,(list,tuple)) or not windows:
+        window=shot.get("aa_window")
+        windows=[window] if isinstance(window,dict) and window \
+            else None
+    if windows is None:
+        return None
+    start=shot["output_start"]
+    duration=(shot["output_end"]-start)/FPS
+    intervals=[]
+    for window in windows:
+        if not isinstance(window,dict) \
+                or not window.get("detected"):
+            continue
+        a=window.get("output_start_frame")
+        b=window.get("output_end_frame")
+        if type(a) is int and type(b) is int:
+            lo,hi=(a-start)/FPS,(b-start)/FPS
+        else:
+            # Match-clock-only record: anchor its end on the
+            # matching kill event's output frame.
+            try:
+                span=float(window["end_s"]) \
+                    -float(window["start_s"])
+            except (KeyError,TypeError,ValueError):
+                continue
+            hi=None
+            for event in shot.get("events") or ():
+                if isinstance(event,dict) \
+                        and event.get("role")=="kill" \
+                        and type(event.get("output_frame")) is int \
+                        and (window.get("event_id") is None
+                             or event.get("id")
+                             ==window.get("event_id")):
+                    hi=(event["output_frame"]-start)/FPS
+                    break
+            if hi is None or span<=0:
+                continue
+            lo=hi-span
+        lo=max(0.0,lo);hi=min(duration,hi)
+        if hi>lo:
+            intervals.append([round(lo,4),round(hi,4)])
+    intervals.sort()
+    return intervals
+
+
+def _annotate_aa_intervals(plan):
+    """Stamp shot["aa_intervals"] before styles are judged.
+
+    build_presentation is called inside auto_judgment (not a
+    production file), so the conversion happens here, on the
+    plan shots styles_for_plan will read.  Idempotent."""
+    if not isinstance(plan,dict):
+        return plan
+    for shot in plan.get("shots") or ():
+        if isinstance(shot,dict):
+            intervals=_aa_intervals_for_shot(shot)
+            if intervals is not None:
+                shot["aa_intervals"]=intervals
+    return plan
+
+
+def _hitstop_local(shot):
+    """Hitstop candidates in shot-local seconds (record only).
+
+    fix64: planner hitstop_candidates (micro stops at AA hits
+    + the kill) are recorded in the segment diagnostics, but
+    NOT rendered as extra speed breakpoints: the existing
+    landing speed ramp already carries a kill hit-stop
+    plateau, and adding 1.5-4-frame warp pieces per AA hit
+    would multiply minterpolate pieces and risk judder /
+    frame-count drift for a sub-perceptual stop.  Revisit
+    only with a measured warp that tolerates micro pieces."""
+    out=[]
+    start=shot["output_start"]
+    for cand in shot.get("hitstop_candidates") or ():
+        if not isinstance(cand,dict):
+            continue
+        frame=cand.get("output_frame")
+        out.append({
+            "kind":cand.get("kind"),
+            "local_seconds":(round((frame-start)/FPS,4)
+                             if type(frame) is int else None),
+            "duration_s":cand.get("duration_s"),
+            "strength":cand.get("strength"),
+            "beat_diff_ms":cand.get("beat_diff_ms"),
+            "rendered":False})
+    return out
 
 
 def _scaled_progress(progress,base,span):
@@ -578,7 +789,8 @@ def _multiangle_paths(out):
     return _output_paths(str(multi))
 
 
-def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
+def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress,
+                           recording_available=None):
     """Composite takes for the multi-angle bundle, or (None, diag).
 
     For every normally-filmed shot with at least one extra angle,
@@ -590,25 +802,54 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
     multi-angle bundle always covers the same shots as the
     normal one.  When no shot has a usable extra angle, no
     multi-angle version is made at all and the root is removed.
-    The diagnostics dict is recorded in plan["multiangle"]."""
+    The diagnostics dict is recorded in plan["multiangle"].
+
+    fix64: ``recording_available`` (bool, or {shot_id: bool};
+    None assumes available) decides the contrast structure per
+    shot -- recording opening/transition with the 3D composite
+    at the climax, or the all-3D fallback without recording
+    material.  Extra angles rotate only inside the visible 3D
+    climax ranges (slice_windows visible_ranges), and each
+    shot's source ranges are recorded in the diagnostics."""
     failures=list(extra.get("failures") or [])
-    diag={"enabled":True,"status":"pending","shots":{},"failures":failures}
+    diag={"enabled":True,"status":"pending","shots":{},
+          "failures":failures,
+          "structure":"recording_opening_transition_3d_climax"}
+    def _available(sid):
+        if isinstance(recording_available,dict):
+            return bool(recording_available.get(sid))
+        return True if recording_available is None \
+            else bool(recording_available)
     planned={}
-    for shot in plan["shots"]:
+    for index,shot in enumerate(plan["shots"]):
         sid=shot["shot_id"]
         record=captures.get(sid)
+        is_finale=(bool(shot.get("finale_tail"))
+                   or shot is plan["shots"][-1])
         if record is None:
-            diag["shots"][sid]={"filmed":False,
-                                "reason":"通常撮影していないショットです"}
+            diag["shots"][sid]={
+                "filmed":False,
+                "reason":"通常撮影していないショットです",
+                "recording_available":_available(sid),
+                "source_ranges":_whole_source_range(
+                    shot,"recording",
+                    "recording_fallback_unfilmed")}
             continue
+        source_ranges=_planned_source_ranges(
+            shot,kind="multiangle",is_first=index==0,
+            is_finale=is_finale,
+            recording_available=_available(sid))
         takes=sorted((extra.get("takes") or {}).get(sid) or [],
                      key=lambda t:t.get("angle_index",0))
         meta=(extra.get("shots") or {}).get(sid) or {}
         duration=(shot["output_end"]-shot["output_start"])/FPS
         windows=slice_windows(
             duration,shot_kill_offsets(shot),1+len(takes),
-            finale=bool(shot.get("finale_tail"))
-            or shot is plan["shots"][-1])  # fix38 one-take linger
+            finale=is_finale,  # fix38 one-take linger
+            visible_ranges=(
+                [(r["start_seconds"],r["end_seconds"])
+                 for r in source_ranges if r["source"]=="3d"]
+                if _available(sid) else None))
         labels=[{"angle":0,"key":"normal","label":"通常",
                  "style":(record.get("qa") or {}).get("camera_style")}]
         labels+=[{"angle":i+1,"key":t.get("key"),"label":t.get("label"),
@@ -625,6 +866,8 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
             "windows":[{**w,"label":labels[w["angle"]]["label"],
                         "style":labels[w["angle"]]["style"]}
                        for w in windows],
+            "recording_available":_available(sid),
+            "source_ranges":source_ranges,
             "failures":[f for f in failures if f.get("shot_id")==sid],
         }
         planned[sid]=(record,takes,windows,duration)
@@ -665,7 +908,12 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                     "duration_overhead_seconds":0.0,
                     "multiangle":{
                         "status":"composited",
-                        "base":"3d_takes_recording_audio",
+                        "base":(MULTIANGLE_CONTRAST_BASE
+                                if diag["shots"][sid]
+                                ["recording_available"]
+                                else MULTIANGLE_ALL_3D_BASE),
+                        "source_ranges":
+                            diag["shots"][sid]["source_ranges"],
                         "angles":[t.get("label") for t in takes],
                         "windows":diag["shots"][sid]["windows"],
                         "composite_seconds":
@@ -685,10 +933,16 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                            multi_root/record["video"],
                            record["video_info"])
             video_info=record["video_info"]
-            qa["multiangle"]={"status":"normal_take_fallback",
-                              "base":"3d_takes_recording_audio",
-                              "angles":[],
-                              "windows":diag["shots"][sid]["windows"]}
+            qa["multiangle"]={
+                "status":"normal_take_fallback",
+                "base":(MULTIANGLE_CONTRAST_BASE
+                        if diag["shots"][sid]
+                        ["recording_available"]
+                        else MULTIANGLE_ALL_3D_BASE),
+                "angles":[],
+                "source_ranges":
+                    diag["shots"][sid]["source_ranges"],
+                "windows":diag["shots"][sid]["windows"]}
         return sid,{"video":record["video"],
                     "audio":record["audio"],"qa":qa,
                     "video_info":video_info,
@@ -715,7 +969,16 @@ def _multiangle_composites(root,multi_root,plan,captures,extra,ffmpeg,progress):
                  "複数視点版は作りません")
         return None,diag
     diag["status"]="ready"
-    diag["base"]="3d_takes_recording_audio"
+    contrast=[sid for sid,row in diag["shots"].items()
+              if row.get("filmed")
+              and row.get("recording_available")]
+    diag["base"]=(MULTIANGLE_CONTRAST_BASE if contrast
+                  else MULTIANGLE_ALL_3D_BASE)
+    diag["recording_contrast_shots"]=contrast
+    diag["all_3d_fallback_shots"]=[
+        sid for sid,row in diag["shots"].items()
+        if row.get("filmed")
+        and not row.get("recording_available")]
     diag["composited_shots"]=composited
     return _capture_record(multi_root,raw),diag
 
@@ -1395,6 +1658,14 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     tag="縦版 " if aspect==ASPECT_VERTICAL else ""
     encode_progress=EncodeProgress(progress,shots,tag)
     audio_probe={}
+    # fix64: a bundle whose captures carry the multiangle
+    # marker is the multiangle (normal) version and renders
+    # the recording/3D contrast structure; replayonly stays
+    # all-3D and the plain mixed bundle keeps its accent
+    # cutaway.  Unfilmed shots in a multiangle bundle are
+    # recording-filled and recorded as such.
+    multiangle_bundle=any(_multiangle_base(c)
+                          for c in captures.values())
     # fix44 speed: segments render in parallel (FFmpeg subprocess
     # work; fix59: 3 workers by default, NVENC-capped -- see
     # _segment_workers).  MONTAGE_SEGMENT_WORKERS=1 restores the
@@ -1406,6 +1677,33 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         style=validate_style(styles[sid]);capture=captures.get(sid)
         key=_key(shot,style,capture,assets,engine)
         n=shot["output_end"]-shot["output_start"]
+        # fix64: planned per-shot source partition (diagnostics
+        # + the actual overlay ranges for multiangle).  A
+        # fallback below replaces actual_source_ranges.
+        _rec_source,_rec_available,_rec_reason=\
+            _recording_source(project,shot)
+        # A multiangle capture in a replay_only *input* is the
+        # multiangle sibling bundle: no recording material, so
+        # its contrast plan is the all-3D fallback (recorded),
+        # not the replayonly primary.
+        _is_multiangle_shot=(capture is not None
+                             and _multiangle_base(capture)
+                             and not replay_bundle)
+        if _is_multiangle_shot:
+            _kind="multiangle"
+        elif replay_only or (replay_bundle
+                             and capture is not None):
+            _kind="replayonly"
+        elif capture is not None:
+            _kind="mixed"
+        else:
+            _kind="recording"
+        planned_source_ranges=_planned_source_ranges(
+            shot,kind=_kind,is_first=i==0,
+            is_finale=(bool(shot.get("finale_tail"))
+                       or i==len(shots)-1),
+            recording_available=_rec_available)
+        actual_source_ranges=planned_source_ranges
         # Parent reuse: the cache key must match (as before) AND the
         # parent segment must have used the same encoder AND the same
         # aspect. Encoder and aspect are new dimensions recorded in
@@ -1419,13 +1717,23 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
             if old["shot_id"]!=sid or old["filename"]!=name or old["cache_key"]!=key:
                 raise PlanError("未変更区間の依存hash不一致")
             reuse=(old.get("encoder")==current_encoder and old.get("aspect")==aspect)
+            # fix64: a pre-contrast multiangle segment (all-3D,
+            # no/different source_ranges) must not be reused
+            # for the contrast structure even when its cache
+            # key still matches; re-render that shot instead.
+            if reuse and _kind=="multiangle" \
+                    and old.get("source_ranges") \
+                    !=planned_source_ranges:
+                reuse=False
         if reuse:
             encode_progress.segment_start(i,len(shots))
             _copy_verified(parent_root/name,root/name,old["file"])
             qa=verify_segment(root/name,n,ffmpeg,ffprobe,aspect)
             row={**old,"qa":qa,"reused":True}
             encode_progress.segment_done(i,len(shots),n)
-        elif replay_only or (replay_bundle and capture is not None):
+        elif (replay_only or (replay_bundle
+                              and capture is not None)) \
+                and not _is_multiangle_shot:
             # Filming-only: every shot must have a filmed take (there is
             # no recording to fall back to). A missing take stops the
             # production instead of silently rendering a wrong shot.
@@ -1479,19 +1787,28 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         i,len(shots),n))
                 row["replayonly_recording_fallback"]=True
                 row["replayonly_fallback_reason"]=str(exc)
+                actual_source_ranges=_whole_source_range(
+                    shot,"recording","recording_fallback_black")
             encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
-        elif capture is not None and _multiangle_base(capture):
-            # fix59: multiangle base picture is the 3D composite
-            # take for the whole shot; the recording contributes
-            # only game audio.  Unfilmed shots (no capture) keep
-            # the recording picture at original size below, and
-            # a sustained-black composite falls back to the
+        elif _is_multiangle_shot:
+            # fix64 contrast structure: the recording (original
+            # framing size) carries the opening / transition,
+            # the 3D composite is overlaid on the climax ranges
+            # (kill / finale) through the existing cutaway
+            # overlay.  Both inputs are synced to the same
+            # match instant and the ranges partition the shot,
+            # so match time only moves forward and the kill is
+            # shown once, in 3D.  Without recording material
+            # the shot falls back to all-3D (filming-only path,
+            # capture WAV audio), recorded.  Unfilmed shots (no
+            # capture) keep the recording picture below, and a
+            # sustained-black composite falls back to the
             # recording picture for that shot, recorded.
             encode_progress.segment_start(i,len(shots))
-            shot_source=shot.get("source_file") or project["recording"]
+            shot_source=_rec_source
             has_audio=True
-            if shot.get("source_file"):
+            if _rec_available and shot.get("source_file"):
                 if shot_source not in audio_probe:
                     try:
                         media.stream(media.probe(
@@ -1502,21 +1819,51 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         audio_probe[shot_source]=False
                 has_audio=audio_probe[shot_source]
             try:
-                row=render_checked(
-                    shot_source,shot,root,name,ffmpeg,ffprobe,style,
-                    capture=root/capture["video"],
-                    capture_offset=_capture_head_offset(capture),
-                    capture_duplicate_ratio=
-                        _capture_duplicate_ratio(capture),
-                    encoder_policy=encoder_policy,aspect=aspect,
-                    source_has_audio=has_audio,
-                    video_from_capture=True,
-                    progress_fraction=
-                        encode_progress.segment_fraction(
-                            i,len(shots),n))
-                row["multiangle_base"]="3d_takes_recording_audio"
+                if _rec_available:
+                    row=render_checked(
+                        shot_source,shot,root,name,ffmpeg,ffprobe,
+                        style,
+                        capture=root/capture["video"],
+                        capture_offset=
+                            _capture_head_offset(capture),
+                        capture_duplicate_ratio=
+                            _capture_duplicate_ratio(capture),
+                        capture_ranges=[
+                            (r["start_frame"],r["end_frame"])
+                            for r in planned_source_ranges
+                            if r["source"]=="3d"],
+                        encoder_policy=encoder_policy,
+                        aspect=aspect,
+                        source_has_audio=has_audio,
+                        progress_fraction=
+                            encode_progress.segment_fraction(
+                                i,len(shots),n))
+                    row["multiangle_base"]=MULTIANGLE_CONTRAST_BASE
+                    row["multiangle_structure"]=(
+                        "recording_opening_transition_3d_climax")
+                else:
+                    offset=capture.get("qa",{}).get(
+                        "native_audio_offset",0.)
+                    head=_capture_head_offset(capture)
+                    row=render_checked(
+                        None,shot,root,name,ffmpeg,ffprobe,style,
+                        capture=root/capture["video"],
+                        capture_audio=root/capture["audio"],
+                        capture_audio_offset=min(3.,offset+head),
+                        capture_offset=head,
+                        capture_duplicate_ratio=
+                            _capture_duplicate_ratio(capture),
+                        encoder_policy=encoder_policy,
+                        aspect=aspect,
+                        progress_fraction=
+                            encode_progress.segment_fraction(
+                                i,len(shots),n))
+                    row["multiangle_base"]=MULTIANGLE_ALL_3D_BASE
+                    row["multiangle_structure"]="all_3d_fallback"
+                    row["multiangle_fallback_reason"]=_rec_reason
             except media.MediaError as exc:
-                if "sustained black" not in str(exc):
+                if "sustained black" not in str(exc) \
+                        or not _rec_available:
                     raise
                 progress(f"複数視点版 {sid} の3D映像が黒いため"
                          f"録画映像で補います（{exc}）")
@@ -1528,7 +1875,10 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         encode_progress.segment_fraction(
                             i,len(shots),n))
                 row["multiangle_base"]="recording_fallback_black"
+                row["multiangle_structure"]="recording_fallback"
                 row["multiangle_fallback_reason"]=str(exc)
+                actual_source_ranges=_whole_source_range(
+                    shot,"recording","recording_fallback_black")
             encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False,
                         "source_file":shot.get("source_file"),
@@ -1538,7 +1888,17 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         "source_has_audio":has_audio})
         else:
             encode_progress.segment_start(i,len(shots))
-            shot_source=shot.get("source_file") or project["recording"]
+            shot_source=shot.get("source_file") \
+                or project.get("recording")
+            if not shot_source:
+                raise PlanError(
+                    f"{sid} は3D撮影も録画素材もないため"
+                    "描画できません")
+            if capture is None and (multiangle_bundle
+                                    or replay_bundle):
+                actual_source_ranges=_whole_source_range(
+                    shot,"recording",
+                    "recording_fallback_unfilmed")
             has_audio=True
             if shot.get("source_file"):
                 if shot_source not in audio_probe:
@@ -1564,11 +1924,28 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                         "sync_basis":shot.get("sync_basis"),
                         "source_has_audio":has_audio})
         row["aspect"]=aspect
-        row["cutaway_ranges"]=([] if capture and (
-                                   replay_bundle
-                                   or _multiangle_base(capture))
-                               else cutaway_ranges(shot) if capture
-                               else [])
+        # fix64 diagnostics: every shot records which material
+        # (recording / 3d) shows in which range, with match
+        # frames proving time only moves forward.
+        row["source_ranges"]=actual_source_ranges
+        _hitstop=_hitstop_local(shot)
+        if _hitstop:
+            row["hitstop_candidates"]=_hitstop
+        # cutaway_ranges keeps its meaning (the 3D overlay
+        # ranges; camera diagnostics measure over them): the
+        # contrast climax ranges for multiangle, the accent
+        # ranges for the mixed bundle, [] when the whole shot
+        # is one material (all-3D / recording-only).
+        if replay_bundle or replay_only and not _is_multiangle_shot:
+            row["cutaway_ranges"]=[]
+        elif capture:
+            ranges3d=[[r["start_frame"],r["end_frame"]]
+                      for r in actual_source_ranges
+                      if r["source"]=="3d"]
+            row["cutaway_ranges"]=(
+                [] if ranges3d==[[0,n]] else ranges3d)
+        else:
+            row["cutaway_ranges"]=[]
         # fix63 phase detail: wall time of this segment
         # (encode + readback QA, or the verified reuse copy).
         row["render_seconds"]=round(
@@ -1620,8 +1997,28 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         "segment_encoder":current_encoder}
     qa["callout"]=_callout_diag()
     qa["recording_crop_zoom"]=RECORDING_CROP_ZOOM
-    if any(_multiangle_base(c) for c in captures.values()):
-        qa["multiangle_base"]="3d_takes_recording_audio"
+    qa["shot_source_ranges"]={
+        r["shot_id"]:r.get("source_ranges") for r in rows}
+    if multiangle_bundle:
+        qa["multiangle_structure"]=(
+            "recording_opening_transition_3d_climax")
+        qa["multiangle_base"]=(
+            MULTIANGLE_CONTRAST_BASE
+            if any(r.get("multiangle_base")
+                   ==MULTIANGLE_CONTRAST_BASE for r in rows)
+            else MULTIANGLE_ALL_3D_BASE)
+        qa["multiangle_recording_shots"]=[
+            r["shot_id"] for r in rows
+            if any(x["source"]=="recording"
+                   for x in r.get("source_ranges") or [])]
+        qa["multiangle_all_3d_fallback_shots"]=[
+            r["shot_id"] for r in rows
+            if r.get("multiangle_structure")
+            =="all_3d_fallback"]
+        qa["multiangle_fallback_reasons"]={
+            r["shot_id"]:r["multiangle_fallback_reason"]
+            for r in rows
+            if r.get("multiangle_fallback_reason")}
         qa["multiangle_recording_fallback_shots"]=[
             r["shot_id"] for r in rows
             if r.get("multiangle_base")
@@ -2263,6 +2660,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             # selected, so the manual default output is unchanged.
             # Step 4 おまかせ: per-shot effects from the plan's
             # structured auto_judgment (same calculation as preview).
+            _annotate_aa_intervals(plan)
             styles,judgment=styles_for_plan(
                 plan,style,effects=effects,callout=callout,
                 effects_auto=effects_auto,
@@ -2377,7 +2775,11 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     _t0=time.monotonic()
                     multi_captures,multi_diag=_multiangle_composites(
                         root,multi_root,plan,captures,extra,ffmpeg,
-                        progress)
+                        progress,
+                        recording_available={
+                            s["shot_id"]:
+                                _recording_source(project,s)[1]
+                            for s in plan["shots"]})
                     phase["multiangle_composite_seconds"]=round(
                         time.monotonic()-_t0,3)
                 except Exception as exc:
@@ -2539,6 +2941,14 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     plan["phase_seconds"]=dict(phase)
                     qa=dict(qa);qa["multiangle"]={
                         "status":multi_diag.get("status"),
+                        "structure":multi_diag.get("structure"),
+                        "base":multi_diag.get("base"),
+                        "recording_contrast_shots":
+                            multi_diag.get(
+                                "recording_contrast_shots"),
+                        "all_3d_fallback_shots":
+                            multi_diag.get(
+                                "all_3d_fallback_shots"),
                         "composited_shots":multi_diag.get(
                             "composited_shots")}
                     qa["versions"]=_versions_diag(
@@ -2887,6 +3297,7 @@ def revise(manifest_path,output,begin,end,ffmpeg=None,ffprobe=None,*,instruction
         # fix59 B: kill text abolished -- never inherited,
         # never requested.
         callout = False
+        _annotate_aa_intervals(plan)
         auto_styles,judgment=styles_for_plan(
             plan,style,effects=effects,callout=callout,
             effects_auto=effects_auto)
@@ -3048,6 +3459,7 @@ def revise_events(manifest_path,output,ffmpeg=None,ffprobe=None,*,manual_events_
         # The re-planned plan carries a fresh auto_judgment; auto
         # styles are computed for every shot so the cache-key change
         # detection below compares shot + final style, as before.
+        _annotate_aa_intervals(plan)
         auto_styles,judgment=styles_for_plan(
             plan,style,effects=effects,callout=callout,
             effects_auto=effects_auto)

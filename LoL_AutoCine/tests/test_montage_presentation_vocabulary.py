@@ -251,10 +251,11 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
         self.assertNotIn("mod(t-", vf)
-        self.assertIn("1+0.0500*", vf)            # fix63 zoom punch
+        self.assertIn("1+0.0600*", vf)            # fix64 impact zoom punch
         self.assertNotIn("fontsize=84", vf)       # fix59 kill text abolished
         self.assertNotIn("DOUBLE KILL", vf)
-        self.assertIn("0.1100*exp(-(t-2.100000000)", vf)  # fix63 skill glow
+        # fix64: glow pulse is the raised-cosine impact envelope
+        self.assertIn("cos(PI*clip((t-", vf)
         # Finale tail: fog fade after the fix56 afterglow
         # (brightness -0.12 max, never true black) at shot end.
         finale = dict(shot, finale_tail=True)

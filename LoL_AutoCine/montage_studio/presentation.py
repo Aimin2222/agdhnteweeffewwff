@@ -18,7 +18,10 @@ BPM, events) into a bounded ``presentation`` dict that travels in
 the style, so preview and production render identically and the
 segment cache key separates different presentations.  Rendering
 lives in production_render (per-shot video/audio) and assemble
-(music ducking only; no synthesized kill SFX).
+(music ducking only; no synthesized kill SFX).  The one exception
+is the fix64 impact envelope below: its FFmpeg filter fragments
+are pure strings built here, next to the envelope spec they must
+stay in sync with, and production_render only inserts them.
 
 All strengths are scaled from PRESENTATION_INTENSITY below -- the
 single place to turn the whole vocabulary down if it ever feels
@@ -27,6 +30,8 @@ keep the kill frame and both shot endpoints fixed, and the
 callout is small, bottom-centre (fix56), fade-only.
 """
 from __future__ import annotations
+
+import math
 
 from .planner import FPS, PlanError, number
 
@@ -204,6 +209,353 @@ GRADE_PALETTES = (UNIFIED_GRADE,)
 
 def _clamp(value, lo, hi):
     return max(lo, min(hi, float(value)))
+
+
+# ------------------------------------------------------------------
+# fix64 impact envelope (Aimin: effects too plain; make the skill /
+# kill moment flashy).  ONE smooth hill drives every family at
+# once -- saturation, contrast, brightness/glow, zoom punch and
+# vignette -- only around the moment (+-0.24..0.34s by tier),
+# never as a constant grade.
+#
+# Shape: raised cosine (Hann) per moment,
+#   env(t) = weight * (0.5 + 0.5*cos(PI*clip((t-centre)/half,-1,1)))
+# which is exactly 0 at both edges, 1 at the centre, and has zero
+# derivative at the edges AND the peak, so there is no hard ON/OFF
+# step anywhere (the old glow pulse stepped 0 -> kill_boost in one
+# frame at kill+0.10s; the old zoom Gaussian sigma 0.075s was
+# already smooth but died by +-0.2s).  Moments combine with max(),
+# never a sum, so overlapping kill/AA hills cannot stack past the
+# designed peak.  Max per-frame envelope change at 60fps is
+# PI/(2*half*60) ~= 0.08, i.e. saturation moves <=0.03/frame.
+#
+# The constant unified grade above is KEPT, not weakened: it is
+# the measured reference match (saturation 0.84 vs the old 0.48
+# index; fix50 orange overshoot when pushed, fix54 flat/grey when
+# pulled).  Flashiness comes from the peak-to-baseline contrast
+# of a short relative boost on top of it: at a hot kill the
+# effective saturation reaches 0.84*1.34 ~= 1.13 and contrast
+# ~1.09*1.085 ~= 1.18 for a few frames, then both return to the
+# measured baseline.  Raising the constant grade instead would
+# re-create the fix50 wash on every frame; weakening it would
+# re-create the fix54 grey between kills.
+#
+# Vignette angles are measured on white with FFmpeg 8.1 (corner /
+# centre: 0.14 -> ~0.96, 0.20 -> ~0.92, 0.26 -> ~0.87,
+# 0.30 -> 0.83, centre always 1.0), so the peak-only vignette
+# focuses the frame without crushing corners the way the old
+# constant vignette did; off-peak the angle is exactly 0.
+# Zoom peaks are the 1.03-1.06x punch (quiet..highlight).
+IMPACT_BOOSTS = {
+    # tier: saturation/contrast/brightness are relative adds on
+    # top of the base chain (eq multipliers 1+boost*env, except
+    # brightness which is additive); zoom is the scale add;
+    # vignette_angle is the peak FFmpeg vignette angle.
+    "quiet": {"saturation_boost": 0.16, "contrast_boost": 0.035,
+              "brightness_boost": 0.008, "zoom": 0.030,
+              "vignette_angle": 0.14, "half_width_seconds": 0.24},
+    "medium": {"saturation_boost": 0.26, "contrast_boost": 0.060,
+               "brightness_boost": 0.014, "zoom": 0.045,
+               "vignette_angle": 0.20, "half_width_seconds": 0.30},
+    "hot": {"saturation_boost": 0.34, "contrast_boost": 0.085,
+            "brightness_boost": 0.020, "zoom": 0.055,
+            "vignette_angle": 0.26, "half_width_seconds": 0.32},
+    "highlight": {"saturation_boost": 0.40, "contrast_boost": 0.105,
+                  "brightness_boost": 0.026, "zoom": 0.060,
+                  "vignette_angle": 0.30, "half_width_seconds": 0.34},
+}
+# AA (auto-attack / skill action) moments, when the planner
+# supplies their intervals, ride the same envelope at reduced
+# weight: an AA hit is punctuation, the kill is the peak.
+# Own knob, not a PRESENTATION_INTENSITY key: that dict's key set
+# is a recorded contract (vocabulary test), and the impact hill
+# already scales by tier.  0 disables the family.
+IMPACT_INTENSITY = 1.0
+IMPACT_AA_WEIGHT = 0.75
+IMPACT_AA_MAX_INTERVALS = 32
+_IMPACT_KEYS = {"saturation_boost", "contrast_boost",
+                "brightness_boost", "zoom", "vignette_angle",
+                "half_width_seconds", "aa_moments"}
+
+
+def normalize_aa_intervals(aa_intervals, duration_seconds=None):
+    """AA intervals -> [[centre, half_width], ...] plan moments.
+
+    Contract (planner -> presentation): ``aa_intervals`` is None
+    (the default; no AA data, behaviour unchanged) or an iterable
+    of shot-local OUTPUT-timeline intervals in seconds, each
+    either a ``(start, end)`` pair or a dict with ``start``/``end``
+    (``start_seconds``/``end_seconds`` and ``start_time``/
+    ``end_time`` are also accepted).  The hill centres on the
+    interval midpoint and widens with the interval
+    (half = clamp(span/2 + 0.16, 0.24, 0.45)) so the whole action
+    sits inside the boost.  Intervals whose hill cannot reach the
+    shot are dropped when ``duration_seconds`` is known; malformed
+    input is PlanError, never silently guessed (module policy).
+    """
+    if aa_intervals is None:
+        return []
+    try:
+        items = list(aa_intervals)
+    except TypeError:
+        raise PlanError("AA区間の形式が不正です")
+    if len(items) > IMPACT_AA_MAX_INTERVALS:
+        raise PlanError("AA区間が多すぎます")
+    moments = []
+    for item in items:
+        if isinstance(item, dict):
+            pair = None
+            for start_key, end_key in (("start", "end"),
+                                       ("start_seconds",
+                                        "end_seconds"),
+                                       ("start_time", "end_time")):
+                if start_key in item and end_key in item:
+                    pair = (item[start_key], item[end_key])
+                    break
+            if pair is None:
+                raise PlanError("AA区間の形式が不正です")
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            pair = (item[0], item[1])
+        else:
+            raise PlanError("AA区間の形式が不正です")
+        start = number(pair[0], "AA区間 start")
+        end = number(pair[1], "AA区間 end")
+        if end < start:
+            raise PlanError("AA区間の終了が開始より前です")
+        centre = (start + end) / 2.0
+        half = _clamp((end - start) / 2.0 + 0.16, 0.24, 0.45)
+        if duration_seconds is not None and (
+                centre + half < 0.0
+                or centre - half > float(duration_seconds)):
+            continue  # hill never reaches this shot
+        moments.append([round(centre, 4), round(half, 4)])
+    moments.sort()
+    return moments
+
+
+def build_impact(tier, highlight=False, aa_intervals=None,
+                 duration_seconds=None, intensity=None):
+    """Impact dict for one shot, or None when intensity is off.
+
+    Tier already encodes scene/music energy (auto_judgment), so
+    the table is not re-scaled by energy; ``intensity`` defaults
+    to IMPACT_INTENSITY and scales the boosts (zoom stays inside
+    the 1.03-1.06x punch).  AA moments are recorded in the plan
+    so the renderer needs no planner data.
+    """
+    if intensity is None:
+        intensity = IMPACT_INTENSITY
+    intensity = _clamp(intensity, 0.0, 1.5)
+    if intensity <= 0.01:
+        return None
+    table = IMPACT_BOOSTS["highlight" if highlight
+                          else tier if tier in IMPACT_BOOSTS
+                          else "medium"]
+    impact = {
+        "saturation_boost": round(
+            _clamp(table["saturation_boost"] * intensity, 0.0, 0.5), 4),
+        "contrast_boost": round(
+            _clamp(table["contrast_boost"] * intensity, 0.0, 0.15), 4),
+        "brightness_boost": round(
+            _clamp(table["brightness_boost"] * intensity, 0.0, 0.05), 4),
+        "zoom": round(_clamp(table["zoom"] * intensity, 0.0, 0.06), 4),
+        "vignette_angle": round(
+            _clamp(table["vignette_angle"] * intensity, 0.0, 0.35), 4),
+        "half_width_seconds": table["half_width_seconds"],
+        "aa_moments": normalize_aa_intervals(aa_intervals,
+                                             duration_seconds),
+    }
+    return impact
+
+
+def _validate_impact(value):
+    """Bounded validation for the recorded impact dict."""
+    if not isinstance(value, dict) or set(value) != _IMPACT_KEYS:
+        raise PlanError("インパクト演出の形式が不正です")
+    out = {}
+    for key, hi in (("saturation_boost", 0.5),
+                    ("contrast_boost", 0.15),
+                    ("brightness_boost", 0.05),
+                    ("zoom", 0.06),
+                    ("vignette_angle", 0.35)):
+        checked = number(value[key], f"インパクト {key}")
+        if not 0 <= checked <= hi:
+            raise PlanError(f"インパクト {key} が範囲外です")
+        out[key] = checked
+    half = number(value["half_width_seconds"],
+                  "インパクト half_width_seconds")
+    if not 0.2 <= half <= 0.4:
+        raise PlanError("インパクト half_width_seconds が範囲外です")
+    out["half_width_seconds"] = half
+    moments = value["aa_moments"]
+    if not isinstance(moments, list) \
+            or len(moments) > IMPACT_AA_MAX_INTERVALS:
+        raise PlanError("インパクト aa_moments が不正です")
+    checked_moments = []
+    for moment in moments:
+        if not isinstance(moment, list) or len(moment) != 2:
+            raise PlanError("インパクト aa_moments が不正です")
+        centre = number(moment[0], "インパクト aa centre")
+        width = number(moment[1], "インパクト aa half_width")
+        if not -1.0 <= centre <= 60.0 or not 0.2 <= width <= 0.45:
+            raise PlanError("インパクト aa_moments が範囲外です")
+        checked_moments.append([centre, width])
+    out["aa_moments"] = checked_moments
+    return out
+
+
+def impact_moments(impact, event_times=(), aa_intervals=None):
+    """[(centre, half_width, weight), ...] for the envelope.
+
+    ``event_times`` are shot-local seconds of the kill/assist
+    events (the renderer already derives these from the shot);
+    each is a full-weight hill of the impact half-width.  AA
+    hills come from ``aa_intervals`` when given (same contract
+    as normalize_aa_intervals), else from the plan-recorded
+    ``impact["aa_moments"]``; either way they weigh
+    IMPACT_AA_WEIGHT.  Near-duplicate centres (<1 frame apart,
+    same width/weight) collapse to one hill.
+    """
+    if not impact:
+        return []
+    impact = _validate_impact(impact)
+    half = impact["half_width_seconds"]
+    moments = []
+    for t in event_times or ():
+        centre = number(t, "インパクト event time")
+        moments.append((round(centre, 4), half, 1.0))
+    if aa_intervals is not None:
+        aa = normalize_aa_intervals(aa_intervals)
+    else:
+        aa = impact["aa_moments"]
+    for centre, width in aa:
+        moments.append((centre, width, IMPACT_AA_WEIGHT))
+    moments.sort()
+    deduped = []
+    for moment in moments:
+        if deduped and abs(moment[0] - deduped[-1][0]) < 1.0 / FPS \
+                and moment[1:] == deduped[-1][1:]:
+            continue
+        deduped.append(moment)
+    return deduped
+
+
+def impact_envelope_value(moments, t):
+    """Python mirror of the FFmpeg envelope expression (QA/tests)."""
+    value = 0.0
+    for centre, half, weight in moments:
+        u = _clamp((float(t) - centre) / half, -1.0, 1.0)
+        value = max(value,
+                    weight * (0.5 + 0.5 * math.cos(math.pi * u)))
+    return value
+
+
+def impact_envelope_expression(moments):
+    """FFmpeg expression for the envelope, or "0" with no moments.
+
+    Uses only t/clip/cos/max, all available in eq/scale/vignette
+    per-frame expressions.  The clip() makes each hill exactly 0
+    outside its window while keeping the derivative zero at the
+    window edges, so no enable gate is needed for smoothness
+    (fragments still gate eq/vignette to skip work off-window;
+    at the gate edge every value is the identity, so toggling
+    the gate there is not a visual step).
+    """
+    if not moments:
+        return "0"
+    hills = [
+        f"{weight:.3f}*(0.5+0.5*cos(PI*clip("
+        f"(t-{centre:.4f})/{half:.4f},-1,1)))"
+        for centre, half, weight in moments]
+    return hills[0] if len(hills) == 1 \
+        else "max(" + ",".join(hills) + ")"
+
+
+def impact_filter_fragments(impact, event_times=(),
+                            aa_intervals=None, size=(1920, 1080),
+                            glow_boost=None):
+    """FFmpeg fragments for the impact envelope, by insertion point.
+
+    Returns {"envelope", "eq", "zoom", "vignette", "glow_pulse"}
+    with "" for anything that does not apply (no impact / no
+    moments), so the renderer can splice unconditionally:
+
+    * ``eq`` -- saturation/contrast/brightness hill; insert right
+      after the base grade (before the glow split, so the glow
+      source is boosted too).  When present it replaces the
+      direction accent's triangular brightness pulse, which would
+      otherwise stack on the same moment.
+    * ``zoom`` -- scale+crop punch; replaces the beat_motion
+      Gaussian zoom (never stack two scale/crop punches).
+    * ``glow_pulse`` -- expression for the glow branch's eq
+      brightness (pass the plan's glow kill_boost as
+      ``glow_boost``); replaces the old kill+0.10s step-decay
+      pulse with the smooth hill peaking on the moment.
+    * ``vignette`` -- peak-only forward vignette; insert after
+      the glow/haze (so it is frame-fixed, not zoomed, and nets
+      against the constant backward-haze corner lift) and before
+      any finale fade.
+
+    ``impact_filter_chain`` joins eq+zoom+vignette for callers
+    that want one fragment (tests, manual paths).
+    """
+    fragments = {"envelope": "0", "eq": "", "zoom": "",
+                 "vignette": "", "glow_pulse": ""}
+    moments = impact_moments(impact, event_times, aa_intervals)
+    if not moments:
+        return fragments
+    impact = _validate_impact(impact)
+    env = impact_envelope_expression(moments)
+    fragments["envelope"] = env
+    gate = "+".join(
+        f"between(t,{max(0.0, centre - half):.4f},"
+        f"{centre + half:.4f})"
+        for centre, half, _weight in moments)
+    sat = impact["saturation_boost"]
+    con = impact["contrast_boost"]
+    bri = impact["brightness_boost"]
+    if sat > 0.001 or con > 0.001 or bri > 0.0005:
+        fragments["eq"] = (
+            f"eq=saturation='1+{sat:.4f}*({env})'"
+            f":contrast='1+{con:.4f}*({env})'"
+            f":brightness='{bri:.4f}*({env})'"
+            f":eval=frame:enable='{gate}'")
+    zoom = impact["zoom"]
+    if zoom > 0.001:
+        width, height = int(size[0]), int(size[1])
+        # Same scale+crop shape as the beat_motion punch it
+        # replaces; amplitude lives in the expression (scale has
+        # no timeline enable), identity outside the hills.
+        fragments["zoom"] = (
+            f"scale=w='{width}*(1+{zoom:.4f}*({env}))'"
+            f":h='{height}*(1+{zoom:.4f}*({env}))':eval=frame"
+            f",setsar=1,format=yuv420p"
+            f",crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2'")
+    angle = impact["vignette_angle"]
+    if angle > 0.001:
+        fragments["vignette"] = (
+            f"vignette=angle='{angle:.4f}*({env})'"
+            f":eval=frame:enable='{gate}'")
+    if glow_boost is not None:
+        boost = _clamp(glow_boost, 0.0, 0.25)
+        if boost > 0.001:
+            fragments["glow_pulse"] = f"{boost:.4f}*({env})"
+    return fragments
+
+
+def impact_filter_chain(impact, event_times=(), aa_intervals=None,
+                        size=(1920, 1080)):
+    """eq+zoom+vignette as one fragment ("" when nothing applies).
+
+    Standalone convenience; production should prefer
+    impact_filter_fragments so the vignette can sit after the
+    glow/haze and the glow pulse can share the envelope.
+    """
+    fragments = impact_filter_fragments(impact, event_times,
+                                        aa_intervals, size)
+    return ",".join(fragments[key]
+                    for key in ("eq", "zoom", "vignette")
+                    if fragments[key])
 
 
 # fix56 landing profile (perfect-10 proposals, central judgment):
@@ -866,8 +1218,16 @@ def _select_accents(pres, row, *, tier, energy, highlight,
 
 def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                        transition=None, callout_scale=None,
-                       downbeat_frames=()):
-    """Presentation dict for one judged shot (auto mode only)."""
+                       downbeat_frames=(), aa_intervals=None):
+    """Presentation dict for one judged shot (auto mode only).
+
+    ``aa_intervals`` (fix64, default None = unchanged behaviour):
+    planner-supplied AA/skill action intervals in shot-local
+    output seconds -- see normalize_aa_intervals for the exact
+    contract.  When the argument is None, a planner-recorded
+    ``shot["aa_intervals"]`` in the same contract is honoured, so
+    either integration route works; an explicit argument wins.
+    """
     tier = row.get("tier", "medium")
     energy = _clamp(row.get("energy", 0.5), 0.0, 1.0)
     index = int(row.get("index", 0))
@@ -1057,6 +1417,21 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             "shake_px": 0.0,
         }
 
+    # 5b. fix64 impact envelope: saturation/contrast/glow/zoom/
+    # vignette hill on the kill (and AA) moment only.  Base
+    # vocabulary like the glow boost and the fix63 zoom -- it
+    # does not compete in the accent budget, and the renderer
+    # uses it INSTEAD of the beat_motion Gaussian zoom, the
+    # accent brightness pulse and the glow step pulse, so the
+    # moment gets one coherent hill instead of stacked pulses.
+    aa_source = aa_intervals if aa_intervals is not None \
+        else shot.get("aa_intervals")
+    impact = build_impact(tier, highlight=highlight,
+                          aa_intervals=aa_source,
+                          duration_seconds=n_frames / FPS)
+    if impact and (kill_frames or impact["aa_moments"]):
+        pres["impact"] = impact
+
     # 4. Kill callout: abolished in fix59 (intensity 0 above),
     # so this never runs in auto production.  The branch stays
     # only so the vocabulary shape is documented in one place.
@@ -1133,7 +1508,8 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
 
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
                       "glow", "beat_motion", "callout", "audio_events",
-                      "transition", "slow_judgment", "selection"}
+                      "transition", "slow_judgment", "selection",
+                      "impact"}
 _TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"smoothleft", "squeezeh"}
 
 
@@ -1319,6 +1695,9 @@ def validate_presentation(value):
         out["beat_motion"] = {"period": period, "phase": phase,
                               "zoom": min(zoom, 0.05),  # fix54 kill landing punch
                               "shake_px": 0.0}
+    if "impact" in value:
+        # fix64; absent in old plans, which stay valid unchanged.
+        out["impact"] = _validate_impact(value["impact"])
     if "callout" in value:
         callout = value["callout"]
         if not isinstance(callout, dict) or set(callout) != {"scale"}:

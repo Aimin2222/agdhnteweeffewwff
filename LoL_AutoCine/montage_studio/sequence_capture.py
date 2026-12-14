@@ -67,6 +67,7 @@ __all__ = [
     "camera_qa_gate",
     "framing_required_distance",
     "FINALE_SMOOTH_SIGMA_SECONDS",
+    "aa_windows_from_plan_shot",
 ]
 
 #: 実機未検証である旨の注記。ログや診断表示にそのまま使える。
@@ -721,6 +722,31 @@ def _quasi_dense_key_indices(key_times, kill_times=None):
     return pruned, stats
 
 
+def aa_windows_from_plan_shot(shot):
+    """AA windows (match clock) from a planner shot dict.
+
+    fix64 integration helper for the filming side
+    (live_capture): pass the result as ``aa_windows=`` to
+    build_sequence_keyframes.  Reads shot["aa_windows"]
+    (every kill) and falls back to shot["aa_window"] (anchor
+    kill); shots from older plans simply yield []."""
+    if not isinstance(shot, dict):
+        return []
+    windows = shot.get("aa_windows")
+    if isinstance(windows, (list, tuple)) and windows:
+        return [dict(w) for w in windows if isinstance(w, dict)]
+    window = shot.get("aa_window")
+    if isinstance(window, dict) and window:
+        return [dict(window)]
+    camera = shot.get("camera")
+    if isinstance(camera, dict):
+        windows = camera.get("aa_windows")
+        if isinstance(windows, (list, tuple)) and windows:
+            return [dict(w) for w in windows
+                    if isinstance(w, dict)]
+    return []
+
+
 def build_sequence_keyframes(samples, plan, start, end,
                              step=KEY_STEP_SECONDS,
                              smooth_sigma=None,
@@ -729,7 +755,8 @@ def build_sequence_keyframes(samples, plan, start, end,
                              min_elevation_deg=None,
                              kill_times=None,
                              diagnostics=None,
-                             kill_distance_floor=KILL_DISTANCE_FLOOR
+                             kill_distance_floor=KILL_DISTANCE_FLOOR,
+                             aa_windows=None
                              ) -> dict:
     """Build quasi-dense linear sequence keys (fix63).
 
@@ -742,7 +769,11 @@ def build_sequence_keyframes(samples, plan, start, end,
     safer params; the better result is kept and violations
     are recorded, never silently passed.  Diagnostics carry
     effective distance / occupancy min-mean-max (overall,
-    normal, kill) so the pull-back is provable from the log."""
+    normal, kill) so the pull-back is provable from the log.
+    fix64: ``aa_windows`` (planner aa_window records on the
+    match clock, e.g. aa_windows_from_plan_shot(shot)) push
+    the camera in only during AA rushes; None is the fix63
+    solve unchanged."""
     from .camera_solver import camera_qa_gate, solve_camera
     start = _finite_float(start, "start")
     end = _finite_float(end, "end")
@@ -816,7 +847,8 @@ def build_sequence_keyframes(samples, plan, start, end,
             victim_points=victim_points,
             pitch_bonus_deg=pitch_bonus,
             yaw_offset_deg=yaw_offset,
-            smooth_sigma=max(0.20, curve_preset["position_sigma"]))
+            smooth_sigma=max(0.20, curve_preset["position_sigma"]),
+            aa_windows=aa_windows)
 
     solved_offsets, rotations, rows, solver_diag = attempt(0.0, None)
     gate = camera_qa_gate(rows)
