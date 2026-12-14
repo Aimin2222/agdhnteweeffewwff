@@ -28,9 +28,13 @@ existing AC_MONTAGE_EVENT_EXPORT_V1 shape (ALL ChampionKills, never
 filtered to the target), so planner.py / production.py need no change
 and the kill-list checkbox exclusion (exclude_event_ids) works as-is.
 
-Failure policy (design section 5): never guess. Inconsistent JSON and
-duplicate tag-less player names raise PlanError with a clear Japanese
-reason and the next action to take. Recoverable oddities are warnings:
+Failure policy (design section 5, relaxed in fix65): never guess the
+sync, but do not reject a same-match pair over ClipEvents format
+differences either.  TotalEvents is the source of truth; minor
+ClipEvents mismatches load with warnings (see _parse_clip_events).
+Only a pair that really looks like different matches, inconsistent
+TotalEvents and duplicate tag-less player names raise PlanError with
+a clear Japanese reason and the next action to take. Recoverable oddities are warnings:
 a missing GameEnd (match length falls back to basicGameData
 gameDuration or the Full clipEndTime), a recording filename that does
 not match the Full entry when the sync offset is still plausible
@@ -81,8 +85,6 @@ OFFSET_CONFIRM_AFTER_SECONDS = 60.0
 
 _INCONSISTENT = ("イベント情報に不整合があります。"
                  "別試合の JSON が混ざっていないか確認してください")
-_PAIR_MISMATCH = ("ClipEvents.json と TotalEvents.json が"
-                  "同じ試合のものか確認してください")
 
 
 @dataclass(frozen=True)
@@ -262,80 +264,175 @@ def _parse_total_events(data):
     return players, kill_rows, by_id, game_end, warnings
 
 
+def _coerce_event_id(value):
+    """EventID as int, accepting int-valued float / numeric string.
+
+    dor.gg version differences write ids in these shapes; anything
+    else is not an id (None).
+    """
+    if type(value) is int:
+        return value
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+# Highlight eventData cross-check tolerances (fix65).  recOffsetSec is
+# only approximate (about 1s off on PC) and clip EventTime may be
+# rounded, so the old +-0.01s checks rejected same-match pairs.
+_EVENT_TIME_TOLERANCE = 2.0
+_CLIP_WINDOW_TOLERANCE = 2.0
+
+
 def _parse_clip_events(data, players, events_by_id):
     """Validate ClipEvents.json against the roster and total events.
 
     Returns (full_filename, full_clip_end, basic_game_data, warnings,
     highlights) where highlights are (filename, event_type,
     rec_offset, clip_end, event_ids) for clip assignment.
-    Highlight eventData is cross-checked but never used as the source
-    of truth (design section 5: assist lists there can be incomplete).
+
+    fix65: TotalEvents is the source of truth.  Format differences,
+    missing fields and minor mismatches in ClipEvents (rounded
+    EventTime, approximate recOffsetSec, champion-name spelling,
+    unknown extra entries, a highlight event the total list does not
+    have yet) load with warnings, dropping only the affected entry /
+    event id.  The load stops only when the pair really looks like
+    different matches: several checkable highlight events and none of
+    them matches the total list, or no highlight event matches AND
+    basicGameData's summoner is not in the roster.  Every stop names
+    the concrete condition instead of a generic pair-mismatch line.
     """
     _require(isinstance(data, dict),
              "ClipEvents.json を読み取れませんでした。"
              "dor.gg の試合フォルダのファイルか確認してください")
     by_name = {norm(p.name): p for p in players}
+    warnings = []
+    skipped_entries = []
     full_entries = []
     highlights = []
     for filename, entry in data.items():
         if filename == "basicGameData":
             continue
-        _require(isinstance(entry, dict)
-                 and isinstance(entry.get("clipData"), dict),
-                 _PAIR_MISMATCH)
         # fix26-12: entry names become paths in the match folder;
         # traversal / separator / absolute names stop here.
         validate_dor_filename(filename)
+        if not isinstance(entry, dict) \
+                or not isinstance(entry.get("clipData"), dict):
+            skipped_entries.append(filename)
+            continue
         clip = entry["clipData"]
         event_type = clip.get("eventType")
         clip_end = clip.get("clipEndTime")
-        _require(isinstance(event_type, str) and event_type
-                 and _is_number(clip_end) and clip_end > 0,
-                 _PAIR_MISMATCH)
+        if not isinstance(event_type, str) or not event_type \
+                or not _is_number(clip_end) or clip_end <= 0:
+            skipped_entries.append(filename)
+            continue
         if event_type == "Full":
             full_entries.append((filename, float(clip_end)))
-        else:
-            rec_offset = clip.get("recOffsetSec")
-            _require(_is_number(rec_offset) and 0 <= rec_offset <= clip_end,
-                     _PAIR_MISMATCH)
-            event_data = entry.get("eventData", [])
-            _require(isinstance(event_data, list), _PAIR_MISMATCH)
-            highlights.append((filename, event_type, float(rec_offset),
-                               float(clip_end), event_data))
+            continue
+        event_data = entry.get("eventData", [])
+        if not isinstance(event_data, list):
+            warnings.append(
+                f"クリップ {filename} のイベント情報（eventData）が"
+                "読めなかったため、区間だけで読み込みました")
+            event_data = []
+        rec_offset = clip.get("recOffsetSec")
+        if not _is_number(rec_offset) \
+                or not 0 <= float(rec_offset) <= float(clip_end):
+            times = [float(raw["EventTime"]) for raw in event_data
+                     if isinstance(raw, dict)
+                     and _is_number(raw.get("EventTime"))]
+            derived = min(times) - 5.0 if times \
+                else float(clip_end) - 15.0
+            rec_offset = min(max(0.0, derived), float(clip_end))
+            warnings.append(
+                f"クリップ {filename} の開始位置（recOffsetSec）が"
+                f"不正なため、{rec_offset:.1f}秒として読み込みました。"
+                "この場面の位置がずれる場合があります")
+        highlights.append([filename, event_type, float(rec_offset),
+                           float(clip_end), event_data])
+    if skipped_entries:
+        warnings.append(
+            f"ClipEvents.json の項目{len(skipped_entries)}件"
+            f"（{skipped_entries[0]} など）は形式が違うため"
+            "読み飛ばしました")
     _require(bool(full_entries),
-             "全体録画の情報（Full）が見つかりません")
-    _require(len(full_entries) == 1,
-             "全体録画の情報（Full）が複数あります")
-    full_filename, full_clip_end = full_entries[0]
-    warnings = []
+             "全体録画の情報（Full）が ClipEvents.json にありません。"
+             "同期できないため読み込めません。"
+             "dor.gg で試合を録画し直すか、同じ試合の "
+             "ClipEvents.json を置き直してください")
+    if len(full_entries) > 1:
+        # Several Full entries (re-record / copied folder): the one
+        # ending latest covers the most match time.
+        full_entries.sort(key=lambda item: item[1])
+        warnings.append(
+            f"全体録画の情報（Full）が{len(full_entries)}件あります。"
+            f"一番長く録れている {full_entries[-1][0]} を使います")
+    full_filename, full_clip_end = full_entries[-1]
     if highlights:
         last_highlight_end = max(h[3] for h in highlights)
-        _require(full_clip_end + 1.0 >= last_highlight_end, _PAIR_MISMATCH)
-    for _filename, _etype, rec_offset, clip_end, event_data in highlights:
+        if full_clip_end + 1.0 < last_highlight_end:
+            warnings.append(
+                "ハイライトクリップの終了時刻が全体録画の終了時刻"
+                f"より {last_highlight_end - full_clip_end:.1f}秒 "
+                "後です。全体録画で補完できない場面は"
+                "クリップだけで入ります")
+    basic = data.get("basicGameData")
+    if basic is not None and not isinstance(basic, dict):
+        warnings.append(
+            "basicGameData の形式が違うため、対象の自動選択は"
+            "しませんでした。対象を手で選んでください")
+        basic = None
+    # Cross-check highlight eventData against TotalEvents (truth).
+    checked = matched = 0
+    unknown_ids = time_mismatches = window_outside = 0
+    name_mismatches = champion_mismatches = broken_rows = 0
+    first_unknown = None
+    clip_highlights = []
+    for filename, event_type, rec_offset, clip_end, event_data \
+            in highlights:
+        kept_ids = []
         for raw in event_data:
-            _require(isinstance(raw, dict), _PAIR_MISMATCH)
-            event_id = raw.get("EventID")
-            total = events_by_id.get(event_id) if type(event_id) is int else None
-            _require(total is not None, _PAIR_MISMATCH)
-            _require(raw.get("EventName") == total.get("EventName")
-                     and _is_number(raw.get("EventTime"))
-                     and abs(float(raw["EventTime"])
-                             - float(total["EventTime"])) <= 0.01
-                     and rec_offset - 0.01 <= float(raw["EventTime"])
-                     <= clip_end + 0.01,
-                     _PAIR_MISMATCH)
+            if not isinstance(raw, dict):
+                broken_rows += 1
+                continue
+            event_id = _coerce_event_id(raw.get("EventID"))
+            if event_id is None:
+                broken_rows += 1
+                continue
+            checked += 1
+            total = events_by_id.get(event_id)
+            if total is None:
+                unknown_ids += 1
+                if first_unknown is None:
+                    first_unknown = (filename, event_id)
+                continue
+            clip_time = raw.get("EventTime")
+            if _is_number(clip_time) and abs(
+                    float(clip_time) - float(total["EventTime"])) \
+                    > _EVENT_TIME_TOLERANCE:
+                time_mismatches += 1
+                continue
+            matched += 1
+            if raw.get("EventName") != total.get("EventName"):
+                name_mismatches += 1
+            total_time = float(total["EventTime"])
+            if not rec_offset - _CLIP_WINDOW_TOLERANCE <= total_time \
+                    <= clip_end + _CLIP_WINDOW_TOLERANCE:
+                window_outside += 1
+                continue
+            kept_ids.append(event_id)
             if total.get("EventName") == "ChampionKill":
-                # Clip participants are champion names; they must match
-                # the champions of the total-event participants.
                 for clip_key, total_key in (("KillerName", "KillerName"),
                                             ("VictimName", "VictimName")):
                     champion = raw.get(clip_key)
                     player = by_name.get(norm(total.get(total_key, "")))
-                    _require(player is not None
-                             and isinstance(champion, str)
-                             and _player_norm(champion)
-                             == _player_norm(player.champion),
-                             _PAIR_MISMATCH)
+                    if player is None or not isinstance(champion, str) \
+                            or _player_norm(champion) \
+                            != _player_norm(player.champion):
+                        champion_mismatches += 1
                 clip_assists = raw.get("Assisters", [])
                 if isinstance(clip_assists, list):
                     total_champions = {
@@ -348,15 +445,48 @@ def _parse_clip_events(data, players, events_by_id):
                         warnings.append(
                             "ハイライト側のアシスト情報が全体イベントと"
                             "一部違います。全体イベントの方を使います")
-    basic = data.get("basicGameData")
-    if basic is not None:
-        _require(isinstance(basic, dict), _PAIR_MISMATCH)
-    clip_highlights = [
-        (filename, event_type, rec_offset, clip_end,
-         [raw["EventID"] for raw in event_data
-          if isinstance(raw, dict) and type(raw.get("EventID")) is int])
-        for filename, event_type, rec_offset, clip_end, event_data
-        in highlights]
+        clip_highlights.append((filename, event_type, rec_offset,
+                                clip_end, kept_ids))
+    summoner = basic.get("summonerName") if isinstance(basic, dict) \
+        else None
+    summoner_in_roster = isinstance(summoner, str) and bool(summoner) \
+        and any(norm(summoner) in (norm(p.riot_id), norm(p.name))
+                for p in players)
+    if checked and not matched and (checked >= 3
+                                     or (isinstance(summoner, str)
+                                         and summoner
+                                         and not summoner_in_roster)):
+        raise PlanError(
+            "ClipEvents.json のハイライトイベント"
+            f"{checked}件が、TotalEvents.json のイベントと"
+            "1件も一致しませんでした"
+            f"（全体イベントに無いID {unknown_ids}件／"
+            f"時刻が{_EVENT_TIME_TOLERANCE:.0f}秒以上違うもの "
+            f"{time_mismatches}件）。"
+            "ClipEvents.json と TotalEvents.json が別試合のもの"
+            "だと思われます。同じ試合のフォルダか確認してください")
+    if unknown_ids:
+        warnings.append(
+            f"ハイライト側のイベント{unknown_ids}件"
+            f"（{first_unknown[0]} の EventID {first_unknown[1]} など）"
+            "が全体イベントにありませんでした。"
+            "そのイベントだけ除いて読み込みました")
+    if time_mismatches:
+        warnings.append(
+            f"ハイライト側のイベント{time_mismatches}件は全体イベント"
+            f"と時刻が{_EVENT_TIME_TOLERANCE:.0f}秒以上違うため"
+            "除いて読み込みました")
+    if window_outside:
+        warnings.append(
+            f"ハイライト側のイベント{window_outside}件はクリップ区間"
+            "の外にあるため、そのクリップには割り当てませんでした")
+    if name_mismatches or champion_mismatches or broken_rows:
+        warnings.append(
+            "ハイライト側のイベント情報に全体イベントとの違いが"
+            f"あります（イベント名 {name_mismatches}件／"
+            f"チャンピオン名 {champion_mismatches}件／"
+            f"読めない行 {broken_rows}件）。"
+            "全体イベント（TotalEvents.json）の方を使います")
     return (full_filename, full_clip_end, basic or {}, warnings,
             clip_highlights)
 
@@ -634,7 +764,9 @@ class DorFlow:
                 "形式検証は通りましたが、同期結果を確認してください")
         match_id = basic.get("matchId")
         match_id = match_id if type(match_id) is int else None
-        selected, auto_selected = self._auto_select(players, basic)
+        selected, auto_selected, select_warnings = \
+            self._auto_select(players, basic)
+        warnings = warnings + select_warnings
         if full_clip_end < game_end:
             warnings.append(
                 "録画が試合終了前に終わっています。"
@@ -881,26 +1013,39 @@ class DorFlow:
 
     @staticmethod
     def _auto_select(players, basic):
-        """basicGameData -> (player, True), or (None, False).
+        """basicGameData -> (player, auto_selected, warnings).
 
-        A summonerName/champion that contradicts the roster means the
-        JSON pair is probably from different matches: stop instead of
-        merely giving up auto-selection (design 2.3).
+        fix65: a summonerName/champion that does not line up with the
+        roster no longer stops the load (name-only summonerName,
+        case differences and localized champion names are format
+        differences, not proof of another match -- the highlight
+        cross-check in _parse_clip_events decides that).  The
+        summoner identity wins over the champion spelling; when the
+        summoner is not in the roster at all, nobody is auto-selected
+        and the user picks the target by hand.
         """
         summoner = basic.get("summonerName")
         champion = basic.get("champion")
-        if not isinstance(summoner, str) or not summoner:
-            return None, False
+        if not isinstance(summoner, str) or not summoner.strip():
+            return None, False, []
+        summoner = summoner.strip()
         for player in players:
-            if player.riot_id == summoner:
+            if norm(summoner) in (norm(player.riot_id),
+                                  norm(player.name)):
+                warnings = []
                 if isinstance(champion, str) and champion \
                         and _player_norm(champion) \
                         != _player_norm(player.champion):
-                    raise PlanError(_PAIR_MISMATCH)
-                if isinstance(champion, str) and champion:
-                    return player, True
-                return None, False
-        raise PlanError(_PAIR_MISMATCH)
+                    warnings.append(
+                        f"basicGameData のチャンピオン（{champion}）が"
+                        f"選手一覧の {player.champion} と違います。"
+                        f"対象は {player.label()} として読み込みました")
+                return player, True, warnings
+        return None, False, [
+            f"basicGameData の録画者（{summoner}）が選手一覧に"
+            "いませんでした。対象の自動選択はしませんでした。"
+            "対象を手で選んでください。別試合の JSON が混ざって"
+            "いる場合は、同じ試合のフォルダを選び直してください"]
 
     # -- target / kill list ------------------------------------------
 

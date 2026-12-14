@@ -266,6 +266,8 @@ class FailureTests(DorFlowTestCase):
         flow.ensure_producible(filename_confirmed=True)
 
     def test_missing_or_multiple_full_stops(self):
+        # fix65: missing Full still stops (no sync possible);
+        # multiple Full loads with a warning, longest wins.
         clip = clip_events()
         del clip["2026-01-01 10-00-00.mp4"]
         with self.assertRaises(PlanError):
@@ -274,8 +276,9 @@ class FailureTests(DorFlowTestCase):
         clip["copy.mp4"] = {"clipData": {"eventType": "Full",
                                          "clipEndTime": 602.5},
                             "eventData": []}
-        with self.assertRaises(PlanError):
-            self._load(clip=clip)
+        flow = self._load(clip=clip)
+        self.assertTrue(any("Full" in w for w in flow.warnings),
+                        flow.warnings)
 
     def test_missing_game_end_stops(self):
         # No GameEnd: match length falls back to gameDuration /
@@ -305,25 +308,33 @@ class FailureTests(DorFlowTestCase):
             self._load(total=total)
 
     def test_basic_game_data_mismatch_stops(self):
+        # fix65: basicGameData mismatch is a warning, not a stop.
+        # Unknown summoner -> manual pick; champion spelling diff
+        # -> summoner identity wins.
         clip = clip_events()
         clip["basicGameData"]["summonerName"] = "Zed#000"
-        with self.assertRaises(PlanError):
-            self._load(clip=clip)
+        flow = self._load(clip=clip)
+        self.assertIsNone(flow.selected)
         clip = clip_events()
         clip["basicGameData"]["champion"] = "Brand"
-        with self.assertRaises(PlanError):
-            self._load(clip=clip)
+        flow = self._load(clip=clip)
+        self.assertEqual(flow.selected.name, "Aki")
 
     def test_highlight_event_mismatch_stops(self):
+        # fix65: a single unknown highlight EventID / champion-name
+        # diff loads with a warning (TotalEvents is the truth);
+        # a wholly non-matching pair still stops (fix65 tests).
         clip = clip_events()
         clip["DOR 2026-01-01 10-03-30.mp4"]["eventData"][0]["EventID"] = 99
-        with self.assertRaises(PlanError):
-            self._load(clip=clip)
+        flow = self._load(clip=clip)
+        self.assertTrue(any("全体イベントにありません" in w
+                            for w in flow.warnings), flow.warnings)
         clip = clip_events()
         clip["DOR 2026-01-01 10-03-30.mp4"]["eventData"][0][
             "KillerName"] = "Brand"
-        with self.assertRaises(PlanError):
-            self._load(clip=clip)
+        flow = self._load(clip=clip)
+        self.assertTrue(any("チャンピオン名" in w
+                            for w in flow.warnings), flow.warnings)
 
     def test_no_basic_game_data_means_manual_pick(self):
         clip = clip_events()
