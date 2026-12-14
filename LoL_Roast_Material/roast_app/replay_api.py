@@ -239,19 +239,68 @@ def fetch_players(api, stop=None):
     return players, warning
 
 
-def _event_key(event):
-    """Content identity of one event, ignoring EventID.
+def _event_signature(event):
+    """Identity of one event ignoring EventID *and* EventTime.
 
     The event feed is cumulative for the replay session: seeking
-    back to 0 and replaying re-fires past events, and they can
-    come back under new EventIDs.  Keying by EventID alone then
-    counts the same kill two or three times (the PC scan showed
-    roughly tripled kill/assist counts on a re-scan).  The event
-    content itself (name, time, participants) is the identity.
+    back and replaying re-fires past events under new EventIDs,
+    and the re-fired copies carry slightly shifted EventTimes
+    (PC log 2026-12-14: the same kill at 27:23 and 27:24, four
+    copies in all, 24/21/44 instead of 6/5/11).  Exact-content
+    keys therefore miss them.  Participants + event name are
+    the identity; the time is matched with a tolerance window
+    in dedupe_events().
     """
-    body = {k: v for k, v in event.items() if k != "EventID"}
+    body = {k: v for k, v in event.items()
+            if k not in ("EventID", "EventTime", "Assisters")}
     return json.dumps(body, ensure_ascii=False, sort_keys=True,
                       default=str)
+
+
+# Re-fired copies land within about a second of the original;
+# the same killer cannot kill the same victim again inside this
+# window (respawn alone takes longer), so merging is safe.
+DEDUPE_WINDOW_SECONDS = 2.5
+
+
+def dedupe_events(events, window=DEDUPE_WINDOW_SECONDS):
+    """Collapse re-fired copies of the same event into one.
+
+    Same signature (name + participants) within ``window``
+    seconds is one event: keep the earliest time and union the
+    assisters.  Genuinely repeated events further apart (the
+    same pair fighting again a minute later) stay separate.
+    """
+    rows = []
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        try:
+            t = float(event.get("EventTime") or 0)
+        except (TypeError, ValueError):
+            continue
+        rows.append((t, event))
+    rows.sort(key=lambda item: item[0])
+    kept = []          # list of [time, event-dict-copy]
+    for t, event in rows:
+        signature = _event_signature(event)
+        match = None
+        for entry in reversed(kept):
+            if t - entry[0] > window:
+                break
+            if _event_signature(entry[1]) == signature:
+                match = entry
+                break
+        if match is None:
+            kept.append([t, dict(event)])
+        else:
+            assisters = list(match[1].get("Assisters") or [])
+            for name in event.get("Assisters") or []:
+                if name not in assisters:
+                    assisters.append(name)
+            if assisters:
+                match[1]["Assisters"] = assisters
+    return [event for _t, event in kept]
 
 
 def scan_match(api, progress=lambda *a: None, stop=None,
@@ -270,12 +319,18 @@ def scan_match(api, progress=lambda *a: None, stop=None,
     api.set_playback(time=0.0, paused=True, speed=1.0)
     _wait_seek_settled(api, stop=stop)
     api.set_playback(paused=False, speed=float(speed))
-    events_by_key = {}
+    collected = []
 
     def collect():
-        for event in api.eventdata():
-            if isinstance(event, dict):
-                events_by_key.setdefault(_event_key(event), event)
+        # The feed is cumulative, so each poll returns everything
+        # so far (plus re-fired copies after seeks).  Keep the
+        # latest full snapshot; dedupe_events() collapses the
+        # re-fired copies at the end.
+        snapshot = [e for e in api.eventdata() if isinstance(e, dict)]
+        if len(snapshot) >= len(collected):
+            collected[:] = snapshot
+        else:
+            collected.extend(snapshot)
     deadline = time.monotonic() + length / float(speed) + 180.0
     last_time = -1.0
     stalled_since = None
@@ -314,8 +369,7 @@ def scan_match(api, progress=lambda *a: None, stop=None,
             api.set_playback(paused=True, speed=1.0)
         except Exception:
             pass
-    events = sorted(events_by_key.values(),
-                    key=lambda e: float(e.get("EventTime") or 0))
+    events = dedupe_events(collected)
     progress(100.0)
     return ScanResult(events=events, length=length, complete=True,
                       total_events=len(events))

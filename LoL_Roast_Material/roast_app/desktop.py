@@ -103,6 +103,16 @@ class RoastMaterialApp:
                   "開いているリプレイを自動で読み取ります")
         ttk.Label(frame, textvariable=self.status,
                   wraplength=740).pack(anchor="w", pady=(2, 4))
+        # Overall progress gauge + rough remaining time (Aimin:
+        # ゲージつけてどのぐらいで終わるのか可視化して).
+        self.progress_bar = ttk.Progressbar(
+            frame, orient="horizontal", mode="determinate",
+            maximum=100.0, value=0.0)
+        self.progress_bar.pack(fill="x", pady=(0, 2))
+        self.progress_label = tk.StringVar(value="進捗 0%")
+        ttk.Label(frame, textvariable=self.progress_label).pack(
+            anchor="w", pady=(0, 4))
+        self._progress_started = None
         self.log = tk.Text(frame, height=10, wrap="word")
         self.log.pack(fill="both", expand=True)
         self.root.after(100, self.poll)
@@ -127,6 +137,22 @@ class RoastMaterialApp:
         self.create_btn.configure(
             state="normal" if (not self.busy and self.selected is not None)
             else "disabled")
+
+    def set_progress(self, percent):
+        """Gauge + ETA from elapsed time (rough, labelled as such)."""
+        import time as _time
+        percent = max(0.0, min(100.0, float(percent)))
+        if self._progress_started is None or percent <= 0:
+            self._progress_started = _time.monotonic()
+        self.progress_bar.configure(value=percent)
+        eta = ""
+        if 1.0 < percent < 100.0:
+            elapsed = _time.monotonic() - self._progress_started
+            remain = elapsed * (100.0 - percent) / percent
+            eta = f"／残り目安 約{remain / 60:.1f}分"
+        elif percent >= 100.0:
+            eta = "／完了"
+        self.progress_label.set(f"進捗 {percent:.0f}%{eta}")
 
     def request_stop(self):
         self.stop.set()
@@ -242,6 +268,8 @@ class RoastMaterialApp:
             return
         self.stop.clear()
         self.set_busy(True)
+        self._progress_started = None
+        self.set_progress(0.0)
         self.status.set("作成中…（スキャン→撮影→出力、全自動）")
         player, players = self.selected, list(self.players)
         scan_result, rofl_path = self.scan_result, self.rofl_path
@@ -267,7 +295,9 @@ class RoastMaterialApp:
                 return produce_material(
                     api, player, players, result, output_dir,
                     progress=lambda line: self.messages.put(("log", line)),
-                    stop=self.stop)
+                    stop=self.stop,
+                    progress_percent=lambda pct: self.messages.put(
+                        ("progress", pct)))
             finally:
                 api.close()
 
@@ -345,9 +375,13 @@ class RoastMaterialApp:
                     self.scan_label.configure(
                         text=f"スキャン完了：{len(data.events)}件のイベント")
                     self.append(self.scan_label.cget("text"))
+                elif tag == "progress":
+                    self.set_progress(data)
                 elif tag == "scan_progress":
                     if data:
                         self.status.set(f"スキャン中… {data[0]:.0f}%")
+                        # Scan is the first 10% of the whole job.
+                        self.set_progress(data[0] * 0.1)
                 elif tag == "scanned":
                     self.scan_result = data
                     self.set_busy(False)
@@ -359,6 +393,7 @@ class RoastMaterialApp:
                     self.append(self.scan_label.cget("text"))
                 elif tag == "produced":
                     self.set_busy(False)
+                    self.set_progress(100.0)
                     msg = (f"酷評素材ができました：{data['kills']}キル"
                            f"{data['deaths']}デス{data['assists']}アシスト／"
                            f"{data['segments']}場面\n"
