@@ -76,9 +76,19 @@ class SlowDepthTests(unittest.TestCase):
         for tier, row, length, kills, target in cases:
             pres = _pres(tier=tier, shot=_shot(length, kills), **row)
             points = pres["speed"]["breakpoints"]
-            self.assertLessEqual(min(_slopes(points)), target + 0.05,
+            # fix56 landing shape: the global minimum is the
+            # hit-stop segment at impact (~0.22-0.33x, deeper
+            # than every tier target but never a freeze), while
+            # the tier depth itself shows at kill+0.2s on the
+            # afterglow rise.
+            self.assertLessEqual(min(_slopes(points)), 0.34,
                                  (tier, row))
-            self.assertGreaterEqual(min(_slopes(points)),
+            self.assertGreaterEqual(min(_slopes(points)), 0.20,
+                                    (tier, row))
+            kill = kills[-1]
+            self.assertLessEqual(_slope_at(points, kill + 12),
+                                 target + 0.11, (tier, row))
+            self.assertGreaterEqual(_slope_at(points, kill + 12),
                                     target - 0.06, (tier, row))
 
     def test_multi_kill_anchors_on_final_kill(self):
@@ -119,9 +129,12 @@ class SlowDepthTests(unittest.TestCase):
         # Minimum segment contains kill + 0.2s.
         minimum = kill + int(SLOW_MIN_OFFSET_SECONDS * FPS)
         self.assertIn(minimum, [p[0] for p in points])
-        self.assertLessEqual(_slope_at(points, minimum), 0.35)
-        self.assertEqual(min(_slopes(points)),
-                         _slope_at(points, minimum))
+        # fix56: by kill+0.2s the afterglow is already rising
+        # (~0.42x); the deepest segment is the hit-stop just
+        # after impact (~0.22x), not the old bowl minimum.
+        self.assertLessEqual(_slope_at(points, minimum), 0.45)
+        self.assertAlmostEqual(min(_slopes(points)), 0.22,
+                               delta=0.05)
         # Exit complete by kill + 1.5s: back above 1.0 (the
         # compensation plateau that keeps the duration fixed),
         # having risen monotonically through the exit window.

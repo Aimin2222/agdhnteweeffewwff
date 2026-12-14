@@ -274,13 +274,12 @@ class AssAndTransitionTest(unittest.TestCase):
         shot = _shot(0, 120)
         doc = production_render.ass_callout_document(
             "KILL", shot, (1920, 1080), 1.2, "/fonts/meiryo.ttc")
-        # fix31 callout: small name-plate only -- ~4% of frame
-        # height (1080 * 0.04 * scale 1.2 ~= 51px), bottom-left
-        # (\an1 + \pos), fade only (no \move slide/pop),
+        # fix56 callout: small name-plate, bottom-centre
+        # (\an2 + \pos), fade only (no \move slide/pop),
         # shown for 1.2s (2.00 -> 3.20).
         self.assertNotIn("\\move(", doc)
-        self.assertIn("\\an1\\pos(48,1032)", doc)
-        self.assertIn("Style: Callout,Meiryo,77,", doc)  # fix43 6%+scale
+        self.assertIn("\\an2\\pos(960,1026)", doc)
+        self.assertIn("Style: Callout,Meiryo,88,", doc)  # 6.8%*scale1.2
         self.assertIn("Dialogue: 0,0:00:02.00,0:00:03.20,", doc)
         self.assertIn("\\fad(", doc)
         self.assertIn("Meiryo", doc)

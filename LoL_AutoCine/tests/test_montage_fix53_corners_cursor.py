@@ -31,7 +31,7 @@ class CornerLiftTests(unittest.TestCase):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": _pres()}, SHOT, size=(640, 360))
-        self.assertIn("vignette=angle=0.343:mode=backward", vf)
+        self.assertIn("vignette=angle=0.407:mode=backward", vf)  # fix56 stronger lift
         # Replay-only no longer forces the lift to 0.
         styles = _replayonly_styles(
             {"shot-001": {"style": "cinematic", "grade": 0.28,

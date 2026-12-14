@@ -114,24 +114,26 @@ class KillLandingTests(unittest.TestCase):
     def test_callout_bigger_bold_outline(self):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080),
                                    scale=1.0)
-        self.assertIn(",81,", doc)  # 7.5% of 1080
-        self.assertIn(",1,4,2,1,", doc)  # border/outline/shadow
+        self.assertIn(",73,", doc)  # fix56: 6.8% of 1080, centred
+        self.assertIn("\\an2\\pos(960,1026)", doc)
+        self.assertIn(",1,4,2,2,", doc)  # border/outline/shadow/centre-align
         pres = _pres()
         self.assertGreaterEqual(pres["callout"]["scale"], 1.05)
 
 
 class ColourTests(unittest.TestCase):
     def test_grade_values(self):
-        self.assertEqual(UNIFIED_GRADE["saturation"], 0.88)
-        self.assertEqual(UNIFIED_GRADE["contrast"], 1.04)
-        # Warm balance stays fix53 neutral-leaning.
+        # fix56 grade: saturation down, contrast up, warmer
+        # balance, lifted shadow floor (0153 blue-grey fix).
+        self.assertEqual(UNIFIED_GRADE["saturation"], 0.84)
+        self.assertEqual(UNIFIED_GRADE["contrast"], 1.06)
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.05, 0.005, -0.06))
+                         (0.10, -0.015, -0.12))
         vf = effect_filter(dict(STYLE), dict(SHOT))
-        self.assertIn("saturation=0.88", vf)
+        self.assertIn("saturation=0.84", vf)
         self.assertIn(
-            "curves=all='0/0.01 0.25/0.235 0.5/0.5 "
-            "0.75/0.765 1/0.99'", vf)
+            "curves=all='0/0.045 0.25/0.255 0.5/0.53 "
+            "0.75/0.785 1/0.99'", vf)
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg needed")
     def test_measured_synthetic_frame(self):

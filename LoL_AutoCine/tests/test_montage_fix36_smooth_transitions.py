@@ -180,11 +180,12 @@ class SceneTransitionTests(unittest.TestCase):
         finale = effect_filter(
             {"style": "clean", "grade": 0., "accent": 0.},
             _shot(3, 0, length=420, finale=True))
-        # Finale fog fade: brightness eases to -0.16 (fix45
-        # dark cap; fix43 was -0.28, tail still near-black) over the FINALE_FADE_FRAMES window, never
-        # true black.
+        # Finale fog fade: brightness eases to -0.12 (fix56
+        # cap; fix45 -0.16 double-darkened corners with the
+        # haze) over the FINALE_FADE_FRAMES window after the
+        # afterglow, never true black.
         start = (420 - FINALE_FADE_FRAMES) / 60
-        self.assertIn(f"-0.16*clip((t-{start:.4f})/"
+        self.assertIn(f"-0.12*clip((t-{start:.4f})/"
                       f"{FINALE_FADE_FRAMES / 60:.4f},0,1)", finale)
         self.assertNotIn("fade=t=out", finale)
 
@@ -194,10 +195,20 @@ class FinaleAudioFadeTests(unittest.TestCase):
         plan = _plan([_shot(0, 0, length=420, finale=True)])
         self.assertEqual(_finale_audio_fade_seconds(plan),
                          FINALE_FADE_FRAMES / FPS)
-        # Short finale: picture fade is n//2 frames, audio mirrors.
-        plan = _plan([_shot(0, 0, length=100, finale=True)])
+        # Short finale with room after the kill: picture fade
+        # is n//2 frames (afterglow already satisfied), audio
+        # mirrors it.
+        plan = _plan([_shot(0, 0, length=100, anchor_at=20,
+                            finale=True)])
         self.assertAlmostEqual(_finale_audio_fade_seconds(plan),
                                50 / FPS, places=3)
+        # Kill near the end: fix56 afterglow (0.4s) pushes the
+        # fade start out, leaving only the minimal fade --
+        # the final kill is never crushed by the fade.
+        plan = _plan([_shot(0, 0, length=120, anchor_at=60,
+                            finale=True)])
+        self.assertAlmostEqual(_finale_audio_fade_seconds(plan),
+                               36 / FPS, places=3)
 
     def test_no_finale_tail_still_eases_out(self):
         plan = _plan([_shot(0, 0), _shot(1, 240)])
@@ -259,7 +270,8 @@ class SyntheticAssembleTests(unittest.TestCase):
                 lambda m: None, draft=True)
             self.assertNotIn("transition_fallback", qa)
             self.assertEqual(qa["transitions"], ["fade", "fade"])
-            self.assertEqual(qa["audio_fade_out_seconds"], 1.0)
+            # fix56 afterglow: fade is 36 frames (0.6s), not 1.0s
+            self.assertEqual(qa["audio_fade_out_seconds"], 0.6)
             # Total duration preserved (3 x 2s) despite xfades.
             self.assertAlmostEqual(qa["video_seconds"], 6.0, delta=0.15)
             before = _rms(candidate, 3.6, 0.8)   # before fade (5.0s)
@@ -279,7 +291,7 @@ class SyntheticAssembleTests(unittest.TestCase):
                 root, names, music, plan, 0.0, FFMPEG, FFPROBE,
                 lambda m: None, draft=True)
             self.assertEqual(qa["assemble_encoder"], "copy")
-            self.assertEqual(qa["audio_fade_out_seconds"], 1.0)
+            self.assertEqual(qa["audio_fade_out_seconds"], 0.6)  # fix56 afterglow
             self.assertAlmostEqual(qa["video_seconds"], 4.0, delta=0.15)
             before = _rms(candidate, 1.8, 0.8)   # fade starts 3.0s
             tail = _rms(candidate, 3.8, 0.2)

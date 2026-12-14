@@ -81,8 +81,10 @@ class SpeedRampTests(unittest.TestCase):
         kill_idx = points.index([120, 120])
         self.assertLessEqual(slopes[kill_idx - 1], 0.7)
         self.assertLess(slopes[kill_idx], 0.7)
-        self.assertLessEqual(min(slopes), 0.55)  # deep slow, shot-length dependent
-        self.assertTrue(all(0.35 <= s <= 1.6 for s in slopes), slopes)
+        # fix56 landing hit-stop: deepest segment ~0.22x,
+        # never a freeze/replay; compensation bounded.
+        self.assertLessEqual(min(slopes), 0.34)
+        self.assertTrue(all(0.20 <= s <= 1.6 for s in slopes), slopes)
         self.assertLess(min(slopes), slopes[0])
         self.assertLess(min(slopes), slopes[-1])
         # Source consumed equals output on each side (sync kept).
@@ -129,7 +131,7 @@ class PresentationBuildTests(unittest.TestCase):
         # rotates, saturation pulled down (no per-scene cycling).
         self.assertEqual(quiet["grade"], hot["grade"])
         self.assertEqual(hot["grade"]["hue"], 0.0)
-        self.assertAlmostEqual(hot["grade"]["saturation"], 0.88)
+        self.assertAlmostEqual(hot["grade"]["saturation"], 0.84)  # fix56
         # Glow base + bright haze on every shot (constant base
         # look); fix50: on the highlight/finale the skill glow
         # boost is kept outside the budget (skill emphasis).
@@ -229,9 +231,9 @@ class PresentationBuildTests(unittest.TestCase):
         # Unified grade fragments: saturation down, warm balance,
         # lifted blacks -- and no hue rotation anywhere.
         self.assertNotIn("hue=h=", vf)
-        self.assertIn("saturation=0.88", vf)
+        self.assertIn("saturation=0.84", vf)  # fix56
         self.assertIn("colorbalance=", vf)
-        self.assertIn("curves=all='0/0.01", vf)
+        self.assertIn("curves=all='0/0.045", vf)  # fix56 lifted blacks
         # Highlight glow (screen blend) + bright haze edges.
         self.assertIn("blend=all_mode=screen", vf)
         self.assertIn("vignette=angle=", vf)
@@ -243,17 +245,17 @@ class PresentationBuildTests(unittest.TestCase):
         self.assertNotIn("0.120*exp(-25*", vf)   # no flash
         self.assertNotIn("rgbashift", vf)         # no chroma
         self.assertNotIn("mod(t-", vf)            # no beat zoom
-        self.assertIn("fontsize=105", vf)         # callout kept, fix54 bigger
+        self.assertIn("fontsize=84", vf)          # callout kept, fix56 a step smaller
         self.assertIn("DOUBLE KILL", vf)
         self.assertIn("0.0900*exp(-(t-2.100000000)", vf)  # fix50 skill glow
-        # Finale tail: 72-frame fog fade (brightness -0.16 max, fix45,
-        # never true black) at the shot end.
+        # Finale tail: fog fade after the fix56 afterglow
+        # (brightness -0.12 max, never true black) at shot end.
         finale = dict(shot, finale_tail=True)
         vf_finale = effect_filter(styles[shot["shot_id"]], finale,
                                   fontfile="/usr/share/fonts/truetype/"
                                            "dejavu/DejaVuSans-Bold.ttf",
                                   size=(1920, 1080))
-        self.assertIn("-0.16*clip((t-2.4000)/1.2000,0,1)", vf_finale)
+        self.assertIn("-0.12*clip((t-2.4000)/1.2000,0,1)", vf_finale)
         self.assertNotIn("fade=t=out:s=144:n=72", vf_finale)
 
 

@@ -139,8 +139,10 @@ class TruncateAlignmentTests(unittest.TestCase):
 
 class ColourTests(unittest.TestCase):
     def test_warmer_balance(self):
+        # fix56: warmer again after 0153 measured blue-grey
+        # (R/B 0.72-0.94); neutral frames land ~1.15.
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.05, 0.005, -0.06))
+                         (0.10, -0.015, -0.12))
 
     def test_weak_haze_back(self):
         shot = {"shot_id": "shot-001", "output_start": 0,

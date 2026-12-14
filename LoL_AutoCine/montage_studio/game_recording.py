@@ -38,16 +38,23 @@ import os
 import time
 
 __all__ = [
+    "DUPLICATE_TARGET_RATIO",
     "GAME_RECORDING_BLOCKERS_JA",
     "GameRecordingSession",
+    "GameRecordingCircuitBreaker",
+    "GameRecordingProbeError",
     "adapt_game_recording_take",
     "build_recording_request",
+    "classify_game_recording_failure",
     "game_recording_enabled",
+    "preserve_failed_webm",
     "probe_game_recording",
     "plan_game_recording_takes",
     "convert_args",
     "GameRecordingError",
     "record_game_take",
+    "retime_eligible",
+    "score_game_recording_take",
     "normalize_recording_path",
     "convert_game_recording",
 ]
@@ -70,6 +77,12 @@ GAME_RECORDING_BLOCKERS_JA = (
 )
 
 _CODECS = frozenset({"webm", "png"})
+
+#: fix56 quality target (Claude 10/10 proposal): a game-side
+#: take should measure duplicate frames below 0.5%.  Recorded
+#: in QA/diagnostics as a target + within-target flag; it is
+#: not (yet) a hard rejection gate on its own.
+DUPLICATE_TARGET_RATIO = 0.005
 
 
 def game_recording_enabled(env=None) -> bool:
@@ -170,7 +183,252 @@ def build_recording_request(path, start, end, *, fps=60,
 
 
 class GameRecordingError(RuntimeError):
-    """Game-side recording failed; caller falls back per take."""
+    """Game-side recording failed; caller falls back per take.
+
+    fix56: carries ``diagnostics`` (wait/completion/output
+    evidence) so a failure never discards what was measured."""
+
+    def __init__(self, message, diagnostics=None):
+        super().__init__(message)
+        self.diagnostics = dict(diagnostics or {})
+
+
+class GameRecordingProbeError(ValueError):
+    """Probe mismatch; ``evidence`` keeps every measured value.
+
+    fix56 (0153): the old probe raised on duration first and
+    threw away frames/fps/codec, so nobody could tell whether
+    the frame count was right and only timestamps stretched
+    (~3.8x) or the frame count itself was ~3.8x.  Subclasses
+    ValueError so existing callers keep working."""
+
+    def __init__(self, message, evidence=None):
+        super().__init__(message)
+        self.evidence = dict(evidence or {})
+        self.diagnostics = {"probe": self.evidence,
+                            "reason": str(message)}
+
+
+def classify_game_recording_failure(reason) -> str:
+    """Stable failure category for the circuit breaker.
+
+    Numbers differ every take (14.55s, 18.69s, ...), so the
+    breaker must compare categories, not raw messages."""
+    text = str(reason or "")
+    if "長さが違います" in text or "duration" in text.lower():
+        return "duration_mismatch"
+    if "フレーム数" in text:
+        return "frame_count_mismatch"
+    if "解像度" in text:
+        return "resolution_mismatch"
+    if "fpsが違います" in text:
+        return "fps_mismatch"
+    if "ffprobe" in text or "probe" in text.lower():
+        return "probe_unreadable"
+    if "終わりません" in text or "timeout" in text.lower():
+        return "timeout"
+    if "変換に失敗" in text:
+        return "convert_failed"
+    if "開始" in text or "無効化" in text:
+        return "start_failed"
+    if "キーフレーム" in text:
+        return "sequence_unavailable"
+    # Unknown: strip digits so repeated same-shape errors match.
+    import re as _re
+    return "other:" + _re.sub(r"[0-9][0-9.,]*", "#", text)[:120]
+
+
+class GameRecordingCircuitBreaker:
+    """Stop wasting takes on a systematically failing path.
+
+    fix56 (0153): 16/16 takes failed for the same reason and
+    every one was retried game-side.  After ``threshold``
+    consecutive failures of the same category in one session
+    the breaker opens and the caller goes straight to the
+    conventional take.  A success (or a different failure
+    category) resets the streak."""
+
+    def __init__(self, threshold=3):
+        self.threshold = max(1, int(threshold))
+        self.consecutive = 0
+        self.category = ""
+        self.last_reason = ""
+        self.open = False
+        self.total_failures = 0
+        self.total_successes = 0
+
+    def record_failure(self, reason) -> bool:
+        """Count one failure; True when the breaker is open."""
+        category = classify_game_recording_failure(reason)
+        if category == self.category:
+            self.consecutive += 1
+        else:
+            self.category = category
+            self.consecutive = 1
+        self.last_reason = str(reason or "")
+        self.total_failures += 1
+        if self.consecutive >= self.threshold:
+            self.open = True
+        return self.open
+
+    def record_success(self):
+        self.consecutive = 0
+        self.category = ""
+        self.last_reason = ""
+        self.total_successes += 1
+        # An open breaker stays open for the session; success
+        # cannot happen while open because takes are skipped.
+
+    @property
+    def diagnostics(self):
+        return {"open": self.open,
+                "threshold": self.threshold,
+                "consecutive_same_reason": self.consecutive,
+                "failure_category": self.category,
+                "last_reason": self.last_reason,
+                "total_failures": self.total_failures,
+                "total_successes": self.total_successes}
+
+
+def preserve_failed_webm(webm):
+    """Keep exactly one failed webm as ``*-game-failed.webm``.
+
+    fix56: the failed file is the evidence that distinguishes
+    stretched timestamps from extra frames; the next take must
+    not overwrite it.  If a preserved file already exists it
+    is kept untouched (the caller deletes the new webm).
+    Returns the preserved path string, or None when there is
+    no non-empty webm to keep."""
+    from pathlib import Path as _Path
+    src = _Path(webm)
+    try:
+        if not src.is_file() or src.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    stem = src.stem
+    if stem.endswith("-game"):
+        failed = src.with_name(stem + "-failed" + src.suffix)
+    else:
+        failed = src.with_name(stem + "-game-failed" + src.suffix)
+    if failed.exists():
+        return str(failed)
+    try:
+        src.rename(failed)
+    except OSError:
+        return None
+    return str(failed)
+
+
+def score_game_recording_take(*, frames=None, expected_frames=None,
+                              fps=None, duplicate_ratio=None,
+                              width=None, height=None,
+                              duration=None, expected_seconds=None,
+                              audio_seconds=None,
+                              retime_applied=False) -> dict:
+    """Self-scorer / quality gate for one game-recorded take.
+
+    fix56 (Claude perfect-10 P0, scoped to what this layer can
+    measure): duplicate frames <0.5%, 60fps CFR, frame count
+    within +/-2% (zero dropped frames), 1920x1080, duration
+    on expectation, A/V length difference recorded (take-level
+    gate <=100ms; the <=20ms final-export gate belongs to the
+    render layer).  Occupancy /
+    HUD / beat / colour are NOT measured here and are recorded
+    as not_measured instead of being guessed.  ``passed`` is
+    the gate verdict; ``regenerate_recommended`` is only true
+    for a measured quality miss a retake could plausibly fix
+    (duplicate frames), never for systematic probe failures
+    (the circuit breaker owns those)."""
+    checks = []
+
+    def check(name, measured, target, passed, weight):
+        checks.append({"name": name, "measured": measured,
+                       "target": target,
+                       "passed": None if passed is None
+                       else bool(passed),
+                       "weight": weight})
+
+    if duplicate_ratio is None:
+        check("duplicate_ratio", None,
+              f"<{DUPLICATE_TARGET_RATIO}", None, 3.0)
+    else:
+        check("duplicate_ratio", duplicate_ratio,
+              f"<{DUPLICATE_TARGET_RATIO}",
+              duplicate_ratio < DUPLICATE_TARGET_RATIO, 3.0)
+    if fps is None:
+        check("fps", None, "60±1", None, 2.0)
+    else:
+        check("fps", fps, "60±1", abs(fps - 60) <= 1.0, 2.0)
+    if frames is None or not expected_frames:
+        check("frames", frames, "expected±2%", None, 2.0)
+    else:
+        check("frames", frames,
+              f"{expected_frames:.0f}±2%",
+              abs(frames - expected_frames)
+              <= max(12, expected_frames * 0.02), 2.0)
+    if width is None or height is None:
+        check("resolution", None, "1920x1080", None, 1.0)
+    else:
+        check("resolution", f"{width}x{height}", "1920x1080",
+              (width, height) == (1920, 1080), 1.0)
+    if duration is None or not expected_seconds:
+        check("duration", duration, "expected±0.35s", None, 1.0)
+    else:
+        check("duration", duration,
+              f"{expected_seconds:.2f}±0.35s",
+              abs(duration - expected_seconds) <= 0.35, 1.0)
+    if audio_seconds is None or duration is None:
+        check("av_length_diff_ms", None, "<=100ms(take)", None, 1.0)
+    else:
+        diff_ms = abs(audio_seconds - duration) * 1000.0
+        check("av_length_diff_ms", round(diff_ms, 3),
+              "<=100ms(take)", diff_ms <= 100.0, 1.0)
+    measured = [c for c in checks if c["passed"] is not None]
+    total_weight = sum(c["weight"] for c in measured)
+    score = (10.0 * sum(c["weight"] for c in measured
+                        if c["passed"]) / total_weight
+             if total_weight else 0.0)
+    failures = [c["name"] for c in measured if not c["passed"]]
+    passed = bool(measured) and not failures
+    return {
+        "score_out_of_10": round(score, 3),
+        "passed": passed,
+        "checks": checks,
+        "failures": failures,
+        "duplicate_target_ratio": DUPLICATE_TARGET_RATIO,
+        "retime_applied": bool(retime_applied),
+        "regenerate_recommended": (
+            not passed and "duplicate_ratio" in failures),
+        "not_measured": ["occupancy", "hud_cursor_residue",
+                         "beat_offset", "colour_luma_saturation",
+                         "kill_visibility"],
+        "basis": "measured_take_qa_only",
+    }
+
+
+def retime_eligible(evidence, *, fps=60) -> bool:
+    """True when only timestamps stretched (fix56 rescue).
+
+    Frame count matches expectation within +/-2% but the
+    container duration is longer than expected: the client
+    rendered frame-stepped at an effective ~15-18fps and
+    stamped wall-clock time.  Repacking frames at 60fps
+    (setpts=N/(60*TB)) restores the intended timing with the
+    first frame still at t=0.  A frame count far from
+    expectation is a different failure and is never rescued."""
+    try:
+        frames = float(evidence["frames"])
+        want = float(evidence["expected_frames"])
+        duration = float(evidence["duration"])
+        expected = float(evidence["expected_seconds"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    if want <= 0 or expected <= 0:
+        return False
+    if abs(frames - want) > want * 0.02:
+        return False
+    return duration > expected + 0.35
 
 
 class GameRecordingSession:
@@ -248,7 +506,10 @@ class GameRecordingSession:
                 status="stop_failed",
                 reason=f"ゲーム側録画の停止失敗: {exc}")
             return False
-        self.diagnostics["status"] = "stopped"
+        # fix56: do not erase finished/timeout evidence.
+        if self.diagnostics.get("status") in (
+                "recording", "not_started", None):
+            self.diagnostics["status"] = "stopped"
         return True
 
     def wait_finished(self, path, *, timeout, stop=None,
@@ -275,17 +536,34 @@ class GameRecordingSession:
         stable = 0
         polls = 0
         basis = ""
+        # fix56: completion evidence must survive failure too.
+        self.diagnostics.update(wait_seconds=0.0, wait_polls=0,
+                                output_bytes=0,
+                                completion_basis="")
         while True:
-            if stop is not None and stop.is_set():
-                raise GameRecordingError("CANCELLED_NO_RETRY")
             elapsed = clock() - started
+            if stop is not None and stop.is_set():
+                self.diagnostics.update(
+                    status="cancelled",
+                    wait_seconds=round(elapsed, 3),
+                    wait_polls=polls,
+                    output_bytes=max(0, last_size),
+                    completion_basis=basis or "cancelled")
+                raise GameRecordingError(
+                    "CANCELLED_NO_RETRY",
+                    diagnostics=self.diagnostics)
             if elapsed > timeout:
                 self.diagnostics.update(
                     status="timeout",
+                    wait_seconds=round(elapsed, 3),
+                    wait_polls=polls,
+                    output_bytes=max(0, last_size),
+                    completion_basis=basis or "timeout",
                     reason=(f"ゲーム側録画が{timeout:.0f}秒以内に"
                             "終わりませんでした"))
                 raise GameRecordingError(
-                    self.diagnostics["reason"])
+                    self.diagnostics["reason"],
+                    diagnostics=self.diagnostics)
             polls += 1
             recording = None
             try:
@@ -306,6 +584,10 @@ class GameRecordingSession:
             else:
                 stable = 0
             last_size = size
+            self.diagnostics.update(
+                wait_seconds=round(elapsed, 3), wait_polls=polls,
+                output_bytes=max(0, size),
+                completion_basis=basis)
             if size > 0 and recording is False and seen_recording:
                 basis = "client_reported_finished"
             elif size > 0 and recording is False and \
@@ -344,10 +626,17 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
                          fps=60, width=1920, height=1080):
     """ffprobe evidence for a game-recorded file, or raise.
 
-    Returns {duration, frames, width, height, codec} when the
-    file really is a full-size ~60fps video of the expected
-    length (tolerance 0.35s / 2% frames); ValueError with a
-    Japanese reason otherwise -- never a guessed pass."""
+    Returns evidence when the file really is a full-size
+    ~60fps video of the expected length (tolerance 0.35s /
+    max(12, 2%) frames).  fix56: (a) every mismatch raises
+    GameRecordingProbeError whose message AND ``evidence``
+    carry duration/frames/fps/codec/resolution plus the
+    expected values -- evidence is never discarded; (b) when
+    frames match within +/-2% and only duration stretched
+    long, the take is accepted with ``retime_required=True``
+    so convert repacks it to 60fps from frame 0.  A frame
+    count far from expectation still fails -- never a
+    guessed pass."""
     import json as _json
     import subprocess as _sp
     from fractions import Fraction as _Frac
@@ -363,10 +652,19 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
          "-show_entries", "format=duration",
          "-of", "json", str(path)],
         capture_output=True, text=True, timeout=300)
+    want_frames = expected * fps
+    base = {"expected_seconds": expected,
+            "expected_frames": want_frames,
+            "expected_fps": fps,
+            "expected_width": width, "expected_height": height,
+            "path": str(path)}
     if proc.returncode:
-        raise ValueError(
+        raise GameRecordingProbeError(
             "ゲーム側録画をffprobeで読めません: "
-            + (proc.stderr or "")[-300:])
+            + (proc.stderr or "")[-300:]
+            + f"（期待 {expected:.2f}秒/約{want_frames:.0f}フレーム"
+              f"/{fps}fps/{width}x{height}）",
+            evidence={**base, "ffprobe_returncode": proc.returncode})
     try:
         info = _json.loads(proc.stdout)
         stream = info["streams"][0]
@@ -375,24 +673,55 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
         w, h = int(stream["width"]), int(stream["height"])
         rate = float(_Frac(stream["avg_frame_rate"]))
     except Exception as exc:
-        raise ValueError(f"ゲーム側録画のprobe結果が不正です: {exc}")
+        raise GameRecordingProbeError(
+            f"ゲーム側録画のprobe結果が不正です: {exc}"
+            f"（期待 {expected:.2f}秒/約{want_frames:.0f}フレーム"
+            f"/{fps}fps/{width}x{height}）",
+            evidence=dict(base)) from exc
+    evidence = {**base,
+                "duration": duration, "frames": frames,
+                "width": w, "height": h, "fps": rate,
+                "codec": stream.get("codec_name"),
+                "duration_ratio": (duration / expected
+                                   if expected else None),
+                "frame_delta": frames - want_frames,
+                "retime_required": False}
+    detail = (f"実測 duration={duration:.2f}秒 frames={frames} "
+              f"fps={rate:.3f} codec={evidence['codec']} "
+              f"{w}x{h}（期待 {expected:.2f}秒/"
+              f"約{want_frames:.0f}フレーム/{fps}fps/"
+              f"{width}x{height}、"
+              f"duration比={evidence['duration_ratio']:.2f}倍）")
     if (w, h) != (width, height):
-        raise ValueError(
-            f"ゲーム側録画の解像度が違います: {w}x{h}（期待 {width}x{height}）")
+        raise GameRecordingProbeError(
+            f"ゲーム側録画の解像度が違います: {w}x{h}"
+            f"（期待 {width}x{height}）。{detail}",
+            evidence=evidence)
     if abs(duration - expected) > 0.35:
-        raise ValueError(
+        if retime_eligible(evidence, fps=fps):
+            # fix56 rescue: frames are right, timestamps
+            # stretched.  Convert repacks from frame 0.
+            evidence.update(
+                retime_required=True,
+                retime_basis="frames_within_2pct_duration_long",
+                retime_target_fps=fps,
+                original_duration=duration,
+                original_fps=rate)
+            return evidence
+        raise GameRecordingProbeError(
             f"ゲーム側録画の長さが違います: {duration:.2f}秒"
-            f"（期待 {expected:.2f}秒）")
-    want_frames = expected * fps
+            f"（期待 {expected:.2f}秒）。{detail}",
+            evidence=evidence)
     if abs(frames - want_frames) > max(12, want_frames * 0.02):
-        raise ValueError(
+        raise GameRecordingProbeError(
             f"ゲーム側録画のフレーム数が違います: {frames}"
-            f"（期待 約{want_frames:.0f}）")
+            f"（期待 約{want_frames:.0f}）。{detail}",
+            evidence=evidence)
     if abs(rate - fps) > 1.0:
-        raise ValueError(f"ゲーム側録画のfpsが違います: {rate}")
-    return {"duration": duration, "frames": frames,
-            "width": w, "height": h, "fps": rate,
-            "codec": stream.get("codec_name")}
+        raise GameRecordingProbeError(
+            f"ゲーム側録画のfpsが違います: {rate}。{detail}",
+            evidence=evidence)
+    return evidence
 
 
 def adapt_game_recording_take(path, ffprobe, *, shot_id,
@@ -448,18 +777,31 @@ def plan_game_recording_takes(requests, root):
             "blockers_ja": GAME_RECORDING_BLOCKERS_JA}
 
 
-def convert_args(ffmpeg, src, dst):
+def convert_args(ffmpeg, src, dst, *, retime=False, fps=60):
     """FFmpeg argv converting a game-recorded webm to the
-    h264 MP4 shape the renderer expects (60fps CFR)."""
-    return [str(ffmpeg), "-hide_banner", "-v", "error",
+    h264 MP4 shape the renderer expects (60fps CFR).
+
+    fix56 retime rescue: ``setpts=N/(60*TB),fps=60`` repacks
+    frames whose timestamps stretched (wall-clock stamps at
+    effective ~16fps) back to 60fps.  Frame N=0 lands at
+    t=0, so the sync point (start frame / kill offset) is
+    preserved exactly; no frames are dropped or invented
+    beyond CFR rounding."""
+    args = [str(ffmpeg), "-hide_banner", "-v", "error",
             "-nostdin", "-n", "-protocol_whitelist",
-            "file,pipe", "-i", str(src), "-an",
+            "file,pipe", "-i", str(src), "-an"]
+    if retime:
+        args += ["-vf", f"setpts=N/({int(fps)}*TB),fps={int(fps)}"]
+    return args + [
             "-r", "60", "-fps_mode", "cfr",
             # fix53: near-lossless intermediate (was CRF16);
             # segments re-encode after this, so do not spend
             # quality here.  Temporary file, size is fine.
             "-c:v", "libx264", "-preset", "veryfast",
             "-crf", "12",
+            # fix56 perfect-10: tag Rec.709 explicitly.
+            "-colorspace", "bt709", "-color_primaries", "bt709",
+            "-color_trc", "bt709",
             "-pix_fmt", "yuv420p", str(dst)]
 
 
@@ -502,6 +844,23 @@ def record_game_take(api, output, start, end, *, stop=None,
                 session.diagnostics.get("reason")
                 or "ゲーム側録画を開始できませんでした")
         session.wait_finished(output, timeout=timeout, stop=stop)
+    except Exception as exc:
+        # fix56: failure keeps wait/completion/output evidence.
+        diag = dict(session.diagnostics)
+        diag["output"] = str(output)
+        diag["expected_seconds"] = duration
+        for key in ("wait_seconds", "completion_basis",
+                    "output_bytes"):
+            diag.setdefault(key, "" if key == "completion_basis"
+                            else 0)
+        if isinstance(exc, GameRecordingError):
+            merged = {**diag, **(exc.diagnostics or {})}
+            merged["output"] = str(output)
+            merged["expected_seconds"] = duration
+            exc.diagnostics = merged
+            raise
+        raise GameRecordingError(str(exc),
+                                 diagnostics=diag) from exc
     finally:
         session.stop()
     diag = dict(session.diagnostics)
@@ -510,17 +869,24 @@ def record_game_take(api, output, start, end, *, stop=None,
     return diag
 
 
-def convert_game_recording(ffmpeg, src, dst, *, runner=None):
-    """Convert a game-recorded webm to renderer MP4, or raise."""
+def convert_game_recording(ffmpeg, src, dst, *, runner=None,
+                           retime=False):
+    """Convert a game-recorded webm to renderer MP4, or raise.
+
+    ``retime=True`` is the fix56 rescue for stretched
+    timestamps (see convert_args)."""
     import subprocess as _sp
     from pathlib import Path as _Path
     run = runner or _sp.run
-    proc = run(convert_args(ffmpeg, src, dst),
+    proc = run(convert_args(ffmpeg, src, dst, retime=retime),
                capture_output=True, text=True, timeout=1200)
     dst_path = _Path(dst)
     if proc.returncode or not dst_path.is_file() or \
             dst_path.stat().st_size <= 0:
         raise GameRecordingError(
             "ゲーム側録画のMP4変換に失敗しました: "
-            + ((getattr(proc, "stderr", "") or "")[-300:]))
+            + ((getattr(proc, "stderr", "") or "")[-300:]),
+            diagnostics={"retime": bool(retime),
+                         "convert_source": str(src),
+                         "convert_destination": str(dst)})
     return str(dst)

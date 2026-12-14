@@ -46,14 +46,15 @@ def _pres():
 
 
 class CloserCameraCalloutTests(unittest.TestCase):
-    def test_callout_seven_half_percent(self):
+    def test_callout_bottom_centre_fix56(self):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080))
-        self.assertIn(",81,", doc)  # fix54: 1080 * 0.075 = 81
+        self.assertIn(",73,", doc)  # fix56: 1080 * 0.068 = 73
+        self.assertIn("\\an2\\pos(960,1026)", doc)
         style = {"style": "cinematic", "grade": 0.28, "accent": 0.0,
                  "callout": True, "presentation": _pres()}
         vf = effect_filter(style, SHOT, fontfile="/tmp/font.ttf",
                            size=(1920, 1080), ass_path="")
-        self.assertIn("fontsize=105", vf)  # fix54 scale>1
+        self.assertIn("fontsize=84", vf)  # fix56 smaller, scale>1
 
     def test_low_angles_raised(self):
         angles = {a["key"]: a for a in extra_angles(
@@ -75,13 +76,13 @@ class WeakerHazeTests(unittest.TestCase):
         self.assertEqual(pres["glow"]["haze"], 0.15)
         self.assertEqual(pres["glow"]["base"], 0.05)
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.05, 0.005, -0.06))
+                         (0.10, -0.015, -0.12))  # fix56 warmer
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04"
-                      ":rm=0.05:gm=0.005:bm=-0.06", vf)
-        self.assertIn("brightness=0", vf)
+        self.assertIn("colorbalance=rs=0.03:gs=-0.01:bs=-0.04"
+                      ":rm=0.10:gm=-0.015:bm=-0.12", vf)
+        self.assertIn("brightness=0.015", vf)  # fix56 lift
 
     def test_replayonly_haze_cut_fix46(self):
         styles = _replayonly_styles({"shot-001": {}})
@@ -158,7 +159,15 @@ class WarpOverlapTests(unittest.TestCase):
         diffs = np.abs(np.diff(frames.astype(np.int16), axis=0)
                        ).mean(axis=1)
         self.assertEqual(count, 288)
-        self.assertLess(float((diffs < 0.5).mean()), 0.02)
+        # fix56 landing hit-stop intentionally holds near-
+        # duplicate frames around the kill (frame 240); outside
+        # that window the warp overlap must still prevent
+        # duplicate pairs at breakpoints.
+        outside = [d for i, d in enumerate(diffs)
+                   if not 228 <= i <= 264]
+        self.assertLess(float((np.array(outside) < 0.5).mean()),
+                        0.02)
+        self.assertLess(float((diffs < 0.5).mean()), 0.05)
 
 
 class FinaleTests(unittest.TestCase):
@@ -179,8 +188,8 @@ class FinaleTests(unittest.TestCase):
                  "effects": {"glint": 0.2}, "presentation": _pres()}
         finale = dict(SHOT, finale_tail=True)
         vf = effect_filter(style, finale, size=(640, 360))
-        self.assertIn("eq=brightness='-0.16*clip(", vf)
-        self.assertIn("color=0x2e2e33", vf)
+        self.assertIn("eq=brightness='-0.12*clip(", vf)  # fix56 fade cap
+        self.assertIn("color=0x3a3a42", vf)  # fix56 lighter fog pad
         vf = effect_filter(style, dict(SHOT, shot_id="shot-002"),
                            size=(640, 360))
         self.assertIn("-0.16*", vf)

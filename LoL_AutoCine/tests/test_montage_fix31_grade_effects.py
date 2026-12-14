@@ -27,7 +27,7 @@ class UnifiedGradeTests(unittest.TestCase):
     def test_grade_identical_every_scene(self):
         grades = [_pres(index=i)["grade"] for i in range(4)]
         self.assertTrue(all(g == grades[0] for g in grades))
-        self.assertEqual(grades[0]["saturation"], 0.88)
+        self.assertEqual(grades[0]["saturation"], 0.84)  # fix56
         self.assertEqual(grades[0]["hue"], 0.0)
         self.assertGreater(grades[0]["balance"][0], 0)   # warm
         self.assertLess(grades[0]["balance"][2], 0)
@@ -36,9 +36,12 @@ class UnifiedGradeTests(unittest.TestCase):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0},
             SHOT, size=(640, 360))
-        self.assertIn("saturation=0.88", vf)
-        self.assertIn("curves=all='0/0.01", vf)
-        self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05", vf)
+        self.assertIn("saturation=0.84", vf)  # fix56 global sat down
+        self.assertIn("curves=all='0/0.045", vf)  # lifted shadow floor
+        self.assertIn("colorbalance=rs=0.03:gs=-0.01:bs=-0.04:rm=0.10", vf)
+        # fix56 background green/yellow desaturated, subject hues lifted
+        self.assertIn("huesaturation=colors=g+y", vf)
+        self.assertIn("huesaturation=colors=r+m:saturation=0.15", vf)
         self.assertNotIn("hue=", vf)
         self.assertNotIn("vignette=angle=0.30", vf)
 
@@ -96,13 +99,13 @@ class GlowCalloutTransitionTests(unittest.TestCase):
              "presentation": pres}, SHOT, size=(640, 360))
         self.assertIn("blend=all_mode=screen:all_opacity=0.0500", vf)
         self.assertIn("curves=all='0/0 0.6/0 1/1'", vf)
-        self.assertIn("vignette=angle=0.343:mode=backward", vf)  # fix53b corner lift
+        self.assertIn("vignette=angle=0.407:mode=backward", vf)  # fix56 stronger corner lift
         self.assertIn("format=gbrp", vf)
 
-    def test_callout_six_percent_bottom_left_no_pop(self):
+    def test_callout_bottom_centre_no_pop_fix56(self):
         doc = ass_callout_document("KILL", SHOT, (1920, 1080), scale=1.0)
-        self.assertIn(",81,", doc)               # fix54: 7.5% of 1080
-        self.assertIn("\\an1\\pos(48,1032)", doc)
+        self.assertIn(",73,", doc)               # fix56: 6.8% of 1080, a step smaller
+        self.assertIn("\\an2\\pos(960,1026)", doc)  # bottom-centre
         self.assertIn("\\fad(250,300)", doc)
         self.assertNotIn("fscx", doc)
         self.assertNotIn("move(", doc)
@@ -143,9 +146,11 @@ class SpeedHillTests(unittest.TestCase):
         self.assertIn([240, 240], points)
         slopes = [(b[1] - a[1]) / (b[0] - a[0])
                   for a, b in zip(points, points[1:])]
-        # Deep slow: minimum ~0.40x just after the kill.
-        self.assertTrue(all(0.35 <= s <= 1.6 for s in slopes), slopes)
-        self.assertAlmostEqual(min(slopes), 0.40, delta=0.05)
+        # fix56 landing: 2-3 frame hit-stop quantises to a
+        # ~0.22-0.33x segment at impact, never a freeze/replay
+        # (slope stays >0), compensation bounded at 1.6x.
+        self.assertTrue(all(0.20 <= s <= 1.6 for s in slopes), slopes)
+        self.assertAlmostEqual(min(slopes), 0.22, delta=0.05)
         kill_index = points.index([240, 240])
         self.assertLess(slopes[kill_index - 1], 0.9)
         self.assertLess(slopes[kill_index], 0.9)

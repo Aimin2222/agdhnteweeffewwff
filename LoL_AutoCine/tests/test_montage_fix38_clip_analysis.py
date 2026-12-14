@@ -71,20 +71,20 @@ class TransitionFogTests(unittest.TestCase):
         finale = dict(SHOT, finale_tail=True)
         vf = effect_filter(style, finale, size=(640, 360))
         self.assertNotIn("fade=t=out", vf)
-        self.assertIn("eq=brightness='-0.16*clip(", vf)
-        self.assertIn("color=0x2e2e33", vf)
+        self.assertIn("eq=brightness='-0.12*clip(", vf)  # fix56 fade cap
+        self.assertIn("color=0x3a3a42", vf)  # fix56 lighter fog pad
         self.assertNotIn("color=black:t=fill[finblack]", vf)
 
 
 class WarmGradeHazeTests(unittest.TestCase):
     def test_warm_balance_recorded_and_rendered(self):
         self.assertEqual(UNIFIED_GRADE["balance"],
-                         (0.05, 0.005, -0.06))
+                         (0.10, -0.015, -0.12))  # fix56 warmer
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": _pres()}, SHOT, size=(640, 360))
-        self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04"
-                      ":rm=0.05:gm=0.005:bm=-0.06", vf)
+        self.assertIn("colorbalance=rs=0.03:gs=-0.01:bs=-0.04"
+                      ":rm=0.10:gm=-0.015:bm=-0.12", vf)
 
     def test_haze_cut_fix46(self):
         pres = _pres()
@@ -92,7 +92,7 @@ class WarmGradeHazeTests(unittest.TestCase):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.28, "accent": 0.0,
              "presentation": pres}, SHOT, size=(640, 360))
-        self.assertIn("vignette=angle=0.343:mode=backward", vf)  # fix53b corner lift
+        self.assertIn("vignette=angle=0.407:mode=backward", vf)  # fix56 corner lift
 
     @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg needed")
     def test_synthetic_frame_warm_corners_not_darkened(self):
@@ -119,7 +119,7 @@ class WarmGradeHazeTests(unittest.TestCase):
                         for y in list(range(20)) + list(range(h - 20, h))
                         for x in list(range(20)) + list(range(w - 20, w))])
         self.assertGreater(centre[0] / centre[2], 0.95)  # fix53 neutral-leaning
-        self.assertAlmostEqual(sum(corners) / sum(centre), 1.27, places=2)  # fix53b haze 0.15, reference 1.18-1.40
+        self.assertAlmostEqual(sum(corners) / sum(centre), 1.42, places=2)  # fix56 stronger corner lift
 
 
 class ReplayOnlyCloserTests(unittest.TestCase):

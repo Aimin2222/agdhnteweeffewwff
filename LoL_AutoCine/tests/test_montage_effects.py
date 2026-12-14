@@ -146,14 +146,17 @@ class EffectFilterTests(unittest.TestCase):
         # contrast.  Fragment checks (not byte-identical) so the
         # grade can be retuned without rewriting this test.
         s = shot()
-        for style, contrast in ((BASE, "1.055200"), (CLEAN, "1.047200"),
-                                (IMPACT, "1.059200")):
+        # fix56 grade values (contrast base 1.06, saturation
+        # 0.84, brightness lift, warmer balance, lifted blacks).
+        for style, contrast in ((BASE, "1.075200"), (CLEAN, "1.067200"),
+                                (IMPACT, "1.079200")):
             vf = effect_filter(style, s)
-            self.assertIn(f"eq=contrast={contrast}:saturation=0.88"
-                          ":brightness=0", vf)
-            self.assertIn("curves=all='0/0.01 0.25/0.235 0.5/0.5 0.75/0.765 1/0.99'", vf)
-            self.assertIn("colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05:gm=0.005"
-                          ":bm=-0.06:rh=0.02:bh=-0.02", vf)
+            self.assertIn(f"eq=contrast={contrast}:saturation=0.84"
+                          ":brightness=0.015", vf)
+            self.assertIn("curves=all='0/0.045 0.25/0.255 0.5/0.53 0.75/0.785 1/0.99'", vf)
+            self.assertIn("colorbalance=rs=0.03:gs=-0.01:bs=-0.04:rm=0.10:gm=-0.015"
+                          ":bm=-0.12:rh=0.05:gh=-0.01:bh=-0.05", vf)
+            self.assertIn("huesaturation=colors=g+y", vf)
             self.assertNotIn("hue=", vf)
         # Cinematic keeps its unsharp + soft anchor pulse; clean has
         # neither; impact keeps the two-frame trailing blend.
@@ -179,7 +182,7 @@ class EffectFilterTests(unittest.TestCase):
             "chroma_leak": "rgbashift=rh=3:bh=-3",
             "flash": "0.120*exp(-25*",
             "focus_blur": "gblur=sigma=2.60",
-            "vignette_fx": "vignette=angle=0.100",
+            "vignette_fx": "vignette=angle=0.060",  # fix56 cap 0.10->0.06
             "glint": "unsharp=lx=5:ly=5:la=0.350",
             "vr_light_leak": "colorize=hue=28:saturation=0.85"
                              ":lightness=0.62:mix=0.048",
@@ -305,13 +308,13 @@ class EffectFilterTests(unittest.TestCase):
         style = dict(CLEAN, effects={"flash": 0.55, "grain": 0.15,
                                      "vignette_fx": 0.2})
         vf = effect_filter(style, s)
-        self.assertIn("eq=contrast=1.047200:saturation=0.88", vf)
+        self.assertIn("eq=contrast=1.067200:saturation=0.84", vf)
         self.assertNotIn("noise=", vf)
         self.assertIn("vignette=angle=", vf)
         self.assertNotIn("exp(-25*", vf)
         # No effects at all must also never touch the events.
         vf = effect_filter(CLEAN, s)
-        self.assertIn("eq=contrast=1.047200:saturation=0.88", vf)
+        self.assertIn("eq=contrast=1.067200:saturation=0.84", vf)
         self.assertNotIn("noise=", vf)
 
     def test_mixed_events_gate_only_on_placed_ones(self):
@@ -353,11 +356,11 @@ class CalloutTests(unittest.TestCase):
         vf = effect_filter(style, s, fontfile="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
         self.assertIn("drawtext=fontfile=", vf)
         self.assertIn("text='DOUBLE KILL'", vf)
-        # Anchor 2.0s, shown 1.2s, name-plate (~6% of the
-        # 1080px frame height = 81px, fix54) at the bottom-left.
+        # Anchor 2.0s, shown 1.2s, name-plate (6.8% of the
+        # 1080px frame height = 73px, fix56) bottom-centre.
         self.assertIn("enable='between(t,2.000,3.200)'", vf)
-        self.assertIn("fontsize=81", vf)  # fix54: 7.5% of 1080
-        self.assertIn("x=48:y=h-th-48", vf)
+        self.assertIn("fontsize=73", vf)  # fix56: 6.8% of 1080
+        self.assertIn("x=(w-tw)/2:y=h-th-54", vf)
 
     def test_callout_off_by_default(self):
         s = shot()

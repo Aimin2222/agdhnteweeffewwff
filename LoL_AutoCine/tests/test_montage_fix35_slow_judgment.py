@@ -205,7 +205,11 @@ class SlowPlacementTests(unittest.TestCase):
                                        min_offset_seconds=offset)
             self.assertIn(anchor, [p[0] for p in points], offset)
             self.assertIn([240, 240], points)
-            self.assertLessEqual(_slope_at(points, anchor), 0.56)
+            # fix56: kill placement (offset 0.2) sits on the
+            # 0.55-0.60x afterglow, quantising to ~0.583x;
+            # pre/linger placements keep the judged 0.50x dip.
+            self.assertLessEqual(_slope_at(points, anchor),
+                                 0.62 if offset == 0.2 else 0.56)
 
 
 class SlowPlanRecordingTests(unittest.TestCase):

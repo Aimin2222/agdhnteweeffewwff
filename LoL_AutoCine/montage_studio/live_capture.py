@@ -973,6 +973,29 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
     with wave.open(str(wav),"rb") as reader:
         audio_seconds=reader.getnframes()/reader.getframerate()
         rate=reader.getframerate()
+    # fix56: duplicate-frame quality target <0.5% recorded
+    # in QA (target + measured verdict, not a hard gate).
+    from .game_recording import (DUPLICATE_TARGET_RATIO,
+                                 score_game_recording_take)
+    dup_ratio=(duplicate_qa or {}).get("duplicate_ratio")
+    # fix56 self-scorer: measured gate + verdict in QA.
+    self_score=score_game_recording_take(
+        frames=frames,expected_frames=n,fps=fps,
+        duplicate_ratio=dup_ratio,
+        width=v.get("width"),height=v.get("height"),
+        duration=frames/FPS,expected_seconds=d,
+        audio_seconds=audio_seconds,
+        retime_applied=bool((probe_evidence or {}).get(
+            "retime_required")) if isinstance(
+                probe_evidence,dict) else False)
+    kill_frames=[int(round((float(k.time)-float(req.start))*FPS))
+                 for k in req.kills]
+    if isinstance(duplicate_qa,dict):
+        duplicate_qa=dict(duplicate_qa)
+        duplicate_qa["duplicate_target_ratio"]=DUPLICATE_TARGET_RATIO
+        duplicate_qa["duplicate_within_target"]=(
+            dup_ratio is not None
+            and dup_ratio<DUPLICATE_TARGET_RATIO)
     return {"status":"PASS_GAME_RECORDING_MEASUREMENT_ONLY",
             "frames":frames,"fps":fps,"expected_frames":n,
             "event_offset_seconds":[0.0]*len(req.kills),
@@ -990,6 +1013,12 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "visual_subject_qa":"NOT_RUN",
             "camera_diagnostics":None,
             "duplicate_qa":duplicate_qa,
+            "duplicate_target_ratio":DUPLICATE_TARGET_RATIO,
+            "duplicate_within_target":(
+                dup_ratio is not None
+                and dup_ratio<DUPLICATE_TARGET_RATIO),
+            "self_score":self_score,
+            "kill_frames_in_take":kill_frames,
             "game_recording_probe":probe_evidence}
 
 
@@ -1008,7 +1037,9 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     conventional take and records the reason.  State
     (sequence, recording, manual camera) is always restored.
     Returns the validate info dict."""
-    from .game_recording import (convert_game_recording,
+    from .game_recording import (classify_game_recording_failure,
+                                 convert_game_recording,
+                                 preserve_failed_webm,
                                  probe_game_recording,
                                  record_game_take)
     from .sequence_capture import (clear_sequence, post_sequence,
@@ -1025,30 +1056,85 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     for partial in (webm,raw,raw.with_suffix(".wav")):
         try:partial.unlink()
         except FileNotFoundError:pass
-    diag=None
+    diag=None;evidence=None;expected=req.expected_frames/FPS
     try:
-        post_sequence(api,sequence)
-        diag=record_game_take(api,str(webm),req.start,req.end,  # fix53: Path rejected every take
-                              stop=stop,progress=progress)
-    finally:
         try:
-            clear_sequence(api)
-        except Exception:
-            pass
-        _restore_manual_camera(api,player,progress)
-    _cancel(stop)
-    expected=req.expected_frames/FPS
-    evidence=probe_game_recording(
-        webm,ffprobe,expected_seconds=expected)
-    convert_game_recording(ffmpeg,webm,raw)
-    audio_info=_write_game_take_wav(
-        raw.with_suffix(".wav"),expected,ffmpeg,recording,sync,
-        req.start,progress)
-    info=_validate_game_take(raw,req,ffmpeg,ffprobe,evidence,
-                             audio_info,progress)
+            post_sequence(api,sequence)
+            diag=record_game_take(api,str(webm),req.start,req.end,  # fix53: Path rejected every take
+                                  stop=stop,progress=progress)
+        finally:
+            try:
+                clear_sequence(api)
+            except Exception:
+                pass
+            _restore_manual_camera(api,player,progress)
+        _cancel(stop)
+        evidence=probe_game_recording(
+            webm,ffprobe,expected_seconds=expected)
+        # fix56: retime rescue only when probe measured
+        # frames-within-2% + stretched duration.
+        retime=bool(evidence.get("retime_required"))
+        convert_game_recording(
+            ffmpeg,webm,raw,
+            **({"retime":True} if retime else {}))
+        audio_info=_write_game_take_wav(
+            raw.with_suffix(".wav"),expected,ffmpeg,recording,sync,
+            req.start,progress)
+        info=_validate_game_take(raw,req,ffmpeg,ffprobe,evidence,
+                                 audio_info,progress)
+    except Exception as exc:
+        # fix56: never discard evidence.  Keep one failed
+        # webm (*-game-failed.webm, never overwritten) and
+        # attach probe + completion diagnostics to the
+        # exception so the fallback record carries them.
+        failed_diag=dict(diag or {})
+        exc_diag=getattr(exc,"diagnostics",None)
+        if isinstance(exc_diag,dict):
+            for key,value in exc_diag.items():
+                failed_diag.setdefault(key,value)
+        probe_evidence=evidence or getattr(exc,"evidence",None)
+        if not probe_evidence and isinstance(exc_diag,dict):
+            probe_evidence=exc_diag.get("probe")
+        if probe_evidence:
+            failed_diag["probe"]=probe_evidence
+            from .game_recording import score_game_recording_take
+            failed_diag["self_score"]=score_game_recording_take(
+                frames=probe_evidence.get("frames"),
+                expected_frames=probe_evidence.get(
+                    "expected_frames"),
+                fps=probe_evidence.get("fps"),
+                width=probe_evidence.get("width"),
+                height=probe_evidence.get("height"),
+                duration=probe_evidence.get("duration"),
+                expected_seconds=probe_evidence.get(
+                    "expected_seconds"))
+        for key in ("wait_seconds","completion_basis",
+                    "output_bytes"):
+            failed_diag.setdefault(
+                key,"" if key=="completion_basis" else 0)
+        failed_webm=preserve_failed_webm(webm)
+        failed_diag.update(
+            status="failed",reason=str(exc),
+            failure_category=classify_game_recording_failure(exc),
+            expected_seconds=expected,
+            expected_frames=req.expected_frames,
+            failed_webm=failed_webm)
+        exc.game_recording_diagnostics=failed_diag
+        raise
     info["sequence_camera"]={"mode":"game_recording",**seq_info}
     diag=dict(diag or {})
+    for key in ("wait_seconds","completion_basis","output_bytes"):
+        diag.setdefault(key,"" if key=="completion_basis" else 0)
     diag.update(status="used",probe=evidence,
+                retime_applied=bool(evidence.get("retime_required")),
+                duplicate_target_ratio=info.get(
+                    "duplicate_target_ratio"),
+                duplicate_within_target=info.get(
+                    "duplicate_within_target"),
+                duplicate_ratio=(info.get("duplicate_qa") or {}).get(
+                    "duplicate_ratio"),
+                self_score=info.get("self_score"),
+                kill_frames_in_take=info.get("kill_frames_in_take"),
                 audio_fallback=audio_info.get("source"))
     info["game_recording"]=diag
     try:
@@ -1056,10 +1142,123 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     except OSError:
         pass
     dup=(info.get("duplicate_qa") or {}).get("duplicate_ratio")
+    if evidence.get("retime_required"):
+        progress(f"{req.shot_id}：ゲーム側録画の長さが伸びていましたが"
+                 f"フレーム数が合っていたため60fpsへ詰め直して"
+                 f"使います（実測{evidence.get('duration')}秒/"
+                 f"{evidence.get('frames')}フレーム、"
+                 f"期待{expected:.2f}秒）")
     progress(f"{req.shot_id}：ゲーム側録画で撮影しました"
              f"（{evidence['frames']}フレーム、"
              f"重複フレーム{dup:.0%}）" if dup is not None else
              f"{req.shot_id}：ゲーム側録画で撮影しました")
+    return info
+
+
+def _record_game_side_scored(api,player,tpl,req,raw,stop,progress,
+                             ffmpeg,ffprobe,trajectory_cache=None,
+                             finale=False,players=None,recording=None,
+                             sync=None,breaker=None,
+                             regen_state=None):
+    """Game-side take + bounded self-score regeneration.
+
+    fix56 (Claude perfect-10 self-scorer, safety-scoped): if
+    the measured self-score fails only on duplicate frames
+    (>=0.5%), retake this shot game-side at most ONCE, at
+    most 3 regenerations per session, never while the
+    circuit breaker is open, and always keep the better of
+    the two takes (first take is backed up and restored if
+    the retake is worse or fails).  No unbounded loop, no
+    systematic-failure retry: probe failures still go
+    straight to the breaker/fallback path."""
+    kwargs=dict(trajectory_cache=trajectory_cache,finale=finale,
+                players=players,recording=recording,sync=sync)
+    info=_record_game_side(api,player,tpl,req,raw,stop,progress,
+                           ffmpeg,ffprobe,**kwargs)
+    score=info.get("self_score") or {}
+    regen={"attempts":1,"kept_attempt":1,
+           "first_score":score.get("score_out_of_10"),
+           "regenerated":False}
+    if isinstance(info.get("game_recording"),dict):
+        info["game_recording"]["regeneration"]=regen
+    if not score.get("regenerate_recommended"):
+        return info
+    if breaker is not None and breaker.open:
+        regen["skipped_reason"]="circuit_breaker_open"
+        return info
+    if stop is not None and stop.is_set():
+        regen["skipped_reason"]="cancelled"
+        return info
+    state=regen_state if isinstance(regen_state,dict) else {}
+    if int(state.get("regenerations",0))>=int(state.get("max",3)):
+        regen["skipped_reason"]="session_regeneration_cap"
+        return info
+    state["regenerations"]=int(state.get("regenerations",0))+1
+    if isinstance(regen_state,dict):
+        regen_state.update(state)
+    backup=raw.with_name(raw.stem+"-game-attempt1.mp4")
+    backup_wav=backup.with_suffix(".wav")
+    for src,dst in ((raw,backup),
+                    (raw.with_suffix(".wav"),backup_wav)):
+        try:dst.unlink()
+        except OSError:pass
+        try:src.replace(dst)
+        except OSError:pass
+    progress(f"{req.shot_id}：ゲーム側録画の自己採点が"
+             f"{score.get('score_out_of_10')}/10"
+             f"（重複フレーム目標0.5%未満に未達）のため、"
+             "このショットだけ1回撮り直します")
+    try:
+        info2=_record_game_side(api,player,tpl,req,raw,stop,
+                                progress,ffmpeg,ffprobe,**kwargs)
+    except Exception as exc:
+        # Restore the first (usable) take; never lose it.
+        for src,dst in ((backup,raw),
+                        (backup_wav,raw.with_suffix(".wav"))):
+            try:dst.unlink()
+            except OSError:pass
+            try:src.replace(dst)
+            except OSError:pass
+        regen.update(attempts=2,regenerated=True,kept_attempt=1,
+                     second_failure=str(exc))
+        if isinstance(info.get("game_recording"),dict):
+            info["game_recording"]["regeneration"]=regen
+        if str(exc)=="CANCELLED_NO_RETRY" or (
+                stop is not None and stop.is_set()):
+            raise
+        progress(f"{req.shot_id}：撮り直しが使えなかったため"
+                 f"最初のゲーム側録画を使います（理由：{exc}）")
+        return info
+    score2=info2.get("self_score") or {}
+    regen.update(attempts=2,regenerated=True,
+                 second_score=score2.get("score_out_of_10"))
+    first_dup=(info.get("duplicate_qa") or {}).get(
+        "duplicate_ratio")
+    second_dup=(info2.get("duplicate_qa") or {}).get(
+        "duplicate_ratio")
+    better=(score2.get("score_out_of_10",0)
+            >score.get("score_out_of_10",0) or (
+                score2.get("score_out_of_10",0)
+                ==score.get("score_out_of_10",0)
+                and second_dup is not None
+                and (first_dup is None or second_dup<first_dup)))
+    if better:
+        regen["kept_attempt"]=2
+        for path in (backup,backup_wav):
+            try:path.unlink()
+            except OSError:pass
+        if isinstance(info2.get("game_recording"),dict):
+            info2["game_recording"]["regeneration"]=regen
+        return info2
+    regen["kept_attempt"]=1
+    for src,dst in ((backup,raw),
+                    (backup_wav,raw.with_suffix(".wav"))):
+        try:dst.unlink()
+        except OSError:pass
+        try:src.replace(dst)
+        except OSError:pass
+    if isinstance(info.get("game_recording"),dict):
+        info["game_recording"]["regeneration"]=regen
     return info
 
 
@@ -1262,11 +1461,18 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     # (lolnam方式, Aimin 2026-12-13).  Per-take failure falls
     # back to conventional capture; outcomes are recorded in
     # each take QA and in session_info for diagnostics.
-    from .game_recording import game_recording_enabled
+    from .game_recording import (GameRecordingCircuitBreaker,
+                                 game_recording_enabled)
     game_primary=game_recording_enabled()
+    # fix56: 3 same-reason failures open the breaker for the
+    # rest of this session (0153 wasted 16 takes).
+    game_breaker=GameRecordingCircuitBreaker(threshold=3)
+    # fix56: bounded self-score regeneration budget/session.
+    game_regen_state={"regenerations":0,"max":3}
     if session_info is not None:
         session_info["game_recording"]={
             "enabled":game_primary,"primary":game_primary,
+            "circuit_breaker":game_breaker.diagnostics,
             "unverified_on_real_machine":True,"takes":{}}
     if game_primary:
         progress("撮影：ゲーム側録画（lolnam方式）を本命にします。"
@@ -1597,16 +1803,41 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 sequence_info={}
                 info=None
                 game_fallback=None
-                if game_primary:
+                if game_primary and game_breaker.open:
+                    # fix56 circuit breaker: same failure 3x in
+                    # this session -- do not waste another take.
+                    game_fallback={
+                        "status":"circuit_open_fallback_to_conventional",
+                        "reason":("ゲーム側録画が同じ理由で"
+                                  f"{game_breaker.consecutive}回続けて"
+                                  "失敗したため、このセッションでは"
+                                  "以降試さず従来方式で撮影します"
+                                  f"（直近：{game_breaker.last_reason}）"),
+                        "circuit_breaker":game_breaker.diagnostics,
+                        "unverified_on_real_machine":True}
+                    progress(f"{req.shot_id}：{game_fallback['reason']}")
+                elif game_primary:
                     try:
-                        info=_record_game_side(
+                        info=_record_game_side_scored(
                             api,player,tpl,req,raw,stop,progress,
                             ffmpeg,ffprobe,
                             trajectory_cache=trajectory_cache,
                             finale=(req.shot_id==last_shot_id),
                             players=roster_players,
                             recording=project.get("recording"),
-                            sync=sync)
+                            sync=sync,breaker=game_breaker,
+                            regen_state=game_regen_state)
+                        regen=(info.get("game_recording") or {}).get(
+                            "regeneration") or {}
+                        if regen.get("second_failure"):
+                            game_breaker.record_failure(
+                                regen["second_failure"])
+                        else:
+                            game_breaker.record_success()
+                        if isinstance(info.get("game_recording"),dict):
+                            info["game_recording"][
+                                "circuit_breaker"]=\
+                                game_breaker.diagnostics
                         _cancel(stop)
                         dup=(info.get("duplicate_qa") or {}).get(
                             "duplicate_ratio")
@@ -1624,13 +1855,34 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                                 stop is not None and stop.is_set()):
                             raise
                         info=None
+                        opened=game_breaker.record_failure(exc)
+                        # fix56: probe/completion/failed-webm
+                        # evidence rides into the fallback record.
                         game_fallback={
                             "status":"fallback_to_conventional",
                             "reason":str(exc),
+                            "circuit_breaker":
+                                game_breaker.diagnostics,
                             "unverified_on_real_machine":True}
+                        exc_diag=getattr(
+                            exc,"game_recording_diagnostics",None)
+                        if isinstance(exc_diag,dict):
+                            for key,value in exc_diag.items():
+                                game_fallback.setdefault(key,value)
+                            game_fallback["status"]=\
+                                "fallback_to_conventional"
+                            game_fallback["reason"]=str(exc)
                         progress(
                             f"{req.shot_id}：ゲーム側録画が使えなかった"
                             f"ため従来方式で撮影します（理由：{exc}）")
+                        if opened:
+                            progress(
+                                "ゲーム側録画：同じ理由の失敗が"
+                                f"{game_breaker.consecutive}回続いた"
+                                "ため、このセッションでは以降"
+                                "ゲーム側録画を試さず従来方式で"
+                                "撮影します")
+                        # *-game-failed.webm is evidence: keep it.
                         for failed in (
                                 raw,raw.with_suffix(".wav"),
                                 raw.with_name(raw.stem+"-game.webm")):
@@ -1787,6 +2039,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 session_info["game_recording"].setdefault(
                     "takes",{})[req.shot_id+suffix]=\
                     info.get("game_recording")
+                session_info["game_recording"][
+                    "circuit_breaker"]=game_breaker.diagnostics
+                session_info["game_recording"][
+                    "regeneration_state"]=dict(game_regen_state)
             info["camera_style"]=req.style
             info["camera_reason"]=req.camera_reason
             if entry.get("label"):

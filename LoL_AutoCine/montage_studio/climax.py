@@ -261,6 +261,14 @@ def beat_summary_text(analysis, section=None, limit=12):
     else:
         lines = [f"BPM {float(analysis.bpm):.1f}"]
     lines[0] += f"／ビート {len(beats)}個（音ハメできる場所）"
+    # fix56: BPM>160 may be double tempo (0153: 200 = eighth
+    # notes at a true 100).  The planner halves it when the
+    # downbeat evidence says so; surface the suspicion here.
+    try:
+        if len(tempo_map) <= 1 and float(analysis.bpm) > 160.0:
+            lines[0] += "／倍テンポ疑い（制作時に半分候補を評価）"
+    except (TypeError, ValueError):
+        pass
     if beats:
         lines.append(f"最初のビート（曲の先頭から）：{_beat_list_text(beats, limit)}")
     if section is not None:

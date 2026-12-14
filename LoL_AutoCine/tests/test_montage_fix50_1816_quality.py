@@ -16,17 +16,21 @@ def shot(sid, start, kills=1, finale=False):
 
 class ColorTests(unittest.TestCase):
     def test_grade_back_from_orange(self):
+        # fix56 re-warmed from the fix50 neutral point after
+        # 0153 measured blue-grey; saturation down, background
+        # hues desaturated in the render chain instead.
         g = presentation.UNIFIED_GRADE
-        self.assertEqual(g["balance"], (0.05, 0.005, -0.06))
-        self.assertEqual(g["saturation"], 0.88)  # fix53
+        self.assertEqual(g["balance"], (0.10, -0.015, -0.12))
+        self.assertEqual(g["saturation"], 0.84)  # fix56
 
     def test_render_chain_mirror(self):
         vf = effect_filter(
             {"style": "cinematic", "grade": 0.38, "accent": 0.34},
             shot("s", 0))
-        self.assertIn("saturation=0.88", vf)
-        self.assertIn("rm=0.05", vf)
-        self.assertIn("bm=-0.06", vf)
+        self.assertIn("saturation=0.84", vf)
+        self.assertIn("rm=0.10", vf)
+        self.assertIn("bm=-0.12", vf)
+        self.assertIn("huesaturation=colors=g+y", vf)
 
 
 class MixedTests(unittest.TestCase):

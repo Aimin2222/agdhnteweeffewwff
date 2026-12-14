@@ -6,7 +6,7 @@ from math import isfinite
 
 import numpy as np
 
-from .planner import PlanError
+from .planner import PlanError, resolve_octave_tempo
 
 
 @dataclass(frozen=True)
@@ -430,6 +430,29 @@ def refine_beat_attacks(pcm, rate, times, window_seconds=0.06):
     return cleaned if len(cleaned) >= 4 else list(times)
 
 
+
+def _octave_correct(times, onset, rate, hop):
+    """Halve a double-tempo beat list using onset strengths.
+
+    Alternating weak off-beats (eighth-note hats at a true
+    ~100 BPM read as 200) support halving; equally strong
+    off-beats keep a genuine fast tempo.  Returns
+    (times, bpm_or_None, record).
+    """
+    if not times:
+        return times, None, {}
+    hz = rate / hop
+    strengths = []
+    for t in times:
+        k = int(round(t * hz))
+        lo, hi = max(0, k - 3), min(len(onset), k + 4)
+        strengths.append(float(onset[lo:hi].max()) if hi > lo else 0.0)
+    record = resolve_octave_tempo(times, (), strengths)
+    if record.get("halved"):
+        return record["beats"], record["chosen_bpm"], record
+    return times, None, record
+
+
 def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
     """Spectral flux and periodicity, with explicit low-confidence refusal.
 
@@ -452,13 +475,22 @@ def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
     times=refine_beat_attacks(y,rate,_steady_beats(onset,rate,hop,win,lag))
     if len(times)<4:
         raise PlanError("fewer than four inferred beats")
+    # fix56 P2: BPM>160 double-tempo judgement on measured
+    # onset strengths (0153 BPM200 suspected eighth notes).
+    times, _octave_bpm, _octave_record = _octave_correct(
+        times, onset, rate, hop)
+    if len(times)<4:
+        raise PlanError("fewer than four inferred beats")
     e=[]
     block=round(rate*.5)
     for i in range(0,len(y),block):
         e.append(float(np.sqrt(np.mean(y[i:i+block]**2))))
     cap=max(1e-5,float(np.percentile(e,90)))
     e=tuple(min(1.,v/cap) for v in e)
-    steady=MusicAnalysis(tuple(times),round(60*hz/lag,3),round(confidence,4),e)
+    steady=MusicAnalysis(
+        tuple(times),
+        round(_octave_bpm,3) if _octave_bpm else round(60*hz/lag,3),
+        round(confidence,4),e)
     # Dynamic tempo: only for tracks long enough for windowed detection.
     # Any failure here falls back to the steady result above, never to a
     # guessed grid.
@@ -488,8 +520,12 @@ def analyze_pcm(pcm, rate: int = 11025) -> MusicAnalysis:
                 if ok:
                     longest=max(segments,key=lambda s:(s[1]-s[0],-s[0]))
                     merged=refine_beat_attacks(y,rate,merged)
+                    merged, _dyn_bpm, _dyn_record = _octave_correct(
+                        merged, onset, rate, hop)
                     return MusicAnalysis(
-                        tuple(merged),round(longest[2],3),min_grid,e,
+                        tuple(merged),
+                        round(_dyn_bpm,3) if _dyn_bpm
+                        else round(longest[2],3),min_grid,e,
                         tempo_map=tuple((round(s0,3),round(bpm,3))
                                         for s0,_s1,bpm,_lag in segments))
         except Exception:

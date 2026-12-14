@@ -139,7 +139,10 @@ class JanettoCameraTests(unittest.TestCase):
         finale = plan["shots"][-1]
         self.assertTrue(finale["finale_tail"])
         tail = (finale["output_end"] - finale["anchor_output"]) / FPS
-        self.assertGreaterEqual(tail, 3.0)
+        # fix54 density + fix56 afterglow: the finale tail is
+        # 1.5s -- 0.4s afterglow plus the fade window -- not
+        # the old 3s+ linger that dragged the ending.
+        self.assertGreaterEqual(tail, 1.5)
 
 
 class VarietyTests(unittest.TestCase):
@@ -175,9 +178,10 @@ class VarietyTests(unittest.TestCase):
         self.assertNotIn("min(-0.16*", out)
         finale = effect_filter(
             style, _shot("shot-004", end=420, finale_tail=True))
-        # Finale mist ease-out over the last 1.2s, capped -0.16 (fix45).
+        # Finale mist ease-out over the last 1.2s, capped
+        # -0.12 (fix56: no double-darkening with the haze).
         self.assertNotIn("fade=", finale)
-        self.assertIn("-0.16*clip((t-5.8000)/1.2000,0,1)", finale)
+        self.assertIn("-0.12*clip((t-5.8000)/1.2000,0,1)", finale)
 
     def test_clean_path_has_no_fade(self):
         style = {"style": "clean", "grade": 0.18, "accent": 0.0}

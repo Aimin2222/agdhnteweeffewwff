@@ -24,7 +24,7 @@ All strengths are scaled from PRESENTATION_INTENSITY below -- the
 single place to turn the whole vocabulary down if it ever feels
 too strong.  The kill moment itself is never covered: speed ramps
 keep the kill frame and both shot endpoints fixed, and the
-callout is small, bottom-left, fade-only.
+callout is small, bottom-centre (fix56), fade-only.
 """
 from __future__ import annotations
 
@@ -165,8 +165,21 @@ TRANSITION_SECONDS = {"hot": 0.25, "medium": 0.20, "quiet": 0.15}
 # the old balance; the midtone balance below is ~1.3x warmer
 # in R/B on synthetic frames, landing near the reference
 # 1.10-1.22.  production_render's colorbalance mirrors it.
-UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.88,
-                 "contrast": 1.04, "balance": (0.05, 0.005, -0.06)}
+# fix56 (0153 harsh reviews + perfect-10 proposals, measured on
+# synthetic frames): the fix54 grade landed R/B 0.72-0.94 (blue-
+# grey) on the snow map with corners at half the centre
+# brightness.  Warm the midtone balance back so a neutral frame
+# lands R/B ~1.15 and a blue-snow frame ~0.92 (the source itself
+# is blue; pushing it to 1.05+ would orange-overshoot neutrals,
+# the fix50 failure), drop global saturation to 0.84 while the
+# render chain desaturates green/yellow background hues by
+# roughly a third and lifts red/magenta subject hues, lift the
+# shadow floor (curves 0/0.045, no crushed blacks) and steepen
+# the S-curve a little for subject/background separation.
+# production_render's eq/curves/colorbalance/huesaturation chain
+# mirrors these values.
+UNIFIED_GRADE = {"name": "unified", "hue": 0.0, "saturation": 0.84,
+                 "contrast": 1.06, "balance": (0.10, -0.015, -0.12)}
 # fix54: other-AI reviews called the colour flat/grey (Claude:
 # saturation index low, midtones heavy and flat; Genspark:
 # saturation fell to olive-grey).  Warm balance stays at the
@@ -191,8 +204,25 @@ def _clamp(value, lo, hi):
     return max(lo, min(hi, float(value)))
 
 
+# fix56 landing profile (perfect-10 proposals, central judgment):
+# on the kill placement the dip is shaped as a landing, not a
+# symmetric bowl -- 0.45x already at kill-150ms, a 2-3 frame
+# hit-stop at impact (0.15-0.25x depending on tier depth; the
+# integer breakpoint map quantises the rendered segment slope to
+# roughly 0.3x), then a 0.55x afterglow at kill+400ms.  A
+# multi-kill whose neighbouring kill is under 2s away shortens
+# the afterglow to 180ms so the next kill is not buried in slow.
+LANDING_APPROACH_SECONDS = 0.15
+LANDING_APPROACH_SPEED = 0.45
+LANDING_HITSTOP_FRAMES = 3
+LANDING_AFTERGLOW_SECONDS = 0.40
+LANDING_AFTERGLOW_SHORT_SECONDS = 0.18
+LANDING_AFTERGLOW_SPEED = 0.55
+
+
 def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
-                      min_offset_seconds=SLOW_MIN_OFFSET_SECONDS):
+                      min_offset_seconds=SLOW_MIN_OFFSET_SECONDS,
+                      neighbour_kill_gap_seconds=None):
     """Piecewise-linear time map for one shot, or None.
 
     Deep selective slow (fix35): playback eases down from the
@@ -280,6 +310,44 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
         x = _clamp(x, 0.0, 1.0)
         return x * x * (3.0 - 2.0 * x)
 
+    # fix56 landing shape, kill placement only; pre-kill and
+    # linger placements keep the judged bowl above unchanged.
+    landing = abs(min_t - SLOW_MIN_OFFSET_SECONDS) < 1e-9
+    try:
+        gap = float(neighbour_kill_gap_seconds) \
+            if neighbour_kill_gap_seconds is not None else None
+    except (TypeError, ValueError):
+        gap = None
+    afterglow_t = (LANDING_AFTERGLOW_SHORT_SECONDS
+                   if gap is not None and gap < 2.0
+                   else LANDING_AFTERGLOW_SECONDS)
+    approach_speed = max(LANDING_APPROACH_SPEED, target)
+    hitstop_speed = max(0.22, target * 0.55)
+    afterglow_speed = min(0.75, max(LANDING_AFTERGLOW_SPEED,
+                                    target + 0.10))
+    landing_controls = (
+        (-0.60, 0.90), (-0.30, 0.62),
+        (-LANDING_APPROACH_SECONDS, approach_speed),
+        (-0.05, approach_speed * 0.85),
+        (0.0, hitstop_speed),
+        (LANDING_HITSTOP_FRAMES / FPS, hitstop_speed),
+        (min_t if afterglow_t > min_t else afterglow_t * 0.6,
+         target),
+        (afterglow_t, afterglow_speed),
+        (0.80, max(0.72, afterglow_speed + 0.20)),
+    )
+
+    def landing_speed(t):
+        points = landing_controls
+        if t <= points[0][0]:
+            return points[0][1]
+        for (t0, v0), (t1, v1) in zip(points, points[1:]):
+            if t <= t1:
+                if t1 <= t0:
+                    return v1
+                return v0 + (v1 - v0) * smooth((t - t0) / (t1 - t0))
+        return points[-1][1]
+
     def speed(t, plateau_pre, plateau_post):
         # t: seconds relative to the kill frame.
         plateau = plateau_pre if t < 0 else plateau_post
@@ -310,6 +378,14 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
                 * smooth(u ** exit_power)
         else:
             value = plateau
+        if landing and -0.60 <= t <= 0.80:
+            shaped = landing_speed(t)
+            if t < 0:
+                value = min(value, shaped)
+            elif t <= afterglow_t:
+                value = shaped
+            else:
+                value = max(value, shaped)
         if t < 0:
             since_start = t + pre_len
             if since_start < 0.45:
@@ -351,7 +427,16 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
     plateau_pre = solve_plateau(0, k)
     plateau_post = solve_plateau(k, n_frames)
     if plateau_pre is None or plateau_post is None:
-        return None
+        if not landing:
+            return None
+        # fix56: the landing shape fixes slow speeds around the
+        # kill, so a short side (kill near the shot end) cannot
+        # balance at any plateau <= 2.5.  Dropping the whole ramp
+        # would lose the slow motion entirely; use the maximum
+        # plateau for recovery and let the per-side rescale below
+        # normalize the consumed length (endpoints stay fixed).
+        plateau_pre = 2.5 if plateau_pre is None else plateau_pre
+        plateau_post = 2.5 if plateau_post is None else plateau_post
 
     # Cumulative source frames; rescale each side so it consumes
     # exactly its own length (kill/endpoints fixed by construction).
@@ -378,6 +463,15 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
     for point in (entry, minimum, exit_done):
         if 6 <= point <= n_frames - 6:
             landmarks.add(point)
+    if landing:
+        # fix56 landing landmarks: approach (-150ms), hit-stop
+        # end (+3 frames) and the afterglow point, so the
+        # rendered piecewise map actually contains the shape.
+        for point in (k - int(round(LANDING_APPROACH_SECONDS * FPS)),
+                      k + LANDING_HITSTOP_FRAMES,
+                      k + int(round(afterglow_t * FPS))):
+            if 6 <= point <= n_frames - 6:
+                landmarks.add(point)
     wanted = set(landmarks)
     wanted.update(range(0, n_frames + 1, 48))
     wanted.update(k + offset for offset in range(-84, 102, 12))
@@ -396,9 +490,16 @@ def speed_breakpoints(n_frames, kill_frame, factor, *, min_speed=None,
     for out_f in out_frames:
         item = [out_f, int(round(cumulative[out_f]))]
         if rounded and item[1] <= rounded[-1][1]:
-            if out_f in landmarks:
+            if landing and out_f == k + LANDING_HITSTOP_FRAMES:
+                # Hit-stop quantisation: 3 output frames advance
+                # the source by exactly 1 frame (0.33x segment),
+                # the deepest the integer map can represent
+                # without replaying a source frame.
+                item[1] = rounded[-1][1] + 1
+            elif out_f in landmarks:
                 return None
-            continue
+            else:
+                continue
         rounded.append(item)
     if rounded[0] != [0, 0] or rounded[-1] != [n_frames, n_frames] \
             or [k, k] not in rounded or len(rounded) > 64:
@@ -681,6 +782,28 @@ def _select_accents(pres, row, *, tier, energy, highlight,
         scores["glow_boost"] = 0.7 + 0.5 * energy \
             + (1.4 if highlight else 0.0)  # fix50 skill emphasis wins budget
     budget = 2 if row.get("is_final") else ACCENT_BUDGET.get(tier, 1)
+    # fix56 rotation (perfect-10: never the same hero pattern on
+    # consecutive shots).  build_presentation is called per shot
+    # without the previous shot's choice (auto_judgment owns the
+    # sequence and is outside this module), so rotation is
+    # deterministic by shot index: the preferred hero cycles
+    # slow -> zoom -> duck and gets a bounded bonus, the
+    # previous shot's preferred hero a bounded penalty.  The
+    # finale is exempt -- it keeps the strongest landing.  This
+    # only reorders close scores; a clearly stronger accent
+    # (e.g. a judged deep slow) still wins.
+    if not row.get("is_final"):
+        try:
+            index = int(row.get("index", 0))
+        except (TypeError, ValueError):
+            index = 0
+        rotation = ("slow", "zoom", "duck")
+        preferred = rotation[index % len(rotation)]
+        previous = rotation[(index - 1) % len(rotation)]
+        if preferred in scores:
+            scores[preferred] += 0.60
+        if previous in scores and previous != preferred:
+            scores[previous] -= 0.60
     ranked = sorted(scores, key=lambda name: (-scores[name], name))
     # fix48: the victim name-plate is the kill marker, not an
     # accent competing for the budget (1610 had no marker at
@@ -791,10 +914,16 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             and PRESENTATION_INTENSITY["speed"] <= 0.01:
         judgment = _slow_not_applied(judgment, "intensity_off")
     if judgment["applied"]:
+        # fix56: nearest neighbouring kill in this shot; a gap
+        # under 2s shortens the landing afterglow (see
+        # speed_breakpoints) so the next kill is not buried.
+        gaps = [abs(frame - ramp_at) / FPS
+                for frame in kill_frames if frame != ramp_at]
         points = speed_breakpoints(
             n_frames, ramp_at, PRESENTATION_INTENSITY["speed"],
             min_speed=judgment["min_speed"],
-            min_offset_seconds=judgment["anchor_offset_seconds"])
+            min_offset_seconds=judgment["anchor_offset_seconds"],
+            neighbour_kill_gap_seconds=min(gaps) if gaps else None)
         if points:
             pres["speed"] = {
                 "breakpoints": points,
@@ -904,14 +1033,18 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         }
 
     # 4. Small name-plate kill callout (auto mode turns it on):
-    # about 4% of frame height, bottom-left, fade only, no pop.
+    # bottom-centre (fix56), fade only, no pop.
     # scale is relative to that base size.
     if PRESENTATION_INTENSITY["callout"] > 0.01 and kill_frames:
         # fix43: base size is 6% of frame height now, so the
         # scale centres on 1.0 instead of pushing past it.
         # fix54: KILL text was thin/small and unreadable over
         # terrain (Claude/Genspark); centre the scale above 1.
-        scale = (1.05 + 0.25 * _clamp(factor, 0.0, 1.0)) \
+        # fix56: external proposals said abolish/minimise the
+        # label; Aimin has not approved abolition, so it stays
+        # but shrinks a step and moves to bottom-centre in the
+        # renderer (away from the chat/HUD corner).
+        scale = (0.95 + 0.20 * _clamp(factor, 0.0, 1.0)) \
             * PRESENTATION_INTENSITY["callout"]
         if callout_scale is not None:
             scale *= _clamp(callout_scale, 0.7, 1.4)

@@ -16,7 +16,8 @@ content, lyrics or genre understanding is claimed (design 4.4).
 from __future__ import annotations
 
 from .direction import EFFECT_DEFAULTS, shot_style, validate_style, with_effects
-from .planner import FPS, PlanError, number
+from .planner import (FPS, PlanError, evaluate_plan_quality,
+                      number, shot_strength)
 from .presentation import build_presentation
 
 AUTO_EFFECTS_NAME = "おまかせ"
@@ -166,16 +167,37 @@ def _apply_rationing(judged):
         bonus = (0.25 if row.get("is_final") else 0.0) + \
             (0.15 if row.get("position") == "opening" else 0.0)
         if "speed" in pres:
+            # fix56: slow is never blanket.  Quiet ordinary
+            # shots are not slow candidates at all (0153 had
+            # slow on 3 of 4 shots); finale/multi/climax keep
+            # eligibility regardless of tier.
+            eligible = (
+                row.get("tier") in (None, "medium", "hot")
+                or row.get("is_final") or row.get("multi_kill")
+                or row.get("climax_aligned"))
             candidates.append((row["score"] + bonus + 0.05,
-                               row, "slow"))
+                               row, "slow", eligible))
         if "beat_motion" in pres:
             candidates.append((row["score"] + bonus,
-                               row, "zoom"))
+                               row, "zoom", True))
     candidates.sort(key=lambda c: -c[0])
-    kept = {(id(row), name)
-            for _score, row, name in candidates[:MAX_RATIONED_ACCENTS]}
+    # Total accents <=3 (fix48) and slow alone <= ceil(n/3):
+    # at most one slow per three shots, strongest scenes first.
+    slow_budget = max(1, len(judged) // 3)
+    kept = set()
+    slow_kept = 0
+    for _score, row, name, eligible in candidates:
+        if not eligible or len(kept) >= MAX_RATIONED_ACCENTS:
+            continue
+        if name == "slow" and slow_kept >= slow_budget:
+            continue
+        kept.add((id(row), name))
+        if name == "slow":
+            slow_kept += 1
     removed = 0
-    for _score, row, name in candidates[MAX_RATIONED_ACCENTS:]:
+    for _score, row, name, _eligible in candidates:
+        if (id(row), name) in kept:
+            continue
         pres = row["presentation"]
         if name == "slow" and "speed" in pres:
             pres.pop("speed", None)
@@ -201,8 +223,9 @@ def _apply_rationing(judged):
         pres["selection"] = selection
         _attach_slow_judgment(row)
     return {"budget": MAX_RATIONED_ACCENTS,
+            "slow_budget": slow_budget,
             "candidates": len(candidates),
-            "kept": min(len(candidates), MAX_RATIONED_ACCENTS),
+            "kept": len(kept),
             "removed": removed}
 
 
@@ -220,6 +243,54 @@ def build_auto_judgment(plan):
     music_section = plan.get("music_section") or {}
     judged = []
     tier_counts = {tier: 0 for tier in TIERS}
+    # fix56 P4 context: relative energy (a uniformly loud song
+    # must not make every shot "hot"), differentiated strength
+    # and the octave-corrected BPM (0153: 200 -> 100) so score,
+    # effects and slow judgement use the musical tempo.
+    _energies = []
+    for _shot in shots:
+        _e = _energy_at(climax_analysis,
+                        number(_shot.get("anchor_output", 0),
+                               "anchor_output") / FPS)
+        _energies.append(0.5 if _e is None else _e)
+    _sorted_e = sorted(_energies)
+    _median_energy = (_sorted_e[len(_sorted_e) // 2]
+                      if _sorted_e else 0.5)
+    _octave = ((plan.get("beat_alignment") or {})
+               .get("octave_tempo") or {})
+    _effective_bpm = (_octave.get("chosen_bpm")
+                      if _octave.get("halved") else None)
+    if not _effective_bpm:
+        # Music BPM may still carry the pre-halving value while
+        # the plan beats are already halved; trust the beats.
+        _bf = plan.get("beat_frames") or []
+        _gaps = sorted(b - a for a, b in zip(_bf, _bf[1:]) if b > a)
+        _raw_bpm = music_analysis.get("bpm")
+        if _gaps and isinstance(_raw_bpm, (int, float)) \
+                and _raw_bpm > 160:
+            _beat_bpm = 60.0 * FPS / _gaps[len(_gaps) // 2]
+            if _beat_bpm < _raw_bpm * 0.65:
+                _effective_bpm = round(_beat_bpm, 3)
+    _strengths = []
+    _prev_kill = None
+    for _i, _shot in enumerate(shots):
+        _events = [e for e in (_shot.get("events") or [])
+                   if isinstance(e, dict)]
+        if isinstance(_shot.get("strength"), (int, float)):
+            _strengths.append(float(_shot["strength"]))
+        else:
+            _strengths.append(shot_strength(
+                [e.get("role") for e in _events],
+                [e.get("match_time") for e in _events
+                 if isinstance(e.get("match_time"), (int, float))],
+                index=_i, total=len(shots),
+                is_finale=_i == len(shots) - 1,
+                prev_kill_time=_prev_kill))
+        _kt = [e["match_time"] for e in _events
+               if e.get("role") == "kill"
+               and isinstance(e.get("match_time"), (int, float))]
+        if _kt:
+            _prev_kill = max(_kt)
     for index, shot in enumerate(shots):
         events = shot.get("events") or []
         roles = [e.get("role") for e in events if isinstance(e, dict)]
@@ -241,13 +312,26 @@ def build_auto_judgment(plan):
         if energy is None:
             energy = 0.5
             energy_source = "neutral_default"
-        bpm = _bpm_at(music_analysis, anchor_seconds)
+        bpm_raw = _bpm_at(music_analysis, anchor_seconds)
+        bpm = _effective_bpm if _effective_bpm else bpm_raw
         bpm_factor = (_clamp01((bpm - 90.0) / 90.0)
                       if bpm is not None else 0.4)
         score = 0.55 * energy + 0.20 * bpm_factor
+        # Relative energy + strength + position ramp: shots in
+        # the same song must discriminate (0153: all "hot",
+        # strength all 2.01).
+        score += 0.18 * (energy - _median_energy)
+        score += max(-0.10, min(0.25,
+                                (_strengths[index] - 2.0) * 0.06))
+        if len(shots) > 1:
+            score += 0.05 * index / (len(shots) - 1)
         reasons = [f"音楽エネルギー {energy:.2f}"]
         if bpm is not None:
             reasons.append(f"BPM {bpm:.0f}")
+        if _effective_bpm and bpm_raw and bpm_raw != bpm:
+            reasons.append(
+                f"倍テンポ補正（検出BPM {bpm_raw:.0f}→{bpm:.0f}）")
+        reasons.append(f"場面強度 {_strengths[index]:.2f}")
         if multi_kill:
             score += 0.18 + 0.04 * min(kill_count - 2, 3)
             reasons.append(f"{kill_count}キルの複数キル")
@@ -297,6 +381,9 @@ def build_auto_judgment(plan):
             "energy_source": energy_source,
             "motion": round(motion, 4) if motion is not None else None,
             "bpm": round(bpm, 3) if bpm is not None else None,
+            "bpm_raw": (round(bpm_raw, 3)
+                        if bpm_raw is not None else None),
+            "strength": _strengths[index],
             "score": score,
             "tier": tier,
             "tier_label": TIER_LABELS[tier],
@@ -319,10 +406,59 @@ def build_auto_judgment(plan):
                            if is_final else "通常の対象ロック"),
             },
         })
-        judged[-1]["presentation"] = build_presentation(
-            shot, judged[-1], plan.get("beat_frames") or (),
+    # fix56 contrast enforcement: never all-hot / all-same.
+    # Hot is capped at half the shots (finale always hot when
+    # it has a kill and is the strongest); weakest hot shots
+    # step down to medium, and with >=4 shots the weakest
+    # ordinary shot steps to quiet so 緩急 actually exists.
+    if len(judged) >= 3:
+        finale_row = judged[-1]
+        if finale_row["kill_count"] >= 1:
+            others = [r["score"] for r in judged[:-1]]
+            if others and finale_row["score"] <= max(others):
+                finale_row["score"] = round(max(others) + 0.05, 4)
+                finale_row["reasons"].append(
+                    "フィナーレを最強に調整")
+            finale_row["tier"] = "hot"
+            finale_row["tier_label"] = TIER_LABELS["hot"]
+        hot_cap = max(1, (len(judged) + 1) // 2)
+        hot_rows = sorted(
+            (r for r in judged if r["tier"] == "hot"
+             and not r["is_final"]),
+            key=lambda r: r["score"])
+        excess = (len(hot_rows) + (1 if finale_row["tier"] == "hot"
+                                   else 0) - hot_cap)
+        for row in hot_rows[:max(0, excess)]:
+            row["tier"] = "medium"
+            row["tier_label"] = TIER_LABELS["medium"]
+            row["reasons"].append("強弱のため中程度に調整")
+        if len(judged) >= 4 and all(
+                r["tier"] != "quiet" for r in judged):
+            weakest = min((r for r in judged if not r["is_final"]),
+                          key=lambda r: r["score"], default=None)
+            if weakest is not None and weakest["tier"] == "medium":
+                weakest["tier"] = "quiet"
+                weakest["tier_label"] = TIER_LABELS["quiet"]
+                weakest["reasons"].append(
+                    "強弱のため静かな接近に調整")
+    tier_counts = {tier: 0 for tier in TIERS}
+    for index, (shot, row) in enumerate(zip(shots, judged)):
+        tier_counts[row["tier"]] += 1
+        row["effects"] = _shot_effects(
+            row["tier"], row["energy"], index,
+            row["multi_kill"], row["is_final"], row["bpm"])
+        # Quiet approach -> kill acceleration input for the
+        # presentation/render layers.
+        row["dynamics"] = {
+            "approach": "quiet" if row["tier"] == "quiet"
+            else "building",
+            "kill_accent": row["tier"],
+            "finale_strongest": bool(row["is_final"]),
+        }
+        row["presentation"] = build_presentation(
+            shot, row, plan.get("beat_frames") or (),
             downbeat_frames=plan.get("downbeat_frames") or ())
-        _attach_slow_judgment(judged[-1])
+        _attach_slow_judgment(row)
     rationing = _apply_rationing(judged)
     slow_count = sum(1 for row in judged
                      if (row.get("slow_judgment") or {}).get("applied"))
@@ -361,6 +497,8 @@ def build_auto_judgment(plan):
             "rationing": rationing,
             "text": summary_text,
         },
+        "quality": evaluate_plan_quality(
+            plan, {"shots": judged}),
         "shots": judged,
     }
 

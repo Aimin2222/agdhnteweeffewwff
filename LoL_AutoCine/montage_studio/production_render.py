@@ -216,6 +216,37 @@ def _expected_size(draft,aspect):
     return _size_for(draft,aspect)
 
 
+def is_highlight_shot(shot):
+    """True for a 見せ場 / finale shot whose 3D footage is the
+    main picture (fix56, 0153 harsh reviews: the normal version
+    was HUD-burned recording with 3D as a <=30% cutaway and the
+    subject at 5-12% of frame height).
+
+    The shot dict carries no explicit highlight flag (that lives
+    in the auto-judgment row, which render never sees), so it is
+    derived from what the shot does carry: the finale tail, a
+    climax-aligned anchor, or a multi-kill (2+ kill events).
+    Explicit flags are honoured when a future plan provides
+    them.  An ordinary single-kill shot is NOT a highlight: it
+    keeps the recording-main accent balance."""
+    if not isinstance(shot,dict):
+        return False
+    if shot.get("finale_tail") or shot.get("climax_aligned") \
+            or shot.get("highlight") \
+            or shot.get("capture_role") in ("highlight","finale"):
+        return True
+    kills=sum(1 for e in shot.get("events") or ()
+              if isinstance(e,dict) and e.get("role")=="kill")
+    return kills>=2
+
+
+# fix56: recording window kept around the kill on a highlight /
+# finale shot.  The 3D camera carries the approach and the
+# linger; the recording only proves the kill itself, briefly.
+HIGHLIGHT_PROTECTED_BEFORE_FRAMES=30   # -0.50s
+HIGHLIGHT_PROTECTED_AFTER_FRAMES=36    # +0.60s
+
+
 def protected_ranges(shot):
     """Keep original gameplay around every paired event.
 
@@ -225,14 +256,25 @@ def protected_ranges(shot):
     the original gameplay footage, and the filmed 3D camera only
     accents the outer parts -- or, on the finale, the long tail
     after the protected window, janetto-style.
+
+    fix56: on a highlight / finale shot the window shrinks to
+    -0.5/+0.6s so the filmed 3D is the main footage there (the
+    crossfade half-width still ends >=0.35s before the kill, so
+    a dissolve never touches the kill moment).  Ordinary shots
+    are unchanged.
     """
     n=shot["output_end"]-shot["output_start"]
+    if is_highlight_shot(shot):
+        before,after=(HIGHLIGHT_PROTECTED_BEFORE_FRAMES,
+                      HIGHLIGHT_PROTECTED_AFTER_FRAMES)
+    else:
+        before,after=72,84
     ranges=[]
     for event in shot["events"]:
         at=event["output_frame"]-shot["output_start"]
         if type(at) is not int or not 0<=at<n:
             raise media.MediaError("event frame outside shot")
-        lo=max(0,at-72);hi=min(n,at+84)
+        lo=max(0,at-before);hi=min(n,at+after)
         if ranges and lo<=ranges[-1][1]:
             ranges[-1]=(ranges[-1][0],max(hi,ranges[-1][1]))
         else:
@@ -305,14 +347,20 @@ def cutaway_ranges(shot):
     finale's long tail is exempt -- that linger is the
     janetto-style ending.  Ranges shrink from the shot edges
     inward, keeping the part adjacent to the protected window,
-    and never below MIN_CUTAWAY_FRAMES."""
+    and never below MIN_CUTAWAY_FRAMES.
+
+    fix56: highlight / finale shots are exempt from the 30%
+    cap and, with their shrunken protected window, the 3D
+    footage is the main picture there (0153: every extracted
+    normal-version frame was HUD recording).  Ordinary shots
+    keep the 30% accent cap exactly as before."""
     n=shot["output_end"]-shot["output_start"]
     keep=protected_ranges(shot); out=[];cursor=0
     for a,b in keep:
         if a-cursor>=MIN_CUTAWAY_FRAMES:out.append((cursor,a))
         cursor=b
     if n-cursor>=MIN_CUTAWAY_FRAMES:out.append((cursor,n))
-    if shot.get("finale_tail"):
+    if is_highlight_shot(shot):
         return out
     cap=int(n*0.30)
     total=sum(b-a for a,b in out)
@@ -330,6 +378,79 @@ def cutaway_ranges(shot):
         else:
             shrunk.append((a,a+keep_len))
     return [(a,b) for a,b in shrunk if b-a>=MIN_CUTAWAY_FRAMES] or out[:1]
+
+
+# fix56 recording crop (0153: HUD/minimap/chat/cursor burned
+# into the recording, subject 5-12% of frame height; Claude P0
+# proposed a ~1.5x crop).  The recording branch is centre-cropped
+# and enlarged so the bottom HUD bar, minimap and most of the
+# chat leave the frame and the subject grows by the zoom factor.
+# The zoom is capped at 1.5x to bound the upscale softness
+# (1920/1.42 = a 1352px-wide source window at 1080p).  The shot
+# carries no subject screen coordinates today, so the crop
+# centre defaults to horizontally centred and slightly above
+# vertical centre (the LoL action sits above the HUD); a future
+# plan may carry subject_center=[x,y] (0..1) or per-event
+# screen_x/screen_y, which are honoured and clamped so the crop
+# window always stays inside the frame.  Vertical (9:16) output
+# already centre-crops hard and is left alone.  The filmed 3D
+# branch is never cropped: its camera already frames the subject
+# (25-35% occupancy target; the 35-45% proposal was rejected
+# centrally as too tight for skill effects).
+RECORDING_CROP_ZOOM=1.42
+RECORDING_CROP_MAX_ZOOM=1.50
+RECORDING_CROP_CENTER=(0.50,0.41)
+
+
+def _recording_crop_center(shot):
+    """Crop centre (x, y) in 0..1 frame fractions for a shot."""
+    def pair(value):
+        if isinstance(value,(list,tuple)) and len(value)==2:
+            try:
+                x,y=float(value[0]),float(value[1])
+            except (TypeError,ValueError):
+                return None
+            if math.isfinite(x) and math.isfinite(y):
+                return (min(1.,max(0.,x)),min(1.,max(0.,y)))
+        return None
+    if isinstance(shot,dict):
+        found=pair(shot.get("subject_center"))
+        if found:
+            return found
+        for event in shot.get("events") or ():
+            if isinstance(event,dict):
+                found=pair((event.get("screen_x"),
+                            event.get("screen_y")))
+                if found:
+                    return found
+    return RECORDING_CROP_CENTER
+
+
+def recording_crop_filter(shot,size,aspect=ASPECT_HORIZONTAL):
+    """Crop+enlarge chain for the recording branch, or "".
+
+    Applied after NORMALIZE (known frame size) and before the
+    trim, so draft and full renders compose identically.  The
+    output is exactly ``size`` again, so every downstream filter
+    (warp, cutaway overlay, effects, callout) is unchanged."""
+    if aspect==ASPECT_VERTICAL:
+        return ""
+    zoom=min(RECORDING_CROP_ZOOM,RECORDING_CROP_MAX_ZOOM)
+    if zoom<=1.01:
+        return ""
+    frac=1.0/zoom
+    cx,cy=_recording_crop_center(shot)
+    # Crop-window origin as a fraction of the available slack,
+    # clamped so the window never leaves the frame.
+    slack=1.0-frac
+    ox=min(1.,max(0.,(cx-frac/2)/slack)) if slack>0 else 0.
+    oy=min(1.,max(0.,(cy-frac/2)/slack)) if slack>0 else 0.
+    return (f",crop=w='trunc(iw*{frac:.4f}/2)*2'"
+            f":h='trunc(ih*{frac:.4f}/2)*2'"
+            f":x='trunc((iw-ow)*{ox:.4f}/2)*2'"
+            f":y='trunc((ih-oh)*{oy:.4f}/2)*2'"
+            f",scale={size[0]}:{size[1]}:flags=lanczos"
+            f",setsar=1,format=yuv420p")
 
 
 def _cutaway_graph(ranges,n):
@@ -607,7 +728,10 @@ def _effect_filters(effects, shot, size):
         # 0.18 -> 0.10 (2113 corners/centre 0.69-0.77; even a
         # manual vignette must not sink the corners).  The auto
         # look brightens edges with haze instead.
-        f.append(f"vignette=angle={min(0.10, 0.5 * k):.3f}")
+        # fix56: cap 0.10 -> 0.06 (vignette ~18% guidance;
+        # 0153 corners were already at half centre brightness,
+        # a manual vignette must not sink them further).
+        f.append(f"vignette=angle={min(0.06, 0.3 * k):.3f}")
     k = e.get("glint")
     if k:
         # Sharpening only; the old contrast/brightness boost
@@ -659,19 +783,25 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
     """ASS document for one big animated kill callout.
 
     Small name-plate callout (2026-12-12 rebuild, lolnam style):
-    about 4% of frame height, bottom-left, wide letter spacing,
-    fade in/out only -- no pop, no slide.  Starts at the kill
-    anchor and is gone after 1.2s.
+    wide letter spacing, fade in/out only -- no pop, no slide.
+    Starts at the kill anchor and is gone after 1.2s.
+
+    fix56: bottom-centre, not bottom-left (0153: the label sat
+    on the chat/HUD corner and never connected to the victim;
+    external proposals to abolish it were not approved by
+    Aimin, so it shrinks a step instead -- 6.8% of frame height
+    at scale 1.0, centred under the action where the eye
+    already is, with its outline/box keeping it readable).
     """
     anchor=shot.get("anchor_output")
     start=(anchor-shot["output_start"])/FPS if anchor is not None else 0.0
     width,height=size
-    fontsize=max(16,int(height*0.075*max(0.5,min(1.4,float(scale)))))  # fix54 bigger KILL text
+    fontsize=max(16,int(height*0.068*max(0.5,min(1.25,float(scale)))))
     if width<height:
-        # Vertical safe zone: above the bottom 24%.
-        x=int(width*0.06); y=int(height*0.74)
+        # Vertical safe zone: above the bottom 24%, centred.
+        x=width//2; y=int(height*0.74)
     else:
-        x=48; y=height-48
+        x=width//2; y=height-max(40,int(height*0.05))
     safe=(str(text).replace("\\","").replace("{","")
           .replace("}","").replace("\n"," ")[:40])
     family=_ass_font_family(fontfile) if fontfile else "sans-serif"
@@ -687,12 +817,12 @@ def ass_callout_document(text, shot, size, scale=1.0, fontfile=None):
         "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
         "MarginV, Encoding\n"
         f"Style: Callout,{family},{fontsize},&H00FFFFFF,&H000000FF,"
-        "&H00000000,&H73000000,-1,0,0,0,100,100,6,0,1,4,2,1,10,10,10,1\n\n"
+        "&H00000000,&H73000000,-1,0,0,0,100,100,6,0,1,4,2,2,10,10,10,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
         "MarginV, Effect, Text\n"
         f"Dialogue: 0,{_ass_time(start)},{_ass_time(start+1.2)},"
-        f"Callout,,0,0,0,,{{\\an1\\pos({x},{y})"
+        f"Callout,,0,0,0,,{{\\an2\\pos({x},{y})"
         f"\\fad(250,300)}}{safe}\n")
 
 
@@ -791,21 +921,22 @@ GRADE_LUT_PRESETS=("warm","greencut","sun")
 
 def _lut_preset_rgb(rgb, preset):
     """One RGB triple through a preset direction (0..1 in/out)."""
-    # curves lift/roll-off shared by all presets
-    rgb=[0.02+0.94*(v**1.04) for v in rgb]
+    # curves lift/roll-off shared by all presets; fix56 shadow
+    # floor 0.045 (no crushed blacks, p5 target 10-20/255)
+    rgb=[0.045+0.915*(v**1.04) for v in rgb]
     if preset=="greencut":
         excess=max(0.0,rgb[1]-max(rgb[0],rgb[2]))
-        rgb=[rgb[0]*1.04+0.005,rgb[1]-0.22*excess,rgb[2]*0.94-0.003]
-        saturation=0.88
+        rgb=[rgb[0]*1.05+0.005,rgb[1]-0.30*excess,rgb[2]*0.92-0.003]
+        saturation=0.84
     elif preset=="sun":
         luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
         glow=max(0.0,luma-0.45)
-        rgb=[rgb[0]*1.06+0.07*glow,rgb[1]*1.02+0.035*glow,
-             rgb[2]*0.89-0.05*glow]
-        saturation=0.90
-    else:  # warm: fix38 unified grade approximation
-        rgb=[rgb[0]*1.02+0.002,rgb[1]*1.001,rgb[2]*0.97-0.002]
-        saturation=0.88  # fix54 mirror of UNIFIED_GRADE
+        rgb=[rgb[0]*1.07+0.07*glow,rgb[1]*1.02+0.035*glow,
+             rgb[2]*0.88-0.05*glow]
+        saturation=0.86
+    else:  # warm: fix56 unified grade approximation
+        rgb=[rgb[0]*1.045+0.003,rgb[1]*0.995,rgb[2]*0.93-0.003]
+        saturation=0.84  # fix56 mirror of UNIFIED_GRADE
     luma=0.299*rgb[0]+0.587*rgb[1]+0.114*rgb[2]
     return [luma+(v-luma)*saturation for v in rgb]
 
@@ -860,7 +991,7 @@ def _ffmpeg_has_filter(ffmpeg, name):
 
 
 def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
-                  lut_path=None):
+                  lut_path=None,ffmpeg=None):
     if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
             or type(shot.get("output_end")) is not int \
             or shot["output_end"]<=shot["output_start"]:
@@ -891,12 +1022,27 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         vf=(f"eq=contrast={1.0+.04*grade:.6f},"
             +_lut3d_filter(lut))
     else:
-        vf=(f"eq=contrast={1.04+.04*grade:.6f}:saturation=0.88"
-            ":brightness=0"
-            ",curves=all='0/0.01 0.25/0.235 0.5/0.5 0.75/0.765 1/0.99'"
-            ",colorbalance=rs=0.03:gs=0:bs=-0.04:rm=0.05:gm=0.005:bm=-0.06:rh=0.02:bh=-0.02")  # fix53 mirror of UNIFIED_GRADE (2113 colour still bad; neutral-leaning)
-        # fix38: warmer balance (19:00 R/B 0.82 -> ~1.1 target;
-        # synthetic R/B multiplier ~1.3x vs the old balance).
+        # fix56 grade (mirror of presentation.UNIFIED_GRADE;
+        # measured on synthetic frames): neutral R/B ~1.15,
+        # blue-snow ~0.92, green/yellow saturation down roughly
+        # a third, red/magenta subject hues up, shadow floor
+        # 0.045 (no crushed blacks), mean luma lifted toward
+        # the 95+-10 target.  huesaturation needs a newer
+        # FFmpeg; when the caller passes the ffmpeg path and
+        # the filter is absent the selective step is skipped
+        # rather than failing the whole render (the eq/curves/
+        # colorbalance core still applies).
+        vf=(f"eq=contrast={1.06+.04*grade:.6f}:saturation=0.84"
+            ":brightness=0.015"
+            ",curves=all='0/0.045 0.25/0.255 0.5/0.53 0.75/0.785 1/0.99'"
+            ",colorbalance=rs=0.03:gs=-0.01:bs=-0.04"
+            ":rm=0.10:gm=-0.015:bm=-0.12"
+            ":rh=0.05:gh=-0.01:bh=-0.05")
+        if ffmpeg is None or _ffmpeg_has_filter(ffmpeg,
+                                                "huesaturation"):
+            vf+=(",huesaturation=colors=g+y:saturation=-0.7"
+                 ",huesaturation=colors=g+y:saturation=-0.7"
+                 ",huesaturation=colors=r+m:saturation=0.15")
     if name!="clean" and accent>0:
         t=(shot["anchor_output"]-shot["output_start"])/FPS
         vf+=f",eq=brightness='{.045*accent:.6f}*max(0,1-abs(t-{t:.9f})/0.16)':eval=frame"
@@ -916,14 +1062,43 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # recorded pres["grade"] is not applied a second time.
     pres=settings.get("presentation") or {}
     beat=pres.get("beat_motion")
-    if beat:
-        # Section-boundary zoom punch only (<=2%, no shake).
-        period=beat["period"]; phase=beat["phase"]
-        pulse=(f"exp(-5*mod(t-{phase:.4f}+{period:.4f},{period:.4f}))")
+    if beat and _event_times(shot):
+        # fix56 kill zoom (perfect-10: in over 120-220ms, no
+        # abrupt punch, no abrupt stop).  The old exp(-5*mod)
+        # pulse jumped to full zoom in one frame at the phase
+        # boundary and repeated every beat; a Gaussian bump
+        # centred on each kill rises from ~2% at kill-150ms to
+        # full at the kill and eases back out symmetrically.
+        pulses=[f"exp(-pow((t-{t:.4f})/0.075,2))"
+                for t in _event_times(shot)]
+        pulse=(pulses[0] if len(pulses)==1 else
+               "max("+",".join(pulses)+")")
         zoom=min(0.05,beat["zoom"])  # fix54 kill landing punch
         vf+=(f",scale=w='{size[0]}*(1+{zoom:.4f}*{pulse})'"
              f":h='{size[1]}*(1+{zoom:.4f}*{pulse})':eval=frame,setsar=1,format=yuv420p"
              f",crop={size[0]}:{size[1]}:x='(iw-ow)/2':y='(ih-oh)/2'")
+    # fix56 landing shake (perfect-10: ~10px, 140ms decay at
+    # impact, paired with the hit-stop slow / kill zoom -- not
+    # stacked on shots where neither landing accent was chosen,
+    # and never the old continuous motion-camera shake).  The
+    # 1.5% crop margin (14px at 1080p) always covers the offset,
+    # so no black edge can appear.
+    if pres and (pres.get("speed") or pres.get("beat_motion")) \
+            and _event_times(shot):
+        amp=10.0*size[1]/1080
+        terms_x=[];terms_y=[]
+        for t in _event_times(shot):
+            gate=f"between(t,{t:.4f},{t+0.14:.4f})"
+            decay=f"exp(-max(0,t-{t:.4f})/0.045)*{gate}"
+            terms_x.append(
+                f"sin(2*PI*19*(t-{t:.4f}))*{amp:.2f}*{decay}")
+            terms_y.append(
+                f"cos(2*PI*17*(t-{t:.4f}))*{amp*0.6:.2f}*{decay}")
+        vf+=(f",crop=w=iw*0.985:h=ih*0.985"
+             f":x='(iw-ow)/2+{'+'.join(terms_x)}'"
+             f":y='(ih-oh)/2+{'+'.join(terms_y)}'"
+             f",scale={size[0]}:{size[1]}:flags=lanczos"
+             f",setsar=1,format=yuv420p")
     # Highlight glow + bright haze (2026-12-12 rebuild): blurred
     # highlights screen-blended at low opacity, a little stronger
     # just after the kill and decaying; haze brightens the frame
@@ -940,7 +1115,9 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 for t in _event_times(shot)]
         pulse=(pulses[0] if len(pulses)==1 else
                "max("+",".join(pulses)+")") if pulses else "0"
-        vf+=(f",vignette=angle={min(0.56,0.32*glow['haze']/0.14):.3f}:mode=backward"  # fix53b haze 0.15 -> angle 0.343 neutral corner lift
+        # fix56: corner lift strengthened (0153 corners at half
+        # centre brightness); haze 0.15 -> angle 0.407.
+        vf+=(f",vignette=angle={min(0.60,0.38*glow['haze']/0.14):.3f}:mode=backward"
              ",format=gbrp,split[glowbase][glowsrc];"
              "[glowsrc]curves=all='0/0 0.6/0 1/1'"
              f",gblur=sigma={sigma:.1f}"
@@ -966,7 +1143,13 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         anchor = shot.get("anchor_output")
         t_anchor = ((anchor - shot["output_start"]) / FPS
                     if isinstance(anchor, int) else n_frames / FPS - 3.0)
-        t0 = max(0.0, t_anchor + 1.0)
+        # fix56: hold the afterglow first (pull-back starts
+        # 0.45s after the anchor, not 1.0s, so a short finale
+        # tail still reads as a linger), shrink less (5%) and
+        # pad with a lighter fog colour -- the old 8% shrink on
+        # near-black padding was half of the finale's crushed
+        # corners (vignette+fade double-darkening).
+        t0 = max(0.0, t_anchor + 0.45)
         dur = max(0.5, n_frames / FPS - t0)
         prog = f"clip((t-{t0:.4f})/{dur:.4f},0,1)"
         smooth = f"({prog}*{prog}*(3-2*{prog}))"
@@ -981,26 +1164,30 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                f"[finbg]scale={size[0]}:{size[1]},setsar=1,format=yuv420p,"
                f"pad={size[0]}:{size[1]}:(ow-iw)/2:(oh-ih)/2:black:eval=frame,"
                f"setsar=1,format=yuv420p,"
-               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x2e2e33:t=fill[finblack];"  # fix38 fog, not black; fix45 lighter (1403 tail lum 0.010)
-               f"[finfg]scale=w='trunc({size[0]}*(1-0.08*{smooth})/2)*2'"
-               f":h='trunc({size[1]}*(1-0.08*{smooth})/2)*2':eval=frame,"
+               f"drawbox=x=0:y=0:w=iw:h=ih:color=0x3a3a42:t=fill[finblack];"  # fix56 lighter fog pad
+               f"[finfg]scale=w='trunc({size[0]}*(1-0.05*{smooth})/2)*2'"
+               f":h='trunc({size[1]}*(1-0.05*{smooth})/2)*2':eval=frame,"
                f"setsar=1,format=yuv420p[finshrunk];"
                f"[finblack][finshrunk]overlay=x='(W-w)/2':y='(H-h)/2'"
                f":eval=frame,setsar=1,format=yuv420p")
     if extra or shot.get("finale_tail"):
         n_frames = shot["output_end"] - shot["output_start"]
         if shot.get("finale_tail") and n_frames > 60:
-            # FINALE_FADE_FRAMES is defined with the audio fade
-            # below; picture and sound share the one length.
-            fade_frames = min(FINALE_FADE_FRAMES, n_frames // 2)
-            # fix38: fog fade, not to black (19:00 near-black
-            # frame).  fix45: cap 0.28 -> 0.16 -- on the dark
-            # 1403 finale scene -0.28 still reached luminance
-            # 0.010 (near-black) and tripped the replay-only
-            # black HOLD.  Same 1.2s as the music fade.
-            vf += (f",eq=brightness='-0.16*clip((t-"
-                   f"{(n_frames-fade_frames)/FPS:.4f})/"
-                   f"{fade_frames/FPS:.4f},0,1)':eval=frame")
+            # fix56 afterglow: the fade never starts until
+            # FINALE_AFTERGLOW_FRAMES (0.4s) after the last kill
+            # (0153/Claude: the final kill was crushed by the
+            # fade, which began ~0.3s after it on a 1.5s tail).
+            # The fade shortens to fit what remains; picture and
+            # the music fade share the window
+            # (_finale_fade_window).  Depth cap -0.16 -> -0.12
+            # so vignette+haze+fade no longer double-darken the
+            # finale corners to near-black.
+            fade_start, fade_frames = _finale_fade_window(
+                shot, n_frames)
+            if fade_frames > 0:
+                vf += (f",eq=brightness='-0.12*clip((t-"
+                       f"{fade_start/FPS:.4f})/"
+                       f"{fade_frames/FPS:.4f},0,1)':eval=frame")
         else:
             try:
                 scene_index = int(str(shot.get("shot_id", "")).split("-")[-1]) - 1
@@ -1021,9 +1208,10 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                        f":eval=frame")
             elif cycle == 2 and n_frames > 36:
                 vf += f",eq=brightness='{dip_out}':eval=frame"
-    # Kill callout: small name-plate, bottom-left, fade only
-    # (2026-12-12 rebuild).  fontfile=None means no font was
-    # found: the callout is skipped, never a production stop.
+    # Kill callout: small name-plate, bottom-centre (fix56),
+    # fade only (2026-12-12 rebuild).  fontfile=None means no
+    # font was found: the callout is skipped, never a
+    # production stop.
     if settings.get("callout") and ass_path:
         fontsdir=str(Path(str(fontfile)).parent) if fontfile else "."
         vf+=(f",subtitles=filename='{_esc_font(ass_path)}'"
@@ -1034,12 +1222,12 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         if text and anchor is not None:
             t=(anchor-shot["output_start"])/FPS
             anim=(settings.get("presentation") or {}).get("callout") or {}
-            scale=max(0.5,min(1.4,float(anim.get("scale",1.0))))
-            fontsize=max(16,int(size[1]*0.075*scale))  # fix54 bigger KILL text
+            scale=max(0.5,min(1.25,float(anim.get("scale",1.0))))
+            fontsize=max(16,int(size[1]*0.068*scale))  # fix56 centred, a step smaller
             if size[0]<size[1]:
-                pos=f"x={int(size[0]*0.06)}:y={int(size[1]*0.74)}-th"
+                pos=f"x=(w-tw)/2:y={int(size[1]*0.74)}-th"
             else:
-                pos="x=48:y=h-th-48"
+                pos=f"x=(w-tw)/2:y=h-th-{max(40,int(size[1]*0.05))}"
             vf+=(f",drawtext=fontfile='{_esc_font(fontfile)}':text='{text}'"
                  f":fontsize={fontsize}:fontcolor=white:borderw=4"
                  f":bordercolor=black:{pos}"
@@ -1175,17 +1363,30 @@ def _warp_audio(label, points, tag):
         out_len = (points[i + 1][0] - points[i][0]) / FPS
         src_len = (points[i + 1][1] - points[i][1]) / FPS
         tempo = src_len / out_len
-        # atempo accepts 0.5..100 per instance; the slow glide can
-        # go below 0.5, so split it into two chained instances.
-        if tempo < 0.5:
-            half = tempo ** 0.5
-            tempo_filter = f"atempo={half:.6f},atempo={half:.6f}"
+        # atempo accepts 0.5..100 per instance; the fix56
+        # hit-stop glide can reach ~0.22, whose square root is
+        # still below 0.5, so chain as many instances as needed
+        # for every factor to stay inside the accepted range.
+        if tempo < 0.5 or tempo > 100.0:
+            import math
+            bound = 0.5 if tempo < 0.5 else 100.0
+            count = max(2, math.ceil(
+                math.log(tempo) / math.log(bound)))
+            factor = tempo ** (1.0 / count)
+            tempo_filter = ",".join(
+                f"atempo={factor:.6f}" for _ in range(count))
         else:
             tempo_filter = f"atempo={tempo:.6f}"
+        # fix56 hit-stop pieces can be 1-3 source frames long;
+        # atempo/concat on such tiny pieces fails with
+        # "Invalid data found when processing input" (measured).
+        # Pad to 0.2s before atempo -- the trailing atrim cuts
+        # back to exactly out_len, so sync is unchanged.
         parts.append(
             f"[{tag}s{i}]atrim=start={points[i][1] / FPS:.6f}"
             f":end={points[i + 1][1] / FPS:.6f},asetpts=PTS-STARTPTS,"
-            f"{tempo_filter},aresample=48000:async=1:first_pts=0,"
+            f"apad=whole_dur=0.2,{tempo_filter},"
+            f"aresample=48000:async=1:first_pts=0,"
             f"apad,atrim=duration={out_len:.6f},"
             f"asetpts=PTS-STARTPTS[{tag}p{i}]")
     concat_in = "".join(f"[{tag}p{i}]" for i in range(pieces))
@@ -1518,7 +1719,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
         graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawv];"
         graph+=_warp_video("rawv",points,"v",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawv]null[v];"
-        graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
+        graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None,ffmpeg=ffmpeg)+"[outv];"
         graph+=(f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                 f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
         graph+=_warp_audio("rawa",points,"outa") if points else "[rawa]anull[outa]" 
@@ -1540,7 +1741,12 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
     # the protected kill window (kill moment stays on the
     # actual-match recording).  Replay-only (source None)
     # remains all-3D above.
-    graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];"
+    # fix56: crop/enlarge the recording branch (HUD out of
+    # frame, subject bigger); the filmed 3D branch below keeps
+    # its own framing.  Recording-only shots get the same crop.
+    graph=(f"[0:v:0]{normalize}"
+           f"{recording_crop_filter(shot,size,aspect)}"
+           f",trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];")
     graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
     if use_camera:
         capture=media.local_file(capture)
@@ -1556,7 +1762,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
             graph+="[game]null[v];"
         start="[v]"
     else:start="[game]"
-    graph+=start+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None)+"[outv];"
+    graph+=start+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None,ffmpeg=ffmpeg)+"[outv];"
     if source_has_audio:
         graph+=(f"[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                 f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
@@ -1809,7 +2015,12 @@ def _music_presentation(plan):
         if not pres:
             return None, []
         energy = pres.get("energy", 0.5)
-        level = 0.32 * (0.72 + 0.5 * energy)
+        # fix56: wider energy envelope (0153 LRA measured
+        # 2.2LU, target >=6LU).  Quiet sections sit ~7dB under
+        # the climax instead of ~4.5dB; the landing dips below
+        # add the short-term contrast.  loudnorm still targets
+        # -14LUFS / -1dBTP on the final mix.
+        level = 0.32 * (0.58 + 0.68 * energy)
         end = shot["output_end"] / FPS
         envelope.append((end, level))
         for event in pres.get("audio_events") or []:
@@ -1821,6 +2032,17 @@ def _music_presentation(plan):
                 duck_factors.append(
                     f"(1-{depth:.3f}*exp(-pow((t-{t - 0.03:.4f})"
                     f"/{width:.3f},2)))")
+                # fix56 landing 音抜き (perfect-10: -6..-10dB
+                # from kill-150ms, full level back at the kill;
+                # the lowpass twin is _music_lowpass_dip_filter).
+                # A sine window over [kill-0.15, kill] peaks at
+                # kill-75ms; combined with the duck above the
+                # deepest point is roughly -8dB and the factor
+                # is exactly 1 at the kill frame.  This replaces
+                # any kill SFX, which stays banned.
+                duck_factors.append(
+                    f"if(between(t,{t - 0.15:.4f},{t:.4f}),"
+                    f"1-0.55*sin(PI*(t-{t - 0.15:.4f})/0.15),1)")
             # Kill SFX removed (Aimin 2026-12-12): ducking stays,
             # synthesized impact sounds are never mixed.
     if not envelope:
@@ -1829,19 +2051,81 @@ def _music_presentation(plan):
     for end, level in reversed(envelope[:-1]):
         expr = f"if(lt(t,{end:.4f}),{level:.4f},{expr})"
     if duck_factors:
-        expr = f"({expr})*" + "*".join(duck_factors[:32])
+        expr = f"({expr})*" + "*".join(duck_factors[:64])
     return expr, sfx[:24]
 
 
+def _music_lowpass_dip_filter(plan):
+    """Lowpass twin of the landing 音抜き, or "".
+
+    fix56 (perfect-10): from kill-150ms the music is lowpassed
+    at 800Hz and restored at the kill, together with the
+    -6..-10dB volume dip in _music_presentation.  No kill SFX
+    is ever added.  Auto plans only (audio_events with a judged
+    duck depth); manual plans keep the constant mix.  The
+    enable windows are the same [kill-0.15, kill] span as the
+    volume dip, so the muffle is already under the dip when it
+    switches and lifts exactly on the impact."""
+    judgment = plan.get("auto_judgment") or {}
+    rows = judgment.get("shots") or []
+    if len(rows) != len(plan.get("shots") or []):
+        return ""
+    windows = []
+    for row in rows:
+        pres = row.get("presentation") or {}
+        for event in pres.get("audio_events") or []:
+            if event.get("depth", 0) > 0.01:
+                t = float(event["time"])
+                windows.append(
+                    f"between(t,{max(0., t - 0.15):.4f},{t:.4f})")
+    if not windows:
+        return ""
+    return (",lowpass=f=800:enable='"
+            + "+".join(windows[:32]) + "'")
+
+
 # Finale fade-out length shared by picture and sound (fix36-B,
-# Aimin: "最後フェードアウトするなら音楽も合わせて").  The
-# picture side is effect_filter's finale fade: min(72, n//2)
-# frames on a finale_tail shot.  The audio side mirrors it
-# exactly so music and game audio reach silence on the same
-# frame the picture reaches black; a plan without a finale
+# Aimin: "最後フェードアウトするなら音楽も合わせて").
+# fix56: the fade starts no earlier than FINALE_AFTERGLOW_FRAMES
+# after the last kill and shortens to fit the remaining tail,
+# so the final kill is never crushed by the fade (0153).  The
+# audio side mirrors the same window; a plan without a finale
 # tail (manual / truncated) still ends on the same 1.2s ease
 # instead of cutting the music mid-phrase.
 FINALE_FADE_FRAMES=72
+FINALE_AFTERGLOW_FRAMES=24  # 0.40s of afterglow before fading
+
+
+def _finale_fade_window(shot, n_frames):
+    """(fade_start_frame, fade_frames) within a finale shot.
+
+    Segment-local frames.  The fade would normally occupy the
+    last FINALE_FADE_FRAMES; if that would start before the
+    afterglow point (last kill + 0.4s), it starts there instead
+    and is correspondingly shorter.  A degenerate tail shorter
+    than the afterglow keeps a minimal 12-frame fade at the
+    very end (the planner owns giving the finale a real tail;
+    render never invents frames)."""
+    n = int(n_frames)
+    if n <= 60:
+        return n, 0
+    last_kill = None
+    start = shot.get("output_start", 0) if isinstance(shot, dict) else 0
+    for event in (shot.get("events") or ()) if isinstance(shot, dict) else ():
+        if isinstance(event, dict) \
+                and type(event.get("output_frame")) is int:
+            at = event["output_frame"] - start
+            if last_kill is None or at > last_kill:
+                last_kill = at
+    if last_kill is None and isinstance(shot, dict) \
+            and type(shot.get("anchor_output")) is int:
+        last_kill = shot["anchor_output"] - start
+    fade_start = n - min(FINALE_FADE_FRAMES, n // 2)
+    if last_kill is not None:
+        fade_start = max(fade_start,
+                         last_kill + FINALE_AFTERGLOW_FRAMES)
+    fade_start = min(fade_start, n - 12)
+    return fade_start, n - fade_start
 
 
 def _finale_audio_fade_seconds(plan):
@@ -1855,7 +2139,8 @@ def _finale_audio_fade_seconds(plan):
     except (KeyError,IndexError,TypeError):
         return 0.0
     if last.get("finale_tail") and n>60:
-        fade=min(FINALE_FADE_FRAMES,n//2)/FPS
+        # fix56: mirror the picture afterglow window exactly.
+        fade=_finale_fade_window(last,n)[1]/FPS
     else:
         fade=FINALE_FADE_FRAMES/FPS
     fade=min(fade,total/2)
@@ -1943,7 +2228,8 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
         parts=["[0:a]aresample=48000,aformat=channel_layouts=stereo,"
                f"volume='{media.game_audio_volume_expr(plan['shots'])}':eval=frame[g]",
                f"[1:a]aresample=48000,aformat=channel_layouts=stereo,atrim=duration={d},"
-               f"asetpts=PTS-STARTPTS,volume='{music_expr}':eval=frame[m]"]
+               f"asetpts=PTS-STARTPTS,volume='{music_expr}':eval=frame"
+               f"{_music_lowpass_dip_filter(plan)}[m]"]
         labels=["[g]","[m]"]
         parts.append("".join(labels)
                      +f"amix=inputs={len(labels)}:duration=first"
@@ -2163,7 +2449,8 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
         parts.append(f"[{music_index}:a]aresample=48000,"
                      f"aformat=channel_layouts=stereo,"
                      f"atrim=duration={d},asetpts=PTS-STARTPTS,"
-                     f"volume='{music_expr}':eval=frame[m]")
+                     f"volume='{music_expr}':eval=frame"
+                     f"{_music_lowpass_dip_filter(plan)}[m]")
     labels=["[g]","[m]"]
     # fix36-B: music + game audio fade out with the finale
     # picture fade (xfade path, same as concat).
@@ -2258,6 +2545,127 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     return candidate,qa
 
 
+# fix56 self-scorer, first step (perfect-10 P0): record the
+# measurable quality facts into the QA diagnostics and judge
+# pass/fail against the central targets.  What can be derived
+# from the plan + assemble QA without an extra decode pass is
+# measured here (highlight 3D share, finale afterglow, kill
+# gaps, loudness); pixel/audio measurements that need a decode
+# (mean luma, saturation, LRA, duplicate-frame ratio of the
+# finished file, HUD residue, occupancy) are recorded as
+# NOT_MEASURED with their targets, never invented.  There is
+# deliberately no regeneration loop in assemble: re-joining the
+# same segments cannot change any of these numbers -- a failed
+# gate needs a re-plan / re-film decision upstream (max 3
+# attempts there), which is the next step, not a silent retry
+# here.  The gate never stops production by itself.
+QUALITY_TARGETS={
+    "highlight_3d_share_min":0.50,
+    "finale_afterglow_seconds_min":0.30,
+    "duplicate_frame_ratio_max":0.005,
+    "mean_luma":[85,105],
+    "saturation_index":[0.35,0.45],
+    "r_b_ratio":[1.05,1.15],
+    "lra_lu_min":6.0,
+    "loudness_lufs":[-15.0,-13.0],
+    "subject_occupancy":[0.25,0.35],
+}
+
+
+def _quality_diagnostics(plan,qa):
+    """Plan/QA-derived measurements for the self-scorer."""
+    shots=plan.get("shots") or [] if isinstance(plan,dict) else []
+    rows=[]
+    kill_frames=[]
+    for shot in shots:
+        try:
+            n=shot["output_end"]-shot["output_start"]
+            ranges=cutaway_ranges(shot)
+        except Exception:
+            continue
+        share=(sum(b-a for a,b in ranges)/n) if n>0 else 0.
+        rows.append({
+            "shot_id":shot.get("shot_id"),
+            "highlight":is_highlight_shot(shot),
+            "cutaway_3d_share":round(share,4),
+            "recording_crop_zoom":RECORDING_CROP_ZOOM,
+        })
+        for event in shot.get("events") or ():
+            if isinstance(event,dict) \
+                    and event.get("role")=="kill" \
+                    and type(event.get("output_frame")) is int:
+                kill_frames.append(event["output_frame"])
+    kill_frames.sort()
+    gaps=[round((b-a)/FPS,3)
+          for a,b in zip(kill_frames,kill_frames[1:])]
+    afterglow=None
+    if shots and isinstance(shots[-1],dict) \
+            and shots[-1].get("finale_tail"):
+        last=shots[-1]
+        n=last["output_end"]-last["output_start"]
+        fade_start,_=_finale_fade_window(last,n)
+        kills=[e["output_frame"]-last["output_start"]
+               for e in last.get("events") or ()
+               if isinstance(e,dict)
+               and type(e.get("output_frame")) is int]
+        if kills:
+            afterglow=round((fade_start-max(kills))/FPS,3)
+    return {
+        "targets":dict(QUALITY_TARGETS),
+        "shots":rows,
+        "kill_gap_seconds":gaps,
+        "finale_afterglow_seconds":afterglow,
+        "loudness_lufs":(qa or {}).get("loudness_lufs"),
+        "not_measured":["mean_luma","saturation_index","r_b_ratio",
+                        "lra_lu","duplicate_frame_ratio",
+                        "hud_residue","subject_occupancy"],
+    }
+
+
+def _quality_gate(plan,qa):
+    """Pass/fail judgment over _quality_diagnostics.
+
+    Only measured facts are judged; NOT_MEASURED items are
+    listed, never passed by default.  ``passed`` is True only
+    when every measured check passes (unmeasured items do not
+    fail the gate, but ``complete`` stays False until a decode
+    measurement pass exists)."""
+    diag=_quality_diagnostics(plan,qa)
+    checks=[]
+    for row in diag["shots"]:
+        if row["highlight"]:
+            checks.append({
+                "name":f"highlight_3d_share:{row['shot_id']}",
+                "value":row["cutaway_3d_share"],
+                "target":QUALITY_TARGETS["highlight_3d_share_min"],
+                "passed":row["cutaway_3d_share"]
+                    >=QUALITY_TARGETS["highlight_3d_share_min"],
+            })
+    if diag["finale_afterglow_seconds"] is not None:
+        checks.append({
+            "name":"finale_afterglow_seconds",
+            "value":diag["finale_afterglow_seconds"],
+            "target":QUALITY_TARGETS[
+                "finale_afterglow_seconds_min"],
+            "passed":diag["finale_afterglow_seconds"]
+                >=QUALITY_TARGETS["finale_afterglow_seconds_min"],
+        })
+    loud=diag["loudness_lufs"]
+    if isinstance(loud,(int,float)):
+        lo,hi=QUALITY_TARGETS["loudness_lufs"]
+        checks.append({
+            "name":"loudness_lufs","value":loud,
+            "target":[lo,hi],"passed":lo<=loud<=hi})
+    return {
+        "passed":all(c["passed"] for c in checks),
+        "complete":False,
+        "checks":checks,
+        "not_measured":diag["not_measured"],
+        "diagnostics":diag,
+        "regeneration":"not_attempted_in_assemble",
+    }
+
+
 def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None):
     """Join segments; xfade variety in auto mode, concat otherwise.
 
@@ -2294,5 +2702,16 @@ def assemble(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,
     if selection:
         qa["ffmpeg_selection"]=selection
     qa["grade_lut"]=find_grade_lut()
+    # fix56 self-scorer record (diagnostics + pass/fail; see
+    # _quality_gate).  Recording only: a failed gate does not
+    # stop or silently regenerate the production here.
+    try:
+        qa["quality_gate"]=_quality_gate(plan,qa)
+    except Exception:
+        qa["quality_gate"]={"passed":False,"complete":False,
+                            "checks":[],
+                            "not_measured":["quality_gate_error"],
+                            "regeneration":
+                                "not_attempted_in_assemble"}
     return candidate,qa
 
