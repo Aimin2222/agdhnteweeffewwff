@@ -994,14 +994,23 @@ def _capture_record(root,captures):
     return result
 
 
+_CAPTURE_QA_STATUSES=("PASS_CAPTURE_MEASUREMENT_ONLY",
+                      "PASS_GAME_RECORDING_MEASUREMENT_ONLY")
+
+
 def _verify_capture_entries(root,entries,ids):
     if not isinstance(entries,dict) or not set(entries)<=set(ids):raise PlanError("撮影履歴が不正")
     for sid,row in entries.items():
+        # fix58: game-side recording takes carry their own QA
+        # status; accepting only the conventional one killed the
+        # first all-game-recording production (1013) after filming.
         if (row.get("video")!=sid+"-capture.mp4" or row.get("audio")!=sid+"-capture.wav" or
-            row.get("qa",{}).get("status")!="PASS_CAPTURE_MEASUREMENT_ONLY" or
+            row.get("qa",{}).get("status") not in _CAPTURE_QA_STATUSES or
             not _same(_file_info(root/row["video"]),row["video_info"]) or
             not _same(_file_info(root/row["audio"]),row["audio_info"])):
-            raise PlanError("撮影履歴のreadback不一致")
+            raise PlanError(
+                f"撮影履歴のreadback不一致（{sid}／QA "
+                f"{row.get('qa',{}).get('status')}）")
 
 
 

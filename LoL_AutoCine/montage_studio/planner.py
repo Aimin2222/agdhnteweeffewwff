@@ -754,13 +754,13 @@ def _camera(group, sync, start, end, intensity, energy, index,
     if kills == 0:
         zoom_kill, fov_kill = 6.0, -2.0
     elif multi:
-        zoom_kill = min(10.0, 8.5 + 1.5*amp)
+        zoom_kill = min(8.0, 7.0 + 1.0*amp)  # fix58: was 8.5-10
         fov_kill = -3.5
     elif is_finale:
-        zoom_kill, fov_kill = 12.0, -7.0
+        zoom_kill, fov_kill = 8.0, -4.0  # fix58: was 12/-7 (stacked zoom jump)
     else:
-        zoom_kill = min(12.0, 10.5 + 1.5*amp)
-        fov_kill = -6.0 - min(1.0, amp)
+        zoom_kill = min(8.0, 7.0 + 1.0*amp)  # fix58: was 10.5-12
+        fov_kill = -3.5 - min(0.5, 0.5*amp)  # fix58: was -6..-7
     zoom_intro, fov_intro = 2.0, -1.0
     points = [(begin, -yaw*.2, zoom_intro, fov_intro)]
     # Quiet approach point: 45% of the push by -0.9s, the rest
@@ -787,7 +787,7 @@ def _camera(group, sync, start, end, intensity, energy, index,
         points.append((finish,yaw*.65,4.,-2.))
     keys = []
     for t,y,z,f in points:
-        z = max(-12., min(12., z)); f = max(-7., min(7., f))
+        z = max(-12., min(8., z)); f = max(-4., min(7., f))  # fix58 caps
         y = max(-45., min(45., y))
         if keys and t-keys[-1]["time"] < .04:
             continue

@@ -39,6 +39,7 @@ __all__ = [
     "DirectionalPlan",
     "SequenceApiProxy",
     "build_sequence_keyframes",
+    "limit_effective_distances",
     "choose_camera_curve_preset",
     "clear_sequence",
     "keyframe_smoothness",
@@ -507,13 +508,13 @@ def keyframe_smoothness(sequence) -> dict:
 VICTIM_FOCUS_RAMP_IN = (-1.6, -0.4)   # seconds rel. kill
 VICTIM_FOCUS_HOLD_END = 0.8
 VICTIM_FOCUS_RAMP_OUT_END = 2.0
-VICTIM_MAX_FOCUS_WEIGHT = 0.5         # midpoint
-VICTIM_DISTANCE_FREE_SEPARATION = 350.0  # fix49: pull back earlier (1714 shot-001 sep 497 got factor 1.0 at closest framing)
-VICTIM_DISTANCE_PER_UNIT = 1.0 / 900.0
-VICTIM_DISTANCE_MAX_FACTOR = 1.9
+VICTIM_MAX_FOCUS_WEIGHT = 0.35        # fix58: 0.65 hero / 0.35 victim (was 0.5 midpoint, subject off-centre)
+VICTIM_DISTANCE_FREE_SEPARATION = 550.0  # fix58: was 350 (pullback stacked into zoom jump, PC 1013)
+VICTIM_DISTANCE_PER_UNIT = 1.0 / 1600.0  # fix58: was 1/900
+VICTIM_DISTANCE_MAX_FACTOR = 1.35  # fix58: was 1.9
 # Foreground occlusion (1610: trees/grass ate 30-50% of frame at
 # low elevation): normal/replay-only takes never go below this.
-MIN_ELEVATION_DEG = 44.0  # fix49: 40 still let a tower hide the victim (1714 shot-003)
+MIN_ELEVATION_DEG = 36.0  # fix58: was 44 (constant high overhead, PC 1013); fix49 had raised 40->44 for occlusion
 # fix54 kill push-in (other-AI harsh reviews: subject ~10% of
 # frame height at the kill, target 25-35%; but fix46's globally
 # closer distance was itself harshly rejected and reverted in
@@ -524,10 +525,10 @@ MIN_ELEVATION_DEG = 44.0  # fix49: 40 still let a tower hide the victim (1714 sh
 # victim stays in frame.  Near the kill the elevation floor
 # also rises (occlusion: rock/terrain ate the subject in 2113).
 KILL_PUSH_IN_FACTOR = 0.82
-KILL_PUSH_IN_RAMP = (-0.8, -0.1)
+KILL_PUSH_IN_RAMP = (-1.6, -0.2)  # fix58: was (-0.8,-0.1), too abrupt stacked
 KILL_PUSH_IN_HOLD_END = 0.5
 KILL_PUSH_IN_OUT_END = 1.4
-KILL_OCCLUSION_ELEVATION_BONUS_DEG = 6.0
+KILL_OCCLUSION_ELEVATION_BONUS_DEG = 2.0  # fix58: was 6
 
 
 def kill_push_in_weight(t, kill_time):
@@ -552,13 +553,109 @@ def kill_distance_factor(t, kill_times):
     return 1.0 - (1.0 - KILL_PUSH_IN_FACTOR) * weight, weight
 
 
+# fix58 composite distance limiter (PC 1013 camera bug): five or
+# six eased multipliers stack (core descent, DirectionalPlan
+# dist, victim pullback, kill push-in, scene zoom, preset
+# dist_end) and their product changed by -42% in 0.5s mid-shot.
+# Whatever the individual curves do, the COMPOSITE effective
+# distance may not change faster than this log rate, and the
+# shot may not start more than this ratio farther than the kill
+# framing (subject was ~9% of frame height at shot start).
+DISTANCE_LOG_RATE_MAX = 0.35       # |d ln d / dt| per second
+START_KILL_DISTANCE_RATIO_MAX = 1.35
+# fix58: sequence-path FOV bonus (conventional keeps +8 in core).
+SEQUENCE_FOV_BONUS = 2.0
+
+
+def _limit_log_distance(times, logd, rate):
+    """Largest rate-limited minorant of logd (forward-backward).
+
+    Forward pass caps rises, backward pass caps falls by
+    starting the descent earlier; values only ever move down,
+    so a sudden zoom-in becomes an earlier, gentler close-in
+    and the kill framing itself is preserved.
+    """
+    y = list(logd)
+    for i in range(1, len(y)):
+        cap = y[i - 1] + rate * (times[i] - times[i - 1])
+        if y[i] > cap:
+            y[i] = cap
+    for i in range(len(y) - 2, -1, -1):
+        cap = y[i + 1] + rate * (times[i + 1] - times[i])
+        if y[i] > cap:
+            y[i] = cap
+    return y
+
+
+def _smooth_log_distance(logd):
+    """One light [1,2,1]/4 pass (endpoints unchanged)."""
+    if len(logd) < 3:
+        return list(logd)
+    out = list(logd)
+    for i in range(1, len(logd) - 1):
+        out[i] = (logd[i - 1] + 2.0 * logd[i] + logd[i + 1]) / 4.0
+    return out
+
+
+def limit_effective_distances(times, distances, kill_times=None):
+    """Rate-limit composite effective distances (fix58).
+
+    Returns (limited_distances, diagnostics dict).  Enforces
+    |d ln d/dt| <= DISTANCE_LOG_RATE_MAX and, when kill times
+    are given, start/kill distance ratio <=
+    START_KILL_DISTANCE_RATIO_MAX by lowering the pre-kill
+    distances (never by pushing the kill framing out).
+    """
+    times = [float(t) for t in times]
+    dist = [max(1.0, float(d)) for d in distances]
+    if len(times) != len(dist) or not dist:
+        raise ValueError("times/distances length mismatch")
+    logd = [math.log(d) for d in dist]
+    logd = _limit_log_distance(times, logd, DISTANCE_LOG_RATE_MAX)
+    logd = _smooth_log_distance(logd)
+    logd = _limit_log_distance(times, logd, DISTANCE_LOG_RATE_MAX)
+    kills = [float(k) for k in (kill_times or ())
+             if times[0] - 1e-9 <= float(k) <= times[-1] + 1e-9]
+    kill_index = None
+    if kills:
+        kill_index = min(range(len(times)),
+                         key=lambda i: abs(times[i] - kills[0]))
+        for _ in range(2):
+            cap = logd[kill_index] + math.log(
+                START_KILL_DISTANCE_RATIO_MAX)
+            capped = [min(v, cap) if times[i] <= kills[0] else v
+                      for i, v in enumerate(logd)]
+            logd = _limit_log_distance(
+                times, capped, DISTANCE_LOG_RATE_MAX)
+    limited = [math.exp(v) for v in logd]
+    max_rate = 0.0
+    for i in range(1, len(times)):
+        dt = times[i] - times[i - 1]
+        if dt > 0:
+            max_rate = max(max_rate,
+                           abs(logd[i] - logd[i - 1]) / dt)
+    diag = {
+        "effective_distance_start": round(limited[0], 1),
+        "effective_distance_kill": (
+            round(limited[kill_index], 1)
+            if kill_index is not None else None),
+        "effective_distance_min": round(min(limited), 1),
+        "effective_distance_max_log_rate": round(max_rate, 4),
+        "start_kill_distance_ratio": (
+            round(limited[0] / limited[kill_index], 4)
+            if kill_index is not None else None),
+        "distance_log_rate_max": DISTANCE_LOG_RATE_MAX,
+    }
+    return limited, diag
+
+
 def _ease01(u):
     u = max(0.0, min(1.0, u))
     return u * u * (3.0 - 2.0 * u)
 
 
 def victim_focus_weight(t, kill_time):
-    """0 away from the kill, 0.5 (midpoint) across the kill."""
+    """0 away from the kill, 0.35 (victim share) across the kill."""
     rel = float(t) - float(kill_time)
     a, b = VICTIM_FOCUS_RAMP_IN
     if rel <= a or rel >= VICTIM_FOCUS_RAMP_OUT_END:
@@ -628,7 +725,8 @@ def build_sequence_keyframes(samples, plan, start, end,
                              preset=None,
                              victim_tracks=None,
                              min_elevation_deg=None,
-                             kill_times=None) -> dict:
+                             kill_times=None,
+                             diagnostics=None) -> dict:
     """対象軌道 + CameraPlan から /replay/sequence 用キーフレーム列を作る。
 
     ``samples`` は ``[(match_time, target_xyz), ...]`` の対象軌道。
@@ -698,9 +796,14 @@ def build_sequence_keyframes(samples, plan, start, end,
         # linear so velocity does not pulse every step interval.
         return "smoothStep" if index in (0, total - 1) else "linear"
 
-    raw_positions = []
-    raw_rotations = []          # (key_index, vec3)
+    focus_points = []
+    offsets = []
+    plan_rotations = {}         # key_index -> vec3 (plan's own)
     raw_fovs = []
+    # fix58: aim rotation at the focus whenever framing was
+    # adjusted here (victim / elevation floor / kill push-in).
+    aim_at_focus = bool(victim_curves or min_elevation_deg
+                        or kill_times)
     dist_end = curve_preset["dist_end"]
     for index, t in enumerate(key_times):
         target = curve.at(t)
@@ -743,31 +846,77 @@ def build_sequence_keyframes(samples, plan, start, end,
                 min_elevation_deg
                 + KILL_OCCLUSION_ELEVATION_BONUS_DEG * push_weight)
         offset = _raise_elevation(offset, effective_min_elev)
-        raw_positions.append(tuple(focus[a] + offset[a]
-                                   for a in range(3)))
+        focus_points.append(focus)
+        offsets.append(offset)
         rotation = plan.rotation_at(t)
-        if rotation is not None and (victim_curves
-                                     or min_elevation_deg
-                                     or kill_times):
-            # Aim at the (possibly midpoint) focus from the
-            # final offset, not the original target offset.
-            try:
-                from core.camera_tuning import target_center_rotation
-                rot = target_center_rotation(offset)
-                rotation = (rot["x"], rot["y"], rot["z"]) \
-                    if isinstance(rot, dict) else rot
-            except Exception:
-                pass
         if rotation is not None:
-            raw_rotations.append(
-                (index, _finite_vec3(rotation, f"rotation_at({t})")))
+            plan_rotations[index] = _finite_vec3(
+                rotation, f"rotation_at({t})")
         raw_fovs.append(_finite_float(plan.fov_at(t), f"fov_at({t})"))
+
+    # fix58 composite limiter: every multiplier above (plan
+    # descent/zoom, preset dist_end, victim pullback, kill
+    # push-in) is already folded into these offsets; cap the
+    # resulting effective-distance log rate and start/kill
+    # ratio by scaling offsets radially (direction/elevation
+    # unchanged).
+    def _norm(v):
+        return math.sqrt(sum(c * c for c in v))
+
+    limited, _diag = limit_effective_distances(
+        key_times, [_norm(o) for o in offsets], kill_times)
+    def _rescale(vec, target):
+        norm = _norm(vec)
+        if norm <= 1e-9 or abs(target - norm) <= 1e-9 * norm:
+            return vec
+        return tuple(c * (target / norm) for c in vec)
+
+    offsets = [_rescale(o, limited[i])
+               for i, o in enumerate(offsets)]
+    raw_positions = [tuple(focus_points[i][a] + offsets[i][a]
+                           for a in range(3))
+                     for i in range(len(key_times))]
 
     # Final zero-phase pass over the keys themselves (sigma well
     # under the target smoothing, so kill framing/timing is
     # unchanged; it only rounds plan-side velocity kinks).
     positions_xyz = _smooth_key_channel(
         raw_positions, key_times, curve_preset["position_sigma"])
+    # fix58: position smoothing (and focus motion) can re-open
+    # a distance-rate violation; re-limit the FINAL effective
+    # distances around the focus points so the guarantee holds
+    # for the keys actually sent to the game.
+    final_offsets = [tuple(positions_xyz[i][a] - focus_points[i][a]
+                           for a in range(3))
+                     for i in range(len(key_times))]
+    limited, distance_diag = limit_effective_distances(
+        key_times, [_norm(o) for o in final_offsets], kill_times)
+    positions_xyz = [
+        tuple(focus_points[i][a] + scaled[a] for a in range(3))
+        for i, scaled in enumerate(
+            _rescale(final_offsets[i], limited[i])
+            for i in range(len(key_times)))]
+    if diagnostics is not None:
+        diagnostics.update(distance_diag)
+    # fix58: rotation recomputed AFTER position smoothing /
+    # limiting, from the smoothed position toward the focus
+    # point, so facing matches the keys actually sent (the
+    # plan rotation was computed from pre-limit offsets).
+    raw_rotations = []
+    for index in sorted(plan_rotations):
+        rotation = plan_rotations[index]
+        if aim_at_focus:
+            try:
+                from core.camera_tuning import target_center_rotation
+                off = tuple(positions_xyz[index][a]
+                            - focus_points[index][a]
+                            for a in range(3))
+                rot = target_center_rotation(off)
+                rotation = (rot["x"], rot["y"], rot["z"]) \
+                    if isinstance(rot, dict) else rot
+            except Exception:
+                pass
+        raw_rotations.append((index, rotation))
     # fix40 (lolnam lolnamFov idea): FOV gets its own, gentler
     # interpolation than position/rotation -- stronger zero-phase
     # smoothing plus smoothStep on every key, so a push-in eases
@@ -1105,6 +1254,9 @@ def make_camera_plan(template, player, kills, start, end,
         team=getattr(player, "team", None) or "ORDER",
     )
     plan.camera_control_mode = "fixed_auto"
+    # fix58: sequence-only FOV bonus +2 (was +8 via core
+    # FIXED_AUTO_FOV_BONUS; conventional path keeps +8).
+    plan.fov_bonus = SEQUENCE_FOV_BONUS
     directional = {key: getattr(template, key, None) for key in
                    ("yaw_sweep", "elev_start", "elev_end",
                     "dist_start", "dist_end")}

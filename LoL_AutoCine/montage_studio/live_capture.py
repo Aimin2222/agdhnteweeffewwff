@@ -795,12 +795,14 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
     min_elev=(MIN_ELEVATION_DEG
               if float(getattr(tpl,"third_elev",38.) or 38.)>=30.
               else None)
+    distance_diag={}
     sequence=build_sequence_keyframes(
         samples,plan,req.start,req.end,preset=curve_preset,
         victim_tracks=victim_tracks or None,
         min_elevation_deg=min_elev,
         kill_times=[float(k.time) for k in req.kills
-                    if getattr(k,"role",None)=="kill"] or None)
+                    if getattr(k,"role",None)=="kill"] or None,
+        diagnostics=distance_diag)
     progress(f"{req.shot_id}：キーフレームを準備しました"
              f"（位置{len(sequence.get('cameraPosition') or [])}点、"
              f"カメラ曲線："
@@ -818,7 +820,8 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
           "camera_curve_preset":curve_preset,
           "trajectory_shared":trajectory_shared,
           "victim_framing":framing,
-          "min_elevation_deg":min_elev}
+          "min_elevation_deg":min_elev,
+          "effective_distance":distance_diag}
     return sequence,info
 
 
@@ -1624,8 +1627,10 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         # units).  Target ~15-25% of frame
                         # height around the kill.
                         "third_dist":900.0,  # fix49: back to pre-fix46 distance (750 filled ~48% frame height, hair cut off)
-                        "elev_start":52.0,"elev_end":34.0,
-                        "dist_start":1.25,"dist_end":0.82}
+                        "elev_start":44.0,"elev_end":34.0,
+                        # fix58: was 1.25->0.82 (double descent
+                        # stacked on core descent, PC 1013 zoom jump)
+                        "dist_start":1.05,"dist_end":0.92}
                     entry={"shot_id":sid,"suffix":"-replayonly",
                            "tolerant":True,"key":"replayonly",
                            "label":"リプレイのみ","style":None,

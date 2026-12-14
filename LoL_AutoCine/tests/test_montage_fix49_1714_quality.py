@@ -30,7 +30,7 @@ class DistanceRestoreTests(unittest.TestCase):
             "montage_studio/live_capture.py").read_text(
             encoding="utf-8")
         self.assertIn('"third_dist":900.0', src)
-        self.assertIn('"dist_start":1.25,"dist_end":0.82', src)
+        self.assertIn('"dist_start":1.05,"dist_end":0.92', src)
         self.assertNotIn('"third_dist":750.0', src)
 
     def test_normal_default_distance_1080(self):
@@ -92,12 +92,12 @@ class DuplicateTests(unittest.TestCase):
 
 class ForegroundTests(unittest.TestCase):
     def test_elevation_floor_44(self):
-        self.assertEqual(MIN_ELEVATION_DEG, 44.0)
+        self.assertEqual(MIN_ELEVATION_DEG, 36.0)  # fix58
 
     def test_victim_pullback_starts_earlier(self):
-        # 1714 shot-001 separation 496.7 got factor 1.0 before.
+        # fix58: free separation 550; pullback starts beyond it.
         factor = victim_distance_factor(
-            496.7, VICTIM_MAX_FOCUS_WEIGHT)
+            900.0, VICTIM_MAX_FOCUS_WEIGHT)
         self.assertGreater(factor, 1.1)
         self.assertEqual(
             victim_distance_factor(300.0, VICTIM_MAX_FOCUS_WEIGHT),

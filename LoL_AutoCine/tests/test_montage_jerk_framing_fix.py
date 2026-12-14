@@ -54,24 +54,24 @@ def _plan(style="lolnam_cinema", **kw):
 
 class DescentTests(unittest.TestCase):
     def test_descent_endpoints_and_monotonic(self):
-        self.assertAlmostEqual(descent_elevation(0.0, 34.0), 52.0)
+        self.assertAlmostEqual(descent_elevation(0.0, 34.0), 44.0)
         self.assertAlmostEqual(descent_elevation(1.0, 34.0), 34.0)
         values = [descent_elevation(u / 20, 34.0) for u in range(21)]
         self.assertTrue(all(a >= b for a, b in zip(values, values[1:])))
         # Zero angular velocity at both ends (quintic ease).
         self.assertLess(values[0] - values[1], values[9] - values[10])
-        self.assertAlmostEqual(descent_dist_factor(0.0), 1.5)
+        self.assertAlmostEqual(descent_dist_factor(0.0), 1.15)
         self.assertAlmostEqual(descent_dist_factor(1.0), 1.0)
 
     def test_pose_starts_overhead_and_descends(self):
         plan = _plan()
         start_offset, start_elev = plan.third_pose_at(100.0)
         end_offset, end_elev = plan.third_pose_at(103.6)
-        self.assertGreater(start_elev, 50.0)
+        self.assertGreater(start_elev, 40.0)
         self.assertLess(end_elev, 40.0)
         start_dist = math.sqrt(sum(v * v for v in start_offset))
         end_dist = math.sqrt(sum(v * v for v in end_offset))
-        self.assertGreater(start_dist, end_dist * 1.2)
+        self.assertGreater(start_dist, end_dist * 1.05)
 
     def test_no_keyframes_no_descent(self):
         plan = _plan(scene_keyframes=())

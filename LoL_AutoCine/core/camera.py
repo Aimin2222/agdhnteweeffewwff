@@ -86,8 +86,11 @@ PREDICT_LEAD_CAP_SECONDS = 0.060
 # cutaway boundary is a crossfade between similar angles, not a
 # jump.  Only montage capture carries scene keyframes, so the
 # descent is gated on them and legacy Trial shots are unchanged.
-DESCENT_START_ELEVATION = 52.0
-DESCENT_START_DIST_FACTOR = 1.5
+# fix58: gentler descent (was 52deg/1.5x); stacked with the
+# other distance multipliers it made the subject tiny at shot
+# start and produced a sudden mid-shot zoom jump (PC 1013).
+DESCENT_START_ELEVATION = 44.0
+DESCENT_START_DIST_FACTOR = 1.15
 # Fixed-auto (montage capture) FOV bonus: base 60 narrowed to
 # ~57.6 at the kill cue was too tight (subject at the frame
 # edge); +8 degrees keeps the champion and the fight in frame.
@@ -95,7 +98,7 @@ FIXED_AUTO_FOV_BONUS = 8.0
 
 
 def descent_elevation(u: float, end_elevation: float) -> float:
-    """Elevation along the descent: 52deg at u=0 -> end at u=1.
+    """Elevation along the descent: 44deg at u=0 -> end at u=1.
 
     Quintic ease, so the descent starts and ends with zero
     angular velocity (no visible start/stop jerk)."""
@@ -104,7 +107,7 @@ def descent_elevation(u: float, end_elevation: float) -> float:
 
 
 def descent_dist_factor(u: float) -> float:
-    """Distance multiplier along the descent: 1.5x -> 1.0x."""
+    """Distance multiplier along the descent: 1.15x -> 1.0x."""
     u = max(0.0, min(1.0, float(u)))
     return 1.0 + (DESCENT_START_DIST_FACTOR - 1.0) * (1.0 - _ease5(u))
 OFFSET_FILTER_TAU = 0.130
@@ -495,7 +498,10 @@ class CameraPlan:
         if self.camera_control_mode in ("fixed_auto", "full_auto"):
             if not math.isfinite(base):
                 base = BASE_FOV
-            base = max(32.0, min(100.0, base + FIXED_AUTO_FOV_BONUS))
+            # fix58: sequence path overrides via instance attr
+            # fov_bonus=2 (make_camera_plan); conventional keeps +8.
+            bonus = getattr(self, "fov_bonus", FIXED_AUTO_FOV_BONUS)
+            base = max(32.0, min(100.0, base + bonus))
             if self.camera_control_mode == "full_auto" and len(self.kill_times) >= 2:
                 base = max(BASE_FOV, base)  # multi-kill: never punch into a narrow FOV
         if not self.scene_keyframes or self.style not in THIRD_STYLES:

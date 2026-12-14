@@ -37,8 +37,8 @@ class CameraTests(unittest.TestCase):
         plan = _plan()
         for shot in plan["shots"]:
             cam = shot["camera"]
-            self.assertGreaterEqual(cam["kill_zoom"], 10.5)
-            self.assertLessEqual(cam["kill_fov_delta"], -6.0)
+            self.assertGreaterEqual(cam["kill_zoom"], 7.0)  # fix58 cap 8
+            self.assertLessEqual(cam["kill_fov_delta"], -3.5)  # fix58 cap -4
             keys = cam["scene_keyframes"]
             for k in keys:
                 self.assertLessEqual(abs(k["zoom"]), 12)
@@ -50,8 +50,8 @@ class CameraTests(unittest.TestCase):
                 self.assertLessEqual(abs(b["fov"] - a["fov"]) / dt, 25)
                 self.assertLessEqual(abs(b["yaw"] - a["yaw"]) / dt, 90)
         finale = plan["shots"][-1]["camera"]
-        self.assertEqual(finale["kill_zoom"], 12.0)
-        self.assertEqual(finale["kill_fov_delta"], -7.0)
+        self.assertEqual(finale["kill_zoom"], 8.0)
+        self.assertEqual(finale["kill_fov_delta"], -4.0)
 
     def test_quiet_approach_then_accelerate(self):
         cam = _plan()["shots"][0]["camera"]
