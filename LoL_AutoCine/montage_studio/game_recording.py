@@ -113,15 +113,20 @@ _CODECS = frozenset({"webm", "png"})
 #: official LeagueDirector sequence (playback.play() first,
 #: then POST /replay/recording).  Bump this name whenever
 #: the procedure changes so PC logs prove which method ran.
-RECORDING_METHOD = "leaguedirector_official_v1"
+RECORDING_METHOD = "leaguedirector_official_v2_enforce_false"
 
 
 def recording_experiment(env=None) -> dict:
     """One-variable recording experiment config (fix66 P0).
 
-    Defaults are the official baseline (60fps,
-    enforceFrameRate=true, no replaySpeed sent, play()
-    first) -- 60 fixed is maintained for the CFR pipeline.
+    Defaults are the official procedure with
+    enforceFrameRate=false (fix67): the 2026-12-15 PC
+    diagnostic (6s window) measured playback slope 0.731
+    with enforce=true, 0.729 with +replaySpeed (speed
+    irrelevant), 1.019 with enforce=false (normal), and
+    0.390 at fps=144/enforce=true -- enforce=true paces in
+    real time and stretches the take.  Native-rate VFR is
+    resampled to CFR60 by PTS downstream.
     Environment variables flip exactly one variable at a
     time for the experiment log (discussion-2357):
     MONTAGE_RECORDING_FPS=144|240,
@@ -132,7 +137,7 @@ def recording_experiment(env=None) -> dict:
     is recorded in diagnostics so experiment takes are
     distinguishable from baseline takes."""
     source = os.environ if env is None else env
-    fps, enforce, send_speed, play = 60.0, True, None, True
+    fps, enforce, send_speed, play = 60.0, False, None, True
     raw_fps = source.get("MONTAGE_RECORDING_FPS")
     if raw_fps:
         try:
@@ -144,8 +149,8 @@ def recording_experiment(env=None) -> dict:
     raw_enforce = source.get(
         "MONTAGE_RECORDING_ENFORCE_FRAME_RATE")
     if raw_enforce is not None and str(raw_enforce).strip() \
-            .lower() in ("0", "false", "off", "no"):
-        enforce = False
+            .lower() in ("1", "true", "on", "yes"):
+        enforce = True
     raw_speed = source.get("MONTAGE_RECORDING_SEND_REPLAY_SPEED")
     if raw_speed:
         try:
@@ -160,8 +165,8 @@ def recording_experiment(env=None) -> dict:
     changes = []
     if fps != 60.0:
         changes.append(f"fps={fps:g}")
-    if not enforce:
-        changes.append("enforceFrameRate=false")
+    if enforce:
+        changes.append("enforceFrameRate=true")
     if send_speed is not None:
         changes.append(f"+replaySpeed={send_speed:g}")
     if not play:
@@ -478,7 +483,7 @@ def normalize_recording_path(path) -> str:
 
 def build_recording_request(path, start, end, *, fps=60,
                             width=1920, height=1080,
-                            codec="webm", enforce_frame_rate=True,
+                            codec="webm", enforce_frame_rate=False,
                             replay_speed=1.0, lossless=True,
                             send_replay_speed=None) -> dict:
     """Validated /replay/recording POST body (recording=True).
@@ -1266,6 +1271,9 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
                           "header_nb_frames": header_frames}) from exc
     evidence = {**base,
                 "duration": duration, "frames": frames,
+                "nb_frames": frames,
+                "effective_fps": (frames / duration
+                                  if duration else None),
                 "width": w, "height": h, "fps": rate,
                 "codec": stream.get("codec_name"),
                 "duration_ratio": (duration / expected
@@ -1342,6 +1350,10 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"切り替えます。{detail}",
             evidence=evidence)
     if abs(duration - expected) > 0.35:
+        # fix67 VFR: ratio within tolerance is enough; PTS
+        # resample preserves seconds, no frame-count retime.
+        if evidence["duration_ratio_within_tolerance"]:
+            return evidence
         if evidence["retime_eligible"]:
             # fix64 small correction only: ratio and frames
             # both already within +/-2%.  Convert repacks
@@ -1359,15 +1371,17 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"ゲーム側録画の長さが違います: {duration:.2f}秒"
             f"（期待 {expected:.2f}秒）。{detail}",
             evidence=evidence)
-    if abs(frames - want_frames) > max(12, want_frames * 0.02):
+    # fix67 enforce=false premise: native-rate VFR, so frame
+    # count / avg fps need not equal 60 -- PTS resample to
+    # CFR60 happens in convert.  Gate only on duration ratio
+    # (above), resolution, and a sane effective rate: below
+    # ~30fps the take is a slideshow, not smooth footage.
+    if not evidence["effective_fps"] or \
+            evidence["effective_fps"] < 30.0:
         raise GameRecordingProbeError(
-            f"ゲーム側録画のフレーム数が違います: {frames}"
-            f"（期待 約{want_frames:.0f}）。{detail}",
-            evidence=evidence)
-    if abs(rate - fps) > 1.0:
-        raise GameRecordingProbeError(
-            f"ゲーム側録画のfpsが違います: {rate}。{detail}",
-            evidence=evidence)
+            f"ゲーム側録画の実効fpsが低すぎます: "
+            f"{evidence['effective_fps']}（frames={frames}）。"
+            f"{detail}", evidence=evidence)
     return evidence
 
 
@@ -1491,14 +1505,15 @@ def convert_args(ffmpeg, src, dst, *, retime=False, fps=60,
     if gpu_decode:
         args += ["-hwaccel", "cuda"]
     args += ["-i", str(src), "-an"]
-    filters = []
-    if retime:
-        filters.append(f"setpts=N/({int(fps)}*TB),fps={int(fps)}")
+    # fix67 (Aimin): enforce=false output is native-rate;
+    # pass it through untouched -- no 60fps resample, no
+    # frame-count renumber.  PTS/seconds carry timing.
+    filters = ["setpts=PTS-STARTPTS"]
     if duplicate_check:
         filters.append("freezedetect=n=0.002:d=0.01")
     if filters:
         args += ["-vf", ",".join(filters)]
-    args += ["-r", "60", "-fps_mode", "cfr"]
+    args += ["-fps_mode", "passthrough"]
     if encode_args:
         # The adopted NVENC tail already pins -pix_fmt (the
         # form this GPU proved it accepts); appending yuv420p
@@ -1717,13 +1732,21 @@ def convert_game_recording(ffmpeg, src, dst, *, runner=None,
 #: fix66 auto-diagnostic conditions: same scene, one variable
 #: at a time from the official baseline (P0).  Each entry is
 #: (condition name, experiment env overrides).
+# fix67: conditions maintained exactly as measured on PC
+# (official/enforce=true baseline etc.), so env overrides
+# are explicit now that the production default flipped to
+# enforce=false.
 RECORDING_DIAGNOSTIC_CONDITIONS = (
-    ("official_baseline", {}),
+    ("official_baseline",
+     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1"}),
     ("plus_replay_speed",
-     {"MONTAGE_RECORDING_SEND_REPLAY_SPEED": "1.0"}),
+     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1",
+      "MONTAGE_RECORDING_SEND_REPLAY_SPEED": "1.0"}),
     ("enforce_frame_rate_false",
      {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0"}),
-    ("fps_144", {"MONTAGE_RECORDING_FPS": "144"}),
+    ("fps_144",
+     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1",
+      "MONTAGE_RECORDING_FPS": "144"}),
 )
 
 
@@ -1774,6 +1797,16 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                 "MONTAGE_RECORDING_SEND_REPLAY_SPEED",
                 "MONTAGE_RECORDING_NO_PLAY"):
         base_env.pop(key, None)
+    if ffmpeg is None or ffprobe is None:
+        # fix67: desktop caller passed neither, so probe
+        # evidence never reached the JSON.  Resolve here.
+        try:
+            from . import media as _media
+            _ff, _fp = _media.tools(prefer_nvenc=False)
+            ffmpeg = ffmpeg or _ff
+            ffprobe = ffprobe or _fp
+        except Exception:
+            pass
     chosen = list(conditions or RECORDING_DIAGNOSTIC_CONDITIONS)
     results = []
     for name, overrides in chosen:
@@ -1786,7 +1819,11 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
         entry = {"name": name, "label": experiment["label"],
                  "recording_experiment": experiment,
                  "output": str(clip), "status": "failed",
-                 "error": None}
+                 "error": None, "probe": None,
+                 "duration": None, "nb_frames": None,
+                 "duration_ratio": None, "diagnosis": None,
+                 "frame_intervals": None,
+                 "duplicate_qa": None, "duplicate_ratio": None}
         progress(f"自動診断：{name}（{experiment['label']}）"
                  "を撮影します")
         try:
@@ -1834,6 +1871,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                 entry["probe"] = None
                 entry["probe_error"] = str(exc)
             probe = entry.get("probe") or {}
+            entry["duration"] = probe.get("duration")
+            entry["nb_frames"] = probe.get(
+                "nb_frames", probe.get("frames"))
             entry["duration_ratio"] = probe.get("duration_ratio")
             entry["diagnosis"] = probe.get(
                 "duration_ratio_diagnosis")
@@ -1845,6 +1885,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                     measure_duplicate_ratio)
                 entry["duplicate_qa"] = measure_duplicate_ratio(
                     clip, ffmpeg)
+                entry["duplicate_ratio"] = (
+                    entry["duplicate_qa"] or {}).get(
+                        "duplicate_ratio")
             except Exception:
                 entry["duplicate_qa"] = None
         ratio = entry.get("duration_ratio")

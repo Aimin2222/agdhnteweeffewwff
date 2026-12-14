@@ -1434,7 +1434,9 @@ class Studio:
         def worker():
             try:
                 from core.replay_api import ReplayAPI
+                from . import media
                 from .game_recording import run_recording_diagnostics
+                _ffmpeg,_ffprobe=media.tools(prefer_nvenc=False)
                 api=ReplayAPI()
                 try:
                     pb=api.playback()
@@ -1442,6 +1444,7 @@ class Studio:
                     result=run_recording_diagnostics(
                         api,Path(out)/"recording-diagnostics",
                         start,start+6.0,
+                        ffmpeg=_ffmpeg,ffprobe=_ffprobe,
                         progress=lambda m:self.messages.put(
                             ("diag_progress",m)))
                     self.messages.put(("diag_done",result))

@@ -25,10 +25,10 @@ from .planner import FPS, PlanError
 # size/SAR changes mid-stream cannot trip Parsed_pad.
 # fix46: flags=lanczos -- the default bilinear scaler
 # softened replay footage on every resize (Aimin: coarse).
-NORMALIZE=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
+NORMALIZE=("scale=1920:1080:force_original_aspect_ratio=decrease:"
            "force_divisible_by=2:flags=lanczos,setsar=1,format=yuv420p,"
            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,format=yuv420p")
-NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
+NORMALIZE_DRAFT=("scale=960:540:force_original_aspect_ratio=decrease:"
                  "force_divisible_by=2,setsar=1,format=yuv420p,"
                  "pad=960:540:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,format=yuv420p")
 # Vertical 9:16 (Shorts, design section 4.3): normalize to 1920x1080
@@ -37,11 +37,11 @@ NORMALIZE_DRAFT=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
 # (ih*9/16 wide, 607.5px at 1080p), then upscale to 1080x1920.
 # v1 is a FIXED centre crop: montage_studio does not know where the
 # kill is on screen, so a tracking crop is a v2 task.
-NORMALIZE_VERTICAL=("fps=60,scale=1920:1080:force_original_aspect_ratio=decrease:"
+NORMALIZE_VERTICAL=("scale=1920:1080:force_original_aspect_ratio=decrease:"
            "force_divisible_by=2:flags=lanczos,setsar=1,format=yuv420p,"
            "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
            "crop=ih*9/16:ih,scale=1080:1920:flags=lanczos,setsar=1,format=yuv420p")
-NORMALIZE_DRAFT_VERTICAL=("fps=60,scale=960:540:force_original_aspect_ratio=decrease:"
+NORMALIZE_DRAFT_VERTICAL=("scale=960:540:force_original_aspect_ratio=decrease:"
                  "force_divisible_by=2,setsar=1,format=yuv420p,"
                  "pad=960:540:(ow-iw)/2:(oh-ih)/2:black:eval=frame,setsar=1,"
                  "crop=ih*9/16:ih,scale=540:960:flags=lanczos,setsar=1,format=yuv420p")
@@ -1492,7 +1492,7 @@ def _warp_video(label, points, tag, interpolate=True):
         src_hi = min(total_src, points[i + 1][1] + 3)
         lead_out = round((points[i][1] - src_lo)
                          * out_len / src_len)
-        piece_resample="fps=60" if out_len==src_len else resample
+        piece_resample="null" if out_len==src_len else resample
         parts.append(
             f"[{tag}s{i}]trim=start_frame={src_lo}"
             f":end_frame={src_hi},setpts=PTS-STARTPTS,"
@@ -1907,14 +1907,14 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
               "-ss",f"{offset:.9f}","-protocol_whitelist","file,pipe","-i",capture_audio]
         points=_speed_points(style,n)
         dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
-        graph=f"[0:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawv];"
+        graph=f"[0:v:0]{normalize},trim=end={n/FPS:.6f},setpts=PTS-STARTPTS{dedupe}[rawv];"
         graph+=_warp_video("rawv",points,"v",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawv]null[v];"
         graph+="[v]"+effect_filter(style,shot,fontfile=font,size=size,ass_path=ass_path or None,ffmpeg=ffmpeg)+"[outv];"
         graph+=(f"[1:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,"
                 f"apad,atrim=duration={d},asetpts=PTS-STARTPTS[rawa];")
         graph+=_warp_audio("rawa",points,"outa") if points else "[rawa]anull[outa]" 
         args+=["-filter_complex_threads",filter_threads,"-filter_complex",graph,"-map","[outv]","-map","[outa]",
-               "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
+               "-t",d,"-fps_mode","passthrough",*encode,dst]
         used=_call_with_gpu_decode(
             args,dst,gpu_decode=bool(gpu),
             progress_fraction=progress_fraction,
@@ -1940,7 +1940,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         dedupe=_dedupe_blend_chain(
             capture_duplicate_ratio,n,
             interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
-        graph=(f"[1:v:0]{normalize},trim=end_frame={n},"
+        graph=(f"[1:v:0]{normalize},trim=end={n/FPS:.6f},"
                f"setpts=PTS-STARTPTS{dedupe}[rawv];")
         graph+=(_warp_video(
             "rawv",points,"v",
@@ -1963,7 +1963,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         args+=["-filter_complex_threads",filter_threads,
                "-filter_complex",graph,
                "-map","[outv]","-map","[outa]",
-               "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
+               "-t",d,"-fps_mode","passthrough",*encode,dst]
         used=_call_with_gpu_decode(
             args,dst,gpu_decode=bool(gpu),
             progress_fraction=progress_fraction,
@@ -1996,14 +1996,14 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
     # below keeps its own framing.
     graph=(f"[0:v:0]{normalize}"
            f"{recording_crop_filter(shot,size,aspect)}"
-           f",trim=end_frame={n},setpts=PTS-STARTPTS[rawgame];")
+           f",trim=end={n/FPS:.6f},setpts=PTS-STARTPTS[rawgame];")
     graph+=_warp_video("rawgame",points,"game",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawgame]null[game];"
     if use_camera:
         capture=media.local_file(capture)
         args+=["-ss",f"{_capture_offset(capture_offset):.9f}",*gpu,
                "-protocol_whitelist","file,pipe","-i",capture]
         dedupe=_dedupe_blend_chain(capture_duplicate_ratio,n,interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate"))
-        graph+=f"[1:v:0]{normalize},trim=end_frame={n},setpts=PTS-STARTPTS{dedupe}[rawcam];"
+        graph+=f"[1:v:0]{normalize},trim=end={n/FPS:.6f},setpts=PTS-STARTPTS{dedupe}[rawcam];"
         graph+=_warp_video("rawcam",points,"cam",interpolate=_ffmpeg_has_filter(ffmpeg,"minterpolate")) if points else "[rawcam]null[cam];"
         ranges=(capture_ranges if capture_ranges is not None
                 else cutaway_ranges(shot))
@@ -2024,7 +2024,7 @@ def _render_segment_paths(source,shot,dst,ffmpeg,style,*,capture,
         graph+=(f"anullsrc=channel_layout=stereo:sample_rate=48000,"
                 f"atrim=duration={d},asetpts=PTS-STARTPTS[outa]")
     args+=["-filter_complex_threads",filter_threads,"-filter_complex",graph,"-map","[outv]","-map","[outa]",
-           "-t",d,"-r","60","-fps_mode","cfr",*encode,dst]
+           "-t",d,"-fps_mode","passthrough",*encode,dst]
     used=_call_with_gpu_decode(
         args,dst,gpu_decode=bool(gpu),
         progress_fraction=progress_fraction,
@@ -2049,8 +2049,10 @@ def verify_segment(path,frames,ffmpeg,ffprobe,aspect=ASPECT_HORIZONTAL):
     except (KeyError,ValueError,ZeroDivisionError) as exc:
         raise media.MediaError("segment timing readback unavailable") from exc
     ew,eh=_expected_size(False,aspect)
-    if not (real==frames and abs(fps-FPS)<.03 and abs(vd-frames/FPS)<=.025 and
-            abs(ad-frames/FPS)<=.035 and v.get("codec_name")=="h264" and
+    # fix67: native fps passthrough -- verify seconds, not
+    # exact 60fps frame count.
+    if not (fps>=30 and real>=frames/FPS*30 and abs(vd-frames/FPS)<=.06 and
+            abs(ad-frames/FPS)<=.06 and v.get("codec_name")=="h264" and
             v.get("pix_fmt")=="yuv420p" and v.get("width")==ew and v.get("height")==eh and
             a.get("codec_name")=="pcm_s16le" and a.get("sample_rate")=="48000" and a.get("channels")==2):
         raise media.MediaError("segment frame/codec/audio duration HOLD")
@@ -2110,8 +2112,10 @@ def verify_segment_light(path,frames,ffprobe,aspect=ASPECT_HORIZONTAL):
     except (KeyError,ValueError,ZeroDivisionError) as exc:
         raise media.MediaError("draft segment timing readback unavailable") from exc
     ew,eh=_expected_size(True,aspect)
-    if not (real==frames and abs(fps-FPS)<.03 and abs(vd-frames/FPS)<=.025 and
-            abs(ad-frames/FPS)<=.035 and v.get("codec_name")=="h264" and
+    # fix67: native fps passthrough -- verify seconds, not
+    # exact 60fps frame count.
+    if not (fps>=30 and real>=frames/FPS*30 and abs(vd-frames/FPS)<=.06 and
+            abs(ad-frames/FPS)<=.06 and v.get("codec_name")=="h264" and
             v.get("pix_fmt")=="yuv420p" and v.get("width")==ew and v.get("height")==eh and
             a.get("codec_name")=="pcm_s16le" and a.get("sample_rate")=="48000" and a.get("channels")==2):
         raise media.MediaError("draft segment frame/codec/audio duration HOLD")
@@ -2453,8 +2457,8 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
     audio_fade=_audio_fade_filter(plan)
     # Exact frame/sample counts: a segment that is a frame or a
     # few samples short/long must not shift later boundaries.
-    vg=(f"[0:v]fps={FPS},format=yuv420p,setsar=1,settb=1/{FPS},"
-        f"tpad=stop=-1:stop_mode=clone,trim=end_frame={n},"
+    vg=("[0:v]format=yuv420p,setsar=1,settb=AVTB,"
+        f"tpad=stop=-1:stop_mode=clone,trim=end={n/FPS:.6f},"
         "setpts=PTS-STARTPTS[v]")
     # fix66 audio wiring (review-2357): game branch through
     # media.game_audio_filter, music gain through
@@ -2483,7 +2487,7 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
     media.call([ffmpeg,"-hide_banner","-v","error","-nostdin","-n","-f","concat","-safe","1",
                 "-protocol_whitelist","file,pipe","-i",lst,"-ss",f"{start:.9f}",
                 "-protocol_whitelist","file,pipe","-i",music,"-filter_complex",ag,
-                "-map","[v]","-map","[a]","-frames:v",str(n),"-t",d,
+                "-map","[v]","-map","[a]","-t",d,
                 *encode,"-c:a","aac","-b:a","320k",
                 "-ar","48000","-ac","2","-movflags","+faststart",candidate],timeout=1200,
                 progress_fraction=progress_fraction,
@@ -2652,12 +2656,12 @@ def _assemble_encode_args(ffmpeg,draft=False,segment_encoder=None):
         encode=_raise_maxrate(nvenc_args,ASSEMBLE_NVENC_MAXRATE,
                               ASSEMBLE_NVENC_BUFSIZE)
         encode,_had_gop=_rewrite_gop(encode)
-        encode+=["-r",str(FPS),"-bf","0"]
+        encode+=["-bf","0","-fps_mode","passthrough"]
         return encode,"h264_nvenc",profile_name
     encode=["-c:v","libx264","-preset",
             "ultrafast" if draft else "fast",
             "-crf","28" if draft else str(ASSEMBLE_CPU_CRF),
-            "-threads","4","-pix_fmt","yuv420p","-r",str(FPS),
+            "-threads","4","-pix_fmt","yuv420p","-fps_mode","passthrough",
             "-g",str(ASSEMBLE_GOP_FRAMES),
             "-keyint_min",str(ASSEMBLE_GOP_FRAMES),
             "-sc_threshold","0","-bf","0",
@@ -2676,8 +2680,9 @@ def _force_keyframe_args(boundary_frames):
     frames=sorted({int(f) for f in boundary_frames if int(f)>0})
     if not frames:
         return []
-    expr="+".join(f"eq(n,{f})" for f in frames)
-    return ["-force_key_frames",f"expr:{expr}"]
+    # fix67 native fps: boundaries are seconds, not frame nos.
+    times=",".join(f"{f/FPS:.6f}" for f in frames)
+    return ["-force_key_frames",times]
 
 
 def _assemble_qa_fields(encode):
@@ -2804,10 +2809,10 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
     parts=[]
     for i,length in enumerate(lengths):
         parts.append(
-            f"[{i}:v]setpts=PTS-STARTPTS,fps={FPS},"
-            f"format=yuv420p,setsar=1,settb=1/{FPS},"
+            f"[{i}:v]setpts=PTS-STARTPTS,"
+            f"format=yuv420p,setsar=1,settb=AVTB,"
             f"tpad=stop=-1:stop_mode=clone,"
-            f"trim=end_frame={length},setpts=PTS-STARTPTS[v{i}]")
+            f"trim=end={length/FPS:.6f},setpts=PTS-STARTPTS[v{i}]")
         parts.append(
             f"[{i}:a]aresample=48000,"
             f"aformat=channel_layouts=stereo,apad,"
@@ -2830,7 +2835,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             # boundary I-frame (below) keeps the new scene
             # from predicting off the old one.
             parts.append(f"[{current_v}][v{i}]concat=n=2:v=1:a=0,"
-                         f"settb=1/{FPS}[xv{i}]")
+                         f"settb=AVTB[xv{i}]")
         else:
             duration=dframes/FPS
             # Freeze-pad by exactly dframes, then split so ONLY
@@ -2847,7 +2852,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
             parts+=_drift_tail_parts(f"ptail{i}raw",duration,
                                      f"pt{i}",out=f"ptail{i}")
             parts.append(f"[pmain{i}][ptail{i}]concat=n=2:v=1:a=0,"
-                         f"fps={FPS},settb=1/{FPS}[pv{i}]")
+                         f"settb=AVTB[pv{i}]")
             parts.append(f"[pv{i}][v{i}]xfade=transition={name}:"
                          f"duration={duration:.6f}:"
                          f"offset={cumulative_frames/FPS:.6f}[xv{i}]")
@@ -2876,7 +2881,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
         [ffmpeg,"-hide_banner","-v","error","-nostdin","-n",
          *inputs,"-filter_complex",";".join(parts),
          "-map",f"[{current_v}]","-map","[a]",
-         "-frames:v",str(n),"-t",d,
+         "-t",d,
          *encode,
          "-c:a","aac","-b:a","320k","-ar","48000","-ac","2",
          "-movflags","+faststart",candidate],candidate,

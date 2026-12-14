@@ -138,11 +138,9 @@ class ProbeRatioGateTests(unittest.TestCase):
             "nb_frames", 1800, duration=30.45,
             rate="12000/203", codec="h264"))
         ev = _probe(runner, expected=30.0)
-        self.assertTrue(ev["retime_required"])
-        self.assertTrue(ev["retime_eligible"])
-        self.assertEqual(
-            ev["retime_basis"],
-            "duration_ratio_within_2pct_frames_within_2pct")
+        # fix67 native passthrough: ratio inside band passes
+        # with no retime (PTS seconds preserved as-is).
+        self.assertFalse(ev["retime_required"])
         self.assertEqual(len(runner.calls), 1)
 
     def test_normal_inside_band_passes_without_retime(self):

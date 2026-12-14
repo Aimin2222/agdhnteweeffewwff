@@ -346,7 +346,7 @@ class LeagueDirectorOfficialTests(unittest.TestCase):
         self.assertNotIn("height", request)
         self.assertNotIn("replaySpeed", request)
         self.assertTrue(request["recording"])
-        self.assertTrue(request["enforceFrameRate"])
+        self.assertFalse(request["enforceFrameRate"])  # fix67
 
     def test_play_before_recording_post_and_method_recorded(self):
         from montage_studio.game_recording import (
@@ -396,7 +396,7 @@ class P0ExperimentTests(unittest.TestCase):
         base = recording_experiment({})
         self.assertEqual(base["label"], "official_baseline")
         self.assertEqual(base["fps"], 60.0)
-        self.assertTrue(base["enforce_frame_rate"])
+        self.assertFalse(base["enforce_frame_rate"])  # fix67
         self.assertIsNone(base["send_replay_speed"])
         self.assertTrue(base["play_before_recording"])
 
@@ -407,8 +407,8 @@ class P0ExperimentTests(unittest.TestCase):
             {"MONTAGE_RECORDING_FPS": "144"})["label"],
             "experiment:fps=144")
         self.assertEqual(recording_experiment(
-            {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0"})
-            ["label"], "experiment:enforceFrameRate=false")
+            {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1"})
+            ["label"], "experiment:enforceFrameRate=true")
         self.assertEqual(recording_experiment(
             {"MONTAGE_RECORDING_SEND_REPLAY_SPEED": "1.0"})
             ["label"], "experiment:+replaySpeed=1")
@@ -475,7 +475,7 @@ class P0ExperimentTests(unittest.TestCase):
             "duplicate_qa": {"duplicate_ratio": 0.1,
                              "effective_fps": 54.0},
             "game_recording": {
-                "recording_method": "leaguedirector_official_v1",
+                "recording_method": "leaguedirector_official_v2_enforce_false",
                 "recording_experiment": {
                     "label": "official_baseline"},
                 "playback_slope": {"slope": 0.2, "samples": 5},
@@ -543,8 +543,12 @@ class AutoDiagnosticTests(unittest.TestCase):
             self.assertEqual(names, [
                 "official_baseline", "plus_replay_speed",
                 "enforce_frame_rate_false", "fps_144"])
+            # fix67: probe evidence always attempted, so a
+            # fake clip lands in probe_failed with fields set.
             self.assertTrue(all(
-                c["status"] == "recorded"
+                c["status"] in ("recorded", "probe_failed",
+                                "probe_passed")
+                and "nb_frames" in c and "duration" in c
                 for c in report["conditions"]))
             requests = [c[2] for c in calls
                         if c[0] == "post" and c[2].get("recording")]
@@ -560,5 +564,5 @@ class AutoDiagnosticTests(unittest.TestCase):
                 report["json_path"]).read_text(encoding="utf-8"))
             self.assertEqual(
                 saved["recording_method"],
-                "leaguedirector_official_v1")
+                "leaguedirector_official_v2_enforce_false")
             self.assertEqual(len(saved["conditions"]), 4)
