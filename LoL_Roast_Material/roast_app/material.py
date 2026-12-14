@@ -20,7 +20,6 @@ produces the voiced/subtitled final video there.
 from __future__ import annotations
 
 import json
-import math
 import re
 import subprocess
 import time
@@ -499,94 +498,87 @@ def find_retry_folder(output_dir):
 
 
 
-class _TopFollowPlan:
-    """Constant manual-top offset plan for build_sequence_keyframes.
+def set_auto_overhead_camera(api, player, progress=lambda line: None,
+                             attempts=3, interval=0.25):
+    """Auto camera, overhead: attach the top camera to the target.
 
-    The offset is the measured top-minus-target delta from the
-    montage sampling attach, so framing matches the manual top
-    camera; only the position follows the sampled target track.
+    Aimin's call (2026-12-14): no 3D camera work for roast
+    material -- just film the overhead view with the replay's
+    auto-follow camera on the selected champion.  In Replay API
+    terms that is cameraMode="top" + cameraAttached=True +
+    selectionName=<target> + selectionOffset=0 (the same state
+    montage _prepare_capture_state prepares and verifies, and
+    _restore_manual_camera returns to).  There is no separate
+    "directed" cameraMode in the API/montage code -- the modes
+    are "top" (overhead) and "fps" (attached third/first person);
+    attached top is the overhead auto-follow.
+
+    Set immediately before each segment recording (not once at
+    the start: the first PC test set it once and the filmed
+    camera did not follow), then read back and log the actual
+    values so the PC log shows whether the client accepted it.
+    HUD stays visible for analysis.
     """
-
-    def __init__(self, offset, fov=60.0):
-        self._offset = tuple(float(v) for v in offset)
-        self._fov = float(fov)
-
-    def offset_at(self, t):
-        return self._offset
-
-    def rotation_at(self, t):
-        from core.camera_tuning import target_center_rotation
-        return target_center_rotation(self._offset)
-
-    def fov_at(self, t):
-        return self._fov
+    from montage_studio.live_capture import (_player_aliases,
+                                             _target_label,
+                                             _target_selection_name,
+                                             norm)
+    selection = _target_selection_name(player)
+    if not selection:
+        raise RoastMaterialError(
+            "対象のカメラ追従名（selectionName）を決められませんでした")
+    aliases = _player_aliases(player)
+    state = None
+    for attempt in range(max(1, attempts)):
+        api.set_render(selectionName=selection, cameraMode="top",
+                       cameraAttached=True,
+                       selectionOffset={"x": 0.0, "y": 0.0, "z": 0.0},
+                       interfaceAll=True, healthBarChampions=True)
+        if interval > 0:
+            time.sleep(interval)
+        state = api.render()
+        if (isinstance(state, dict)
+                and state.get("cameraMode") == "top"
+                and state.get("cameraAttached") is True
+                and isinstance(state.get("selectionName"), str)
+                and norm(state["selectionName"]) in aliases):
+            progress(
+                f"オートカメラ（俯瞰）設定OK：{_target_label(player)}"
+                f"を追従（cameraMode={state.get('cameraMode')}／"
+                f"cameraAttached={state.get('cameraAttached')}／"
+                f"selectionName={state.get('selectionName')}／"
+                f"cameraPosition={state.get('cameraPosition')}）")
+            return state
+    raise RoastMaterialError(
+        "オートカメラ（俯瞰）で対象を追従する状態にできませんでした"
+        f"（cameraMode={state.get('cameraMode') if isinstance(state, dict) else state}"
+        f"／cameraAttached={state.get('cameraAttached') if isinstance(state, dict) else '-'}"
+        f"／selectionName={state.get('selectionName') if isinstance(state, dict) else '-'}）")
 
 
 def film_segment(api, player, segment, webm_path, progress, stop=None):
-    """Film one segment with the camera actually following.
+    """Film one segment with the overhead auto camera on the target.
 
-    Same proven route as montage _record_game_side: sample the
-    target trajectory with the fps attach, build sequence
-    keyframes from it, POST the sequence, then game-side record.
-    The old roast code called record_game_take alone after only
-    setting cameraAttached once; /replay/recording does not follow
-    the attached selection by itself, so the camera stayed put on
-    the PC (2026-12-14) even though the log said "追従".
+    Simple route (Aimin 2026-12-14): seek to the segment start,
+    attach the overhead (top) camera to the selected champion,
+    verify by readback, then game-side record just that window.
+    No trajectory sampling, no sequence keyframes, no 3D camera.
+    Any sequence left over from montage filming is cleared first
+    so keyframes cannot override the attached camera.
     """
     from montage_studio.game_recording import record_game_take
-    from montage_studio.live_capture import (_attach_for_sampling,
-                                            _restore_manual_camera)
-    from montage_studio.sequence_capture import (
-        build_sequence_keyframes, clear_sequence, post_sequence,
-        sample_target_trajectory, sequence_enabled)
-    if not sequence_enabled():
-        raise RoastMaterialError(
-            "キーフレーム撮影が無効なため対象追従カメラが成立しません")
+    from montage_studio.sequence_capture import clear_sequence
     start, end = segment["start"], segment["end"]
     try:
-        initial_offset = _attach_for_sampling(api, player)
-        progress("対象の軌道を読み取ります（カメラ追従のため）")
-        samples = sample_target_trajectory(
-            api, start, end, stop=stop,
-            progress=lambda _line: None)
-    finally:
-        _restore_manual_camera(api, player, progress)
-    offset = initial_offset
-    if not offset or math.sqrt(sum(v * v for v in offset)) < 100.0:
-        offset = (0.0, 1500.0, -1000.0)
-    sequence = build_sequence_keyframes(
-        samples, _TopFollowPlan(offset), start, end)
-    # Pre-filming verification: the keyframed camera must actually
-    # move with the target, not sit at one absolute position.
-    positions = sequence.get("cameraPosition") or []
-    if len(positions) < 2:
-        raise RoastMaterialError("カメラ追従キーフレームを作れませんでした")
-    def _pos(p):
-        v = p.get("value") if isinstance(p, dict) else p
-        if isinstance(v, dict):
-            return (v.get("x", 0), v.get("y", 0), v.get("z", 0))
-        return tuple(v)
-    first, last = _pos(positions[0]), _pos(positions[-1])
-    spread = max(
-        math.dist(_pos(positions[0]), _pos(p)) for p in positions)
-    target_spread = max(
-        math.dist(samples[0][1], s[1]) for s in samples)
-    progress(f"カメラ追従キーフレーム{len(positions)}点"
-             f"（カメラ移動量{spread:.0f}／対象移動量{target_spread:.0f}）")
-    if target_spread > 300.0 and spread < target_spread * 0.5:
-        raise RoastMaterialError(
-            "カメラが対象に追従するキーフレームになっていません"
-            f"（カメラ移動量{spread:.0f}／対象移動量{target_spread:.0f}）")
-    try:
-        post_sequence(api, sequence)
-        return record_game_take(api, str(webm_path), start, end,
-                                stop=stop, progress=progress)
-    finally:
-        try:
-            clear_sequence(api)
-        except Exception:
-            pass
-        _restore_manual_camera(api, player, progress)
+        clear_sequence(api)
+    except Exception:
+        pass
+    # Park at the segment start so the attach is evaluated where
+    # filming begins, like opening the replay on the champion.
+    api.set_playback(time=float(start), paused=True, speed=1.0)
+    set_auto_overhead_camera(api, player, progress)
+    return record_game_take(api, str(webm_path), start, end,
+                            stop=stop, progress=progress)
 
 
 def produce_material(api, player, players, scan_result, output_dir,
@@ -596,9 +588,9 @@ def produce_material(api, player, players, scan_result, output_dir,
     """Film all kill/death/assist scenes and export MP4 + JSON.
 
     ``recorder(api, webm_path, start, end, stop)`` is a test seam;
-    the default is game-side recording (lolnam style) with the
-    manual top camera following the target and the HUD left
-    visible for analysis.
+    the default films each segment with the overhead auto
+    camera attached to the target (see film_segment) and the
+    HUD left visible for analysis.
     """
     from montage_studio.game_recording import (convert_game_recording,
                                   probe_game_recording,
@@ -640,7 +632,7 @@ def produce_material(api, player, players, scan_result, output_dir,
     if ffmpeg is None or ffprobe is None:
         ffmpeg, ffprobe = media_tools(ffmpeg, ffprobe,
                                       prefer_nvenc=False)
-    record = recorder  # None = film_segment (sequence follow camera)
+    record = recorder  # None = film_segment (overhead auto camera)
 
     clips = []
     try:
