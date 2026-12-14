@@ -83,6 +83,10 @@ class RoastMaterialApp:
             row, text="ハイライト素材を作成（全自動）",
             command=self.start_create, state="disabled")
         self.create_btn.pack(side="left", padx=(0, 8))
+        self.test_btn = ttk.Button(
+            row, text="テスト：1場面だけ作成",
+            command=self.start_test_create, state="disabled")
+        self.test_btn.pack(side="left", padx=(0, 8))
         self.stop_btn = ttk.Button(row, text="停止", command=self.request_stop,
                                    state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 8))
@@ -134,9 +138,11 @@ class RoastMaterialApp:
         self.refresh_buttons()
 
     def refresh_buttons(self):
-        self.create_btn.configure(
-            state="normal" if (not self.busy and self.selected is not None)
-            else "disabled")
+        state = ("normal"
+                 if (not self.busy and self.selected is not None)
+                 else "disabled")
+        self.create_btn.configure(state=state)
+        self.test_btn.configure(state=state)
 
     def set_progress(self, percent):
         """Gauge + ETA from elapsed time (rough, labelled as such)."""
@@ -251,26 +257,43 @@ class RoastMaterialApp:
             self.output_dir.set(path)
             self.refresh_buttons()
 
-    def start_create(self):
-        """キャラ選択後ワンボタン: スキャン→撮影→出力まで全自動。"""
+    def start_test_create(self):
+        """テスト用: 最初の1場面だけ撮影してカメラ固定を確認する。"""
+        self.start_create(test_mode=True)
+
+    def start_create(self, test_mode=False):
+        """キャラ選択後ワンボタン: スキャン→撮影→出力まで全自動。
+
+        test_mode=True のときは最初の1場面だけ撮影する
+        （カメラ固定が効くかの確認用、Aimin 2026-12-14）。
+        """
         if self.busy:
             return
         if self.selected is None:
             messagebox.showwarning(
                 "酷評素材", "対象プレイヤーを1人選んでから押してください")
             return
-        if not messagebox.askyesno(
-                "酷評素材の作成",
+        if test_mode:
+            confirm = (
+                "テスト用に、最初の1場面だけ撮影します。"
+                "カメラ固定が効いて対象を追い続けるか確認できます。"
+                "LoLのリプレイを開いたままにしてください。"
+                "\n続けますか？")
+        else:
+            confirm = (
                 "スキャンから撮影、素材MP4＋イベントJSONの出力まで"
                 "自動でやります。オートカメラ（俯瞰）で対象を追従して、"
                 "キル／デス／アシスト全場面を撮影します。"
-                "LoLのリプレイを開いたままにしてください。\n続けますか？"):
+                "LoLのリプレイを開いたままにしてください。"
+                "\n続けますか？")
+        if not messagebox.askyesno("酷評素材の作成", confirm):
             return
         self.stop.clear()
         self.set_busy(True)
         self._progress_started = None
         self.set_progress(0.0)
-        self.status.set("作成中…（スキャン→撮影→出力、全自動）")
+        self.status.set("テスト作成中…（1場面だけ撮影）" if test_mode
+                        else "作成中…（スキャン→撮影→出力、全自動）")
         player, players = self.selected, list(self.players)
         scan_result, rofl_path = self.scan_result, self.rofl_path
         output_dir = self.output_dir.get().strip() or str(default_output_dir())
@@ -295,7 +318,7 @@ class RoastMaterialApp:
                 return produce_material(
                     api, player, players, result, output_dir,
                     progress=lambda line: self.messages.put(("log", line)),
-                    stop=self.stop,
+                    stop=self.stop, test_mode=test_mode,
                     progress_percent=lambda pct: self.messages.put(
                         ("progress", pct)))
             finally:
@@ -394,7 +417,10 @@ class RoastMaterialApp:
                 elif tag == "produced":
                     self.set_busy(False)
                     self.set_progress(100.0)
-                    msg = (f"酷評素材ができました：{data['kills']}キル"
+                    head = ("テスト素材（1場面）ができました"
+                            if data.get("test_mode")
+                            else "酷評素材ができました")
+                    msg = (f"{head}：{data['kills']}キル"
                            f"{data['deaths']}デス{data['assists']}アシスト／"
                            f"{data['segments']}場面\n"
                            f"素材MP4：{data['material']}\n"

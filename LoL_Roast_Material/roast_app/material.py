@@ -253,13 +253,14 @@ def build_ass(segments, credit="酷評解説用ハイライト素材"):
 
 
 def events_document(scenes, segments, player, match_length,
-                    material_name):
+                    material_name, test_mode=False):
     totals = {"kills": 0, "deaths": 0, "assists": 0}
     for scene in scenes:
         totals[{"kill": "kills", "death": "deaths",
                 "assist": "assists"}[scene["kind"]]] += 1
     return {
         "schema": SCHEMA,
+        "test_mode": bool(test_mode),
         "material_video": material_name,
         "target": {
             "name": _field(player, "name"),
@@ -590,11 +591,11 @@ def _plan_path(work_dir):
 
 
 def write_plan(work_dir, *, material, events, segments, scenes,
-               player, match_length, clips):
+               player, match_length, clips, test_mode=False):
     """Persist everything the join needs, before filming ends, so a
     failed join can be retried without re-filming."""
     plan = {
-        "schema": SCHEMA,
+        "schema": SCHEMA, "test_mode": bool(test_mode),
         "material": str(material), "events": str(events),
         "match_length": match_length,
         "player": {k: _field(player, k)
@@ -627,7 +628,8 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
                  ffprobe=ffprobe, progress=progress)
         document = events_document(plan["scenes"], segments,
                                    plan["player"],
-                                   plan["match_length"], material.name)
+                                   plan["match_length"], material.name,
+                                   test_mode=plan.get("test_mode", False))
         events_path.write_text(
             json.dumps(document, ensure_ascii=False, indent=1),
             encoding="utf-8")
@@ -646,14 +648,16 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
                              "video_start": cursor, "scenes": []})
             cursor += dur
         stamp = root.name.split("_roast")[0] or "roast"
-        material = root / f"{stamp}_roast_material.mp4"
-        events_path = root / f"{stamp}_roast_events.json"
+        test_suffix = "_test" if "_roast_test" in root.name else ""
+        material = root / f"{stamp}_roast{test_suffix}_material.mp4"
+        events_path = root / f"{stamp}_roast{test_suffix}_events.json"
         ass = work / "roast_labels.ass"
         assemble(clips, segments, material, ffmpeg, work,
                  ffprobe=ffprobe, progress=progress,
                  ass_path=ass if ass.is_file() else None)
         document = {
-            "schema": SCHEMA, "material_video": material.name,
+            "schema": SCHEMA, "test_mode": bool(test_suffix),
+            "material_video": material.name,
             "note": ("旧版で撮影済みのクリップから結合だけ再試行して"
                      "復旧した素材です。場面の詳細は素材MP4の"
                      "ラベルを見てください。"),
@@ -685,7 +689,7 @@ def find_retry_folder(output_dir):
     for root in base.glob("*_roast*"):
         work = root / ".autocine" / "roast"
         if work.is_dir() and list(work.glob("scene-*.mp4")) and \
-                not list(root.glob("*_roast_material.mp4")):
+                not list(root.glob("*_roast*_material.mp4")):
             candidates.append(root)
     if not candidates:
         return None
@@ -1377,7 +1381,7 @@ def film_segment(api, player, segment, clip_path, ffmpeg, ffprobe,
 def produce_material(api, player, players, scan_result, output_dir,
                      *, progress=lambda line: None, stop=None,
                      recorder=None, ffmpeg=None, ffprobe=None,
-                     now=None, progress_percent=None):
+                     now=None, progress_percent=None, test_mode=False):
     """Film all kill/death/assist scenes and export MP4 + JSON.
 
     ``recorder(api, player, segment, clip_path, progress, stop)``
@@ -1395,9 +1399,17 @@ def produce_material(api, player, players, scan_result, output_dir,
             "対象のキル／デス／アシスト場面がありませんでした")
     match_length = float(scan_result.length)
     segments = plan_segments(scenes, match_length)
+    if test_mode:
+        # Test material: film only the first segment so camera
+        # lock / framing can be checked quickly (Aimin 2026-12-14).
+        segments = segments[:1]
+        scenes = list(segments[0]["scenes"])
     kills = sum(1 for s in scenes if s["kind"] == "kill")
     deaths = sum(1 for s in scenes if s["kind"] == "death")
     assists = sum(1 for s in scenes if s["kind"] == "assist")
+    if test_mode:
+        progress("テストモード：最初の1場面だけ撮影します"
+                 "（カメラ固定の確認用）")
     progress(f"酷評素材：{kills}キル{deaths}デス{assists}アシスト、"
              f"{len(segments)}場面を撮影します")
 
@@ -1405,15 +1417,17 @@ def produce_material(api, player, players, scan_result, output_dir,
     champion = re.sub(r"[^\w\-]+", "_",
                       _field(player, "champion_raw")
                       or _field(player, "champion") or "target")
-    root = Path(output_dir) / f"{stamp}_{champion}_roast"
+    test_suffix = "_test" if test_mode else ""
+    root = Path(output_dir) / f"{stamp}_{champion}_roast{test_suffix}"
     suffix = 1
     while root.exists():
         suffix += 1
-        root = Path(output_dir) / f"{stamp}_{champion}_roast-{suffix}"
+        root = (Path(output_dir)
+                / f"{stamp}_{champion}_roast{test_suffix}-{suffix}")
     work = root / ".autocine" / "roast"
     work.mkdir(parents=True)
-    material = root / f"{stamp}_{champion}_roast_material.mp4"
-    events_path = root / f"{stamp}_{champion}_roast_events.json"
+    material = root / f"{stamp}_{champion}_roast{test_suffix}_material.mp4"
+    events_path = root / f"{stamp}_{champion}_roast{test_suffix}_events.json"
     ffmpeg, ffprobe = find_ffmpeg_tools(ffmpeg, ffprobe)
 
     clips = []
@@ -1475,7 +1489,7 @@ def produce_material(api, player, players, scan_result, output_dir,
             write_plan(work, material=material, events=events_path,
                        segments=segments, scenes=scenes,
                        player=player, match_length=match_length,
-                       clips=clips)
+                       clips=clips, test_mode=test_mode)
     finally:
         try:
             api.set_playback(paused=True, speed=1.0)
@@ -1491,7 +1505,7 @@ def produce_material(api, player, players, scan_result, output_dir,
     if progress_percent is not None:
         progress_percent(100.0)
     document = events_document(scenes, segments, player, match_length,
-                               material.name)
+                               material.name, test_mode=test_mode)
     document["filming_methods"] = methods
     events_path.write_text(
         json.dumps(document, ensure_ascii=False, indent=1),
@@ -1500,5 +1514,5 @@ def produce_material(api, player, players, scan_result, output_dir,
              "Museチャットに投げてください")
     return {"material": str(material), "events": str(events_path),
             "folder": str(root), "scenes": len(scenes),
-            "segments": len(segments),
+            "segments": len(segments), "test_mode": bool(test_mode),
             "kills": kills, "deaths": deaths, "assists": assists}

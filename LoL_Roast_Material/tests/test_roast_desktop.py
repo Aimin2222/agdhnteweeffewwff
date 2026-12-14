@@ -17,9 +17,17 @@ class DesktopWiringTest(unittest.TestCase):
         from roast_app.desktop import RoastMaterialApp, main
         for name in ("auto_load_replay", "on_player", "start_scan",
                      "choose_output", "start_create", "start_produce",
+                     "start_test_create",
                      "poll"):
             self.assertTrue(callable(getattr(RoastMaterialApp, name)), name)
         self.assertTrue(callable(main))
+
+    def test_test_button_wired(self):
+        src = (_APP / "roast_app" / "desktop.py").read_text(
+            encoding="utf-8")
+        self.assertIn("テスト：1場面だけ作成", src)
+        self.assertIn("test_mode=True", src)
+        self.assertIn("test_mode=test_mode", src)
 
     def test_launcher_exists_and_is_standalone(self):
         bat = (_APP / "START_ROAST_MATERIAL.bat").read_text(

@@ -162,8 +162,47 @@ class ProduceMaterialTest(unittest.TestCase):
                 doc = json.loads(
                     Path(result["events"]).read_text(encoding="utf-8"))
                 self.assertEqual(doc["totals"]["deaths"], 2)
+                self.assertFalse(doc["test_mode"])
+                self.assertFalse(result["test_mode"])
                 self.assertEqual(result["segments"], 4)
                 self.assertEqual(len(recorded), 4)
+        finally:
+            rm.assemble = saved
+
+    def test_test_mode_films_only_first_segment(self):
+        roster = players()
+        scan = ScanResult(events=list(EVENTS), length=1133.0,
+                          complete=True, total_events=len(EVENTS))
+        recorded = []
+
+        def fake_record(api, player, segment, clip, progress, stop):
+            recorded.append((segment["start"], segment["end"]))
+            Path(clip).write_bytes(b"mp4")
+
+        import roast_app.material as rm
+        saved = rm.assemble
+        try:
+            rm.assemble = lambda clips, segments, output, ffmpeg, work, **kw: (
+                Path(output).write_bytes(b"material"))
+            with tempfile.TemporaryDirectory() as tmp:
+                result = produce_material(
+                    FakeApi(), roster[0], roster, scan, tmp,
+                    recorder=fake_record, ffmpeg="ffmpeg",
+                    ffprobe="ffprobe", now=1700000000, test_mode=True)
+                self.assertEqual(len(recorded), 1)
+                self.assertEqual(result["segments"], 1)
+                self.assertTrue(result["test_mode"])
+                self.assertTrue(
+                    Path(result["folder"]).name.endswith("_roast_test"))
+                self.assertIn("_roast_test_material.mp4",
+                              result["material"])
+                doc = json.loads(
+                    Path(result["events"]).read_text(encoding="utf-8"))
+                self.assertTrue(doc["test_mode"])
+                self.assertEqual(len(doc["segments"]), 1)
+                # Totals cover only the filmed first segment.
+                self.assertEqual(
+                    sum(doc["totals"].values()), len(doc["scenes"]))
         finally:
             rm.assemble = saved
 
