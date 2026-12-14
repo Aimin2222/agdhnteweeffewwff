@@ -54,7 +54,7 @@ class FpsApi:
 class FpsAttachTest(unittest.TestCase):
     def test_offset_is_overhead_style(self):
         self.assertEqual(rm.FPS_ATTACH_OFFSET,
-                         {"x": 0.0, "y": 1911.85, "z": -1200.0})
+                         {"x": 0.0, "y": 2500.0, "z": -1560.0})
 
     def test_set_fps_attach_sends_offset_and_rotation(self):
         api = FpsApi()

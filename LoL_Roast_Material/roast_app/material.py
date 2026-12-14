@@ -12,8 +12,9 @@ player from the ROFL (normal top view following the target, HUD
 visible so Muse can read HP/items/cooldowns from the footage)
 and exports:
 
-* ``<name>_roast_material.mp4``  1080p60, scene labels burned in
-  (match time + KILL/DEATH/ASSIST + opponent champion)
+* ``<name>_roast_material.mp4``  1080p60, no burned-in text
+  (Aimin 2026-12-14: top-left / bottom-right text unwanted;
+  scene info lives in the JSON only)
 * ``<name>_roast_events.json``   event facts + where each scene
   sits inside the material video
 
@@ -209,48 +210,6 @@ def scene_label(scene):
             f"{scene['opponent_champion']}")
 
 
-def build_ass(segments, credit="酷評解説用ハイライト素材"):
-    """ASS labels: one per scene, shown for its whole segment."""
-    def ts(x):
-        x = max(0.0, x)
-        return f"{int(x // 3600)}:{int(x % 3600 // 60):02d}:{x % 60:05.2f}"
-
-    lines = [
-        "[Script Info]",
-        "ScriptType: v4.00+",
-        "PlayResX: 1920",
-        "PlayResY: 1080",
-        "WrapStyle: 2",
-        "",
-        "[V4+ Styles]",
-        "Format: Name, Fontname, Fontsize, PrimaryColour, "
-        "SecondaryColour, OutlineColour, BackColour, Bold, Italic, "
-        "Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, "
-        "BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, "
-        "MarginV, Encoding",
-        "Style: Label,Noto Sans CJK JP,54,&H00FFFFFF,&H000000FF,"
-        "&H00000000,&HAA000000,-1,0,0,0,100,100,0,0,3,2,0,7,48,48,40,1",
-        "Style: Credit,Noto Sans CJK JP,30,&H00CCCCCC,&H000000FF,"
-        "&H00000000,&H88000000,0,0,0,0,100,100,0,0,1,2,0,3,40,40,36,1",
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, "
-        "MarginV, Effect, Text",
-    ]
-    total = 0.0
-    for segment in segments:
-        start = segment["video_start"]
-        end = start + segment["duration"]
-        total = end
-        labels = "\\N".join(scene_label(s) for s in segment["scenes"])
-        lines.append(
-            f"Dialogue: 0,{ts(start)},{ts(end)},Label,,0,0,0,,{labels}")
-    if total > 6:
-        lines.append(
-            f"Dialogue: 0,{ts(total - 6)},{ts(total)},Credit,,0,0,0,,"
-            f"{credit}")
-    return "\n".join(lines) + "\n"
-
 
 def events_document(scenes, segments, player, match_length,
                     material_name, test_mode=False):
@@ -324,24 +283,6 @@ def _escape_filter_path(path):
         text = text.replace(ch, "\\" + ch)
     return text
 
-
-def find_jp_font():
-    """A Japanese font file for label burn-in, or None."""
-    import os
-    candidates = []
-    if os.name == "nt":
-        windir = os.environ.get("WINDIR", r"C:\Windows")
-        for name in ("YuGothM.ttc", "YuGothB.ttc", "meiryo.ttc",
-                     "msgothic.ttc", "YuGothic.ttf"):
-            candidates.append(Path(windir) / "Fonts" / name)
-    candidates += [
-        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
-        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
-    ]
-    for path in candidates:
-        if path.is_file():
-            return str(path)
-    return None
 
 
 _ENCODER_CACHE = {}
@@ -480,37 +421,14 @@ def probe_duration(path, ffprobe):
             f"動画の長さを読めませんでした：{path}")
 
 
-def _label_filter(ass_path, fontfile):
-    fontsdir = str(Path(str(fontfile)).parent) if fontfile else "."
-    return (f"subtitles=filename='{_escape_filter_path(ass_path)}'"
-            f":fontsdir='{_escape_filter_path(fontsdir)}'")
-
-
-def _drawtext_filters(segments, fontfile):
-    parts = []
-    for segment in segments:
-        start = segment["video_start"]
-        end = start + segment["duration"]
-        for i, scene in enumerate(segment["scenes"]):
-            text = scene_label(scene)
-            for ch in "\\':%":
-                text = text.replace(ch, "\\" + ch)
-            parts.append(
-                f"drawtext=fontfile='{_escape_filter_path(fontfile)}'"
-                f":text='{text}':fontsize=54:fontcolor=white"
-                f":borderw=4:bordercolor=black:x=48:y={40 + i * 68}"
-                f":box=1:boxcolor=black@0.55:boxborderw=10"
-                f":enable='between(t,{start:.3f},{end:.3f})'")
-    return parts
 
 
 def assemble(clips, segments, output, ffmpeg, work_dir,
-             runner=None, ffprobe=None, progress=lambda line: None,
-             ass_path=None):
-    """Join filmed clips into the material MP4 (1080p60, labels).
+             runner=None, ffprobe=None, progress=lambda line: None):
+    """Join filmed clips into the material MP4 (1080p60, no text).
 
-    Own join: ffconcat demuxer (one input), quoted subtitles=
-    label burn with drawtext / no-label fallbacks, silent stereo
+    Own join: ffconcat demuxer (one input), no burned-in labels
+    or credit (scene info is in the events JSON), silent stereo
     audio track, duration verified with ffprobe before the
     candidate replaces the output.  ffmpeg errors are logged to
     ffmpeg_assemble.log and shown, never swallowed.
@@ -523,11 +441,6 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
     for clip in clips:
         if not clip.is_file():
             raise RoastMaterialError(f"クリップが見つかりません：{clip}")
-    if ass_path is None:
-        ass_path = work_dir / "roast_labels.ass"
-        ass_path.write_text(build_ass(segments), encoding="utf-8")
-    else:
-        ass_path = Path(ass_path)
     lst = work_dir / "roast_segments.ffconcat"
     with lst.open("w", encoding="utf-8") as f:
         f.write("ffconcat version 1.0\n")
@@ -535,26 +448,18 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
             name = clip.name.replace("'", "'\\''")
             f.write(f"file '{name}'\n")
     total = sum(s["duration"] for s in segments)
-    fontfile = find_jp_font()
     base_vf = f"fps={FPS},scale=1920:1080,format=yuv420p,setsar=1"
-    label_attempts = [("字幕ラベル",
-                       base_vf + "," + _label_filter(ass_path, fontfile))]
-    if fontfile:
-        label_attempts.append(("drawtextラベル",
-                               base_vf + "," + ",".join(
-                                   _drawtext_filters(segments, fontfile))))
-    label_attempts.append(("ラベルなし", base_vf))
     # GPU encode first (Aimin: 結合エンコードが長すぎる、GPU使用).
-    # NVENC can be listed yet fail on the driver, so the whole
-    # label ladder repeats on CPU only if every GPU attempt fails.
+    # NVENC can be listed yet fail on the driver, so the join
+    # repeats on CPU only if the GPU attempt fails.
     preferred = detect_encoder(ffmpeg)
     encoders = [preferred]
     if preferred != "libx264":
         encoders.append("libx264")
     progress(f"結合エンコーダ：{encoder_label(preferred)}"
              f"（{detect_encoder_report(ffmpeg)[1]}）")
-    attempts = [(f"{label}／{encoder_label(enc)}", vf, enc)
-                for enc in encoders for label, vf in label_attempts]
+    attempts = [(encoder_label(enc), base_vf, enc)
+                for enc in encoders]
     log_path = work_dir / "ffmpeg_assemble.log"
     errors = []
     for label, vf, enc in attempts:
@@ -595,9 +500,6 @@ def assemble(clips, segments, output, ffmpeg, work_dir,
         if output.exists():
             output.unlink()
         candidate.replace(output)
-        if not label.startswith("字幕ラベル"):
-            progress(f"結合は{label}で完了しました"
-                     f"（詳細：{log_path}）")
         return output
     raise RoastMaterialError(
         "素材動画の結合に失敗しました。撮影済みクリップは残っています"
@@ -632,8 +534,7 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
     root = Path(root)
     work = root / ".autocine" / "roast"
     if not work.is_dir():
-        work = root if (root / "roast_labels.ass").exists() or \
-            list(root.glob("scene-*.mp4")) else work
+        work = root if list(root.glob("scene-*.mp4")) else work
     ffmpeg, ffprobe = find_ffmpeg_tools(ffmpeg, ffprobe)
     plan_file = _plan_path(work)
     if plan_file.is_file():
@@ -669,16 +570,13 @@ def reassemble(root, ffmpeg=None, ffprobe=None,
         test_suffix = "_test" if "_roast_test" in root.name else ""
         material = root / f"{stamp}_roast{test_suffix}_material.mp4"
         events_path = root / f"{stamp}_roast{test_suffix}_events.json"
-        ass = work / "roast_labels.ass"
         assemble(clips, segments, material, ffmpeg, work,
-                 ffprobe=ffprobe, progress=progress,
-                 ass_path=ass if ass.is_file() else None)
+                 ffprobe=ffprobe, progress=progress)
         document = {
             "schema": SCHEMA, "test_mode": bool(test_suffix),
             "material_video": material.name,
             "note": ("旧版で撮影済みのクリップから結合だけ再試行して"
-                     "復旧した素材です。場面の詳細は素材MP4の"
-                     "ラベルを見てください。"),
+                     "復旧した素材です。"),
             "segments": [
                 {"index": s["index"], "video_start": s["video_start"],
                  "duration": s["duration"]} for s in segments],
@@ -843,11 +741,15 @@ def set_auto_overhead_camera(api, player, progress=lambda line: None,
 # added to the selection's world position (Replay API render
 # semantics), so {x:0, y:1911.85, z:-1200} puts the camera at
 # normal overhead height, south of the target -- the same offset
-# Riot's League Director-style follow uses.  The current top-view
+# Riot's League Director-style follow uses.  Aimin asked for a
+# slightly wider view (2026-12-14: 少し引き、全体がもう少し
+# 見えるように), so the offset is scaled ~1.3x to
+# {x:0, y:2500, z:-1560}, keeping the same viewing angle.
+# The current top-view
 # cameraRotation is captured before switching and re-applied, so
 # the viewing angle stays the familiar overhead one.  HUD stays
 # visible (interfaceAll / healthBarChampions).
-FPS_ATTACH_OFFSET = {"x": 0.0, "y": 1911.85, "z": -1200.0}
+FPS_ATTACH_OFFSET = {"x": 0.0, "y": 2500.0, "z": -1560.0}
 
 
 def set_fps_attach_camera(api, player, progress=lambda line: None,

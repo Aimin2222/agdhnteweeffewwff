@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""Assemble join: own concat demuxer + quoted subtitles.
+"""Assemble join: own concat demuxer, no burned-in text.
 
-Regression for the 2026-12-14 PC failure: the old hand-rolled graph
-opened every clip as its own input and used unquoted
-ass=<windows path>; the join failed with no usable error.
+Aimin 2026-12-14: top-left scene label and bottom-right credit
+text are unwanted; the join must not burn any text in.
 """
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -32,7 +32,7 @@ class AssembleArgvTest(unittest.TestCase):
             clips.append(clip)
         return clips
 
-    def test_concat_demuxer_and_quoted_subtitles(self):
+    def test_concat_demuxer_no_burned_text(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             seen = []
@@ -49,8 +49,9 @@ class AssembleArgvTest(unittest.TestCase):
             self.assertEqual(argv.count("-i"), 2)  # concat + silence
             self.assertIn("concat", argv)
             graph = argv[argv.index("-filter_complex") + 1]
-            self.assertIn("subtitles=filename='", graph)
-            self.assertNotIn("ass=", graph.replace("subtitles=", ""))
+            self.assertNotIn("subtitles=", graph)
+            self.assertNotIn("drawtext=", graph)
+            self.assertNotIn("ass=", graph)
             lst = (root / "roast_segments.ffconcat").read_text()
             self.assertIn("file 'scene-000.mp4'", lst)
 
@@ -65,11 +66,16 @@ class AssembleArgvTest(unittest.TestCase):
                     raise RuntimeError("boom-stderr")
                 Path(argv[-1]).write_bytes(b"y" * 4096)
 
-            out = rm.assemble(self._clips(root), _segments(),
-                              root / "out.mp4", "ffmpeg", root,
-                              runner=runner)
+            with mock.patch.object(
+                    rm, "detect_encoder",
+                    return_value="h264_nvenc"), mock.patch.object(
+                    rm, "detect_encoder_report",
+                    return_value=("h264_nvenc", "test", None)):
+                out = rm.assemble(self._clips(root), _segments(),
+                                  root / "out.mp4", "ffmpeg", root,
+                                  runner=runner)
             self.assertTrue(out.is_file())
-            self.assertGreaterEqual(len(calls), 2)
+            self.assertGreaterEqual(len(calls), 2)  # GPU -> CPU
             log = (root / "ffmpeg_assemble.log").read_text()
             self.assertIn("boom-stderr", log)
 

@@ -16,7 +16,7 @@ sys.path.insert(0, str(_APP))
 
 from roast_app.replay_api import Player, ScanResult
 from roast_app.material import (
-    RoastMaterialError, build_ass, events_document, extract_scenes,
+    RoastMaterialError, events_document, extract_scenes,
     plan_segments, produce_material, scene_label)
 
 
@@ -106,15 +106,17 @@ class PlanSegmentsTest(unittest.TestCase):
         segments = plan_segments(scenes, match_length=115.0)
         self.assertEqual(segments[0]["end"], 115.0)
 
-    def test_ass_labels_and_document(self):
+    def test_document_labels_in_json_only(self):
+        # No burned-in text (Aimin 2026-12-14): scene labels live
+        # in the events JSON, not in the material video.
         roster = players()
         scenes = extract_scenes(EVENTS, roster[0], roster)
         segments = plan_segments(scenes, match_length=1133.0)
-        ass = build_ass(segments)
-        self.assertIn("1:52 DEATH スレッシュ", ass)
-        self.assertIn("ASSIST スレッシュ", ass)
         doc = events_document(scenes, segments, roster[0], 1133.0,
                               "x_roast_material.mp4")
+        labels = [sc["label"] for sc in doc["scenes"]]
+        self.assertIn("1:52 DEATH スレッシュ", labels)
+        self.assertTrue(any("ASSIST スレッシュ" in x for x in labels))
         self.assertEqual(doc["totals"],
                          {"kills": 2, "deaths": 2, "assists": 1})
         self.assertEqual(doc["target"]["champion"], "カリスタ")
