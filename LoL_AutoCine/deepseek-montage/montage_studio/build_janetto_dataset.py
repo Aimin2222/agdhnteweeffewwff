@@ -3,12 +3,19 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
+import sys
 from pathlib import Path
 
-REF_DIR = Path("janetto_refs")
-OUT_JSONL = Path("janetto_captions.jsonl")
+# Anchored to the app folder (not the CWD) so running from
+# a shortcut/another folder still finds janetto_refs/.
+APP_ROOT = Path(__file__).resolve().parent.parent
+REF_DIR = APP_ROOT / "janetto_refs"
+OUT_JSONL = APP_ROOT / "janetto_captions.jsonl"
+FRAMES_DIR = APP_ROOT / "janetto_frames"
 FRAMES_PER_VIDEO = 8
+VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv")
 
 
 def _probe_duration(video):
@@ -42,8 +49,10 @@ def extract_frames(video, out_dir, n=8):
         return []
     try:
         n = int(n)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         n = FRAMES_PER_VIDEO
+    # Cap: an unbounded n looped ffmpeg calls forever.
+    n = max(0, min(64, n))
     if n <= 0:
         return []
     try:
@@ -52,10 +61,12 @@ def extract_frames(video, out_dir, n=8):
         print(f"Cannot create {out_dir}: {exc}")
         return []
     dur = _probe_duration(video)
+    stem = re.sub(r"[^0-9A-Za-z_.-]+", "_",
+                  video.stem).strip("._-")[:80] or "ref"
     frames = []
     for i in range(n):
         t = dur * (i + 0.5) / n
-        fp = out_dir / f"{video.stem}_f{i:02d}.jpg"
+        fp = out_dir / f"{stem}_f{i:02d}.jpg"
         try:
             subprocess.run([
                 "ffmpeg", "-y", "-hide_banner", "-nostats",
@@ -73,9 +84,15 @@ def extract_frames(video, out_dir, n=8):
 
 
 def build_template():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     try:
-        videos = list(REF_DIR.glob("*.mp4")) + \
-            list(REF_DIR.glob("*.mov"))
+        videos = [p for p in sorted(REF_DIR.iterdir())
+                  if p.is_file()
+                  and p.suffix.lower() in VIDEO_SUFFIXES]
     except OSError:
         videos = []
     if not videos:
@@ -83,10 +100,13 @@ def build_template():
         return
     rows = []
     for v in videos:
-        frames = extract_frames(v, Path("janetto_frames"))
+        frames = extract_frames(v, FRAMES_DIR)
         for fp in frames:
             rows.append({
-                "image": str(fp),
+                # Relative on purpose: the jsonl + frames are
+                # uploaded to Colab, where an absolute Windows
+                # path would not resolve.
+                "image": f"janetto_frames/{fp.name}",
                 "caption": "",
                 "prompt": (
                     "Describe this League of Legends montage "
@@ -95,10 +115,12 @@ def build_template():
                     "why it looks vivid or cinematic."),
             })
     try:
-        OUT_JSONL.write_text(
+        tmp_out = OUT_JSONL.with_name(OUT_JSONL.name + ".tmp")
+        tmp_out.write_text(
             "\n".join(json.dumps(r, ensure_ascii=False)
                       for r in rows) + ("\n" if rows else ""),
             encoding="utf-8")
+        tmp_out.replace(OUT_JSONL)
     except OSError as exc:
         print(f"Cannot write {OUT_JSONL}: {exc}")
         return

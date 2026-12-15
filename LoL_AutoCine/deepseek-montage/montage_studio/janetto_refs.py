@@ -3,12 +3,19 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
 
-REF_DIR = Path("janetto_refs")
-LIB_DIR = Path("janetto_ref_library")
+# Anchored to the app folder, not the process CWD: launching
+# the UI from a shortcut / another folder used to make the
+# reference library silently disappear (and --build wrote it
+# wherever the shell happened to be).
+APP_ROOT = Path(__file__).resolve().parent.parent
+REF_DIR = APP_ROOT / "janetto_refs"
+LIB_DIR = APP_ROOT / "janetto_ref_library"
+VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv")
 FRAMES_PER_CATEGORY = 6
 SAMPLE_FRACTIONS = {
     "opening":   [0.15, 0.45, 0.75, 0.90],
@@ -73,14 +80,38 @@ def _classify_shot(video_name, idx, total):
     return "normal"
 
 
-def build_library(force_rebuild=False):
+def _collect_videos(ref_dir):
+    # Suffix check is case-insensitive and de-duplicated:
+    # Path.glob("*.mp4") misses .MP4 on some filesystems and
+    # double-counts it on Windows if both patterns are used.
     try:
-        videos = sorted(
-            list(REF_DIR.glob("*.mp4"))
-            + list(REF_DIR.glob("*.mov"))
-            + list(REF_DIR.glob("*.mkv")))
+        entries = sorted(Path(ref_dir).iterdir())
     except OSError:
-        videos = []
+        return []
+    videos, seen = [], set()
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        if entry.suffix.lower() not in VIDEO_SUFFIXES:
+            continue
+        key = entry.name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        videos.append(entry)
+    return videos
+
+
+def build_library(force_rebuild=False):
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+    videos = _collect_videos(REF_DIR)
     if not videos:
         print(f"No videos in {REF_DIR}/")
         return
@@ -90,6 +121,7 @@ def build_library(force_rebuild=False):
         print(f"Cannot create {LIB_DIR}: {exc}")
         return
     manifest = {"categories": {}, "videos": []}
+    used_names = set()
     for idx, video in enumerate(videos):
         duration = _probe_duration(video)
         video_cat = _classify_shot(video.name, idx, len(videos))
@@ -101,8 +133,15 @@ def build_library(force_rebuild=False):
                 cat_dir.mkdir(parents=True, exist_ok=True)
             except OSError:
                 continue
-            out_path = cat_dir / (
-                f"{video.stem}_{int(frac * 100):03d}.jpg")
+            stem = re.sub(r"[^0-9A-Za-z_.-]+", "_",
+                          video.stem).strip("._-")[:80] or "ref"
+            name = f"{stem}_{int(frac * 100):03d}.jpg"
+            if (video_cat, name.lower()) in used_names:
+                # Same stem from another extension/folder
+                # would overwrite the earlier frame.
+                name = f"{stem}_{idx}_{int(frac * 100):03d}.jpg"
+            used_names.add((video_cat, name.lower()))
+            out_path = cat_dir / name
             if not (out_path.is_file() and not force_rebuild):
                 _extract_frame(video, t, out_path)
             # Already-extracted frames still belong in the
@@ -128,9 +167,13 @@ def build_library(force_rebuild=False):
                     for i in range(FRAMES_PER_CATEGORY)]
             manifest["categories"][cat] = keep
     try:
-        (LIB_DIR / "manifest.json").write_text(
+        manifest_path = LIB_DIR / "manifest.json"
+        tmp_path = manifest_path.with_name(
+            manifest_path.name + ".tmp")
+        tmp_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2),
             encoding="utf-8")
+        tmp_path.replace(manifest_path)
     except OSError as exc:
         print(f"Cannot write manifest: {exc}")
         return
@@ -142,12 +185,17 @@ def build_library(force_rebuild=False):
 
 
 def load_reference_paths(category, limit=3):
+    if not isinstance(category, str):
+        return []
     manifest_path = LIB_DIR / "manifest.json"
-    if not manifest_path.is_file():
+    try:
+        if not manifest_path.is_file():
+            return []
+    except OSError:
         return []
     try:
-        limit = max(0, int(limit))
-    except (TypeError, ValueError):
+        limit = max(0, min(100, int(limit)))
+    except (TypeError, ValueError, OverflowError):
         limit = 3
     try:
         manifest = json.loads(
@@ -171,11 +219,19 @@ def load_reference_paths(category, limit=3):
         path = row.get("path")
         if not isinstance(path, str) or not path:
             continue
-        try:
-            if Path(path).is_file():
-                paths.append(path)
-        except OSError:
-            continue
+        # Old manifests stored CWD-relative paths; resolve
+        # those against the app folder (and the CWD) so the
+        # library keeps working after the anchoring fix.
+        candidates = [Path(path)]
+        if not candidates[0].is_absolute():
+            candidates.append(APP_ROOT / path)
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    paths.append(str(candidate))
+                    break
+            except OSError:
+                continue
     return paths[:limit]
 
 
@@ -184,13 +240,17 @@ def shot_category(shot):
         return "normal"
     if shot.get("is_finale"):
         return "finale"
-    if shot.get("multi_kill"):
+    try:
+        multi = int(shot.get("multi_kill_count", 1))
+    except (TypeError, ValueError, OverflowError):
+        multi = 1
+    if shot.get("multi_kill") or multi >= 2:
         return "multi_kill"
     if shot.get("skillshot"):
         return "skillshot"
     try:
         out_start = float(shot.get("output_start", 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         out_start = 0.0
     if not math.isfinite(out_start):
         out_start = 0.0
@@ -201,7 +261,10 @@ def shot_category(shot):
 
 def status():
     manifest_path = LIB_DIR / "manifest.json"
-    if not manifest_path.is_file():
+    try:
+        if not manifest_path.is_file():
+            return {"ready": False, "categories": {}}
+    except OSError:
         return {"ready": False, "categories": {}}
     try:
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -210,13 +273,14 @@ def status():
     if not isinstance(m, dict) \
             or not isinstance(m.get("categories"), dict):
         return {"ready": False, "categories": {}}
-    return {
-        "ready": True,
-        "categories": {
-            cat: len(rows) if isinstance(rows, list) else 0
-            for cat, rows in m["categories"].items()
-        },
+    categories = {
+        cat: len(rows) if isinstance(rows, list) else 0
+        for cat, rows in m["categories"].items()
     }
+    # A manifest with zero frames is not a usable library;
+    # reporting ready made the UI claim refs were available.
+    return {"ready": any(categories.values()),
+            "categories": categories}
 
 
 def main():

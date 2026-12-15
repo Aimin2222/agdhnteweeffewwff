@@ -68,12 +68,16 @@ def env_root(root=None):
     """Directory holding venv/, torch_home/ and installed.json."""
     if root is not None:
         try:
-            return Path(root)
+            return Path(os.path.expandvars(
+                os.path.expanduser(str(root))))
         except (TypeError, ValueError):
             pass
     override = os.environ.get("MONTAGE_BEAT_THIS_ENV_DIR", "").strip()
     if override:
-        return Path(override)
+        # Expand %USERPROFILE% / ~ so a hand-set override
+        # does not create a literal "%USERPROFILE%" folder.
+        return Path(os.path.expandvars(
+            os.path.expanduser(override)))
     return APP_ROOT / "tools" / "bin" / "beat_this"
 
 
@@ -113,7 +117,10 @@ def status(root=None):
     info = {"state": "not_installed", "python": str(python),
             "root": str(env_root(root)), "checkpoint": CHECKPOINT,
             "detail": ""}
-    if not python.is_file():
+    try:
+        if not python.is_file():
+            return info
+    except OSError:
         return info
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
@@ -154,8 +161,12 @@ def install_commands(root=None, base_python=None):
     """The exact argv list setup runs; no shell, no user typing."""
     base_python = str(base_python or sys.executable or "python")
     python = str(venv_python(root))
+    # --timeout/--retries: without them an offline first
+    # launch sat in pip's default retry loop for many
+    # minutes before the UI ever appeared.
     pip = [python, "-m", "pip", "install",
-           "--disable-pip-version-check", "--no-input"]
+           "--disable-pip-version-check", "--no-input",
+           "--timeout", "60", "--retries", "3"]
     return [
         [base_python, "-m", "venv", str(venv_dir(root))],
         # CPU-only torch first, from the CPU index alone: the PyPI
@@ -185,8 +196,19 @@ def _run_streaming(argv, progress, *, env=None, timeout=None):
     """Run argv, forwarding output lines to progress; return rc."""
     if not argv:
         raise BeatThisSetupError("実行するコマンドがありません")
+    argv = [str(a) for a in argv]
     if not callable(progress):
         progress = lambda line: None
+    if timeout is not None:
+        try:
+            timeout = float(timeout)
+        except (TypeError, ValueError, OverflowError):
+            timeout = None
+        if timeout is not None and (
+                not math.isfinite(timeout) or timeout <= 0):
+            timeout = None
+        elif timeout is not None:
+            timeout = min(timeout, 7200.0)
     try:
         proc = subprocess.Popen(
             argv, stdout=subprocess.PIPE,
@@ -244,12 +266,14 @@ def _click_track_wav(path, seconds=8.0, rate=22050):
     try:
         seconds = float(seconds)
         rate = int(rate)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         seconds, rate = 8.0, 22050
     if not math.isfinite(seconds) or seconds <= 0:
         seconds = 8.0
-    if rate <= 0:
-        rate = 22050
+    # Caps: a corrupt seconds/rate otherwise built an
+    # unbounded bytearray and OOM-killed setup.
+    seconds = min(seconds, 60.0)
+    rate = max(8000, min(48000, rate))
     frames = bytearray()
     for i in range(int(seconds * rate)):
         t = i / rate
@@ -279,12 +303,25 @@ def analyze_via_worker(audio_path, config=None, *, root=None,
     if not isinstance(config, dict):
         config = {}
     python = venv_python(root)
-    if not python.is_file():
+    try:
+        python_ok = python.is_file()
+    except OSError:
+        python_ok = False
+    if not python_ok:
         raise BeatThisSetupError("Beat This!の環境がありません")
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError, OverflowError):
+        timeout = 900.0
+    if not math.isfinite(timeout) or timeout <= 0:
+        timeout = 900.0
+    timeout = min(timeout, 3600.0)
+    checkpoint = config.get("beat_this_checkpoint", CHECKPOINT)
+    device = config.get("beat_this_device", "cpu")
     request = {
         "audio_path": str(audio_path),
-        "checkpoint": config.get("beat_this_checkpoint", CHECKPOINT),
-        "device": config.get("beat_this_device", "cpu"),
+        "checkpoint": str(checkpoint or CHECKPOINT)[:200],
+        "device": str(device or "cpu")[:32],
     }
     argv = [str(python), "-m", "montage_studio.beat_this_worker"]
     run = runner or subprocess.run
@@ -297,8 +334,11 @@ def analyze_via_worker(audio_path, config=None, *, root=None,
         raise BeatThisSetupError(
             f"Beat This!を実行できませんでした（{type(exc).__name__}）"
         ) from exc
+    stdout = getattr(proc, "stdout", "") or ""
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode("utf-8", "replace")
     payload = None
-    for line in reversed((proc.stdout or "").strip().splitlines()):
+    for line in reversed(str(stdout).strip().splitlines()):
         try:
             payload = json.loads(line)
             break
@@ -308,6 +348,13 @@ def analyze_via_worker(audio_path, config=None, *, root=None,
         detail = ""
         if isinstance(payload, dict):
             detail = str(payload.get("error", ""))[:200]
+        if not detail:
+            stderr = getattr(proc, "stderr", "") or ""
+            if isinstance(stderr, bytes):
+                stderr = stderr.decode("utf-8", "replace")
+            tail = str(stderr).strip().splitlines()
+            if tail:
+                detail = tail[-1][:200]
         raise BeatThisSetupError(
             "Beat This!の解析に失敗しました"
             + (f"（{detail}）" if detail else ""))
@@ -315,7 +362,8 @@ def analyze_via_worker(audio_path, config=None, *, root=None,
     downbeats = payload.get("downbeats")
     for name, values in (("beats", beats),
                          ("downbeats", downbeats)):
-        if not isinstance(values, list) or not all(
+        if not isinstance(values, list) \
+                or len(values) > 1_000_000 or not all(
                 isinstance(v, (int, float))
                 and not isinstance(v, bool)
                 and math.isfinite(v) for v in values):
@@ -386,7 +434,17 @@ def run_setup(progress=lambda line: None, *, root=None,
     progress("Beat This!のモデル（final0・約78MB）を"
              "ダウンロードして動作確認しています…")
     worker = worker or analyze_via_worker
-    with tempfile.TemporaryDirectory(prefix="beat-this-setup-") as tmp:
+    # ignore_cleanup_errors: on Windows a just-exited worker
+    # can still hold click.wav briefly, and a cleanup
+    # PermissionError must not fail a completed setup.
+    # (The kwarg is Python 3.10+; fall back for older.)
+    try:
+        tmp_ctx = tempfile.TemporaryDirectory(
+            prefix="beat-this-setup-", ignore_cleanup_errors=True)
+    except TypeError:
+        tmp_ctx = tempfile.TemporaryDirectory(
+            prefix="beat-this-setup-")
+    with tmp_ctx as tmp:
         wav = _click_track_wav(Path(tmp) / "click.wav")
         try:
             beats, downbeats, payload = worker(
@@ -414,7 +472,8 @@ def run_setup(progress=lambda line: None, *, root=None,
         else {},
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    tmp_marker = marker_path(root).with_suffix(".json.tmp")
+    tmp_marker = marker_path(root).with_name(
+        marker_path(root).name + ".tmp")
     try:
         tmp_marker.write_text(
             json.dumps(marker, ensure_ascii=False, indent=2)

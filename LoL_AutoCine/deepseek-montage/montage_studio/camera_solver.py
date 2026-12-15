@@ -115,7 +115,7 @@ def _finite(value, default):
         return default
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value if math.isfinite(value) else default
 
@@ -153,12 +153,14 @@ def _clean_series(times, values):
     clean_times = []
     prev_t = 0.0
     for i in range(n):
-        prev_t = _finite(times[i], prev_t)
+        # Clamped: astronomical finite values overflowed
+        # differences/products to inf/NaN downstream.
+        prev_t = max(-1e12, min(1e12, _finite(times[i], prev_t)))
         clean_times.append(prev_t)
     clean_values = []
     prev_v = 0.0
     for i in range(n):
-        prev_v = _finite(values[i], prev_v)
+        prev_v = max(-1e12, min(1e12, _finite(values[i], prev_v)))
         clean_values.append(prev_v)
     return clean_times, clean_values
 
@@ -245,7 +247,7 @@ def normalize_aa_windows(aa_windows):
         try:
             start, end, emphasis = (float(start), float(end),
                                     float(emphasis))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ValueError(
                 f"AA区間が数値ではありません: {raw!r}") from None
         if not all(math.isfinite(v)
@@ -312,7 +314,7 @@ def framing_required_distance(offset, focus, points, fov_deg,
               if point is not None]
     if not points:
         return 0.0
-    norm = math.sqrt(sum(c * c for c in offset))
+    norm = math.hypot(*offset)
     if norm <= 1e-9:
         return 0.0
     forward = tuple(-c / norm for c in offset)
@@ -345,7 +347,9 @@ def framing_required_distance(offset, focus, points, fov_deg,
                 / (FRAMING_INNER_FRACTION * tan_h),
                 (vert + FRAMING_SUBJECT_RADIUS)
                 / (FRAMING_INNER_FRACTION * tan_v)))
-    return required
+    # Cap: an astronomical framing point otherwise produced
+    # inf, and log(inf)/exp(inf) crashed the solve.
+    return min(required, 1e7) if math.isfinite(required) else 1e7
 
 
 def choose_occlusion_yaw_offset(yaws, pitches, distances, targets,
@@ -367,8 +371,9 @@ def choose_occlusion_yaw_offset(yaws, pitches, distances, targets,
         yaws = []
     if not isinstance(pitches, (list, tuple)):
         pitches = []
-    yaws = [_finite(v, 0.0) for v in yaws]
-    pitches = [_finite(v, 40.0) for v in pitches]
+    yaws = [max(-1e6, min(1e6, _finite(v, 0.0))) for v in yaws]
+    pitches = [max(-360.0, min(360.0, _finite(v, 40.0)))
+               for v in pitches]
     axis = None
     if isinstance(victim_points, (list, tuple)) and victim_points \
             and isinstance(targets, (list, tuple)):
@@ -411,7 +416,12 @@ def _smooth(values, sigma, step):
     step = _finite(step, 0.0)
     if sigma <= 0 or len(values) < 3 or step <= 0:
         return list(values)
-    radius = max(1, int(math.ceil(3.0 * sigma / step)))
+    # Radius cap: a tiny key step (duplicate/rounded times)
+    # made radius ~6e8 and the weights list OOM-killed the
+    # process.  Beyond ~1000 keys the Gaussian is flat anyway.
+    radius = max(1, min(1000, len(values),
+                        int(math.ceil(3.0 * sigma / step))
+                        if sigma / step < 1e6 else 1000))
     weights = [math.exp(-0.5 * (i * step / sigma) ** 2)
                for i in range(-radius, radius + 1)]
     total = sum(weights)
@@ -440,7 +450,7 @@ def _spring_pass(times, values, omega):
     p, v = _finite(values[0], 0.0), 0.0
     out = [p]
     for i in range(1, len(values)):
-        dt = max(1e-9, times[i] - times[i - 1])
+        dt = min(3600.0, max(1e-9, times[i] - times[i - 1]))
         # Substep so semi-implicit Euler stays stable/accurate
         # even on coarse key grids.
         steps = max(1, min(10000,
@@ -466,6 +476,7 @@ def spring_smooth(times, values, omega=FOCUS_SPRING_OMEGA):
     omega = _finite(omega, 0.0)
     if len(values) < 3 or omega <= 0:
         return list(values)
+    omega = min(omega, 200.0)  # omega**2 overflowed at 1e308
     # Reflect-pad both ends (~3/omega seconds) so the spring
     # state settles before the real keys; without it the
     # endpoints keep half the raw first/last value.
@@ -551,9 +562,15 @@ def limit_kinematics(times, values, velocity_max=None,
     jerk_max = _cap(jerk_max)
     try:
         iterations = max(0, min(1000, int(iterations)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         iterations = 300
-    dts = [max(1e-9, times[i + 1] - times[i])
+    if n > 2000:
+        # POCS is O(iterations * n); a corrupt huge key count
+        # must not stall production for minutes.
+        iterations = min(iterations, 50)
+    # 1e-4 floor (not 1e-9): duplicate times made jerk
+    # coefficients ~1e27, whose squares overflowed to inf.
+    dts = [max(1e-4, times[i + 1] - times[i])
            for i in range(n - 1)]
 
     # Precompute every constraint once: (indices, coeffs,
@@ -588,7 +605,11 @@ def limit_kinematics(times, values, velocity_max=None,
                                 coeffs, jerk_max))
     constraints = [(idxs, coeffs, bound,
                     1.6 / sum(c * c for c in coeffs))
-                   for idxs, coeffs, bound in constraints]
+                   for idxs, coeffs, bound in constraints
+                   if all(math.isfinite(c) for c in coeffs)
+                   and math.isfinite(
+                       sum(c * c for c in coeffs))
+                   and sum(c * c for c in coeffs) > 0]
     for _ in range(iterations):
         worst_ratio = 0.0
         for idxs, coeffs, bound, scale in constraints:
@@ -802,8 +823,8 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         victim_points = None
     pitch_bonus_deg = _finite(pitch_bonus_deg, 0.0)
     smooth_sigma = max(0.0, _finite(smooth_sigma, 0.20))
-    kill_distance_floor = max(
-        0.0, _finite(kill_distance_floor, KILL_DISTANCE_FLOOR))
+    kill_distance_floor = max(0.0, min(100000.0, _finite(
+        kill_distance_floor, KILL_DISTANCE_FLOOR)))
     # fix61 anti-flicker: zero-phase smooth the focus path
     # (Kalista hops made camera speed spike to 1791 u/s and
     # velocity change p95 420 u/s/key in 1620).  fix66
@@ -815,18 +836,23 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         focus_points = smooth_target_path(times, focus_points)
     pitch_floor = max(
         PITCH_MIN_DEG, _finite(min_pitch_deg, 0.0))
-    pitch_floor = min(pitch_floor + pitch_bonus_deg, PITCH_MAX_DEG)
+    # Clamp both ends: a negative bonus pushed the floor
+    # below PITCH_MIN, producing pitch QA hard violations
+    # (camera near ground level) on every key.
+    pitch_floor = max(PITCH_MIN_DEG, min(
+        pitch_floor + pitch_bonus_deg, PITCH_MAX_DEG))
     yaws, pitches, dists = [], [], []
     framing_required = []
     for i in range(n):
         x, y, z = desired_offsets[i]
-        dist = math.sqrt(x * x + y * y + z * z)
-        if dist <= 1e-9:
+        dist = math.hypot(x, y, z)
+        if dist <= 1e-9 or not math.isfinite(dist):
             # Zero desired offset: substitute the standard
             # desired offset rather than aborting the shot.
             x, y, z = 0.0, 500.0, 900.0
             desired_offsets[i] = (x, y, z)
-            dist = math.sqrt(x * x + y * y + z * z)
+            dist = math.hypot(x, y, z)
+        dist = min(dist, 1e7)
         yaws.append(math.degrees(math.atan2(x, z)))
         pitches.append(math.degrees(
             math.atan2(y, math.hypot(x, z))))
@@ -983,9 +1009,9 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         # centre offset: subject vs focus, as fraction of half-frame
         rel = tuple(targets[i][a] - eff_focus[a]
                     for a in range(3))
-        centre = math.sqrt(sum(c * c for c in rel)) / max(
+        centre = min(1e6, math.hypot(*rel) / max(
             1e-9, dist * math.tan(math.radians(fovs[i]) / 2.0)
-            * FRAME_ASPECT)
+            * FRAME_ASPECT))
         rows.append({
             "time": round(times[i], 4),
             "yaw_deg": round(yaws[i], 3),
@@ -1013,13 +1039,13 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         vels.append(tuple((cams[i][a] - cams[i - 1][a]) / dt
                           for a in range(3)))
     for i in range(n):
-        rows[i]["camera_speed"] = round(
-            math.sqrt(sum(v * v for v in vels[min(i, len(vels) - 1)]))
-            if vels else 0.0, 1)
+        rows[i]["camera_speed"] = round(min(1e9,
+            math.hypot(*vels[min(i, len(vels) - 1)])
+            if vels else 0.0), 1)
         if 1 <= i < len(vels):
-            rows[i]["velocity_change"] = round(math.sqrt(sum(
-                (vels[i][a] - vels[i - 1][a]) ** 2
-                for a in range(3))), 1)
+            rows[i]["velocity_change"] = round(min(1e9, math.hypot(
+                *(vels[i][a] - vels[i - 1][a]
+                  for a in range(3)))), 1)
         else:
             rows[i]["velocity_change"] = 0.0
     def _band(values):
@@ -1181,7 +1207,7 @@ def camera_qa_gate(rows, dark_ratio=None):
     header = ("time,yaw_deg,pitch_deg,distance,occupancy,"
               "centre_offset,kill_weight,angular_velocity_deg_s")
     lines = [header] + [
-        ",".join(str(row.get(k, "")) for k in (
+        ",".join(str(_finite(row.get(k), 0.0)) for k in (
             "time", "yaw_deg", "pitch_deg", "distance", "occupancy",
             "centre_offset", "kill_weight",
             "angular_velocity_deg_s")) for row in rows]
@@ -1244,7 +1270,7 @@ def _bezier_hermite(t, t0, t1, v0, v1, m0, m1):
 def smooth_keyframe_channel(times, values, t, tension=None):
     if tension is None:
         tension = _HERMITE_TENSION
-    tension = _finite(tension, _HERMITE_TENSION)
+    tension = max(0.0, min(2.0, _finite(tension, _HERMITE_TENSION)))
     t = _finite(t, 0.0)
     times, values = _clean_series(times, values)
     n = len(times)
@@ -1280,11 +1306,11 @@ def resample_keys_with_hermite(keys, out_fps=None, tension=None):
         out_fps = _HERMITE_OUT_FPS
     try:
         out_fps = max(1, min(240, int(out_fps)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         out_fps = _HERMITE_OUT_FPS
     if tension is None:
         tension = _HERMITE_TENSION
-    tension = _finite(tension, _HERMITE_TENSION)
+    tension = max(0.0, min(2.0, _finite(tension, _HERMITE_TENSION)))
     if not keys or not isinstance(keys, list) or len(keys) < 2:
         return list(keys) if isinstance(keys, list) else keys
     if not all(isinstance(k, dict) for k in keys):
@@ -1320,9 +1346,11 @@ def resample_keys_with_hermite(keys, out_fps=None, tension=None):
     # (t += step) can loop forever when step is tiny relative
     # to t, and a corrupt span/fps must not build an unbounded
     # list.  Beyond the cap the original keys are returned.
-    n_steps = int(round((t_end - t_start) / step))
-    if n_steps < 0 or n_steps > 36000:
+    span = t_end - t_start
+    if not math.isfinite(span) or span < 0 \
+            or span / step > 36000:
         return keys
+    n_steps = int(round(span / step))
     # _clean_series via smooth_keyframe_channel carries the
     # last finite value over NaN/inf keys.
     channel_values = {
@@ -1345,23 +1373,74 @@ def resample_keys_with_hermite(keys, out_fps=None, tension=None):
     return out
 
 
-def solve_smooth(*args, **kwargs):
-    solver = globals().get("solve")
-    if solver is None:
-        raise RuntimeError(
-            "camera_solver.solve が見つかりません")
-    result = solver(*args, **kwargs)
-    if isinstance(result, tuple) and result:
-        keys = result[0]
-        if isinstance(keys, list) and keys \
-                and isinstance(keys[0], dict):
-            smoothed = resample_keys_with_hermite(
-                keys, out_fps=_HERMITE_OUT_FPS,
-                tension=_HERMITE_TENSION)
-            return (smoothed,) + result[1:]
-    if isinstance(result, list) and result \
-            and isinstance(result[0], dict):
-        return resample_keys_with_hermite(
-            result, out_fps=_HERMITE_OUT_FPS,
-            tension=_HERMITE_TENSION)
-    return result
+
+def solve_smooth(desired=None, focus=None, points=None, fov=57.5,
+                 kill_times=None, duration=None, fps=None,
+                 **kwargs):
+    """Solve one shot and return Hermite-resampled keys.
+
+    This is the entry point one_click.solve_camera_for_shots
+    calls: ``solve_smooth(desired=(0,500,900), focus=pos,
+    points=[focus], fov=57.5, kill_times=[kill_rel])`` and it
+    expects a list of ``{"t", "yaw", "pitch", "dist", "zoom"}``
+    keys (the same shape camera_presets.generate_preset_keys
+    returns).  The previous implementation looked up a
+    non-existent ``solve`` global and raised RuntimeError on
+    every shot, so every non-AI-preset shot silently fell
+    back to the 3-key fallback stub (and replayonly shots
+    were forced to placeholder).
+
+    ``duration``/``fps`` are optional; without a duration the
+    shot is taken to end 1.4s after the last kill (min 3s).
+    Extra keyword arguments are forwarded to solve_camera
+    when they match its parameters.
+    """
+    desired = _vec3(desired, (0.0, 500.0, 900.0))
+    if desired == (0.0, 0.0, 0.0):
+        desired = (0.0, 500.0, 900.0)
+    focus = _vec3(focus)
+    if isinstance(points, (list, tuple)) and points:
+        framing = [_vec3(pt) for pt in points
+                   if pt is not None] or [focus]
+    else:
+        framing = [focus]
+    fov = _valid_fov(fov)
+    kills = []
+    if isinstance(kill_times, (list, tuple)):
+        kills = [k for k in (_finite(k, None) for k in kill_times)
+                 if k is not None]
+    if duration is None:
+        duration = kwargs.pop("total_dur", None)
+    if duration is None:
+        duration = kwargs.pop("dur", None)
+    duration = _finite(duration, None)
+    if duration is None or duration <= 0:
+        duration = max(3.0, (max(kills) + 1.4) if kills else 3.0)
+    duration = max(0.3, min(600.0, duration))
+    try:
+        fps = max(1, min(240, int(fps))) if fps is not None \
+            else _HERMITE_OUT_FPS
+    except (TypeError, ValueError, OverflowError):
+        fps = _HERMITE_OUT_FPS
+    n = max(3, min(36000, int(round(duration * fps)) + 1))
+    times = [i / fps for i in range(n)]
+    forward = {k: kwargs[k] for k in (
+        "min_pitch_deg", "kill_distance_floor", "victim_points",
+        "pitch_bonus_deg", "yaw_offset_deg", "smooth_sigma",
+        "aa_windows", "framing_scales") if k in kwargs}
+    _offsets, _rotations, rows, _diag = solve_camera(
+        times, [focus] * n, [focus] * n, [desired] * n,
+        [fov] * n, kill_times=kills,
+        framing_points=[framing] * n, **forward)
+    keys = [{
+        "t": row["time"],
+        "yaw": row["yaw_deg"],
+        "pitch": row["pitch_deg"],
+        "dist": row["distance"],
+        "zoom": 1.0,
+    } for row in rows]
+    if len(keys) < 2:
+        return keys
+    return resample_keys_with_hermite(
+        keys, out_fps=_HERMITE_OUT_FPS,
+        tension=_HERMITE_TENSION)

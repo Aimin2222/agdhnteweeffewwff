@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -35,15 +36,37 @@ def _finite(value, default):
         return default
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: a huge int literal (10**400) in JSON
+        # config / AI output must not crash the whole plan.
         return default
     return value if math.isfinite(value) else default
 
 
 def _is_number(value):
-    return (isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and math.isfinite(value))
+    if not isinstance(value, (int, float)) \
+            or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _safe_progress(progress):
+    """progress sink that can never break production.
+
+    The default print() can raise UnicodeEncodeError on a
+    cp932 console (Japanese log lines) or BrokenPipeError;
+    a logging failure must not discard the AI result."""
+    if not callable(progress):
+        progress = print
+    def emit(message):
+        try:
+            progress(message)
+        except Exception:
+            pass
+    return emit
 
 VALID_TIERS = ("quiet", "medium", "hot")
 VALID_LUTS = ("warm", "greencut", "sun")
@@ -76,7 +99,14 @@ JANETTO_STYLE_DOC = """\
 
 
 def _cache_dir():
-    p = Path.home() / ".cache" / "montage_studio" / "ai_director"
+    try:
+        base = Path.home()
+    except (RuntimeError, OSError):
+        # Path.home() raises when HOME/USERPROFILE cannot be
+        # determined (service account, stripped environment);
+        # fall back to the temp folder instead of failing AI.
+        base = Path(tempfile.gettempdir())
+    p = base / ".cache" / "montage_studio" / "ai_director"
     try:
         p.mkdir(parents=True, exist_ok=True)
     except OSError:
@@ -85,6 +115,11 @@ def _cache_dir():
 
 
 def _cache_key(shot_plan):
+    if isinstance(shot_plan, dict):
+        # Exclude our own previous result: including it made
+        # every re-run miss the cache it had just written.
+        shot_plan = {k: v for k, v in shot_plan.items()
+                     if k != "ai_director"}
     try:
         payload = json.dumps(shot_plan, sort_keys=True,
                              ensure_ascii=False, default=str)
@@ -126,6 +161,10 @@ def _summarize_energy(curve, buckets=10):
         buckets = 10
     if not isinstance(curve, (list, tuple)) or not curve:
         return [0.5] * buckets
+    if len(curve) > 10000:
+        # A corrupt/huge curve must not stall prompt building.
+        stride = len(curve) / 10000.0
+        curve = [curve[int(i * stride)] for i in range(10000)]
     values = [_finite(v, 0.5) for v in curve]
     step = max(1, len(values) // buckets)
     out = []
@@ -171,15 +210,15 @@ def _build_prompt(shot_plan):
         "",
         "# ショット一覧",
     ]
-    for s in shots:
+    for s in shots[:500]:
         if not isinstance(s, dict):
             continue
         lines.append(
-            f"- {s.get('shot_id', '?')}: "
+            f"- {str(s.get('shot_id', '?'))[:64]}: "
             f"kill@{_finite(s.get('anchor_time'), 0.0):.2f}s, "
-            f"skillshot={s.get('skillshot', False)}, "
-            f"multi_kill={s.get('multi_kill_count', 1)}, "
-            f"finale={s.get('is_finale', False)}, "
+            f"skillshot={bool(s.get('skillshot'))}, "
+            f"multi_kill={max(1, min(99, int(_finite(s.get('multi_kill_count'), 1))))}, "
+            f"finale={bool(s.get('is_finale'))}, "
             f"duration={_finite(s.get('output_end'), 0.0) - _finite(s.get('output_start'), 0.0):.1f}s")
     lines += [
         "",
@@ -237,14 +276,19 @@ def _build_prompt(shot_plan):
 
 
 def _post_ollama(payload, url, timeout):
+    if not str(url).lower().startswith(("http://", "https://")):
+        raise ValueError(f"invalid Ollama URL: {url!r}")
     req = urllib.request.Request(
         f"{url}/api/generate",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
         method="POST")
-    timeout = max(1.0, _finite(timeout, AI_TIMEOUT))
+    timeout = max(1.0, min(3600.0, _finite(timeout, AI_TIMEOUT)))
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        body = json.loads(r.read())
+        raw = r.read(4_000_001)
+    if len(raw) > 4_000_000:
+        raise ValueError("ollama response too large")
+    body = json.loads(raw)
     if not isinstance(body, dict):
         raise ValueError(f"ollama body not a dict: {type(body)}")
     response = body.get("response", "{}")
@@ -263,7 +307,11 @@ def _ask_ollama(prompt, model, url, timeout):
         "prompt": prompt,
         "stream": False,
         "format": "json",
-        "options": {"temperature": 0.3, "num_predict": 1500},
+        # num_ctx: the default 4096 truncates the prompt +
+        # per-shot JSON on multi-shot plans, which surfaced
+        # as unparseable JSON and a silent rule fallback.
+        "options": {"temperature": 0.3, "num_predict": 2048,
+                    "num_ctx": 8192},
     }
     if "qwen3" in model.lower():
         payload["think"] = False
@@ -391,10 +439,11 @@ def _validate_and_apply(shot_plan, ai_result):
                 reasons = []
                 shot["ai_reasons"] = reasons
             reasons.append(str(ai["reason"])[:200])
+    mood = ai_result.get("mood")
     shot_plan["ai_director"] = {
         "enabled": True,
         "model": AI_MODEL,
-        "mood": ai_result.get("mood"),
+        "mood": mood[:64] if isinstance(mood, str) else None,
         "applied_fields": applied,
         "skipped_shots": skipped,
     }
@@ -402,8 +451,7 @@ def _validate_and_apply(shot_plan, ai_result):
 
 
 def apply_ai_director(shot_plan, cfg, progress=print):
-    if not callable(progress):
-        progress = print
+    progress = _safe_progress(progress)
     if not isinstance(shot_plan, dict):
         return shot_plan
     if not isinstance(cfg, dict):
@@ -450,9 +498,12 @@ def status():
     if not AI_DIRECTOR_ENABLED:
         return {"available": False, "reason": "disabled"}
     try:
+        if not OLLAMA_URL.lower().startswith(
+                ("http://", "https://")):
+            raise ValueError(f"invalid Ollama URL: {OLLAMA_URL!r}")
         req = urllib.request.Request(f"{OLLAMA_URL}/api/tags")
         with urllib.request.urlopen(req, timeout=2) as r:
-            tags = json.loads(r.read())
+            tags = json.loads(r.read(1_000_001))
         raw_models = (tags.get("models")
                       if isinstance(tags, dict) else None)
         models = [m["name"] for m in
@@ -460,7 +511,9 @@ def status():
                    else [])
                   if isinstance(m, dict)
                   and isinstance(m.get("name"), str)]
-        has_model = any(m.startswith(AI_MODEL.split(":")[0])
+        base = AI_MODEL.split(":")[0]
+        has_model = any(m == AI_MODEL
+                        or m.startswith(base + ":")
                         for m in models)
         return {"available": has_model, "url": OLLAMA_URL,
                 "model": AI_MODEL, "models": models[:10]}

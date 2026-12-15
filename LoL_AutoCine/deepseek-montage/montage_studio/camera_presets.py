@@ -64,9 +64,13 @@ def _finite(value, default):
         return default
     try:
         value = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value if math.isfinite(value) else default
+
+
+def _clamp(value, lo, hi):
+    return max(lo, min(hi, value))
 
 
 def _clean_keys(keys):
@@ -86,7 +90,13 @@ def _clean_keys(keys):
         cur = dict(row)
         for field in ("t", "yaw", "pitch", "dist"):
             cur[field] = _finite(cur.get(field), prev[field])
-        cur["dist"] = max(DIST_FLOOR, cur["dist"])
+        # Clamp to sane ranges: finite-but-astronomical values
+        # (1e308) overflowed differences to inf and then
+        # inf*0 produced NaN keys that poisoned the render.
+        cur["t"] = _clamp(cur["t"], -1e9, 1e9)
+        cur["yaw"] = _clamp(cur["yaw"], -1e6, 1e6)
+        cur["pitch"] = _clamp(cur["pitch"], -360.0, 360.0)
+        cur["dist"] = _clamp(cur["dist"], DIST_FLOOR, 1e7)
         out.append(cur)
         prev = cur
     return out
@@ -220,9 +230,17 @@ def compute_velocity_profile(keys):
         accelerations.append(
             abs(velocities[i] - velocities[i - 1]) / dt)
     jump_frames = sum(1 for a in accelerations if a > 150.0)
+
+    def _capped(values):
+        # inf/NaN here would be written into diagnostics JSON
+        # as invalid Infinity/NaN literals.
+        best = max(values) if values else 0.0
+        if not math.isfinite(best):
+            best = 1e9
+        return round(min(best, 1e9), 3)
+
     return {
-        "max_velocity_deg_per_s": round(max(velocities), 3),
-        "max_acceleration_deg_per_s2": round(
-            max(accelerations) if accelerations else 0, 3),
+        "max_velocity_deg_per_s": _capped(velocities),
+        "max_acceleration_deg_per_s2": _capped(accelerations),
         "velocity_change_frames": jump_frames,
     }

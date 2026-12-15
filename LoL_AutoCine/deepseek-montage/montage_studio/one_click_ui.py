@@ -35,13 +35,21 @@ def _load_qt():
     """
     errors = []
     for binding in ("PySide6", "PyQt5"):
+        core_loaded = False
         try:
             core = importlib.import_module(f"{binding}.QtCore")
+            core_loaded = True
             widgets = importlib.import_module(f"{binding}.QtWidgets")
             signal = getattr(core, "Signal", None) or core.pyqtSignal
             return binding, core, widgets, signal
         except Exception as exc:  # ImportError / OSError(DLL) 等
             errors.append(f"{binding}: {type(exc).__name__}: {exc}")
+            if core_loaded:
+                # QtCore (Qt 本体 DLL) が載った後に別 binding の
+                # Qt5/Qt6 を同プロセスへ重ねると DLL 衝突で
+                # 落ちることがある。壊れた binding の原因を
+                # そのまま出して止める方が安全。
+                break
     raise RuntimeError(
         "Qt (PySide6 / PyQt5) を読み込めませんでした。\n"
         + "\n".join(errors)
@@ -424,6 +432,11 @@ class PipelineWorker(QObject):
                 progress=progress_cb)
             if not isinstance(result, dict):
                 result = {"output": self.output}
+            else:
+                result = dict(result)
+                if not result.get("output"):
+                    # 完了表示が「None」にならないよう出力先を補う。
+                    result["output"] = self.output
             self.finished.emit(result)
         except Exception as exc:
             try:
@@ -494,6 +507,7 @@ class SimpleWindow(QMainWindow):
         self._ai_checking = False
         self._ai_check_seq = 0
         self._closing = False
+        self._close_prompt_open = False
         self._is_generating = False
         self._initial_log = ""
         self._build()
@@ -626,9 +640,12 @@ class SimpleWindow(QMainWindow):
             if not isinstance(result, dict) or not result.get("running"):
                 # 再生が終わったら「再生中」表示だけ元に戻す
                 # (自動検出済みパスは生成に使うので残す)。
+                # 初期 placeholder の「自動検出中…」のままだと
+                # ずっと検出中と誤解されるのでドロップ案内にする。
                 if not self.replay_slot.path():
                     self.replay_slot.setText(
-                        self.replay_slot._placeholder)
+                        "🎮 リプレイ (.rofl) をドロップ"
+                        "（再生中なら自動検出）")
                 return
             rofl = result.get("rofl_path")
             if rofl and _is_file(rofl):
@@ -664,8 +681,12 @@ class SimpleWindow(QMainWindow):
             self.ai_badge.setProperty("state", "checking")
             self._repolish(self.ai_badge)
             checker = AIStatusWorker()
-            checker.status.connect(
-                lambda s, seq=seq: self._on_ai_status(s, seq))
+            checker._seq = seq
+            # lambda 接続は binding/版によってはワーカースレッドで
+            # 直接呼ばれ、QWidget 操作が GUI スレッド外になる。
+            # QObject の bound メソッドに接続して queued 配送を
+            # 保証し、世代番号は sender() 経由で受け取る。
+            checker.status.connect(self._on_ai_status_signal)
             self._checker = checker
             threading.Thread(target=checker.run, daemon=True).start()
         except Exception:
@@ -701,6 +722,10 @@ class SimpleWindow(QMainWindow):
                     "python -m montage_studio.janetto_refs --build)")
         except Exception:
             self._initial_log = ""
+
+    def _on_ai_status_signal(self, s):
+        seq = getattr(self.sender(), "_seq", None)
+        self._on_ai_status(s, seq)
 
     def _on_ai_status(self, s, seq=None):
         try:
@@ -753,18 +778,25 @@ class SimpleWindow(QMainWindow):
             self._generate_inner()
         except Exception:
             # ここで落ちると生成ボタン無効のまま固まる/PyQt5では終了。
+            # 復旧処理自体が落ちてもスロット外へ出さない。
             traceback.print_exc()
-            if not self._generating():
-                self._is_generating = False
-                self._set_inputs_enabled(True)
-                self.generate_btn.setText("▶ 生成する")
-                self.progress.setVisible(False)
-                self._update_state()
-            if not self._closing:
-                _show_message(
-                    self, QMessageBox.Critical, "失敗",
-                    "生成を開始できませんでした。\n"
-                    + traceback.format_exc()[-1500:])
+            detail = traceback.format_exc()[-1500:]
+            try:
+                if not self._generating():
+                    self._is_generating = False
+                    self._set_inputs_enabled(True)
+                    self.generate_btn.setText("▶ 生成する")
+                    self.progress.setVisible(False)
+                    self._update_state()
+            except Exception:
+                traceback.print_exc()
+            try:
+                if not self._closing:
+                    _show_message(
+                        self, QMessageBox.Critical, "失敗",
+                        "生成を開始できませんでした。\n" + detail)
+            except Exception:
+                traceback.print_exc()
 
     def _generate_inner(self):
         if self._closing or self._generating():
@@ -886,9 +918,12 @@ class SimpleWindow(QMainWindow):
                     f"({ai.get('applied_fields', 0)} fields)")
             self._append_log(
                 f"⏱ 合計 {timings.get('total', '?')}s")
-            _show_message(
-                self, QMessageBox.Information, "完了",
-                f"書き出し完了:\n{result.get('output')}")
+            # 閉じる確認ダイアログ表示中 (ネストしたイベントループ)
+            # に完了モーダルを重ねない。結果はログに残っている。
+            if not self._close_prompt_open:
+                _show_message(
+                    self, QMessageBox.Information, "完了",
+                    f"書き出し完了:\n{result.get('output')}")
         except Exception:
             traceback.print_exc()
             try:
@@ -908,7 +943,8 @@ class SimpleWindow(QMainWindow):
             # 全 traceback を出すと画面からはみ出して読めない。
             # 全文はログ欄に残し、ダイアログは末尾だけにする。
             shown = text if len(text) <= 1500 else "…\n" + text[-1500:]
-            _show_message(self, QMessageBox.Critical, "失敗", shown)
+            if not self._close_prompt_open:
+                _show_message(self, QMessageBox.Critical, "失敗", shown)
         except Exception:
             traceback.print_exc()
             try:
@@ -921,11 +957,18 @@ class SimpleWindow(QMainWindow):
             if self._generating() or (
                     self._thread is not None
                     and self._thread.is_alive()):
-                if not _ask_yes_no(
+                # モーダル中も完了/失敗シグナルは配送される。
+                # その側でモーダルを重ねないよう印を付ける。
+                self._close_prompt_open = True
+                try:
+                    confirmed = _ask_yes_no(
                         self, "生成中です",
                         "生成中です。閉じると生成は中断され、"
                         "書きかけのファイルが残ることがあります。\n"
-                        "閉じますか？"):
+                        "閉じますか？")
+                finally:
+                    self._close_prompt_open = False
+                if not confirmed:
                     event.ignore()
                     return
             self._closing = True
@@ -968,7 +1011,15 @@ def main():
             QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
         except Exception:
             pass
-    app = QApplication(sys.argv)
+    try:
+        app = QApplication(sys.argv)
+    except Exception:
+        # platform plugin (qwindows.dll) 不足等。メッセージボックスは
+        # 出せないので、理由をコンソール/ログへ残してから上げる。
+        print("QApplication を作成できませんでした。"
+              "Qt の platform plugin が見つからない可能性があります。",
+              file=sys.stderr)
+        raise
     try:
         app.setStyle("Fusion")
     except Exception:
@@ -981,7 +1032,19 @@ def main():
         return 0
     # ロックはプロセス終了まで保持する (参照を落とすと解放される)。
     app._montage_lock = lock
-    w = SimpleWindow()
+    try:
+        w = SimpleWindow()
+    except Exception:
+        # ウィンドウが出ないまま消えると原因が分からないので、
+        # 理由を表示してから上げる (ログにも traceback が残る)。
+        detail = traceback.format_exc()[-1500:]
+        try:
+            _show_message(
+                None, QMessageBox.Critical, "Montage Studio",
+                "起動に失敗しました。\n" + detail)
+        except Exception:
+            pass
+        raise
     w.show()
     exec_fn = getattr(app, "exec", None) or app.exec_
     return exec_fn()

@@ -45,7 +45,9 @@ def _https_json(url, timeout=1.5, headers=None):
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=ctx))
         with opener.open(req, timeout=timeout) as r:
-            raw = r.read(1_000_000)
+            # LCU session は環境により大きくなることがあるため
+            # 途中で切れて JSON が壊れないよう余裕を持たせる。
+            raw = r.read(4_000_000)
     except Exception:
         return None
     try:
@@ -81,6 +83,10 @@ def _replays_dir_candidates():
         try:
             path = (Path(base) / "Documents"
                     / "League of Legends" / "Replays")
+            if not path.is_absolute():
+                # 環境変数が相対パスだと cwd 次第で別フォルダーを
+                # 指すため候補にしない。
+                return
         except (OSError, ValueError):
             return
         key = str(path).lower()
@@ -144,6 +150,9 @@ def _normalize_lol_candidate(value):
     """レジストリ/環境変数の値をフォルダーパス候補に整える。"""
     if value is None:
         return []
+    if isinstance(value, (bytes, bytearray)):
+        # レジストリ値が bytes で返る環境でもパスとして読む。
+        value = bytes(value).decode("utf-8", "ignore")
     text = str(value).strip().strip('"').strip()
     if not text:
         return []
@@ -256,8 +265,9 @@ def current_game_id(lol_dir=None):
         if not isinstance(game_data, dict):
             return None
         game_id = game_data.get("gameId")
-        if type(game_id) is int and game_id > 0:
-            return game_id
+        valid = _valid_game_id(game_id)
+        if valid is not None:
+            return valid
         if isinstance(game_id, str):
             text_id = game_id.strip()
             # isdigit は全角数字等も通すので ASCII 数字に限る。
@@ -272,6 +282,11 @@ def current_game_id(lol_dir=None):
 def _valid_game_id(game_id):
     if type(game_id) is int and game_id > 0:
         return game_id
+    # JSON の数値が float で来る場合 (123.0) も整数なら受け付ける。
+    # bool は type チェックで除外済み。NaN/inf は is_integer で落ちる。
+    if (isinstance(game_id, float) and game_id.is_integer()
+            and 0 < game_id < 2 ** 63):
+        return int(game_id)
     return None
 
 
@@ -325,7 +340,9 @@ def detect_current_replay(playback=None, recent=None, game_id=None):
             recent = list_recent_replays()
         except Exception:
             recent = []
-    if game_id is None:
+    if game_id is None and recent:
+        # 候補が無ければ gameId を取っても照合できないので、
+        # lockfile 読み込みと LCU 通信を省略する。
         try:
             game_id = current_game_id()
         except Exception:

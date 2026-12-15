@@ -68,7 +68,7 @@ call :try_python python
 if not defined PY set "PY=%PY_FALLBACK%"
 if defined PY goto python_ok
 
-call :both "[ERROR] Python was not found, or Python did not run."
+call :both "[ERROR] Python 3.10+ (64-bit) was not found, or Python did not run."
 call :both "Install Python from python.org and enable: Add python.exe to PATH"
 goto fail
 
@@ -112,7 +112,7 @@ call :both "[ERROR] pip is not available for this Python."
 goto fail
 :pip_ok
 
-call :run_logged %PY% -m pip install -r requirements.txt
+call :run_logged %PY% -m pip install --timeout 60 --retries 3 --force-reinstall -r requirements.txt
 if "%RC%"=="0" goto pip_recheck
 call :both "pip install failed. Exit code: %RC%"
 rem A system-wide install can fail without admin rights; --user
@@ -120,7 +120,7 @@ rem installs into the user profile instead. (Not valid in a venv.)
 %PY% -c "import sys; sys.exit(0 if sys.prefix == sys.base_prefix else 1)" >nul 2>&1
 if errorlevel 1 goto pip_failed
 call :both "Retrying with pip install --user..."
-call :run_logged %PY% -m pip install --user -r requirements.txt
+call :run_logged %PY% -m pip install --user --timeout 60 --retries 3 --force-reinstall -r requirements.txt
 if "%RC%"=="0" goto pip_recheck
 :pip_failed
 call :both "[ERROR] pip install failed. Exit code: %RC%"
@@ -137,6 +137,10 @@ goto fail
 
 :pyside_ok
 call :both "PySide6 check finished."
+where ffmpeg >nul 2>&1
+if not errorlevel 1 goto ffmpeg_ok
+call :both "[WARNING] ffmpeg was not found on PATH. Video generation will fail until FFmpeg is installed."
+:ffmpeg_ok
 if exist "montage_studio\one_click_ui.py" goto ui_files_ok
 call :both "[ERROR] montage_studio\one_click_ui.py was not found."
 call :both "Extract/copy the whole app folder, then run START.bat again."
@@ -184,10 +188,11 @@ rem first merely-runnable one as PY_FALLBACK for pip install.
 if defined PY goto :eof
 set "CAND=%*"
 call :both "Trying Python command: %CAND%"
-rem Require 64-bit Python 3.9+: PySide6 has no 32-bit Windows
-rem wheels, and older Pythons cannot install current PySide6.
+rem Require 64-bit Python 3.10+: PySide6 has no 32-bit Windows
+rem wheels, and the app uses 3.10+ stdlib features
+rem (TemporaryDirectory ignore_cleanup_errors).
 rem This also rejects the Microsoft Store python.exe stub.
-%CAND% -c "import struct, sys; sys.exit(0 if sys.version_info >= (3, 9) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
+%CAND% -c "import struct, sys; sys.exit(0 if sys.version_info >= (3, 10) and struct.calcsize('P') == 8 else 1)" >nul 2>&1
 if not errorlevel 1 goto try_runnable
 call :both "  not usable (not found, too old, or 32-bit): %CAND%"
 goto :eof
@@ -200,8 +205,14 @@ call :both "  PySide6 is ready in: %CAND%"
 goto :eof
 
 :search_python_path
-if defined LocalAppData for /d %%D in ("%LocalAppData%\Programs\Python\Python3*") do call :add_python_dir "%%D"
-if defined ProgramFiles for /d %%D in ("%ProgramFiles%\Python3*") do call :add_python_dir "%%D"
+rem Newest first: a plain Python3* glob is alphabetical and
+rem would pick Python310 over Python312 (and Python39 last).
+for %%V in (314 313 312 311 310) do call :add_python_version %%V
+goto :eof
+
+:add_python_version
+if defined LocalAppData call :add_python_dir "%LocalAppData%\Programs\Python\Python%~1"
+if defined ProgramFiles call :add_python_dir "%ProgramFiles%\Python%~1"
 goto :eof
 
 :add_python_dir

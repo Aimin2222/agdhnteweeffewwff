@@ -30,13 +30,19 @@ Run in Google Colab:
 #             r = json.loads(line)
 #         except ValueError:
 #             continue
-#         if not isinstance(r, dict) or not r.get("caption") \
-#                 or not r.get("prompt") or not r.get("image"):
+#         if not isinstance(r, dict):
 #             continue
-#         if not Path(r["image"]).is_file():
+#         caption = r.get("caption")
+#         prompt = r.get("prompt")
+#         image_path = r.get("image")
+#         if not all(isinstance(v, str) and v.strip()
+#                    for v in (caption, prompt, image_path)):
+#             continue
+#         if not Path(image_path).is_file():
 #             continue
 #         try:
-#             image = Image.open(r["image"]).convert("RGB")
+#             with Image.open(image_path) as im:
+#                 image = im.convert("RGB")
 #         except Exception:
 #             continue
 #         rows.append({
@@ -44,9 +50,9 @@ Run in Google Colab:
 #                 {"role": "user", "content": [
 #                     {"type": "image"},
 #                     {"type": "text",
-#                      "text": r["prompt"]}]},
+#                      "text": prompt}]},
 #                 {"role": "assistant",
-#                  "content": r["caption"]},
+#                  "content": caption.strip()},
 #             ],
 #             "images": [image],
 #         })

@@ -31,6 +31,7 @@ installed by the setup can read them.
 """
 from __future__ import annotations
 
+import io
 import json
 import sys
 import wave
@@ -63,6 +64,8 @@ def load_wav_signal(path):
         if width not in (1, 2, 3, 4):
             raise ValueError(
                 f"unsupported WAV sample width: {width} bytes")
+        if frames * channels * width > 512_000_000:
+            raise ValueError("WAV is too large to decode in memory")
         raw = wav.readframes(frames)
     frame_bytes = channels * width
     usable = len(raw) - (len(raw) % frame_bytes)
@@ -112,11 +115,21 @@ def _versions():
 
 
 def _make_tracker(cls, checkpoint, device):
+    # Inspect the signature instead of catching TypeError:
+    # a TypeError raised *inside* the constructor (broken
+    # checkpoint etc.) was masked by the retry and surfaced
+    # as a confusing second failure.
+    import inspect
     try:
-        return cls(checkpoint_path=checkpoint,
-                   device=device, dbn=False)
-    except TypeError:
-        return cls(checkpoint_path=checkpoint)
+        params = inspect.signature(cls.__init__).parameters
+    except (TypeError, ValueError):
+        params = {}
+    kwargs = {"checkpoint_path": checkpoint}
+    if "device" in params:
+        kwargs["device"] = device
+    if "dbn" in params:
+        kwargs["dbn"] = False
+    return cls(**kwargs)
 
 
 def _float_list(values, name):
@@ -130,10 +143,20 @@ def _float_list(values, name):
     if values is None or isinstance(values, (str, bytes)):
         raise ValueError(f"{name} is not a sequence: {values!r}")
     try:
-        out = [float(t) for t in values]
+        items = list(values)
     except TypeError:
         raise ValueError(
             f"{name} is not a sequence: {values!r}") from None
+    if len(items) > 1_000_000:
+        raise ValueError(f"{name} is implausibly long")
+    try:
+        out = [float(t) for t in items
+               if not isinstance(t, bool)]
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(
+            f"{name} contains non-numeric times") from None
+    if len(out) != len(items):
+        raise ValueError(f"{name} contains boolean times")
     if not all(math.isfinite(t) for t in out):
         raise ValueError(f"{name} contains non-finite times")
     return out
@@ -148,12 +171,20 @@ def analyze(request):
     checkpoint = request.get("checkpoint") or "final0"
     if not isinstance(checkpoint, str):
         checkpoint = str(checkpoint)
+    checkpoint = checkpoint.strip()[:200] or "final0"
     device = request.get("device") or "cpu"
     if not isinstance(device, str):
         device = "cpu"
+    device = device.strip().lower()
+    if device not in ("cpu", "cuda", "auto", "mps") \
+            and not device.startswith("cuda:"):
+        device = "cpu"
     if device in ("auto", "cuda"):
-        import torch
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        try:
+            import torch
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        except Exception:
+            device = "cpu"
     from beat_this import inference
     loader_error = None
     try:
@@ -188,7 +219,10 @@ def analyze(request):
 def main():
     real_stdout = sys.stdout
     # Reserve stdout for the single JSON response line.
-    sys.stdout = sys.stderr
+    # pythonw has sys.stdout/sys.stderr = None; writing the
+    # response there would crash, so sink chatter instead.
+    sys.stdout = sys.stderr if sys.stderr is not None \
+        else io.StringIO()
     try:
         # stdin may be a cp932 console/pipe on Windows; the
         # request JSON carries Japanese audio paths, so decode
@@ -206,7 +240,10 @@ def main():
     try:
         # ensure_ascii (default) keeps the line pure ASCII, so
         # a cp932 stdout can never fail to encode it.
-        real_stdout.write(json.dumps(payload) + "\n")
+        if real_stdout is None:
+            return 1
+        real_stdout.write(
+            json.dumps(payload, default=str) + "\n")
         real_stdout.flush()
     except Exception:
         return 1

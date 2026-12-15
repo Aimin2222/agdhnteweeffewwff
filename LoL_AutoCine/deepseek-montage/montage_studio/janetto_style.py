@@ -35,18 +35,26 @@ def build_critic_prompt(shot, frame_labels, n_refs=0):
     if not isinstance(shot, dict):
         shot = {}
     if isinstance(frame_labels, (list, tuple)):
-        frame_labels = [str(label) for label in frame_labels]
+        frame_labels = [str(label)[:32]
+                        for label in frame_labels[:8]]
     elif frame_labels is None:
         frame_labels = []
     else:
-        frame_labels = [str(frame_labels)]
+        frame_labels = [str(frame_labels)[:32]]
     try:
-        n_refs = max(0, int(n_refs))
-    except (TypeError, ValueError):
+        n_refs = max(0, min(32, int(n_refs)))
+    except (TypeError, ValueError, OverflowError):
         n_refs = 0
     tier = shot.get("ai_tier", "medium")
-    is_skill = shot.get("skillshot", False)
-    is_final = shot.get("is_finale", False)
+    if tier not in ("quiet", "medium", "hot"):
+        tier = "medium"
+    is_skill = bool(shot.get("skillshot"))
+    is_final = bool(shot.get("is_finale"))
+    try:
+        multi = max(1, min(99, int(shot.get(
+            "multi_kill_count", 1))))
+    except (TypeError, ValueError, OverflowError):
+        multi = 1
     ref_note = ""
     if n_refs > 0:
         ref_note = f"""
@@ -61,7 +69,7 @@ You are a League of Legends montage editor evaluating frames
 from one shot.
 
 Shot context: tier={tier}, skillshot={is_skill},
-finale={is_final}, multi_kill={shot.get('multi_kill_count', 1)}.
+finale={is_final}, multi_kill={multi}.
 
 ## Image order
 1. Current shot frames ({', '.join(frame_labels)})
