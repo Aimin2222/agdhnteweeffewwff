@@ -54,6 +54,7 @@ __all__ = [
     "clear_sequence",
     "restore_camera_selection",
     "keyframe_smoothness",
+    "hermite_channel_values",
     "make_camera_plan",
     "post_sequence",
     "sample_target_trajectory",
@@ -663,6 +664,119 @@ KEY_INTERVAL_MIN_SECONDS = 0.10
 KEY_INTERVAL_MAX_SECONDS = 0.25
 KEY_BLEND = "linear"
 
+# fix74 (DeepSeek x Qwen): internal Hermite, quasi-dense linear
+# keys out.  Qwen's objections stand: a fixed-60Hz HTTP sender
+# turns transport jitter into camera jitter, and sparse
+# smoothStep keys ease velocity to zero at every key.  So the
+# sequence is still posted ONCE with ~0.15s "linear" keys, but
+# the VALUES on that grid now come from a C1 Hermite curve
+# through sparser control points of the dense internal solve
+# (ends + kill anchors mandatory, exact at control points),
+# blended toward the raw solved value and deviation-capped so
+# solver framing/occupancy cannot drift.  Hermite tangents are
+# centred differences scaled by tension (0=linear-ish,
+# 0.5=Catmull-Rom); 0.35 is the conservative DeepSeek value.
+HERMITE_TENSION = 0.35
+HERMITE_CONTROL_INTERVAL_SECONDS = 0.45
+HERMITE_BLEND = 0.65
+HERMITE_MAX_POSITION_DEVIATION = 60.0  # world units
+HERMITE_MAX_ROTATION_DEVIATION_DEG = 2.0
+HERMITE_MAX_FOV_DEVIATION_DEG = 1.0
+
+
+def hermite_channel_values(times, values, eval_times,
+                           tension=HERMITE_TENSION):
+    """Cubic Hermite (C1) evaluation of one scalar channel.
+
+    ``times``/``values`` are control points (strictly
+    increasing times); returns one value per ``eval_times``,
+    exact at control points and clamped outside the range.
+    Tangents are centred differences x tension, one-sided at
+    the ends.  Pure; invalid input raises ValueError."""
+    times = [float(t) for t in times]
+    values = [float(v) for v in values]
+    if len(times) != len(values) or not times:
+        raise ValueError("hermite: times/values length mismatch")
+    if any(not math.isfinite(x) for x in times + values):
+        raise ValueError("hermite: non-finite input")
+    if any(b <= a for a, b in zip(times, times[1:])):
+        raise ValueError("hermite: times must strictly increase")
+    tension = float(tension)
+    if not math.isfinite(tension) or not 0.0 <= tension <= 1.0:
+        raise ValueError("hermite: tension out of range")
+    n = len(times)
+    if n == 1:
+        return [values[0]] * len(eval_times)
+    tangents = []
+    for i in range(n):
+        if i == 0:
+            slope = (values[1] - values[0]) / (times[1] - times[0])
+        elif i == n - 1:
+            slope = ((values[-1] - values[-2])
+                     / (times[-1] - times[-2]))
+        else:
+            slope = ((values[i + 1] - values[i - 1])
+                     / (times[i + 1] - times[i - 1]))
+        tangents.append(slope * tension * 2.0)
+    out = []
+    for t in eval_times:
+        t = float(t)
+        if t <= times[0]:
+            out.append(values[0])
+            continue
+        if t >= times[-1]:
+            out.append(values[-1])
+            continue
+        i = bisect.bisect_right(times, t) - 1
+        span = times[i + 1] - times[i]
+        u = (t - times[i]) / span
+        u2, u3 = u * u, u * u * u
+        out.append(
+            (2 * u3 - 3 * u2 + 1) * values[i]
+            + (u3 - 2 * u2 + u) * span * tangents[i] / 2.0
+            + (-2 * u3 + 3 * u2) * values[i + 1]
+            + (u3 - u2) * span * tangents[i + 1] / 2.0)
+    return out
+
+
+def _hermite_control_indices(key_times, kill_times=None):
+    """Control-point indices: ends + kill anchors + ~0.45s grid."""
+    n = len(key_times)
+    if n <= 3:
+        return list(range(n))
+    keep = {0, n - 1}
+    for kt in kill_times or ():
+        keep.add(min(range(n), key=lambda i: abs(key_times[i] - kt)))
+    t = key_times[0] + HERMITE_CONTROL_INTERVAL_SECONDS
+    while t < key_times[-1]:
+        keep.add(min(range(n), key=lambda i: abs(key_times[i] - t)))
+        t += HERMITE_CONTROL_INTERVAL_SECONDS
+    return sorted(keep)
+
+
+def _hermite_blend_channel(key_times, dense_values, key_idx,
+                           control_idx, max_deviation):
+    """Hermite values on the quasi grid, blended + capped.
+
+    Returns (values aligned with key_idx, max |deviation| from
+    the raw solved value after blending/capping)."""
+    control_times = [key_times[i] for i in control_idx]
+    control_values = [dense_values[i] for i in control_idx]
+    eval_times = [key_times[i] for i in key_idx]
+    hermite = hermite_channel_values(
+        control_times, control_values, eval_times)
+    out, worst = [], 0.0
+    for raw_i, h in zip(key_idx, hermite):
+        raw = dense_values[raw_i]
+        value = raw + HERMITE_BLEND * (h - raw)
+        deviation = value - raw
+        if abs(deviation) > max_deviation:
+            value = raw + math.copysign(max_deviation, deviation)
+            deviation = value - raw
+        worst = max(worst, abs(deviation))
+        out.append(value)
+    return out, worst
+
 
 def _quasi_dense_key_indices(key_times, kill_times=None):
     """Indices on a ~0.15s grid plus kill anchors.
@@ -951,24 +1065,62 @@ def build_sequence_keyframes(samples, plan, start, end,
                           for i in key_idx],
             "key_interval_seconds": interval_stats,
         })
+    # fix74: values on the quasi-dense linear grid come from
+    # the internal Hermite curve (see HERMITE_* above); the
+    # posted blend stays "linear" and keys are still posted
+    # once -- no 60Hz sender, no smoothStep sparse keys.
+    control_idx = _hermite_control_indices(
+        key_times, kill_times=kill_times)
+    pos_channels, pos_dev = [], 0.0
+    for axis in range(3):
+        channel, dev = _hermite_blend_channel(
+            key_times, [p[axis] for p in positions_xyz],
+            key_idx, control_idx,
+            HERMITE_MAX_POSITION_DEVIATION)
+        pos_channels.append(channel)
+        pos_dev = max(pos_dev, dev)
+    yaw_column = _unwrap_degrees([r["x"] for r in rotations])
+    rot_channels, rot_dev = [], 0.0
+    for dense in (yaw_column,
+                  [r["y"] for r in rotations],
+                  [r["z"] for r in rotations]):
+        channel, dev = _hermite_blend_channel(
+            key_times, dense, key_idx, control_idx,
+            HERMITE_MAX_ROTATION_DEVIATION_DEG)
+        rot_channels.append(channel)
+        rot_dev = max(rot_dev, dev)
+    fov_channel, fov_dev = _hermite_blend_channel(
+        key_times, fovs, key_idx, control_idx,
+        HERMITE_MAX_FOV_DEVIATION_DEG)
+    if diagnostics is not None:
+        diagnostics.update({
+            "internal_interpolation": "hermite_fix74",
+            "hermite_tension": HERMITE_TENSION,
+            "hermite_control_count": len(control_idx),
+            "hermite_max_position_deviation": round(pos_dev, 3),
+            "hermite_max_rotation_deviation_deg": round(rot_dev, 4),
+            "hermite_max_fov_deviation_deg": round(fov_dev, 4),
+        })
     positions = [{
         "time": round(key_times[i], 6),
-        "value": {"x": positions_xyz[i][0],
-                  "y": positions_xyz[i][1],
-                  "z": positions_xyz[i][2]},
+        "value": {"x": pos_channels[0][j],
+                  "y": pos_channels[1][j],
+                  "z": pos_channels[2][j]},
         "blend": KEY_BLEND,
-    } for i in key_idx]
-    yaw_column = _unwrap_degrees([r["x"] for r in rotations])
+    } for j, i in enumerate(key_idx)]
     rotation_keys = [{
         "time": round(key_times[i], 6),
-        "value": {"x": yaw_column[i], "y": rotations[i]["y"],
-                  "z": rotations[i]["z"]},
+        "value": {"x": rot_channels[0][j],
+                  "y": rot_channels[1][j],
+                  "z": rot_channels[2][j]},
         "blend": KEY_BLEND,
-    } for i in key_idx]
+    } for j, i in enumerate(key_idx)]
     fov_keys = [{
-        "time": round(key_times[i], 6), "value": fovs[i],
+        "time": round(key_times[i], 6),
+        "value": min(SEQUENCE_FOV_MAX_DEG, max(
+            SEQUENCE_FOV_MIN_DEG, fov_channel[j])),
         "blend": KEY_BLEND,
-    } for i in key_idx]
+    } for j, i in enumerate(key_idx)]
     return {
         "cameraPosition": positions,
         "cameraRotation": rotation_keys,

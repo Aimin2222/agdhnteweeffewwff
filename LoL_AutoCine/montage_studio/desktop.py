@@ -49,6 +49,8 @@ from .oneclick import (LAST_PRESET_NAME, MODE_AUTO, MODE_INSTRUCTED,
                        auto_output_path, mode_allows_production, one_click_output_path,
                        preset_path, resolve_one_click_source, restore_values,
                        save_preset)
+from .auto_director import (AUTO_DIRECTOR_LOG_JA,
+                            apply_file_music_only_defaults)
 from .capture_bridge import SCENE_STYLES
 from .planner import PlanError
 from .dor_flow import (
@@ -4139,10 +4141,23 @@ class Studio:
                     "dor_clip_json":"dor.gg ClipEvents.json"}
             messagebox.showwarning("ワンクリック制作",
                 "次の素材が見つからないため開始できません："+", ".join(labels.get(k,k) for k in missing));return
-        ok,msg=mode_allows_production(values["mode"])
-        if not ok and not self._is_simple_mode():
-            messagebox.showwarning("制作モード",msg);return
+        # fix74: file + music only -- pin every other setting
+        # to automatic (music section / beat sync / speed /
+        # skill emphasis / camera are decided by the app).
+        values=apply_file_music_only_defaults(values)
         self._apply_preset_values(values,analyze_music=False)
+        self.mode.set(MODE_AUTO)
+        self.simple_scene_scope.set("auto")
+        self.music_section_auto.set(True)
+        self.climax_align.set(True)
+        self.multiangle.set(True)
+        self.replayonly.set(True)
+        try:
+            self.effects_state.set_preset("おまかせ")
+            self.effects_preset.set(self.effects_state.preset_name)
+        except Exception:
+            pass
+        self.append(AUTO_DIRECTOR_LOG_JA)
         if self.material_source.get()=="combined" \
                 and values.get("input_mode","both")=="both" \
                 and not (self.combined_state.verified

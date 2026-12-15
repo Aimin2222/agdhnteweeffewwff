@@ -17,3 +17,9 @@
 beat-this
 soundfile
 scenedetect
+
+# PyAudioWPatch (fix70): WASAPI loopback game-audio
+# recording for ddagrab external capture.  Optional:
+# without it the app tries a dshow loopback device,
+# then dor.gg audio / silence (recorded in the log).
+PyAudioWPatch; sys_platform == "win32"
