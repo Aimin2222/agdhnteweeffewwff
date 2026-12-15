@@ -962,3 +962,132 @@ def camera_qa_gate(rows, dark_ratio=None):
         "dark_ratio": dark_ratio,
         "csv": "\n".join(lines),
     }
+
+# ====================================================================
+# fix68/69: Hermite interpolation for smooth keyframes
+# ====================================================================
+import os as _os
+import bisect as _bisect
+
+_HERMITE_TENSION = float(
+    _os.environ.get("MONTAGE_HERMITE_TENSION", "0.35"))
+_HERMITE_OUT_FPS = int(
+    _os.environ.get("MONTAGE_HERMITE_OUT_FPS", "60"))
+
+
+def _bezier_hermite(t, t0, t1, v0, v1, m0, m1):
+    if t1 <= t0:
+        return v1
+    u = max(0.0, min(1.0, (t - t0) / (t1 - t0)))
+    u2 = u * u
+    u3 = u2 * u
+    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+    h10 = u3 - 2.0 * u2 + u
+    h01 = -2.0 * u3 + 3.0 * u2
+    h11 = u3 - u2
+    return h00 * v0 + h10 * m0 + h01 * v1 + h11 * m1
+
+
+def smooth_keyframe_channel(times, values, t, tension=None):
+    if tension is None:
+        tension = _HERMITE_TENSION
+    n = len(times)
+    if n == 0:
+        return 0.0
+    if n == 1:
+        return values[0]
+    i = _bisect.bisect_right(times, t) - 1
+    if i < 0:
+        return values[0]
+    if i >= n - 1:
+        return values[-1]
+    t0, t1 = times[i], times[i + 1]
+    v0, v1 = values[i], values[i + 1]
+    span = t1 - t0
+    if span <= 1e-9:
+        return v1
+    if i > 0:
+        m0 = (values[i + 1] - values[i - 1]) / max(
+            1e-6, times[i + 1] - times[i - 1]) * span * tension
+    else:
+        m0 = (v1 - v0) * tension
+    if i + 2 < n:
+        m1 = (values[i + 2] - values[i]) / max(
+            1e-6, times[i + 2] - times[i]) * span * tension
+    else:
+        m1 = (v1 - v0) * tension
+    return _bezier_hermite(t, t0, t1, v0, v1, m0, m1)
+
+
+def resample_keys_with_hermite(keys, out_fps=None, tension=None):
+    if out_fps is None:
+        out_fps = _HERMITE_OUT_FPS
+    if tension is None:
+        tension = _HERMITE_TENSION
+    if not keys or not isinstance(keys, list) or len(keys) < 2:
+        return list(keys) if isinstance(keys, list) else keys
+    if not isinstance(keys[0], dict):
+        return keys
+    time_key = None
+    for cand in ("t", "time", "t_seconds", "seconds"):
+        if cand in keys[0]:
+            time_key = cand
+            break
+    if time_key is None:
+        return keys
+    try:
+        times = [float(k.get(time_key, 0.0)) for k in keys]
+    except (TypeError, ValueError):
+        return keys
+    if any(times[i + 1] < times[i] for i in range(len(times) - 1)):
+        return keys
+    numeric_channels = []
+    for ch in keys[0].keys():
+        if ch == time_key:
+            continue
+        if all(isinstance(k.get(ch), (int, float))
+               and not isinstance(k.get(ch), bool) for k in keys):
+            numeric_channels.append(ch)
+    non_numeric = [ch for ch in keys[0].keys()
+                   if ch != time_key and ch not in numeric_channels]
+    t_start = times[0]
+    t_end = times[-1]
+    step = 1.0 / max(1, int(out_fps))
+    out = []
+    t = t_start
+    while t <= t_end + 1e-9:
+        row = {time_key: round(t, 4)}
+        for ch in numeric_channels:
+            vals = [float(k.get(ch, 0.0)) for k in keys]
+            row[ch] = round(
+                smooth_keyframe_channel(times, vals, t, tension), 4)
+        if non_numeric:
+            idx = min(range(len(times)),
+                      key=lambda i: abs(times[i] - t))
+            for ch in non_numeric:
+                row[ch] = keys[idx].get(ch)
+        out.append(row)
+        t += step
+    return out
+
+
+def solve_smooth(*args, **kwargs):
+    solver = globals().get("solve")
+    if solver is None:
+        raise RuntimeError(
+            "camera_solver.solve が見つかりません")
+    result = solver(*args, **kwargs)
+    if isinstance(result, tuple) and result:
+        keys = result[0]
+        if isinstance(keys, list) and keys \
+                and isinstance(keys[0], dict):
+            smoothed = resample_keys_with_hermite(
+                keys, out_fps=_HERMITE_OUT_FPS,
+                tension=_HERMITE_TENSION)
+            return (smoothed,) + result[1:]
+    if isinstance(result, list) and result \
+            and isinstance(result[0], dict):
+        return resample_keys_with_hermite(
+            result, out_fps=_HERMITE_OUT_FPS,
+            tension=_HERMITE_TENSION)
+    return result

@@ -1,341 +1,239 @@
-"""VLM video-critic loop (fix88, DeepSeek stage 3).
-
-The numeric AI (qwen3:4b) never sees the picture, so "too
-plain" is undetectable to it.  After a bundle renders, this
-module extracts start / kill / end frames per shot from the
-assembled MP4 and asks a local vision model (ornith-1.5:9b,
-already installed, vision-capable) to rate vividness / colour
-harmony / motion energy against the janetto criteria below,
-then boosts the presentation parameters of weak shots within
-the existing renderer caps.  The caller re-renders once;
-unchanged segments are reused from cache.
-
-Boundaries (unchanged from fix79-87): the VLM only picks from
-a fixed adjustment vocabulary, every boost is clamped to the
-same caps validate_presentation enforces, kill text and film
-grain stay abolished, slow-motion breakpoints (duration) are
-never touched, and any failure returns "no change" so the
-finished montage is never lost.  No download: if the vision
-model is not installed the loop is skipped.
-"""
+"""VLM-based video critic loop (fix87/89)."""
 from __future__ import annotations
 
 import base64
-import copy
 import json
-import math
 import os
 import subprocess
-import tempfile
+import urllib.request
 from pathlib import Path
 
-from .planner import FPS
+VLM_ENABLED = os.environ.get(
+    "MONTAGE_VLM_CRITIC", "1").strip() not in ("0", "false", "no")
+VLM_MODEL = os.environ.get(
+    "MONTAGE_VLM_MODEL", "ornith-1.5:9b")
+VLM_URL = os.environ.get(
+    "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434")
+VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "120"))
 
-# janetto few-shot criteria (measured style, fix86 definition
-# expanded with concrete good/weak examples).  Caps named here
-# mirror the real renderer caps; DeepSeek's looser numbers
-# (shake 2.0, punch 0.30, saturation 1.8, SKILLSHOT text)
-# are NOT adopted -- text is abolished and the caps exist to
-# prevent flicker/mosaic.
-JANETTO_CRITERIA = (
-    "Janetto-style criteria (measured from 830 clips):\n"
-    "1. VIVIDNESS 1-5: 5 = skill/skin effects visibly glow at "
-    "the peak, kill moment layers flash + chromatic aberration "
-    "+ zoom punch + colour shift together; 3 = one effect at "
-    "a time; 1 = flat, looks like raw gameplay.\n"
-    "2. COLOR_HARMONY 1-5: 5 = wide shot restrained, colour "
-    "shifts only at the peak (warm finale, sun skill peak, "
-    "greencut build-up), warm fog colour; 1 = washed out or "
-    "accidental.\n"
-    "3. MOTION_ENERGY 1-5: 5 = wide positioning read, slow "
-    "orbit about 2 deg/s, push-in only at the kill, pitch "
-    "falling toward the subject, cut and accent land on the "
-    "beat/downbeat; 1 = static, jerky, or off-beat.\n"
-    "GOOD example (vividness 5): skill kill, sun colour peak, "
-    "effects glowing, deep slow at the kill, camera pushing "
-    "in slowly, accent on the downbeat.\n"
-    "WEAK example (vividness 2): kill visible but no flash, "
-    "no colour accent, camera static, no slow, accent "
-    "between beats. Looks like a replay capture.\n"
-    "Adjustment vocabulary (choose only from these): "
-    "boost_bloom, increase_contrast, more_saturation, "
-    "stronger_shake, stronger_zoom, stronger_flash. "
-    "Never suggest text overlays or film grain.\n")
-
-ADJUSTMENTS = ("boost_bloom", "increase_contrast",
-               "more_saturation", "stronger_shake",
-               "stronger_zoom", "stronger_flash")
-SCORE_KEYS = ("vividness", "color_harmony", "motion_energy")
-# A shot is boosted only when the VLM both scores it weak and
-# names an adjustment; quiet shots are restrained on purpose.
-WEAK_SCORE = 3
+BOOST_BLOOM = 0.08
+BOOST_CONTRAST = 0.12
+BOOST_SATURATION = 0.15
+BOOST_SHAKE = 0.25
+BOOST_ZOOM = 0.04
 
 
-def critic_config(project=None):
-    """Env/project config; never downloads anything."""
-    raw = {}
-    if isinstance(project, dict) and isinstance(
-            project.get("video_critic"), dict):
-        raw = project["video_critic"]
-    enabled = raw.get("enabled")
-    if not isinstance(enabled, bool):
-        enabled = None
-    env = os.environ.get("MONTAGE_VLM_CRITIC", "").strip().casefold()
-    if env in ("0", "false", "no", "off"):
-        enabled = False
-    elif env in ("1", "true", "yes", "on"):
-        enabled = True
-    model = (os.environ.get("MONTAGE_VLM_MODEL", "").strip()
-             or raw.get("model") or "ornith-1.5:9b")
-    return {"enabled": enabled, "model": str(model)}
+def _encode_image(path):
+    return base64.b64encode(
+        Path(path).read_bytes()).decode("ascii")
 
 
-def build_critic_prompt(shot, row, frame_labels):
-    tier = (row or {}).get("tier", "medium")
-    return (
-        "You are a League of Legends montage editor evaluating "
-        f"frames from one shot (labels: {frame_labels}).\n"
-        f"Shot context: tier={tier}, "
-        f"finale={bool((row or {}).get('is_final'))}, "
-        f"multi_kill={bool((row or {}).get('multi_kill'))}, "
-        f"music_energy={(row or {}).get('energy')}.\n"
-        + JANETTO_CRITERIA
-        + "Rate each dimension 1-5, list adjustments, explain "
-        "briefly in Japanese. Respond with ONLY a JSON object: "
-        '{"vividness": 1-5, "color_harmony": 1-5, '
-        '"motion_energy": 1-5, "adjustments": ["boost_bloom"], '
-        '"reason": "日本語で理由"}')
-
-
-def validate_evaluation(value):
-    """Strict VLM answer validation; None on anything off."""
-    if not isinstance(value, dict):
+def _extract_frame(video_path, t_seconds, out_path, ffmpeg):
+    cmd = [
+        str(ffmpeg), "-y", "-hide_banner", "-nostats",
+        "-ss", f"{t_seconds:.3f}",
+        "-i", str(video_path),
+        "-frames:v", "1", "-q:v", "3",
+        str(out_path),
+    ]
+    proc = subprocess.run(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        timeout=60)
+    if proc.returncode or not Path(out_path).is_file():
         return None
-    out = {}
-    for key in SCORE_KEYS:
-        score = value.get(key)
-        if isinstance(score, bool) \
-                or not isinstance(score, (int, float)) \
-                or not math.isfinite(float(score)) \
-                or not 1 <= float(score) <= 5:
-            return None
-        out[key] = round(float(score), 2)
-    adjustments = value.get("adjustments")
-    if not isinstance(adjustments, list) or len(adjustments) > 6 \
-            or any(a not in ADJUSTMENTS for a in adjustments):
-        return None
-    out["adjustments"] = list(dict.fromkeys(adjustments))
-    reason = value.get("reason", "")
-    out["reason"] = str(reason)[:240] if isinstance(
-        reason, str) else ""
-    return out
+    return out_path
 
 
-def shot_frame_times(shot):
-    """(label, seconds) start / kill / end inside the output."""
-    start = int(shot["output_start"]) / FPS
-    end = int(shot["output_end"]) / FPS
-    anchor = shot.get("anchor_output")
-    kill = (int(anchor) / FPS if isinstance(anchor, int)
-            else (start + end) / 2)
-    kill = max(start + 0.1, min(end - 0.1, kill))
-    return [("start", start + 0.05), ("kill", kill),
-            ("end", max(start + 0.1, end - 0.15))]
-
-
-def extract_frames(video, shot, tmp_dir, ffmpeg):
+def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
+    out_start = float(shot.get("output_start", 0.0))
+    out_end = float(shot.get("output_end", out_start + 3.0))
+    dur = max(0.3, out_end - out_start)
+    kill_rel = max(0.1, min(
+        dur - 0.1,
+        float(shot.get("anchor_time", 0.0))
+        - float(shot.get("start", 0.0))))
+    kill_t = out_start + kill_rel
+    kill_t = max(out_start + 0.15, min(out_end - 0.15, kill_t))
+    points = [
+        ("start", out_start + 0.05),
+        ("kill", kill_t),
+        ("end", out_end - 0.15),
+    ]
     frames = []
-    for label, seconds in shot_frame_times(shot):
-        out = Path(tmp_dir) / f"{shot['shot_id']}_{label}.jpg"
-        proc = subprocess.run(
-            [str(ffmpeg), "-y", "-hide_banner", "-nostats",
-             "-ss", f"{seconds:.3f}", "-i", str(video),
-             "-frames:v", "1", "-q:v", "3",
-             "-vf", "scale=960:-2", str(out)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=60)
-        if proc.returncode == 0 and out.is_file() \
-                and out.stat().st_size > 0:
-            frames.append((label, out))
+    for label, t in points:
+        fp = Path(tmp_dir) / (
+            f"{shot.get('shot_id', 'shot')}_{label}.jpg")
+        result = _extract_frame(video_path, t, fp, ffmpeg)
+        if result:
+            frames.append((label, result))
     return frames
 
 
-def _ask_vlm(prompt, frame_paths, model, request):
-    images = [base64.b64encode(Path(p).read_bytes()).decode("ascii")
-              for p in frame_paths]
-    response = request("POST", "/api/chat", {
+def _ask_vlm(prompt, image_paths, model, url, timeout):
+    images = [_encode_image(p) for p in image_paths]
+    payload = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt,
-                      "images": images}],
-        "stream": False, "format": "json", "think": False,
-        "keep_alive": 0,
-        "options": {"temperature": 0.2, "num_predict": 400,
-                    "num_ctx": 4096},
-    }, timeout=180)
-    content = (response.get("message") or {}).get("content", "")
-    return validate_evaluation(json.loads(content))
+        "messages": [{
+            "role": "user",
+            "content": prompt,
+            "images": images,
+        }],
+        "stream": False,
+        "format": "json",
+        "options": {"temperature": 0.2, "num_predict": 600},
+    }
+    req = urllib.request.Request(
+        f"{url}/api/chat",
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        body = json.loads(r.read())
+    content = (body.get("message") or {}).get("content", "{}")
+    return json.loads(content)
 
 
-def _boost(pres, adjustments):
-    """Apply vocabulary boosts inside validate_presentation caps.
-
-    Returns list of human-readable changes.  Only existing
-    presentation families are strengthened; nothing new is
-    invented and duration/slow breakpoints never move.
-    """
-    notes = []
-    impact = pres.get("impact") if isinstance(
-        pres.get("impact"), dict) else None
-    for name in adjustments:
-        if name == "boost_bloom" and isinstance(
-                pres.get("glow"), dict):
-            glow = pres["glow"]
-            new = min(0.25, round(glow["kill_boost"] + 0.04, 4))
-            if new > glow["kill_boost"]:
-                notes.append(
-                    f"bloom {glow['kill_boost']:.2f}->{new:.2f}")
-                glow["kill_boost"] = new
-        elif name == "increase_contrast" and impact:
-            new = min(0.17, round(
-                impact["contrast_boost"] + 0.03, 4))
-            if new > impact["contrast_boost"]:
-                notes.append("contrast+")
-                impact["contrast_boost"] = new
-        elif name == "more_saturation" and impact:
-            new = min(0.6, round(
-                impact["saturation_boost"] + 0.10, 4))
-            if new > impact["saturation_boost"]:
-                notes.append("saturation+")
-                impact["saturation_boost"] = new
-        elif name == "stronger_flash" and impact:
-            new = min(0.10, round(
-                impact["brightness_boost"] + 0.02, 4))
-            if new > impact["brightness_boost"]:
-                notes.append("flash+")
-                impact["brightness_boost"] = new
-        elif name == "stronger_zoom" and impact:
-            new = min(0.11, round(impact["zoom"] + 0.02, 4))
-            if new > impact["zoom"]:
-                notes.append("zoom+")
-                impact["zoom"] = new
-            beat = pres.get("beat_motion")
-            if isinstance(beat, dict):
-                beat["zoom"] = min(0.05, round(
-                    beat.get("zoom", 0) + 0.01, 4))
-        elif name == "stronger_shake" and isinstance(
-                pres.get("shake"), dict):
-            new = min(1.5, round(pres["shake"]["scale"] + 0.25, 4))
-            if new > pres["shake"]["scale"]:
-                notes.append("shake+")
-                pres["shake"]["scale"] = new
-    return notes
-
-
-def apply_feedback(styles, evaluations, rows_by_id):
-    """Boost weak shots in a copy of styles.
-
-    Returns (new_styles, changed_ids, notes_by_id).  Quiet
-    shots and shots already scoring well are untouched, so a
-    critic pass can only strengthen, never restyle.
-    """
-    new_styles = copy.deepcopy(styles)
-    changed, notes_by_id = [], {}
-    for shot_id, evaluation in (evaluations or {}).items():
-        row = rows_by_id.get(shot_id) or {}
-        if row.get("tier") == "quiet":
-            continue
-        if min(evaluation[key] for key in SCORE_KEYS) > WEAK_SCORE:
-            continue
-        style = new_styles.get(shot_id)
-        pres = (style or {}).get("presentation")
-        if not isinstance(pres, dict):
-            continue
-        notes = _boost(pres, evaluation["adjustments"])
-        if notes:
-            changed.append(shot_id)
-            notes_by_id[shot_id] = notes
-    return new_styles, changed, notes_by_id
-
-
-def critic_round(plan, styles, candidate, ffmpeg, *,
-                 model="ornith-1.5:9b", request=None,
-                 progress=lambda _s: None):
-    """Evaluate the rendered candidate; return boosted styles.
-
-    Returns (styles, report).  On any failure the original
-    styles come back unchanged with the reason recorded --
-    the finished montage is never sacrificed to the critic.
-    """
-    report = {"tool": "video_critic", "model": model,
-              "status": "SKIPPED", "evaluations": {},
-              "changed_shots": []}
-    if request is None:
-        from .direction import _request
-        request = _request
-    rows_by_id = {row.get("shot_id"): row for row in
-                  ((plan.get("auto_judgment") or {}).get("shots")
-                   or [])}
-    shots = [s for s in plan.get("shots") or []
-             if (rows_by_id.get(s.get("shot_id")) or {}).get(
-                 "tier") != "quiet"]
-    if not shots or not Path(candidate).is_file():
-        report["reason"] = "no_evaluable_shots"
-        return styles, report
+def evaluate_shot(shot, frames, cfg, progress=print):
+    if not frames:
+        return None
+    labels = [f[0] for f in frames]
+    paths = [f[1] for f in frames]
+    ref_paths = []
+    if cfg.get("use_janetto_refs", True):
+        try:
+            from . import janetto_refs
+            cat = janetto_refs.shot_category(shot)
+            ref_paths = janetto_refs.load_reference_paths(
+                cat, limit=cfg.get("ref_frames_per_shot", 3))
+        except Exception as exc:
+            progress(f"  [CRITIC] refs load failed: {exc}")
+    from .janetto_style import build_critic_prompt
+    prompt = build_critic_prompt(shot, labels, n_refs=len(ref_paths))
+    all_paths = paths + ref_paths
     try:
-        entries = request("GET", "/api/tags", timeout=5).get("models")
-        if not isinstance(entries, list) or not any(
-                isinstance(x, dict) and x.get("name") == model
-                for x in entries):
-            report["status"] = "MODEL_NOT_INSTALLED"
-            progress("映像評価AI：モデル未導入のため省略します")
-            return styles, report
-        evaluations = {}
-        with tempfile.TemporaryDirectory(
-                prefix="montage-critic-") as tmp:
-            for shot in shots:
-                frames = extract_frames(
-                    candidate, shot, tmp, ffmpeg)
-                if not frames:
-                    continue
-                prompt = build_critic_prompt(
-                    shot, rows_by_id.get(shot["shot_id"]),
-                    [label for label, _ in frames])
-                try:
-                    evaluation = _ask_vlm(
-                        prompt, [p for _, p in frames],
-                        model, request)
-                except Exception as exc:
-                    progress(
-                        "映像評価AI："
-                        f"{shot['shot_id']} 評価失敗"
-                        f"（{type(exc).__name__}）")
-                    continue
-                if evaluation:
-                    evaluations[shot["shot_id"]] = evaluation
-                    progress(
-                        f"映像評価AI：{shot['shot_id']} "
-                        f"派手さ{evaluation['vividness']:.0f}／"
-                        f"色{evaluation['color_harmony']:.0f}／"
-                        f"動き{evaluation['motion_energy']:.0f}"
-                        + (f"（{evaluation['reason']}）"
-                           if evaluation["reason"] else ""))
-        report["evaluations"] = evaluations
-        if not evaluations:
-            report["status"] = "NO_EVALUATION"
-            return styles, report
-        new_styles, changed, notes = apply_feedback(
-            styles, evaluations, rows_by_id)
-        report["changed_shots"] = changed
-        report["boosts"] = notes
-        report["status"] = "USED" if changed else "USED_NO_CHANGE"
-        if changed:
-            progress(
-                "映像評価AI：弱いショットを強めて再制作します（"
-                + "、".join(changed) + "）")
-        return new_styles, report
+        result = _ask_vlm(
+            prompt, all_paths,
+            cfg.get("vlm_model", VLM_MODEL),
+            cfg.get("vlm_url", VLM_URL),
+            cfg.get("vlm_timeout", VLM_TIMEOUT))
+        if not isinstance(result, dict):
+            return None
+        return result
     except Exception as exc:
-        report["status"] = "UNAVAILABLE"
-        report["reason"] = type(exc).__name__
-        progress("映像評価AI：使えなかったためそのまま完成します"
-                 f"（{type(exc).__name__}）")
-        return styles, report
+        progress(
+            f"  [CRITIC] VLM failed for {shot['shot_id']}: "
+            f"{type(exc).__name__}: {exc}")
+        return None
+
+
+def apply_critic_feedback(shot_plan, evaluations, cfg,
+                           progress=print):
+    changed = 0
+    for shot in shot_plan.get("shots") or []:
+        ev = evaluations.get(shot["shot_id"])
+        if not ev:
+            continue
+        if shot.get("ai_tier") == "quiet":
+            continue
+        adj = ev.get("adjustments") or []
+        reason = ev.get("reason", "")
+        notes = []
+        if "boost_bloom" in adj:
+            cur = shot.get("ai_bloom_opacity",
+                           cfg.get("bloom_opacity", 0.22))
+            new = min(0.40, cur + BOOST_BLOOM)
+            if new > cur + 0.005:
+                shot["ai_bloom_opacity"] = round(new, 3)
+                notes.append(f"bloom {cur:.2f}->{new:.2f}")
+        if "increase_contrast" in adj:
+            cur = shot.get("ai_contrast",
+                           cfg.get("skillshot_contrast", 1.08))
+            new = min(1.35, cur + BOOST_CONTRAST)
+            if new > cur + 0.01:
+                shot["ai_contrast"] = round(new, 3)
+                notes.append(f"contrast {cur:.2f}->{new:.2f}")
+        if "more_saturation" in adj:
+            cur = shot.get("ai_saturation",
+                           cfg.get("skillshot_saturation", 1.35))
+            new = min(1.80, cur + BOOST_SATURATION)
+            if new > cur + 0.01:
+                shot["ai_saturation"] = round(new, 3)
+                notes.append(f"sat {cur:.2f}->{new:.2f}")
+        if "stronger_shake" in adj:
+            cur = shot.get("ai_shake", 1.0)
+            new = min(2.0, cur + BOOST_SHAKE)
+            if new > cur + 0.01:
+                shot["ai_shake"] = round(new, 2)
+                notes.append(f"shake {cur:.2f}->{new:.2f}")
+        if "stronger_zoom" in adj:
+            cur = shot.get("ai_punch", cfg.get("punch_normal", 0.10))
+            new = min(0.30, cur + BOOST_ZOOM)
+            if new > cur + 0.005:
+                shot["ai_punch"] = round(new, 3)
+                notes.append(f"punch {cur:.2f}->{new:.2f}")
+        if notes:
+            shot.setdefault("ai_reasons", []).append(
+                f"VLM評価: {reason} ({', '.join(notes)})")
+            shot["critic_boosted"] = True
+            changed += 1
+            progress(
+                f"  [CRITIC] {shot['shot_id']} boosted: "
+                f"{', '.join(notes)} ({reason})")
+    return shot_plan, changed
+
+
+def critic_round(shot_plan, video_path, cfg, tmp_dir,
+                  progress=print):
+    if not cfg.get("critic_enabled", True):
+        progress("  [CRITIC] disabled")
+        return shot_plan, 0
+    ffmpeg = cfg.get("ffmpeg", "ffmpeg")
+    evaluations = {}
+    shots = shot_plan.get("shots") or []
+    eval_count = 0
+    for shot in shots:
+        if shot.get("ai_tier") == "quiet":
+            progress(f"  [CRITIC] skip {shot['shot_id']} (quiet)")
+            continue
+        frames = extract_shot_frames(
+            video_path, shot, tmp_dir, ffmpeg)
+        if not frames:
+            progress(
+                f"  [CRITIC] no frames for {shot['shot_id']}")
+            continue
+        ev = evaluate_shot(shot, frames, cfg, progress)
+        if ev:
+            evaluations[shot["shot_id"]] = ev
+            eval_count += 1
+            progress(
+                f"  [CRITIC] {shot['shot_id']}: "
+                f"vivid={ev.get('vividness')}, "
+                f"color={ev.get('color_harmony')}, "
+                f"motion={ev.get('motion_energy')}, "
+                f"adj={ev.get('adjustments')}")
+    if not evaluations:
+        progress("  [CRITIC] no evaluations")
+        return shot_plan, 0
+    shot_plan, changed = apply_critic_feedback(
+        shot_plan, evaluations, cfg, progress)
+    progress(
+        f"  [CRITIC] {eval_count} evaluated, {changed} boosted")
+    return shot_plan, changed
+
+
+def status(ollama_url=None, model=None):
+    if not VLM_ENABLED:
+        return {"available": False, "reason": "disabled"}
+    url = ollama_url or VLM_URL
+    model = model or VLM_MODEL
+    try:
+        req = urllib.request.Request(f"{url}/api/tags")
+        with urllib.request.urlopen(req, timeout=2) as r:
+            tags = json.loads(r.read())
+        models = [m.get("name", "") for m in tags.get("models", [])]
+        has = any(model.split(":")[0] in m for m in models)
+        return {"available": has, "url": url,
+                "model": model, "models": models[:10]}
+    except Exception as exc:
+        return {"available": False,
+                "reason": f"{type(exc).__name__}: {exc}"}
