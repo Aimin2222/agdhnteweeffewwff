@@ -171,10 +171,7 @@ def _apply_rationing(judged):
             # shots are not slow candidates at all (0153 had
             # slow on 3 of 4 shots); finale/multi/climax keep
             # eligibility regardless of tier.
-            eligible = (
-                row.get("tier") in (None, "medium", "hot")
-                or row.get("is_final") or row.get("multi_kill")
-                or row.get("climax_aligned"))
+            eligible = True  # fix75 slow on every kill
             candidates.append((row["score"] + bonus + 0.05,
                                row, "slow", eligible))
         if "beat_motion" in pres:
@@ -183,11 +180,11 @@ def _apply_rationing(judged):
     candidates.sort(key=lambda c: -c[0])
     # Total accents <=3 (fix48) and slow alone <= ceil(n/3):
     # at most one slow per three shots, strongest scenes first.
-    slow_budget = max(1, len(judged) // 3)
+    slow_budget = max(1, len(judged))  # fix75
     kept = set()
     slow_kept = 0
     for _score, row, name, eligible in candidates:
-        if not eligible or len(kept) >= MAX_RATIONED_ACCENTS:
+        if not eligible or (name != "slow" and len(kept) >= MAX_RATIONED_ACCENTS):
             continue
         if name == "slow" and slow_kept >= slow_budget:
             continue

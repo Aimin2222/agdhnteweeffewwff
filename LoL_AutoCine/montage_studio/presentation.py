@@ -64,7 +64,7 @@ TIER_FACTOR = {"quiet": 0.35, "medium": 0.7, "hot": 1.0}
 # fix38: finale floor 0.30 -> 0.40 and hot 0.40 -> 0.45
 # (19:00 analysis: duplicate-frame judder in the deep slow
 # sections; the selective-slow judgment itself is unchanged).
-SLOW_MIN_SPEED = {"medium": 0.55, "hot": 0.45, "finale": 0.40}
+SLOW_MIN_SPEED = {"quiet": 0.75, "medium": 0.55, "hot": 0.45, "finale": 0.40}  # fix75 every kill, depth by tier/energy
 SLOW_ENTRY_SECONDS = 1.2
 SLOW_MIN_OFFSET_SECONDS = 0.2
 SLOW_EXIT_SECONDS = 1.5
@@ -252,16 +252,16 @@ IMPACT_BOOSTS = {
     # brightness which is additive); zoom is the scale add;
     # vignette_angle is the peak FFmpeg vignette angle.
     "quiet": {"saturation_boost": 0.16, "contrast_boost": 0.035,
-              "brightness_boost": 0.008, "zoom": 0.030,
+              "brightness_boost": 0.018, "zoom": 0.045,
               "vignette_angle": 0.14, "half_width_seconds": 0.24},
     "medium": {"saturation_boost": 0.26, "contrast_boost": 0.060,
-               "brightness_boost": 0.014, "zoom": 0.045,
+               "brightness_boost": 0.024, "zoom": 0.060,
                "vignette_angle": 0.20, "half_width_seconds": 0.30},
     "hot": {"saturation_boost": 0.34, "contrast_boost": 0.085,
-            "brightness_boost": 0.020, "zoom": 0.055,
+            "brightness_boost": 0.032, "zoom": 0.070,
             "vignette_angle": 0.26, "half_width_seconds": 0.32},
     "highlight": {"saturation_boost": 0.40, "contrast_boost": 0.105,
-                  "brightness_boost": 0.026, "zoom": 0.060,
+                  "brightness_boost": 0.040, "zoom": 0.080,
                   "vignette_angle": 0.30, "half_width_seconds": 0.34},
 }
 # AA (auto-attack / skill action) moments, when the planner
@@ -1058,10 +1058,6 @@ def judge_slow_motion(*, tier, energy, motion, bpm, beat_frames=(),
     veto = None
     if kill_count < 1:
         veto = "no_kill"
-    elif tier == "quiet" and not (is_final or multi_kill):
-        # Quiet stays slow-free (fix35-C); a quiet finale /
-        # multi-kill keeps the highlight dip it already had.
-        veto = "quiet_tier"
     elif not feasible:
         veto = "insufficient_margin"
     if veto:
@@ -1120,7 +1116,7 @@ def judge_slow_motion(*, tier, energy, motion, bpm, beat_frames=(),
             elif motion < 0.12:
                 score -= 1
                 codes.append("motion_sparse")
-    applied = veto is None and score >= SLOW_MIN_SCORE
+    applied = veto is None  # fix75: pre-kill slow on every kill shot (score only ranks depth/placement)
     if veto is None and not applied:
         codes.append("score_below_threshold")
 
@@ -1301,6 +1297,9 @@ def _select_accents(pres, row, *, tier, energy, highlight,
     # fix54: kill flash lands on every kill, outside budget.
     if "glow_boost" in scores and "glow_boost" not in chosen:
         chosen.append("glow_boost")
+    # fix75: pre-kill slow is base vocabulary on every kill.
+    if "slow" in scores and "slow" not in chosen:
+        chosen.append("slow")
     # fix63 (janetto LTK FINALE reference, Aimin 2026-12-14:
     # wide shot vs skill-moment push-in contrast): on medium /
     # hot / highlight kill shots the zoom punch is base
@@ -1400,8 +1399,12 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         min_speed = SLOW_MIN_SPEED["finale"]
     elif tier in SLOW_MIN_SPEED:
         min_speed = SLOW_MIN_SPEED[tier]
-    else:  # quiet: no slow at all
-        min_speed = SLOW_MIN_SPEED["medium"]
+    else:
+        min_speed = SLOW_MIN_SPEED.get(tier, SLOW_MIN_SPEED["medium"])
+    # fix75 music-linked depth: hot energy deeper, quiet shallower.
+    min_speed = _clamp(min_speed + (0.5 - energy) * 0.20, 0.40, 0.80)
+    if highlight:
+        min_speed = min(min_speed, 0.45)
     judgment = judge_slow_motion(
         tier=tier, energy=energy, motion=motion, bpm=row.get("bpm"),
         beat_frames=beat_frames, downbeat_frames=downbeat_frames,

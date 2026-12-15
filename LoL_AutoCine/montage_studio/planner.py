@@ -82,7 +82,7 @@ SCENE_SCOPES = ("auto", "kill", "kill_assist")
 # pre/post caps therefore allow this much overshoot so beat
 # scoring can actually reach the standard lengths instead of
 # always rounding down to the shorter beat.
-BEAT_QUANTIZATION_ALLOWANCE_SECONDS = 0.2
+BEAT_QUANTIZATION_ALLOWANCE_SECONDS = 0.7  # fix75: beat window wide enough to keep full lead-in
 # fix64 尺: when scene_scope="auto" still falls short of the
 # 25s floor after every assist scene is adopted, shot margins
 # (pre/post rolls) grow instead of shipping a ~12s montage.
@@ -183,8 +183,8 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
     elif kills == 2:
         target = 4.2
     elif kills == 1:
-        target = 3.3 + 0.2 * energy  # fix72: 2.0 pre + 1.5 post
-        return round(max(3.2, min(3.8, target + cycle)), 3)
+        target = 3.6 + 0.2 * energy  # fix75: 2.0 pre + 1.5 post + beat room
+        return round(max(3.5, min(3.9, target + cycle)), 3)
     else:
         target = 2.8  # fix72 assist scaled from 2.0/1.5 caps
         return round(max(2.6, min(3.0, target + cycle / 2.0)), 3)
@@ -1855,9 +1855,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         if extra_seconds > 0:
             pre_extra = extra_seconds * (0.5 if is_last_group
                                          else 0.6)
-            if i == 0:
-                pre_extra = min(pre_extra,
-                                max(0.0, 1.5 - pre_seconds))
+            # fix75: opening also shows the approach (Aimin:
+            # sudden kill); no 1.5s first-kill cap.
             pre_seconds += pre_extra
             post_cap += extra_seconds - pre_extra
         # Wave order may revisit earlier match time; never let
@@ -1885,7 +1884,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # least ~1s of footage on each side of the group whenever
         # the recording allows, instead of letting beat alignment
         # push the kill to a shot edge.
-        min_before=anchor.video_frame-first+min(frame(1.0),first-lo)
+        min_before=anchor.video_frame-first+min(frame(pre_seconds),first-lo)  # fix75 full lead-in
         max_before=anchor.video_frame-lo
         min_after=last-anchor.video_frame+min(frame(1.0),hi-last)
         max_after=hi-anchor.video_frame
@@ -1921,14 +1920,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
         # kill 1.2s, finale linger 1.5s, assist-only shorter).
         _post_want = frame(post_cap)
         _before_want = max(min_before, _target - _post_want)
-        if i == 0:
-            # First kill within 1.5s: cap the wanted lead-in
-            # before the group's first event (kill-visibility
-            # minimum still wins if larger).
-            _before_want = max(
-                min_before,
-                min(_before_want,
-                    anchor.video_frame - first + frame(1.5)))
+        # fix75: opening lead-in is not capped (approach first).
         opts=[]
         if len(beats)>=3:
             for b in beats:
@@ -1942,6 +1934,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                 for end in ends:
                     if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
                     if end-cursor>MAX_SHOT_FRAMES:continue
+                    if _roles.count("kill")==1 and len(_roles)==1 and end-cursor>frame(3.9):continue  # fix75 lead-in without bloating shot
                     score=(2.0*abs((end-cursor)-_target)
                            + abs(before-_before_want)
                            + 0.5*abs((end-b)-_post_want))
@@ -1971,8 +1964,8 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                     # Chained opening group: the first kill, not
                     # the anchor (last kill), must land early.
                     _first_kill_out = b - (anchor.video_frame - first)
-                    if i == 0 and _first_kill_out > frame(1.5):
-                        score += 10.0 * (_first_kill_out - frame(1.5))
+                    if i == 0 and _first_kill_out > frame(pre_seconds + 0.7):
+                        score += 10.0 * (_first_kill_out - frame(pre_seconds + 0.7))
                     if is_last_group and end - b < frame(1.0):
                         score += 3.0 * (frame(1.0) - (end - b))
                     if before>max_before:

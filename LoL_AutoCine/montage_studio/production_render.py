@@ -1095,12 +1095,22 @@ def _ffmpeg_has_filter(ffmpeg, name):
         return False
 
 
-def _choose_lolnam_lut_auto(shot, events):
-    """Qwen fix71: scene LUT auto-select (kill->warm, else greencut)."""
+def _choose_lolnam_lut_auto(shot, events, energy=None):
+    """fix71+75: LUT by scene and music energy (hot kill->sun)."""
     if not events:
         return None
     roles=[e.get("role") for e in events if isinstance(e,dict)]
-    return "warm" if "kill" in roles else "greencut"
+    if "kill" not in roles:
+        return "greencut"
+    try:
+        e=float(energy)
+    except (TypeError,ValueError):
+        return "warm"
+    if e>=0.75:
+        return "sun"
+    if e<0.30:
+        return "greencut"
+    return "warm"
 
 
 def apply_cinema_bars(vf_chain,size):
@@ -1146,7 +1156,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # explicit lut_path; MONTAGE_LOLNAM_LUT_AUTO=0 disables.
     if lut_path is None and os.environ.get(
             "MONTAGE_LOLNAM_LUT_AUTO","1")!="0":
-        _preset=_choose_lolnam_lut_auto(shot,shot.get("events",()))
+        _preset=_choose_lolnam_lut_auto(shot,shot.get("events",()),(settings.get("presentation") or {}).get("energy"))
         if _preset:
             _auto=(Path(__file__).resolve().parent.parent
                    /"lut"/f"lolnam_{_preset}.cube")
@@ -2618,8 +2628,7 @@ def _plan_transitions(plan):
         soft_entry = bool(next_row.get("is_final")
                           or next_row.get("climax_aligned")
                           or next_shot.get("finale_tail"))
-        if name in ("cut", "hardcut", "hard_cut", "none") \
-                or not soft_entry:
+        if name in ("cut", "hardcut", "hard_cut", "none"):  # fix75 xfade every boundary (capped 0.15s anti-mosaic)
             transitions.append((None, 0.0))
             continue
         # fix61: ffmpeg xfade "fade" fades THROUGH BLACK.
