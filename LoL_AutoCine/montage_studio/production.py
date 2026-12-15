@@ -28,7 +28,7 @@ from .live_capture import (capture_multiangle_shots, capture_shots,
 from .multiangle import (composite_take, contrast_source_ranges,
                          shot_kill_offsets, slice_windows)
 from .planner import (ALL_KILL_SCENES_DROPPED_WARNING, FPS, PlanError,
-                      Sync, number, truncate_plan)
+                      Sync, duration_mismatch, number, truncate_plan)
 from .dor_clips import safe_folder_path, validate_dor_filename
 from .project import output_mode_of, prepare, revise_plan
 from .capture_bridge import draft_handoff
@@ -1463,6 +1463,8 @@ def _phase_summary(phase):
     labels=(("scan_seconds","イベント取得"),
             ("fingerprint_seconds","素材確認"),
             ("prepare_seconds","計画（曲・ビート解析含む）"),
+            ("music_section_seconds","楽曲区間選択"),
+            ("music_analysis_seconds","ビート解析"),
             ("direction_seconds","演出設計"),
             ("capture_seconds","撮影（録画・変換・検証の合計）"),
             ("multiangle_composite_seconds","複数視点の合成"),
@@ -2571,6 +2573,13 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             source,music,plan,ffmpeg,ffprobe,start=prepare(project,ffmpeg,ffprobe,progress,
                                                       exclude_event_ids=exclude_event_ids)
             phase["prepare_seconds"]=round(time.monotonic()-_t0,3)
+            # fix78: surface prepare()'s sub-phase timing (music
+            # section / beat analysis) in the phase summary.
+            for _key in ("music_section_seconds",
+                         "music_analysis_seconds",
+                         "music_analysis_cache_hit"):
+                if _key in (plan.get("prepare_phase_seconds") or {}):
+                    phase[_key]=plan["prepare_phase_seconds"][_key]
             # Music scope (Aimin): the whole track never has to be
             # used -- assemble() trims the music to the video length.
             # When the music ends first, the video ends there too:
@@ -2757,6 +2766,18 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 progress("QA degradedショットは弱い演出で"
                          "残します："+", ".join(_weakened))
                 plan["degraded_shots"]=_weakened
+            # fix78: re-check length vs music after capture
+            # truncation (1541: 26.2s plan -> 16.2s shipped
+            # against a 27s section with no explicit warning).
+            _section_seconds=(plan.get("music_section") or {}).get(
+                "duration")
+            if isinstance(_section_seconds,(int,float)) \
+                    and _section_seconds>0:
+                _mismatch=duration_mismatch(
+                    plan,float(_section_seconds))
+                plan["duration_mismatch"]=_mismatch
+                if _mismatch["warning"]:
+                    progress(_mismatch["warning"])
             # Multi-angle direction takes were filmed in the same
             # session as the normal takes above; composite them
             # per shot now.  Every failure here is recorded in

@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import asdict, replace
 
-from . import media
+from . import media, music_cache
 from .capture_bridge import draft_handoff
 from .climax import (
     ClimaxResult, align_target, choose_music_section, climax_to_dict,
@@ -18,7 +19,9 @@ from .music import MusicAnalysis, energy_curve, supplied_beats
 from .optional_tools import (analyze_beat_this, measure_scene_motion,
                              optional_config, optional_report)
 from .dor_clips import apply_clip_sources
-from .planner import FPS, Preferences, Sync, impacts, make_plan, norm, number, PlanError
+from .planner import (FPS, Preferences, Sync, adapt_preferences_for_short_music,
+                      duration_mismatch, impacts, make_plan, norm, number,
+                      PlanError)
 
 VIDEO={".mp4",".mov",".mkv",".avi",".webm"}
 AUDIO={".wav",".mp3",".flac",".m4a",".aac",".ogg",".opus",".mp4"}
@@ -362,7 +365,21 @@ def _select_music_section(project, selected, prefs, music, music_info, ffmpeg, p
     progress("楽曲の区間を自動で選択中")
     try:
         seconds = min(file_duration, 900.0)
-        energy = energy_curve(media.decode_pcm(music, ffmpeg, seconds, 0.0))
+        # fix78: the whole-file energy decode is cached per file
+        # version; re-runs with the same song skip it.
+        cached = music_cache.cache_get(
+            music, "whole_file_energy", {"seconds": round(seconds, 3)})
+        if cached and isinstance(cached.get("energy"), list) \
+                and cached["energy"]:
+            energy = tuple(float(v) for v in cached["energy"])
+            progress("楽曲の音量変化は前回の解析結果を使います")
+        else:
+            energy = energy_curve(
+                media.decode_pcm(music, ffmpeg, seconds, 0.0))
+            music_cache.cache_put(
+                music, "whole_file_energy",
+                {"seconds": round(seconds, 3)},
+                {"energy": [round(float(v), 4) for v in energy]})
         result = detect_climax(energy)
     except Exception:
         reason = "楽曲の音量変化を読み取れませんでした。手動の区間を使います"
@@ -649,8 +666,15 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                 reference_report["pace_scale"]=round(pace,3)
                 reference_report["pace_pre_seconds"]=prefs.pre
                 reference_report["pace_post_seconds"]=prefs.post
+    # fix78: per-phase timing inside prepare() so the log shows
+    # where the minutes went (section choice / beat analysis /
+    # planning), not just one prepare total.
+    prepare_phases={}
+    _phase_t0=time.monotonic()
     start, sec, section_result=_select_music_section(
         project,selected,prefs,music,music_info,ffmpeg,progress)
+    prepare_phases["music_section_seconds"]=round(
+        time.monotonic()-_phase_t0,3)
     # fix39: a section outside the file (stale preset values, a
     # shorter song than last time) is clamped into range instead
     # of stopping production with an English error. The clamp is
@@ -668,12 +692,44 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
         section_result["duration"]=clamped_sec
         section_result["clamped"]=True
         start,sec=clamped_start,clamped_sec
+    # fix78: short section -> shrink kill margins (auto scope
+    # only) so more kills fit instead of shipping ~3 shots.
+    prefs, short_music_record=adapt_preferences_for_short_music(prefs,sec)
+    if short_music_record["applied"]:
+        progress(short_music_record["reason"])
+    _phase_t0=time.monotonic()
     progress("楽曲のビート・音量変化を分析中")
     tool_config=optional_config(project)
     tool_reports=[]
+    # fix78: reuse a cached successful Beat This! analysis for
+    # the same file version + section instead of re-running it.
+    _analysis_cache_params={"start":round(float(start),3),
+                            "seconds":round(float(sec),3)}
+    _cached_analysis=None
+    if "beats" not in project and tool_config.get("beat_this",True):
+        _cached=music_cache.cache_get(
+            music,"beat_this_analysis",_analysis_cache_params)
+        if _cached and isinstance(_cached.get("beats"),list) \
+                and _cached["beats"] \
+                and isinstance(_cached.get("energy"),list) \
+                and _cached["energy"]:
+            try:
+                _cached_analysis=MusicAnalysis(
+                    tuple(float(b) for b in _cached["beats"]),
+                    float(_cached["bpm"]),float(_cached["confidence"]),
+                    tuple(float(v) for v in _cached["energy"]),
+                    downbeats=tuple(float(b) for b in
+                                    _cached.get("downbeats") or ()))
+            except (TypeError,ValueError,KeyError):
+                _cached_analysis=None
     if "beats" in project:
         analysis=supplied_beats(project["beats"],sec);method="SUPPLIED"
         tool_reports.append({"tool":"beat_this","status":"SKIPPED_SUPPLIED_BEATS","reason":""})
+    elif _cached_analysis is not None:
+        analysis=_cached_analysis;method="BEAT_THIS"
+        tool_reports.append({"tool":"beat_this","status":"CACHE_HIT",
+                             "reason":"前回の解析結果を再利用しました"})
+        progress("音ハメ：前回のビート解析結果を使います")
     else:
         # Optional Beat This! first (beats + downbeats); any missing
         # package/model/invalid output falls back to the existing
@@ -740,6 +796,22 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                                   "reason":"energy decode failed"}
         else:
             analysis=media.decode_music(music,ffmpeg,sec,start);method="HEURISTIC_SPECTRAL_FLUX"
+    if method=="BEAT_THIS" and _cached_analysis is None:
+        # Only a fresh successful Beat This! result is cached; a
+        # heuristic fallback must not stick (see music_cache).
+        music_cache.cache_put(
+            music,"beat_this_analysis",_analysis_cache_params,{
+                "beats":[round(float(b),4) for b in analysis.beats],
+                "downbeats":[round(float(b),4)
+                             for b in getattr(analysis,"downbeats",())],
+                "bpm":float(analysis.bpm),
+                "confidence":float(analysis.confidence),
+                "energy":[round(float(v),4) for v in analysis.energy]})
+    prepare_phases["music_analysis_seconds"]=round(
+        time.monotonic()-_phase_t0,3)
+    prepare_phases["music_analysis_cache_hit"]=bool(
+        _cached_analysis is not None)
+    _phase_t0=time.monotonic()
     climax_result, climax_energy = _detect_climax(music, ffmpeg, sec, start, analysis, method)
     finale_project = project
     if section_result.get("mode") == "AUTO" and section_result.get("override_used"):
@@ -756,6 +828,17 @@ def prepare(project,ffmpeg=None,ffprobe=None,progress=lambda s:None,exclude_even
                    downbeat_times=getattr(analysis,"downbeats",()) or None)
     if project.get("dor_clips"):
         apply_clip_sources(plan,project["dor_clips"])
+    prepare_phases["planning_seconds"]=round(
+        time.monotonic()-_phase_t0,3)
+    plan["prepare_phase_seconds"]=prepare_phases
+    plan["short_music_adaptation"]=short_music_record
+    # fix78: say it in the log when the planned length already
+    # disagrees with the music section (checked again after
+    # capture truncation in production.produce).
+    mismatch=duration_mismatch(plan,sec)
+    plan["duration_mismatch"]=mismatch
+    if mismatch["warning"]:
+        plan.setdefault("warnings",[]).append(mismatch["warning"])
     # Beat-alignment fallback warnings (extended pre-roll / plain
     # timing) go to the production log; the plan keeps them too.
     for warning in plan.get("warnings",[]):

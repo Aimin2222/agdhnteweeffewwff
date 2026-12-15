@@ -1275,6 +1275,112 @@ def select_groups_for_target(groups, preferences, music_seconds=None):
     return selected, record(selected, assist_added, dropped, reason)
 
 
+# fix78: short-music adaptation.  With a section under the
+# 25s target floor (a short song, a manual section, a music
+# limit), the fix76 4.0s lead-in makes every shot ~5.5s, so a
+# 16.2s section holds only ~3 kills and the montage feels
+# empty.  In auto scope only, scale the margins down with the
+# section so more kills fit, keeping at least 2.0s before the
+# kill (Aimin's minimum lead-in) and 0.8s after it.  Explicit
+# scopes / manual margins are never rewritten.
+SHORT_MUSIC_MIN_PRE_SECONDS = 2.0
+SHORT_MUSIC_MIN_POST_SECONDS = 0.8
+
+
+def adapt_preferences_for_short_music(preferences, music_seconds):
+    """Return (preferences, record) adapted to a short section.
+
+    Pure function.  No adaptation (record applied=False) when
+    the section reaches the target floor or the scope is not
+    "auto"."""
+    if not isinstance(preferences, Preferences):
+        raise PlanError("制作設定（Preferences）が不正です")
+    music_seconds = number(music_seconds, "music seconds")
+    record = {
+        "applied": False,
+        "music_seconds": round(float(music_seconds), 3),
+        "target_floor_seconds": TARGET_DURATION_SECONDS[0],
+        "pre_before": preferences.pre,
+        "post_before": preferences.post,
+        "pre_after": preferences.pre,
+        "post_after": preferences.post,
+        "reason": "",
+    }
+    if preferences.effective_scene_scope != "auto":
+        record["reason"] = "場面の選び方が明示指定のため、余白は変更しません"
+        return preferences, record
+    if music_seconds >= TARGET_DURATION_SECONDS[0]:
+        record["reason"] = "楽曲区間が目標尺に届くため、余白は変更しません"
+        return preferences, record
+    factor = max(0.5, min(1.0, music_seconds
+                           / TARGET_DURATION_SECONDS[0]))
+    pre = round(max(SHORT_MUSIC_MIN_PRE_SECONDS,
+                    preferences.pre * factor), 3)
+    post = round(max(SHORT_MUSIC_MIN_POST_SECONDS,
+                     preferences.post * factor), 3)
+    if pre >= preferences.pre and post >= preferences.post:
+        record["reason"] = "余白が既に下限のため、変更しません"
+        return preferences, record
+    from dataclasses import replace as _replace
+    adapted = _replace(preferences, pre=pre, post=post)
+    record.update({
+        "applied": True,
+        "factor": round(factor, 3),
+        "pre_after": pre,
+        "post_after": post,
+        "reason": (
+            f"楽曲区間{music_seconds:.1f}秒が短いため、キル前後の"
+            f"余白を{preferences.pre:.1f}秒／{preferences.post:.1f}秒から"
+            f"{pre:.1f}秒／{post:.1f}秒に縮めて、入るキル場面を"
+            "増やします"),
+    })
+    return adapted, record
+
+
+# fix78: duration-mismatch warning.  The 1541 run planned
+# 26.2s against a 27s section, lost shot-004/005 to a camera
+# QA failure and shipped 16.2s with no single line saying the
+# output no longer matches the music/target.  This check runs
+# at plan time and again after capture truncation.
+DURATION_MISMATCH_TOLERANCE_SECONDS = 2.0
+
+
+def duration_mismatch(plan, music_seconds):
+    """Record when the plan length no longer matches the music.
+
+    Pure function; returns a record dict (warning "" when the
+    lengths agree within tolerance).  The reference length is
+    the shorter of the music section and the target floor:
+    a deliberately short section is not a mismatch by itself,
+    falling well short of even that section is."""
+    if not isinstance(plan, dict) \
+            or type(plan.get("duration_frames")) is not int:
+        raise PlanError("尺の確認には計画が必要です")
+    music_seconds = float(number(music_seconds, "music seconds"))
+    actual = round(plan["duration_frames"] / FPS, 3)
+    reference = min(music_seconds, TARGET_DURATION_SECONDS[0])
+    record = {
+        "actual_seconds": actual,
+        "music_seconds": round(music_seconds, 3),
+        "reference_seconds": round(reference, 3),
+        "tolerance_seconds": DURATION_MISMATCH_TOLERANCE_SECONDS,
+        "warning": "",
+    }
+    if actual < reference - DURATION_MISMATCH_TOLERANCE_SECONDS:
+        record["warning"] = (
+            f"⚠ 尺が合いません：動画は{actual:.1f}秒ですが、"
+            f"楽曲区間は{music_seconds:.1f}秒あります"
+            f"（{reference - actual:.1f}秒短い）。"
+            "ショットの切り捨てが起きていないか、"
+            "ログの切り捨て理由を確認してください")
+    elif actual > music_seconds + 0.5:
+        record["warning"] = (
+            f"⚠ 尺が合いません：動画{actual:.1f}秒が楽曲区間"
+            f"{music_seconds:.1f}秒より長いため、後半はBGMが"
+            "終わります。楽曲区間を長くすると改善します")
+    return record
+
+
 @dataclass(frozen=True)
 class Shot:
     shot_id: str

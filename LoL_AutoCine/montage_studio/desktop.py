@@ -5036,6 +5036,8 @@ class Studio:
                         + "".join(
                             f"／{label} {phase[key]:.1f}秒"
                             for key,label in (
+                                ("prepare_seconds","計画"),
+                                ("music_analysis_seconds","ビート解析"),
                                 ("capture_seconds","撮影"),
                                 ("multiangle_render_seconds",
                                  "複数視点版"),
