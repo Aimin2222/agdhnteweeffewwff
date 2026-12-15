@@ -2380,7 +2380,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             project["replayonly"]=True
     phase={}
     _produce_t0=time.monotonic()
-    if opts is not None and model:raise PlanError("初期実機版ではLoL撮影とOllamaを同一ジョブで実行しません")
+    # fix79: local Ollama may run in a filming job, but only
+    # BEFORE filming (direction/presentation phase below,
+    # keep_alive=0 so the model unloads and frees the
+    # GTX 1070 Ti before LoL capture).  Exactly one Ollama
+    # generation per job: effects_auto uses it for the
+    # per-shot presentation choice, otherwise for direction.
     # Shorts: which orientations to render. Validated here (before
     # _output_paths), so a bad output_mode fails fast. "both"
     # validates the vertical output path upfront too, so a name clash
@@ -2655,7 +2660,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 }.get(_scope,
                       "キルシーンのみで制作します"
                       "（アシスト場面は含めません）"))
-            style,direction=choose_direction(instruction,preset,model=model,
+            style,direction=choose_direction(instruction,preset,model=None if effects_auto else model,
                summary={"shots":len(plan["shots"]),"duration_frames":plan["duration_frames"],
                         "bpm":plan["music_analysis"].get("bpm"),
                         "reference_median_cut_interval":plan["reference_analysis"].get("median_candidate_interval"),
@@ -2687,6 +2692,12 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 else "normal",[])
             if effects_auto:
                 progress(auto_judgment_summary(judgment))
+                if model:
+                    _ai=(judgment or {}).get("ollama_presentation") or {}
+                    progress("ローカルAI演出判断："+(
+                        f"{model} を使用しました"
+                        if _ai.get("status")=="USED" else
+                        f"使えなかったためルール判断で制作します（{_ai.get('status','不明')}）"))
             phase["direction_seconds"]=round(
                 time.monotonic()-_direction_t0,3)
             _stop(stop)

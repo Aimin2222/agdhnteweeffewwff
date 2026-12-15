@@ -3302,8 +3302,7 @@ class Studio:
         scope=capture_scope if capture_scope is not None else self.capture_scope.get()
         if self.model.get():
             if revision:raise ValueError("部分修正ではルール演出を使用します。AIをなしにしてください")
-            if scope!="off":raise ValueError("LoL撮影とOllamaは同一ジョブで併用しません")
-            if not messagebox.askyesno("ローカルAI使用確認","導入済み・起動済みのローカルOllama 1回のみの利用を許可しますか？"):
+            if not messagebox.askyesno("ローカルAI使用確認","導入済み・起動済みのローカルOllamaを撮影前に1回だけ使います（演出判断のみ、終了後に解放してから撮影）。許可しますか？"):
                 return None
             opts["model"]=self.model.get()
         if scope!="off":

@@ -566,13 +566,21 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
                 bool(row.get("is_final")), row.get("bpm"))
             row["presentation"] = build_presentation(
                 shot, row, plan.get("beat_frames") or (),
-                grade_name=picked["grade"],
                 transition=picked["transition"],
-                callout_scale=picked["callout_scale"],
+                ai_lut=picked.get("lut"),
+                ai_punch=picked.get("punch"),
+                ai_slow_min_speed=picked.get("slow_min_speed"),
+                ai_transition_seconds=picked.get(
+                    "transition_seconds"),
                 downbeat_frames=plan.get("downbeat_frames") or ())
+            row["ai_choice"] = {
+                key: picked.get(key) for key in (
+                    "tier", "lut", "transition",
+                    "transition_seconds", "punch",
+                    "slow_min_speed")}
             _attach_slow_judgment(row)
             row["reasons"] = list(row.get("reasons") or []) + [
-                "ローカルAIが演出を選択"]
+                "ローカルAIが演出を選択（tier/LUT/パンチ/転換/スロー）"]
             judged.append(row)
         judgment["shots"] = judged
         if isinstance(judgment.get("summary"), dict):

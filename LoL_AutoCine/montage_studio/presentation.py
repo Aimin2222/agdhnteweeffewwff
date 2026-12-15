@@ -1356,7 +1356,10 @@ def _select_accents(pres, row, *, tier, energy, highlight,
 
 def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                        transition=None, callout_scale=None,
-                       downbeat_frames=(), aa_intervals=None):
+                       downbeat_frames=(), aa_intervals=None,
+                       ai_lut=None, ai_punch=None,
+                       ai_slow_min_speed=None,
+                       ai_transition_seconds=None):
     """Presentation dict for one judged shot (auto mode only).
 
     ``aa_intervals`` (fix64, default None = unchanged behaviour):
@@ -1415,6 +1418,11 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         min_speed = SLOW_MIN_SPEED.get(tier, SLOW_MIN_SPEED["medium"])
     # fix75 music-linked depth: hot energy deeper, quiet shallower.
     min_speed = _clamp(min_speed + (0.5 - energy) * 0.20, 0.40, 0.80)
+    # fix79: local-AI slow depth replaces the rule depth
+    # (already bounded 0.40-0.80 by the schema validator).
+    if isinstance(ai_slow_min_speed, (int, float)) \
+            and not isinstance(ai_slow_min_speed, bool):
+        min_speed = _clamp(float(ai_slow_min_speed), 0.40, 0.80)
     if highlight:
         min_speed = min(min_speed, 0.45)
     judgment = judge_slow_motion(
@@ -1549,6 +1557,11 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     zoom = (0.05 if highlight or tier == "hot" else
             0.045 if tier == "medium" else 0.03) \
         * PRESENTATION_INTENSITY["beat_motion"]
+    # fix79: AI punch (0-0.11 impact zoom) drives the beat
+    # punch too, capped at the renderer 0.05.
+    if isinstance(ai_punch, (int, float)) \
+            and not isinstance(ai_punch, bool):
+        zoom = min(0.05, _clamp(float(ai_punch), 0.0, 0.11))
     if zoom > 0.001 and kill_frames:
         if not period or not 0.25 <= period <= 2.0:
             period = 0.5
@@ -1571,6 +1584,10 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     impact = build_impact(tier, highlight=highlight,
                           aa_intervals=aa_source,
                           duration_seconds=n_frames / FPS)
+    if impact and isinstance(ai_punch, (int, float)) \
+            and not isinstance(ai_punch, bool):
+        impact["zoom"] = round(
+            _clamp(float(ai_punch), 0.0, 0.11), 4)
     if impact and (kill_frames or impact["aa_moments"]):
         pres["impact"] = impact
 
@@ -1607,11 +1624,21 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         chosen_transition = TRANSITION_CYCLE[
             index % len(TRANSITION_CYCLE)]
     if chosen_transition in _TRANSITION_NAMES:
+        duration = TRANSITION_SECONDS.get(
+            tier, TRANSITION_SECONDS["medium"])
+        # fix79: AI transition length, mosaic cap 0.15s.
+        if isinstance(ai_transition_seconds, (int, float)) \
+                and not isinstance(ai_transition_seconds, bool):
+            duration = _clamp(
+                float(ai_transition_seconds), 0.08, 0.15)
         pres["transition"] = {
             "name": chosen_transition,
-            "duration": TRANSITION_SECONDS.get(
-                tier, TRANSITION_SECONDS["medium"]),
+            "duration": round(duration, 4),
         }
+    # fix79: AI LUT choice recorded for the renderer; the
+    # rule auto-select (fix71/75) stays the fallback.
+    if ai_lut in ("warm", "greencut", "sun"):
+        pres["lut"] = {"name": ai_lut}
 
     # 2. Music duck per kill (fix35: shallow; the references do
     # not stop the music).  A stop is only the final kill of the
@@ -1651,7 +1678,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
                       "glow", "beat_motion", "callout", "audio_events",
                       "transition", "slow_judgment", "selection",
-                      "impact"}
+                      "impact", "lut"}
 _TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"smoothleft", "squeezeh"}
 
 
@@ -1840,6 +1867,12 @@ def validate_presentation(value):
     if "impact" in value:
         # fix64; absent in old plans, which stay valid unchanged.
         out["impact"] = _validate_impact(value["impact"])
+    if "lut" in value:
+        lut = value["lut"]
+        if not isinstance(lut, dict) or set(lut) != {"name"} \
+                or lut["name"] not in ("warm", "greencut", "sun"):
+            raise PlanError("LUT選択の形式が不正です")
+        out["lut"] = {"name": lut["name"]}
     if "callout" in value:
         callout = value["callout"]
         if not isinstance(callout, dict) or set(callout) != {"scale"}:

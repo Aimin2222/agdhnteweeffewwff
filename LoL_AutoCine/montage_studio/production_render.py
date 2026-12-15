@@ -1156,7 +1156,11 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # explicit lut_path; MONTAGE_LOLNAM_LUT_AUTO=0 disables.
     if lut_path is None and os.environ.get(
             "MONTAGE_LOLNAM_LUT_AUTO","1")!="0":
-        _preset=_choose_lolnam_lut_auto(shot,shot.get("events",()),(settings.get("presentation") or {}).get("energy"))
+        # fix79: local-AI LUT choice (presentation.lut) wins
+        # over the rule auto-select; explicit lut_path and
+        # the env kill-switch still win over both.
+        _ai_lut=((settings.get("presentation") or {}).get("lut") or {}).get("name")
+        _preset=_ai_lut if _ai_lut in GRADE_LUT_PRESETS else _choose_lolnam_lut_auto(shot,shot.get("events",()),(settings.get("presentation") or {}).get("energy"))
         if _preset:
             _auto=(Path(__file__).resolve().parent.parent
                    /"lut"/f"lolnam_{_preset}.cube")

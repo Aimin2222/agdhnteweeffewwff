@@ -44,6 +44,10 @@ from .planner import FPS, PlanError
 SCHEMA = "AC_MONTAGE_OPTIONAL_TOOLS_V1"
 TRANSITIONS = ("dissolve",)  # fix61: xfade fade = through black
 GRADE_NAMES = ("unified",)
+# fix79 (DeepSeek): local AI decides tier / LUT / punch /
+# transition / slow depth only.  No kill text (abolished
+# fix59), no camera/beat/audio decisions.
+LUT_NAMES = ("warm", "greencut", "sun")
 TIERS = ("quiet", "medium", "hot")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$")
 
@@ -420,7 +424,13 @@ def measure_scene_motion(plan, default_source, config=None, *,
 
 
 def presentation_schema(shot_ids):
-    """JSON schema for the bounded Ollama presentation choice."""
+    """JSON schema for the bounded Ollama presentation choice.
+
+    fix79: tier, LUT, zoom punch, transition length and slow
+    depth.  Bounds mirror the renderer caps (punch zoom
+    <=0.11, xfade <=0.15s mosaic cap, slow 0.40-0.80) so a
+    valid AI answer can never exceed what rules may emit.
+    """
     return {
         "type": "object",
         "additionalProperties": False,
@@ -436,16 +446,23 @@ def presentation_schema(shot_ids):
                         "shot_id": {"type": "string",
                                     "enum": list(shot_ids)},
                         "tier": {"type": "string", "enum": list(TIERS)},
-                        "grade": {"type": "string",
-                                  "enum": list(GRADE_NAMES)},
+                        "lut": {"type": "string",
+                                "enum": list(LUT_NAMES)},
                         "transition": {"type": "string",
                                        "enum": list(TRANSITIONS)},
-                        "callout_scale": {"type": "number",
-                                          "minimum": 0.7,
-                                          "maximum": 1.4},
+                        "transition_seconds": {
+                            "type": "number",
+                            "minimum": 0.08, "maximum": 0.15},
+                        "punch": {"type": "number",
+                                  "minimum": 0.0, "maximum": 0.11},
+                        "slow_min_speed": {
+                            "type": "number",
+                            "minimum": 0.40, "maximum": 0.80},
                     },
-                    "required": ["shot_id", "tier", "grade",
-                                 "transition", "callout_scale"],
+                    "required": ["shot_id", "tier", "lut",
+                                 "transition",
+                                 "transition_seconds", "punch",
+                                 "slow_min_speed"],
                 },
             },
         },
@@ -453,8 +470,25 @@ def presentation_schema(shot_ids):
     }
 
 
+def _bounded_number(value, lo, hi):
+    if isinstance(value, bool) \
+            or not isinstance(value, (int, float)) \
+            or not math.isfinite(float(value)) \
+            or not lo <= float(value) <= hi:
+        return None
+    return round(float(value), 4)
+
+
 def validate_presentation_choice(value, shot_ids):
-    """Validate an Ollama choice exactly; return rows or None."""
+    """Validate an Ollama choice exactly; return rows or None.
+
+    fix79 rows carry tier/lut/transition/transition_seconds/
+    punch/slow_min_speed.  The pre-fix79 shape (grade +
+    callout_scale) is still accepted and normalised with
+    rule defaults (None = keep rule value), so old plans /
+    recorded choices stay readable; kill text itself is
+    never re-enabled by either shape.
+    """
     if not isinstance(value, dict) or set(value) != {"shots"}:
         return None
     rows = value.get("shots")
@@ -463,27 +497,44 @@ def validate_presentation_choice(value, shot_ids):
     seen = set()
     out = []
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {
-                "shot_id", "tier", "grade", "transition",
-                "callout_scale"}:
+        if not isinstance(row, dict):
+            return None
+        keys = set(row)
+        if keys == {"shot_id", "tier", "lut", "transition",
+                    "transition_seconds", "punch",
+                    "slow_min_speed"}:
+            if row["lut"] not in LUT_NAMES:
+                return None
+            transition_seconds = _bounded_number(
+                row["transition_seconds"], 0.08, 0.15)
+            punch = _bounded_number(row["punch"], 0.0, 0.11)
+            slow = _bounded_number(
+                row["slow_min_speed"], 0.40, 0.80)
+            if transition_seconds is None or punch is None \
+                    or slow is None:
+                return None
+            picked = {"lut": row["lut"],
+                      "transition_seconds": transition_seconds,
+                      "punch": punch, "slow_min_speed": slow}
+        elif keys == {"shot_id", "tier", "grade", "transition",
+                      "callout_scale"}:
+            if row["grade"] not in GRADE_NAMES \
+                    or _bounded_number(
+                        row["callout_scale"], 0.7, 1.4) is None:
+                return None
+            picked = {"lut": None, "transition_seconds": None,
+                      "punch": None, "slow_min_speed": None}
+        else:
             return None
         if row["shot_id"] not in shot_ids or row["shot_id"] in seen:
             return None
-        if row["tier"] not in TIERS or row["grade"] not in GRADE_NAMES \
+        if row["tier"] not in TIERS \
                 or row["transition"] not in TRANSITIONS:
             return None
-        scale = row["callout_scale"]
-        if isinstance(scale, bool) \
-                or not isinstance(scale, (int, float)) \
-                or not math.isfinite(float(scale)) \
-                or not 0.7 <= float(scale) <= 1.4:
-            return None
         seen.add(row["shot_id"])
-        out.append({
-            "shot_id": row["shot_id"], "tier": row["tier"],
-            "grade": row["grade"], "transition": row["transition"],
-            "callout_scale": round(float(scale), 3),
-        })
+        out.append({"shot_id": row["shot_id"],
+                    "tier": row["tier"],
+                    "transition": row["transition"], **picked})
     return out if seen == set(shot_ids) else None
 
 
@@ -521,14 +572,18 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         "assist_count": row.get("assist_count"),
         "multi_kill": bool(row.get("multi_kill")),
         "climax_aligned": bool(row.get("climax_aligned")),
+        "is_final": bool(row.get("is_final")),
         "motion": row.get("motion"),
     } for row in rows]
     schema = presentation_schema(shot_ids)
     prompt = (
-        "Choose montage presentation vocabulary for each shot. "
-        "Use only the schema values. Vary grade and transition "
-        "between neighbouring shots, keep quiet shots restrained, "
-        "and never fade through black or white. Return JSON only.\n"
+        "Choose montage presentation for each shot: tier, LUT "
+        "(warm/greencut/sun), zoom punch (0-0.11), transition "
+        "length (0.08-0.15s) and slow depth (slow_min_speed "
+        "0.40 deep to 0.80 shallow). Finale must be hot with "
+        "the deepest slow; climax/multi-kill shots hot/sun; "
+        "quiet shots restrained with greencut and small punch. "
+        "Use only the schema values. Return JSON only.\n"
         "Features: " + json.dumps(features, ensure_ascii=False,
                                   allow_nan=False)
         + "\nSchema: " + json.dumps(schema))
@@ -542,7 +597,8 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         response = request("POST", "/api/generate", {
             "model": model, "prompt": prompt, "stream": False,
             "format": schema, "keep_alive": 0, "think": False,
-            "options": {"temperature": 0.1, "num_predict": 1024,
+            "options": {"temperature": 0.1,
+                        "num_predict": 256 + 128 * len(rows),
                         "num_ctx": 4096},
         }, timeout=120)
         if response.get("done") is not True \
