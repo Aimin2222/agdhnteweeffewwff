@@ -39,8 +39,15 @@ _SCENE_PARAMS = {
                    "motion_profile": "smooth", "intensity": "natural",
                       "yaw_rate_max_deg_s": 2.5, "pitch_rate_max_deg_s": 2.5},
 }
-_FINALE_PARAMS = {"motion_arc": 14.0, "motion_dolly": 5.0,
-                  "motion_profile": "auto", "intensity": "standard"}
+# fix72 (Qwen): stronger finale push-in.  Qwen's third_dist
+# 800 conflicts with the fix49 PC measurement (820 too close,
+# victim left frame), so 950; arc 15 stays under the angular
+# cap logic, dolly 6, lower elevation 35.
+_FINALE_PARAMS = {"motion_arc": 15.0, "motion_dolly": 6.0,
+                  "motion_profile": "auto", "intensity": "standard",
+                  "third_dist": 950.0, "third_elev": 35.0,
+                  "yaw_rate_max_deg_s": 2.5,
+                  "pitch_rate_max_deg_s": 2.5}
 
 # Janetto-style smoothness (research/janetto-camera-analysis.md):
 # the orbit's mean angular speed stays at or below about 2.5 deg/s.

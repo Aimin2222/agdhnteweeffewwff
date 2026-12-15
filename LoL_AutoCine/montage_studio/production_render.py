@@ -1103,6 +1103,18 @@ def _choose_lolnam_lut_auto(shot, events):
     return "warm" if "kill" in roles else "greencut"
 
 
+def apply_cinema_bars(vf_chain,size):
+    """fix72 (Qwen): 2.35:1-style black bars via drawbox.
+
+    Drawbox (not Qwen crop+pad) so it can append safely after
+    split/label chains and never rescales the picture."""
+    bar=max(0,int(size[1]*0.125))
+    if not bar: return vf_chain
+    return (vf_chain
+      +f",drawbox=x=0:y=0:w=iw:h={bar}:color=black:t=fill"
+      +f",drawbox=x=0:y=ih-{bar}:w=iw:h={bar}:color=black:t=fill")
+
+
 def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                   lut_path=None,ffmpeg=None):
     if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
@@ -1403,6 +1415,11 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                  f"max(0,1-(t-{t+0.9:.3f})/0.3)))'"
                  f":enable='between(t,{t:.3f},{t+1.2:.3f})'"
                  f":box=1:boxcolor=black@0.45:boxborderw=10")
+    # fix72 (Qwen): cinema bars on the opening shot only
+    # (output_start==0); MONTAGE_CINEMA_BARS=0 disables.
+    if shot.get("output_start")==0 and os.environ.get(
+            "MONTAGE_CINEMA_BARS","1")!="0":
+        vf=apply_cinema_bars(vf,size)
     return vf
 
 

@@ -290,6 +290,13 @@ def project_from_fields(values):
                      else bool(values.get("include_assists",False)))}
     if scene_scope:
         preferences["scene_scope"]=scene_scope
+    # fix72: GUI lead in/out travel into planner preferences.
+    for _k,_lo,_hi in (("lead_in_sec",0.5,5.0),
+                       ("lead_out_sec",0.5,3.0)):
+        try:_v=float(values.get(_k))
+        except (TypeError,ValueError):continue
+        preferences["pre" if _k=="lead_in_sec" else "post"]=(
+            max(_lo,min(_hi,_v)))
     project={"schema":"AC_MONTAGE_PROJECT_V1",
         **{k:values.get(k,"").strip() for k in ("recording","music","events_json")},
         "player_aliases":[x.strip() for x in values["aliases"].split(",") if x.strip()],
@@ -512,6 +519,14 @@ class Studio:
         # always visible on the simple screen; kept in sync
         # with the checkbox above.
         self.simple_scene_scope=tk.StringVar(value="auto")
+        # fix72 (Qwen UI): direction style + kill lead in/out.
+        self.style_preset=tk.StringVar(
+            value="lolnam_cinema（じゃねっとさん風）")
+        self.lead_in_sec=tk.DoubleVar(value=2.0)
+        self.lead_out_sec=tk.DoubleVar(value=1.5)
+        self.game_rec_status=tk.StringVar(
+            value="ゲーム側録画: 有効（フルスクリーン1920x1080推奨・"
+                  "外部キャプチャ切替禁止）")
         # Always-visible current scene scope, so the choice is
         # obvious before production starts (never a silent
         # state inherited from a preset).
@@ -1153,6 +1168,25 @@ class Studio:
                             command=self._on_simple_scene_scope).pack(
                                 side="left",padx=(0,10))
         ttk.Label(row,textvariable=self.simple_scene_status).pack(
+            side="left")
+        # fix72 (Qwen UI) second row: style + lead seconds.
+        row2=ttk.Frame(parent);row2.pack(fill="x",pady=(2,0))
+        ttk.Label(row2,text="演出スタイル").pack(side="left")
+        ttk.Combobox(row2,textvariable=self.style_preset,
+                     state="readonly",width=28,
+                     values=["lolnam_cinema（じゃねっとさん風）",
+                             "third（標準三人称）",
+                             "cinema_top（俯瞰）"]).pack(
+                                 side="left",padx=(4,10))
+        ttk.Label(row2,text="キル前の余裕（秒）").pack(side="left")
+        ttk.Spinbox(row2,from_=1.0,to=5.0,increment=0.5,width=5,
+                    textvariable=self.lead_in_sec).pack(
+                        side="left",padx=(4,10))
+        ttk.Label(row2,text="キル後の余裕（秒）").pack(side="left")
+        ttk.Spinbox(row2,from_=0.5,to=3.0,increment=0.5,width=5,
+                    textvariable=self.lead_out_sec).pack(
+                        side="left",padx=(4,10))
+        ttk.Label(row2,textvariable=self.game_rec_status).pack(
             side="left")
         return row
 
@@ -3372,6 +3406,9 @@ class Studio:
         values={k:v.get() for k,v in self.fields.items()}
         values["include_deaths"]=self.deaths.get()
         values["scene_scope"]=self.simple_scene_scope.get()
+        values["lead_in_sec"]=self.lead_in_sec.get()
+        values["lead_out_sec"]=self.lead_out_sec.get()
+        values["style_preset"]=self.style_preset.get()
         values["include_assists"]=(
             self.simple_scene_scope.get()=="kill_assist")
         values["auto_clock"]=self.auto_clock.get()
@@ -4156,6 +4193,9 @@ class Studio:
         values = {k: v.get() for k, v in self.fields.items()}
         values["include_deaths"] = self.deaths.get()
         values["scene_scope"] = self.simple_scene_scope.get()
+        values["lead_in_sec"] = self.lead_in_sec.get()
+        values["lead_out_sec"] = self.lead_out_sec.get()
+        values["style_preset"] = self.style_preset.get()
         values["include_assists"] = (
             self.simple_scene_scope.get() == "kill_assist")
         values["auto_clock"] = self.auto_clock.get()

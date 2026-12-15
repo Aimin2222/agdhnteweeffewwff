@@ -32,36 +32,36 @@ def kills_every(start, count, step=60.0):
 class StandardLengthsTests(unittest.TestCase):
     def test_constants_and_preference_defaults(self):
         self.assertEqual(TARGET_DURATION_SECONDS, (25.0, 30.0))
-        self.assertEqual(STANDARD_PRE_SECONDS, 1.5)
-        self.assertEqual(STANDARD_POST_SECONDS, 1.2)
+        self.assertEqual(STANDARD_PRE_SECONDS, 2.0)
+        self.assertEqual(STANDARD_POST_SECONDS, 1.5)
         self.assertEqual(CHAIN_GAP_SECONDS, 8.0)
         prefs = Preferences()
         self.assertEqual((prefs.pre, prefs.post,
-                          prefs.group_gap), (1.5, 1.2, 8.0))
+                          prefs.group_gap), (2.0, 1.5, 8.0))
 
     def test_importance_lengths_standard_single_kill(self):
         prefs = Preferences()
         self.assertEqual(importance_lengths(["kill"], prefs),
-                         (1.5, 1.2))
+                         (2.0, 1.5))
         self.assertEqual(
             importance_lengths(["kill"], prefs, is_finale=True),
-            (1.5, 1.5))
+            (2.0, 1.5))
         pre, post = importance_lengths(["kill", "kill"], prefs)
-        self.assertAlmostEqual(pre, 1.5 * 1.15)
-        self.assertAlmostEqual(post, 1.2 * 1.15)
+        self.assertAlmostEqual(pre, 2.0 * 1.15)
+        self.assertAlmostEqual(post, 1.5 * 1.15)
         pre, post = importance_lengths(["assist"], prefs)
-        self.assertAlmostEqual(pre, 1.5 * 0.8)
-        self.assertAlmostEqual(post, 1.2 * 0.8)
+        self.assertAlmostEqual(pre, 2.0 * 0.8)
+        self.assertAlmostEqual(post, 1.5 * 0.8)
 
     def test_target_shot_seconds_standard(self):
         for index in range(4):
             single = target_shot_seconds(["kill"], index=index)
-            self.assertTrue(2.4 <= single <= 3.0, single)
+            self.assertTrue(3.2 <= single <= 3.8, single)
             assist = target_shot_seconds(["assist"], index=index)
-            self.assertTrue(2.0 <= assist <= 2.3, assist)
+            self.assertTrue(2.6 <= assist <= 3.0, assist)
         self.assertAlmostEqual(
             target_shot_seconds(["kill"], is_finale=True),
-            3.0, delta=0.11)
+            3.5, delta=0.11)
 
 
 class SceneScopeTests(unittest.TestCase):
@@ -166,14 +166,14 @@ class ChainingTests(unittest.TestCase):
         assist = impacts([(10, "assist")])
         double = impacts([(10, "kill"), (15, "kill")])
         self.assertEqual(estimate_group_seconds(single, prefs),
-                         2.6)
+                         3.4)
         self.assertEqual(estimate_group_seconds(assist, prefs),
-                         2.1)
+                         2.8)
         self.assertEqual(estimate_group_seconds(double, prefs),
-                         7.5)
+                         8.2)
         self.assertEqual(
             estimate_group_seconds(single, prefs,
-                                   is_finale=True), 3.0)
+                                   is_finale=True), 3.5)
 
 
 def groups_of(specs, prefs):
@@ -215,7 +215,7 @@ class SelectForTargetTests(unittest.TestCase):
         self.assertEqual(selected, sorted(selected))
 
     def test_auto_enough_kills_adds_no_assists(self):
-        specs = kills_every(100, 10)
+        specs = kills_every(100, 8)  # fix72 longer shots
         specs += [(130 + 60 * i, "assist") for i in range(5)]
         specs.sort()
         prefs = Preferences(scene_scope="auto")
@@ -332,16 +332,16 @@ class WantEstimateTests(unittest.TestCase):
             impacts(kills_every(100, 4)),
             Preferences(scene_scope="kill"), 600.0)
         # 3 x 2.6 + finale 3.0 + 2.0 slack.
-        self.assertAlmostEqual(want, 12.8)
+        self.assertAlmostEqual(want, 15.7)
 
     def test_want_single_and_chained(self):
         self.assertAlmostEqual(
             estimate_want_seconds(impacts([(100, "kill")]),
-                                  Preferences(), 600.0), 5.0)
+                                  Preferences(), 600.0), 5.5)
         chained = impacts([(100, "kill"), (105, "kill")])
         self.assertAlmostEqual(
             estimate_want_seconds(chained, Preferences(), 600.0),
-            10.0)  # finale span 5 + 3.0 + 2.0 slack
+            10.5)  # finale span 5 + 3.5 + 2.0 slack
 
     def test_want_clamps_and_no_candidates(self):
         want = estimate_want_seconds(

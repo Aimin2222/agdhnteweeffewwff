@@ -71,8 +71,10 @@ ACTION_LEAD_SECONDS = 1.2
 # chained within CHAIN_GAP_SECONDS are one continuous scene
 # (one shot), not separate cuts that replay the same fight.
 TARGET_DURATION_SECONDS = (25.0, 30.0)
-STANDARD_PRE_SECONDS = 1.5
-STANDARD_POST_SECONDS = 1.2
+# fix72 (Qwen/Aimin): kill-only framing was too tight; show
+# 2.0s before / 1.5s after the kill by default.
+STANDARD_PRE_SECONDS = 2.0
+STANDARD_POST_SECONDS = 1.5
 CHAIN_GAP_SECONDS = 8.0
 SCENE_SCOPES = ("auto", "kill", "kill_assist")
 # Beat cuts quantise the standard pre/post: at 120 BPM the
@@ -108,6 +110,16 @@ AA_MIN_HITS = 3
 _ADC_ROLE_NAMES = frozenset({
     "adc", "bot", "bottom", "marksman", "adcarry", "ad_carry",
     "ボット", "マークスマン"})
+
+
+def calculate_shot_interval(kill_time, lead_in=STANDARD_PRE_SECONDS,
+                            lead_out=STANDARD_POST_SECONDS):
+    """(start,end) around a kill (fix72 Qwen): lead_in seconds
+    before, lead_out after, never before match start."""
+    kill_time=number(kill_time,"kill_time")
+    lead_in=number(lead_in,"lead_in"); lead_out=number(lead_out,"lead_out")
+    if lead_in<0 or lead_out<0: raise PlanError("キル前後の余裕が不正です")
+    return max(0.0,kill_time-lead_in), kill_time+lead_out
 
 
 def importance_lengths(roles, preferences, is_finale=False):
@@ -171,11 +183,11 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
     elif kills == 2:
         target = 4.2
     elif kills == 1:
-        target = 2.6 + 0.2 * energy
-        return round(max(2.4, min(3.0, target + cycle)), 3)
+        target = 3.3 + 0.2 * energy  # fix72: 2.0 pre + 1.5 post
+        return round(max(3.2, min(3.8, target + cycle)), 3)
     else:
-        target = 2.16
-        return round(max(2.0, min(2.3, target + cycle / 2.0)), 3)
+        target = 2.8  # fix72 assist scaled from 2.0/1.5 caps
+        return round(max(2.6, min(3.0, target + cycle / 2.0)), 3)
     return round(max(2.0, min(MAX_SHOT_SECONDS, target + cycle)), 3)
 
 
@@ -1021,16 +1033,17 @@ def estimate_group_seconds(group, preferences, is_finale=False):
         raise PlanError("制作設定（Preferences）が不正です")
     kills = sum(1 for e in group if e.role == "kill")
     span = (group[-1].video_frame - group[0].video_frame) / FPS
+    # fix72: calibrated to 2.0s pre / 1.5s post standard.
     if is_finale and kills >= 2:
-        estimate = span + 3.0
+        estimate = span + 3.5
     elif len(group) >= 2:
-        estimate = max(3.0 if is_finale else 0.0, span + 2.5)
+        estimate = max(3.5 if is_finale else 0.0, span + 3.2)
     elif is_finale:
-        estimate = 3.0
+        estimate = 3.5
     elif kills == 1:
-        estimate = 2.6
+        estimate = 3.4
     else:
-        estimate = 2.1
+        estimate = 2.8
     return round(min(MAX_SHOT_SECONDS, estimate), 3)
 
 

@@ -1284,6 +1284,18 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
     return sequence,info
 
 
+def conventional_fallback_allowed(env=None):
+    """fix72 (Qwen/Aimin): conventional filming is external
+    screen capture and can show the desktop when the replay
+    is not fullscreen.  Opt-in only via
+    MONTAGE_ALLOW_CONVENTIONAL_FALLBACK=1; otherwise a
+    game-side recording failure is an error/skip, never a
+    desktop-contaminated take."""
+    src=os.environ if env is None else env
+    return str(src.get(
+        "MONTAGE_ALLOW_CONVENTIONAL_FALLBACK","0"))=="1"
+
+
 def _record_conventional(api,backend,source,player,tpl,req,raw,
                          stop,progress):
     """Conventional filming through the fix66 send throttle.
@@ -2664,6 +2676,13 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         "circuit_breaker":game_breaker.diagnostics,
                         "unverified_on_real_machine":True}
                     progress(f"{req.shot_id}：{game_fallback['reason']}")
+                    if not conventional_fallback_allowed():
+                        raise PlanError(
+                            "ゲーム側録画が使えず、従来方式"
+                            "（外部キャプチャ）への切替は禁止"
+                            "されています（映り込み防止）。"
+                            "フルスクリーン1920x1080で再実行"
+                            "してください")
                 elif game_primary:
                     try:
                         info=_record_game_side(
@@ -2725,6 +2744,20 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             game_fallback["status"]=\
                                 "fallback_to_conventional"
                             game_fallback["reason"]=str(exc)
+                        if not conventional_fallback_allowed():
+                            for failed in (
+                                    raw,raw.with_suffix(".wav"),
+                                    raw.with_name(
+                                        raw.stem+"-game.webm")):
+                                try:failed.unlink()
+                                except OSError:pass
+                            _restore_manual_camera(
+                                api,player,progress)
+                            raise PlanError(
+                                "ゲーム側録画に失敗したため、"
+                                "このショットはスキップされます"
+                                f"（従来方式への切替禁止・"
+                                f"映り込み防止）: {exc}")
                         progress(
                             f"{req.shot_id}：ゲーム側録画が使えなかった"
                             f"ため従来方式で撮影します（理由：{exc}）")

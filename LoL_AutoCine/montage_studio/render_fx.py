@@ -119,9 +119,12 @@ SUN_BLEND_FRACTION = 0.25
 # Finale take state (fix40): fog a little denser and DOF a
 # little wider for the lingering last shot; still modest.
 FINALE_FX = {
-    "depthFogIntensity": 0.12,
+    # fix72 (Qwen fog/DOF strengthening, scaled to existing
+    # schema; Qwen 0.25/0.15/width0.3 keys do not exist here
+    # and fix62 keeps fog/DOF off while filming anyway).
+    "depthFogIntensity": 0.18,
     "heightFogIntensity": 0.0,
-    "depthOfFieldCircle": 3.5,
+    "depthOfFieldCircle": 4.0,
 }
 
 # fix41: boolean visibility fields in the render schema.

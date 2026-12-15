@@ -537,6 +537,21 @@ def probe_verdict(evidence) -> dict:
                          normalized)))}
 
 
+def external_capture_allowed(env=None):
+    """fix72 (Qwen/Aimin): external screen capture can show
+    the desktop when not fullscreen, so it is opt-in only."""
+    import os as _os
+    src=_os.environ if env is None else env
+    return str(src.get("MONTAGE_ALLOW_EXTERNAL_CAPTURE","0"))=="1"
+
+
+def recording_variants(env=None):
+    if external_capture_allowed(env):
+        return RECORDING_VARIANTS
+    return tuple(v for v in RECORDING_VARIANTS
+                 if not v.get("external_capture"))
+
+
 class RecordingVariantSelector:
     """Session state for the fix68 variant trial.
 
@@ -550,7 +565,7 @@ class RecordingVariantSelector:
 
     def __init__(self, variants=None):
         self.variants = [dict(v) for v in
-                         (variants or RECORDING_VARIANTS)]
+                         (variants or recording_variants())]
         self.adopted = None
         self.best_passing = None  # (name, effective_fps)
         self.exhausted = False
