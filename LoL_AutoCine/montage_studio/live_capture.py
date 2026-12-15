@@ -67,8 +67,10 @@ EVENT_SYNC_CORRECTION_MAX=1.0
 # once per shot.
 #
 # fix64 QA tiers (a QA-failed take never ships silently):
-# * game-side take: duration_ratio outside 1.0+/-2% discarded
-#   at probe; camera-solve qa_failed, buried-dark, duplicate
+# * game-side take: duration_ratio outside [0.70, 1.15] (or
+#   effective fps <30) discarded at probe; inside the band a
+#   setpts retime restores the expected duration (fix69).
+#   camera-solve qa_failed, buried-dark, duplicate
 #   >5%, freeze run >=20, flicker (median/jump excess), and
 #   glitches unrepairable/remaining all raise PlanError and
 #   the shot falls back to conventional filming.  Glitch
@@ -1452,7 +1454,15 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
     # 60fps plan -- duration in seconds is the invariant.
     from .game_recording import MIN_EFFECTIVE_FPS
     measured_seconds=frames/fps if fps else 0.0
-    if not (fps>=MIN_EFFECTIVE_FPS
+    # fix69: a retimed take's container fps is scaled by
+    # 1/ratio (A: 45.6fps -> 35.3fps after stretching to the
+    # expected duration); the smoothness gate is the
+    # pre-retime effective fps from probe evidence.
+    probe_eff=0.0
+    if isinstance(probe_evidence,dict):
+        try:probe_eff=float(probe_evidence.get("effective_fps") or 0)
+        except (TypeError,ValueError):probe_eff=0.0
+    if not (max(fps,probe_eff)>=MIN_EFFECTIVE_FPS
             and abs(measured_seconds-d)<=max(0.35,d*0.02)
             and v.get("codec_name")=="h264"):
         raise PlanError(
@@ -1541,18 +1551,24 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
     probed and converted to the renderer's MP4 shape; audio
     WAV comes from the dor recording extract or silence.
     Raises on any failure -- camera qa_failed, probe
-    duration_ratio outside 1.0+/-2% (discarded, never
-    retime-compressed, fix64), strict take QA -- and the
+    duration_ratio outside [0.70, 1.15] or effective fps
+    <30 (discarded; inside the band a setpts retime by
+    1/ratio restores the expected duration, fix69), strict
+    take QA -- and the
     caller falls back to the conventional take and records
     the reason.  State (sequence, recording, manual camera)
     is always restored.  Returns the validate info dict."""
-    from .game_recording import (DURATION_RATIO_TOLERANCE,
-                                 duration_ratio_within_tolerance,
+    from .game_recording import (DURATION_RATIO_ACCEPT_MAX,
+                                 DURATION_RATIO_ACCEPT_MIN,
+                                 duration_ratio_acceptable,
                                  classify_game_recording_failure,
                                  convert_game_recording,
+                                 preroll_window,
+                                 record_external_capture,
                                  preserve_failed_webm,
                                  probe_game_recording,
-                                 record_game_take)
+                                 record_game_take,
+                                 variant_experiment)
     from .sequence_capture import (clear_camera_selection,
                                    clear_sequence, post_sequence,
                                    restore_camera_selection,
@@ -1567,11 +1583,20 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
         trajectory_cache=trajectory_cache,finale=finale,
         players=players,kill_distance_floor=kill_distance_floor,
         shot=shot)
-    webm=raw.with_name(raw.stem+"-game.webm")
+    external=bool((variant or {}).get("external_capture"))
+    webm=raw.with_name(raw.stem+("-external.mp4" if external
+                                 else "-game.webm"))
     for partial in (webm,raw,raw.with_suffix(".wav")):
         try:partial.unlink()
         except FileNotFoundError:pass
     diag=None;evidence=None;expected=req.expected_frames/FPS
+    # fix69 Gemini: 0.75s pre/post-roll, trimmed after
+    # retime so start/end instability lands in the roll.
+    record_start,record_end,pre_roll,post_roll=preroll_window(
+        req.start,req.end)
+    record_expected=record_end-record_start
+    experiment=variant_experiment(variant) if variant else {}
+    expected_ratio=experiment.get("expected_ratio") or 1.0
     timings=dict(seq_info.get("phase_timings") or {})
     convert_diag={}
     try:
@@ -1586,10 +1611,19 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
             # failed clear raises into the conventional
             # fallback instead of filming a known conflict.
             saved_selection=clear_camera_selection(api)
+            # 本命: sequence一括のみ（カメラ送信なし競合回避）
             post_sequence(api,sequence)
-            diag=record_game_take(api,str(webm),req.start,req.end,
-                                  stop=stop,progress=progress,
-                                  variant=variant)
+            if external:
+                diag=record_external_capture(
+                    api,ffmpeg,str(webm),
+                    record_start,record_end,
+                    stop=stop,progress=progress)
+            else:
+                diag=record_game_take(api,str(webm),
+                                      record_start,record_end,
+                                      stop=stop,
+                                      progress=progress,
+                                      variant=variant)
         finally:
             timings["recording_seconds"]=round(
                 time.monotonic()-record_started,3)
@@ -1606,34 +1640,52 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
         _cancel(stop)
         probe_started=time.monotonic()
         evidence=probe_game_recording(
-            webm,ffprobe,expected_seconds=expected,
+            webm,ffprobe,expected_seconds=record_expected,
+            width=experiment.get("width") or 1920,
+            height=experiment.get("height") or 1080,
+            expected_ratio=expected_ratio,
             measure_frame_intervals=True)
+        evidence["preroll_seconds"]=pre_roll
+        evidence["postroll_seconds"]=post_roll
+        evidence["shot_expected_seconds"]=expected
         timings["probe_seconds"]=round(
             time.monotonic()-probe_started,3)
-        # fix64 defence in depth: probe already discards a
-        # ratio-abnormal take, but never let any evidence
-        # shape (stale/mocked/other caller) reach convert
-        # with retime compression of a multi-x take.
+        # fix64/fix69 defence in depth: probe already
+        # discards a ratio-abnormal take, but never let any
+        # evidence shape (stale/mocked/other caller) reach
+        # convert with retime compression of a multi-x take.
+        # Inside [0.70, 1.15] the retime factor is 1/ratio.
         ratio=evidence.get("duration_ratio")
         if ratio is None:
             try:
                 ratio=(float(evidence["duration"])
                        /float(evidence.get(
-                           "expected_seconds") or expected))
+                           "expected_seconds")
+                           or record_expected))
             except (KeyError,TypeError,ValueError,
                     ZeroDivisionError):
                 ratio=None
-        if not duration_ratio_within_tolerance(ratio):
+        normalized=evidence.get("duration_ratio_normalized")
+        if normalized is None and ratio is not None:
+            normalized=float(ratio)/float(expected_ratio)
+        if not duration_ratio_acceptable(normalized):
             exc=PlanError(
                 "ゲーム側録画の長さが違います"
                 "（duration_ratio異常）: duration比="
-                f"{ratio}倍（許容1.00±"
-                f"{DURATION_RATIO_TOLERANCE:.2f}倍）。"
+                f"{ratio}倍、正規化{normalized}倍（許容"
+                f"{DURATION_RATIO_ACCEPT_MIN:.2f}〜"
+                f"{DURATION_RATIO_ACCEPT_MAX:.2f}倍）。"
                 "retimeで圧縮して使わず破棄し、従来方式へ"
                 "切り替えます")
             exc.evidence=dict(evidence)
             raise exc
-        retime=bool(evidence.get("retime_required"))
+        retime_factor=evidence.get("retime_factor")
+        if retime_factor is None and ratio:
+            retime_factor=1.0/float(ratio)
+        # Trimming the roll needs the retimed timeline even
+        # when the ratio itself was exact.
+        retime=bool(evidence.get("retime_required")
+                    or pre_roll or post_roll)
         # fix63 pipeline: conversion and the audio WAV are
         # independent, so they run in parallel; validation
         # (which needs both) follows.
@@ -1642,7 +1694,20 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
         with ThreadPoolExecutor(max_workers=2) as pool:
             convert_future=pool.submit(
                 convert_game_recording,ffmpeg,webm,raw,
-                retime=retime,diagnostics=convert_diag)
+                retime=retime,retime_factor=retime_factor,
+                expected_ratio=expected_ratio,
+                trim_start_seconds=(
+                    pre_roll
+                    + float((diag or {}).get(
+                        "play_offset_seconds") or 0.0)
+                    * float(retime_factor or 1.0)
+                    if external else pre_roll),
+                trim_duration_seconds=expected,
+                scale_width=(1920 if experiment.get("width")
+                             and not external else None),
+                scale_height=(1080 if experiment.get("height")
+                              else None),
+                diagnostics=convert_diag)
             audio_future=pool.submit(
                 _write_game_take_wav,raw.with_suffix(".wav"),
                 expected,ffmpeg,recording,sync,req.start,
@@ -1687,7 +1752,9 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
                 height=probe_evidence.get("height"),
                 duration=probe_evidence.get("duration"),
                 expected_seconds=probe_evidence.get(
-                    "expected_seconds"))
+                    "expected_seconds"),
+                expected_ratio=probe_evidence.get(
+                    "expected_ratio") or 1.0)
         for key in ("wait_seconds","completion_basis",
                     "output_bytes"):
             failed_diag.setdefault(
@@ -1710,6 +1777,13 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
     diag.update(status="used",probe=evidence,
                 recording_variant=(variant or {}).get("name"),
                 retime_applied=bool(evidence.get("retime_required")),
+                retime_factor=evidence.get("retime_factor"),
+                preroll_seconds=pre_roll,
+                postroll_seconds=post_roll,
+                codec_used=(diag or {}).get("codec_used"),
+                codec_fallback=(diag or {}).get(
+                    "codec_fallback"),
+                frame_cap=(diag or {}).get("frame_cap"),
                 duplicate_target_ratio=info.get(
                     "duplicate_target_ratio"),
                 duplicate_within_target=info.get(
@@ -1730,8 +1804,9 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
     if evidence.get("retime_required"):
         progress(f"{req.shot_id}：ゲーム側録画の長さの比が"
                  f"{evidence.get('duration_ratio')}倍"
-                 "（許容1.00±0.02倍内）のため、60fpsへ"
-                 "小さく詰め直して使います"
+                 "（許容0.70〜1.15倍内）のため、retime倍率"
+                 f"{evidence.get('retime_factor')}で期待尺に"
+                 "合わせて使います"
                  f"（実測{evidence.get('duration')}秒/"
                  f"{evidence.get('frames')}フレーム、"
                  f"期待{expected:.2f}秒）")
@@ -1750,12 +1825,22 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
                       shot=None,variant_selector=None):
     """fix68: try recording variants on this shot in order.
 
+    本命) external FFmpeg gdigrab+NVENC capture, Replay API
+       camera only (sequence bulk), FrameCap=60 (Qwen/Aimin;
+       half-speed recording rejected by Aimin)
     A) no framesPerSecond + enforce=false + lossless=false
-    B) fps60 + enforce=false + lossless=false
-    C) current (fps60 + enforce=false + lossless=true)
+    B) fps60, C) fps30 (lossless=false fixed, Gemini)
+    D) 720p under A conditions (upscaled on convert)
+    F) A + game.cfg FrameCap=60/VSync off, cfg restored
+       after recording (Qwen)
+    All: h264 codec preferred, webm fallback on refusal;
+    0.75s pre/post-roll trimmed after retime.
 
-    Probe pass = duration_ratio 1.00+/-0.02 and effective
-    fps >=30; >=50 is preferred.  During initial selection
+    Probe pass = duration_ratio in [0.70, 1.15] (retimed
+    by 1/ratio to the expected duration, fix69) and
+    effective fps >=30; >=50 is preferred and the best
+    passing take is the highest effective fps.  During
+    initial selection
     a 30-50 pass is kept as a candidate while the remaining
     variants are tried for a better take, then the best
     passing variant is adopted for the session.  One failed
@@ -1861,7 +1946,8 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     last=errors[-1] if errors else PlanError(
         "ゲーム側録画バリアントがありません")
     exc=PlanError(
-        "ゲーム側録画の全バリアント（A/B/C）が不合格でした。"
+        "撮影の全バリアント（本命外部キャプチャ+A〜D+F）が"
+        "不合格でした。"
         f"従来方式で撮影します（直近：{last}）")
     diag=getattr(last,"game_recording_diagnostics",None)
     failed=dict(diag) if isinstance(diag,dict) else {}

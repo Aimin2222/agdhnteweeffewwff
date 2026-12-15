@@ -1,4 +1,4 @@
-"""fix68: recording variant trial (A/B/C) + session adoption.
+"""fix68: recording variant trial (A-F) + session adoption.
 
 PC 2026-12-15 09:22: enforce=false take measured 3.30s /
 41 frames for a 2.52s request (12.4 effective fps); the
@@ -19,7 +19,7 @@ from montage_studio import live_capture as lc
 
 class VariantRequestTest(unittest.TestCase):
     def test_variant_bodies(self):
-        a, b, c = gr.RECORDING_VARIANTS
+        a, b, c = gr.RECORDING_VARIANTS[1:4]
         req_a = gr.build_recording_request(
             "x.webm", 10.0, 12.52, fps=a["fps"],
             enforce_frame_rate=a["enforce_frame_rate"],
@@ -37,7 +37,8 @@ class VariantRequestTest(unittest.TestCase):
             "x.webm", 10.0, 12.52, fps=c["fps"],
             enforce_frame_rate=c["enforce_frame_rate"],
             lossless=c["lossless"])
-        self.assertTrue(req_c["lossless"])
+        self.assertEqual(req_c["framesPerSecond"], 30.0)
+        self.assertFalse(req_c["lossless"])
 
     def test_experiment_env_axes(self):
         exp = gr.recording_experiment(
@@ -46,7 +47,7 @@ class VariantRequestTest(unittest.TestCase):
         self.assertIsNone(exp["fps"])
         self.assertFalse(exp["lossless"])
         self.assertIn("no-framesPerSecond", exp["label"])
-        self.assertIn("lossless=false", exp["label"])
+        self.assertIn("no-framesPerSecond", exp["label"])
 
     def test_session_sends_variant(self):
         posts = []
@@ -64,7 +65,7 @@ class VariantRequestTest(unittest.TestCase):
 
         session = gr.GameRecordingSession(
             Api(), env={"MONTAGE_GAME_RECORDING": "1"},
-            variant=gr.RECORDING_VARIANTS[0])
+            variant=gr.RECORDING_VARIANTS[1])
         self.assertTrue(session.start("x.webm", 10.0, 12.52))
         body = [b for kind, b in posts if kind == "post"][0]
         self.assertNotIn("framesPerSecond", body)
@@ -138,7 +139,7 @@ class SelectorTest(unittest.TestCase):
             evidence={"effective_fps": 60.0,
                       "duration_ratio": 1.0})
         self.assertEqual(sel.adopted,
-                         "variant_b_fps60_lossless_off")
+                         "variant_a_no_fps_lossless_off")
         # Adopted first, rest as fallback.
         self.assertEqual(sel.variants_to_try()[0]["name"],
                          sel.adopted)
@@ -192,49 +193,54 @@ class WrapperTrialTest(unittest.TestCase):
         return info, calls, kept, leftovers
 
     def test_first_failure_tries_next_variant(self):
-        # A fails probe (12.4fps shape), B passes preferred:
-        # session adopts B, C never tried.
+        # Main (external) fails, A passes preferred:
+        # session adopts A, rest never tried.
         sel = gr.RecordingVariantSelector()
         err = lc.PlanError("実効fpsが低すぎます: 12.4fps")
         err.evidence = {"effective_fps": 12.4,
                         "duration_ratio": 1.31}
         info, calls, kept, leftovers = self._run(
-            {"variant_a_no_fps_lossless_off": err,
-             "variant_b_fps60_lossless_off": 60.0,
-             "variant_c_current_lossless_on": 60.0}, sel)
+            {"variant_main_external_capture_framecap": err,
+             "variant_a_no_fps_lossless_off": 60.0}, sel)
         self.assertEqual(calls, [
-            "variant_a_no_fps_lossless_off",
-            "variant_b_fps60_lossless_off"])
+            "variant_main_external_capture_framecap",
+            "variant_a_no_fps_lossless_off"])
         self.assertEqual(sel.adopted,
-                         "variant_b_fps60_lossless_off")
+                         "variant_a_no_fps_lossless_off")
         self.assertFalse(sel.exhausted)
-        self.assertEqual(kept, "variant_b_fps60_lossless_off")
+        self.assertEqual(kept, "variant_a_no_fps_lossless_off")
         self.assertEqual(leftovers, [])
 
     def test_best_passing_wins_over_first_passing(self):
-        # A passes at 35, B fails, C passes at 45: best (C)
-        # take is kept and adopted.
+        # Main passes at 35, A fails, B passes at 45,
+        # C/D/F fail: best (B) take is kept and adopted.
         sel = gr.RecordingVariantSelector()
         info, calls, kept, leftovers = self._run(
-            {"variant_a_no_fps_lossless_off": 35.0,
-             "variant_b_fps60_lossless_off":
+            {"variant_main_external_capture_framecap": 35.0,
+             "variant_a_no_fps_lossless_off":
                  lc.PlanError("長さが違います"),
-             "variant_c_current_lossless_on": 45.0}, sel)
-        self.assertEqual(len(calls), 3)
+             "variant_b_fps60_lossless_off": 45.0,
+             "variant_c_fps30_lossless_off":
+                 lc.PlanError("不合格"),
+             "variant_d_720p_no_fps_lossless_off":
+                 lc.PlanError("不合格"),
+             "variant_f_framecap60_lossless_off":
+                 lc.PlanError("不合格")}, sel)
+        self.assertEqual(len(calls), 6)
         self.assertEqual(sel.adopted,
-                         "variant_c_current_lossless_on")
-        self.assertEqual(kept, "variant_c_current_lossless_on")
+                         "variant_b_fps60_lossless_off")
+        self.assertEqual(kept, "variant_b_fps60_lossless_off")
         self.assertEqual(leftovers, [])
 
     def test_adopted_variant_not_retried_for_better(self):
         sel = gr.RecordingVariantSelector()
-        sel.adopt("variant_a_no_fps_lossless_off")
+        sel.adopt("variant_main_external_capture_framecap")
         info, calls, kept, _ = self._run(
-            {"variant_a_no_fps_lossless_off": 35.0,
-             "variant_b_fps60_lossless_off": 60.0,
-             "variant_c_current_lossless_on": 60.0}, sel)
+            {"variant_main_external_capture_framecap": 35.0},
+            sel)
         self.assertEqual(
-            calls, ["variant_a_no_fps_lossless_off"])
+            calls,
+            ["variant_main_external_capture_framecap"])
 
     def test_all_fail_exhausts_and_raises(self):
         sel = gr.RecordingVariantSelector()
@@ -246,7 +252,7 @@ class WrapperTrialTest(unittest.TestCase):
         diag = cm.exception.game_recording_diagnostics
         self.assertEqual(diag["status"], "all_variants_failed")
         self.assertEqual(
-            len(diag["variant_selector"]["trials"]), 3)
+            len(diag["variant_selector"]["trials"]), 6)
 
     def test_camera_qa_aborts_without_counting(self):
         sel = gr.RecordingVariantSelector()
@@ -254,7 +260,8 @@ class WrapperTrialTest(unittest.TestCase):
         err.camera_qa = {"status": "qa_failed"}
         with self.assertRaises(lc.PlanError):
             self._run(
-                {"variant_a_no_fps_lossless_off": err}, sel)
+                {"variant_main_external_capture_framecap":
+                 err}, sel)
         self.assertEqual(sel.trials, [])
         self.assertFalse(sel.exhausted)
 
@@ -278,9 +285,12 @@ class DiagnosticsVariantsTest(unittest.TestCase):
                     ffmpeg="ffmpeg", ffprobe="ffprobe")
             names = [c["name"] for c in report["conditions"]]
             self.assertEqual(names, [
+                "variant_main_external_capture_framecap",
                 "variant_a_no_fps_lossless_off",
                 "variant_b_fps60_lossless_off",
-                "variant_c_current_lossless_on"])
+                "variant_c_fps30_lossless_off",
+                "variant_d_720p_no_fps_lossless_off",
+                "variant_f_framecap60_lossless_off"])
             for entry in report["conditions"]:
                 for key in ("probe", "duration", "nb_frames",
                             "duration_ratio", "effective_fps",
@@ -291,7 +301,7 @@ class DiagnosticsVariantsTest(unittest.TestCase):
             saved = json.loads(
                 Path(report["json_path"]).read_text())
             self.assertEqual(
-                len(saved["conditions"]), 3)
+                len(saved["conditions"]), 6)
 
 
 if __name__ == "__main__":

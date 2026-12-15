@@ -42,6 +42,16 @@ ratio abnormality is deterministic for the session, not a
 per-take accident.  Retime survives only as a small
 correction when the ratio is already within +/-2% (and the
 frame count is within +/-2%).
+
+fix69 (real machine 2026-12-15 09:40): variant A measured
+89 frames / 1.95s (45.6 effective fps, ratio 0.77) and B
+92 frames / 2.63s (ratio 1.05) for a 2.52s request -- both
+smooth enough, both discarded by the +/-2% gate, so every
+take fell back to conventional filming at 35% duplicates.
+The gate is now: effective fps >= 30 AND duration_ratio in
+[0.70, 1.15], with a setpts retime by 1/ratio restoring the
+expected duration exactly.  Ratio 1.31 (variant C) and the
+old multi-x takes still fail.
 """
 from __future__ import annotations
 
@@ -54,6 +64,19 @@ __all__ = [
     "DURATION_RATIO_TOLERANCE",
     "DETERMINISTIC_FAILURE_CATEGORIES",
     "duration_ratio_within_tolerance",
+    "duration_ratio_acceptable",
+    "retime_factor_for",
+    "DURATION_RATIO_ACCEPT_MIN",
+    "DURATION_RATIO_ACCEPT_MAX",
+    "PREROLL_SECONDS",
+    "POSTROLL_SECONDS",
+    "preroll_window",
+    "find_game_cfg",
+    "apply_frame_cap_cfg",
+    "restore_game_cfg",
+    "external_capture_args",
+    "record_external_capture",
+    "DEFAULT_CAPTURE_WINDOW_TITLE",
     "duration_ratio_diagnosis",
     "RECORDING_METHOD",
     "RECORDING_VARIANTS",
@@ -96,9 +119,10 @@ GAME_RECORDING_BLOCKERS_JA = (
     "fix51で撮影の本命になりました（lolnam方式）。"
     "失敗したテイクは従来の画面キャプチャ撮影へ自動で"
     "フォールバックします。長さの比（duration_ratio）が"
-    "1.00±0.02倍の外のテイクは、retimeで圧縮して使わず"
-    "破棄して従来方式へ切り替えます（fix64、実測4.0〜"
-    "4.5倍の圧縮がチラつきの原因でした）。音声はゲーム側"
+    "0.70〜1.15倍で実効30fps以上のテイクは、setptsの"
+    "retimeで期待尺に合わせて使います（fix69）。その外"
+    "（実測4.0〜4.5倍等）は破棄して従来方式へ切り替え"
+    "ます。音声はゲーム側"
     "録画では取れないため、dor.gg録画の音声を同期位置から"
     "切り出して使い、"
     "取れない場合は無音WAVで補います（記録に明示）。"
@@ -108,7 +132,10 @@ GAME_RECORDING_BLOCKERS_JA = (
     "MONTAGE_GAME_RECORDING=0。"
 )
 
-_CODECS = frozenset({"webm", "png"})
+# fix69 Gemini: h264 preferred (hardware encode load far
+# below VP9); official schema lists webm/png, so session
+# start falls back to webm when the h264 POST is refused.
+_CODECS = frozenset({"webm", "png", "h264"})
 
 #: fix66 recording method name, recorded in every diagnostic
 #: (never in the POST body).  The request procedure is
@@ -117,7 +144,7 @@ _CODECS = frozenset({"webm", "png"})
 #: official LeagueDirector sequence (playback.play() first,
 #: then POST /replay/recording).  Bump this name whenever
 #: the procedure changes so PC logs prove which method ran.
-RECORDING_METHOD = "leaguedirector_official_v3_variant_trial"
+RECORDING_METHOD = "leaguedirector_official_v6_external_main"
 
 
 def recording_experiment(env=None) -> dict:
@@ -142,7 +169,11 @@ def recording_experiment(env=None) -> dict:
     distinguishable from baseline takes."""
     source = os.environ if env is None else env
     fps, enforce, send_speed, play = 60.0, False, None, True
-    lossless = True
+    # fix69 Gemini: lossless=false fixed (lossless VP9 encode
+    # starved rendering to 12.4 effective fps at 09:22).
+    lossless = False
+    width = height = None
+    codec = "h264"
     # fix68 variant axes: omit framesPerSecond entirely
     # (MONTAGE_RECORDING_NO_FPS=1) and/or lossless=false
     # (MONTAGE_RECORDING_LOSSLESS=0).  The 2026-12-15 09:22
@@ -155,8 +186,29 @@ def recording_experiment(env=None) -> dict:
         fps = None
     raw_lossless = source.get("MONTAGE_RECORDING_LOSSLESS")
     if raw_lossless is not None and str(raw_lossless).strip() \
-            .lower() in ("0", "false", "off", "no"):
-        lossless = False
+            .lower() in ("1", "true", "on", "yes"):
+        lossless = True
+    for key in ("WIDTH", "HEIGHT"):
+        raw = source.get(f"MONTAGE_RECORDING_{key}")
+        if raw:
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if 16 <= value <= 7680:
+                if key == "WIDTH":
+                    width = value
+                else:
+                    height = value
+    frame_cap = str(
+        source.get("MONTAGE_RECORDING_FRAME_CAP") or ""
+    ).strip().lower() in ("1", "true", "on", "yes")
+    external_capture = str(
+        source.get("MONTAGE_RECORDING_EXTERNAL_CAPTURE") or ""
+    ).strip().lower() in ("1", "true", "on", "yes")
+    raw_codec = source.get("MONTAGE_RECORDING_CODEC")
+    if raw_codec and str(raw_codec).strip().lower() in _CODECS:
+        codec = str(raw_codec).strip().lower()
     raw_fps = source.get("MONTAGE_RECORDING_FPS")
     if raw_fps:
         try:
@@ -186,8 +238,16 @@ def recording_experiment(env=None) -> dict:
         changes.append("no-framesPerSecond")
     elif fps != 60.0:
         changes.append(f"fps={fps:g}")
-    if not lossless:
-        changes.append("lossless=false")
+    if lossless:
+        changes.append("lossless=true")
+    if width or height:
+        changes.append(f"{width}x{height}")
+    if codec != "h264":
+        changes.append(f"codec={codec}")
+    if frame_cap:
+        changes.append("FrameCap60+VSyncOff")
+    if external_capture:
+        changes.append("external-capture")
     if enforce:
         changes.append("enforceFrameRate=true")
     if send_speed is not None:
@@ -196,8 +256,13 @@ def recording_experiment(env=None) -> dict:
         changes.append("-play")
     return {
         "fps": fps, "enforce_frame_rate": enforce,
-        "lossless": lossless,
+        "lossless": lossless, "width": width,
+        "height": height, "codec": codec,
         "send_replay_speed": send_speed,
+        "expected_ratio": (1.0 / send_speed
+                           if send_speed else 1.0),
+        "frame_cap": frame_cap,
+        "external_capture": external_capture,
         "play_before_recording": play,
         "label": ("official_baseline" if not changes
                   else "experiment:" + ",".join(changes)),
@@ -213,19 +278,127 @@ def recording_experiment(env=None) -> dict:
 MIN_EFFECTIVE_FPS = 30.0
 PREFERRED_EFFECTIVE_FPS = 50.0
 
+#: fix69 accept band for duration_ratio (measured/expected).
+#: Inside it a take with effective fps >= 30 is accepted and
+#: retimed by 1/ratio to the expected duration; outside it
+#: (variant C measured 1.31, old takes 4.0-5.22) the take is
+#: still discarded.
+DURATION_RATIO_ACCEPT_MIN = 0.70
+DURATION_RATIO_ACCEPT_MAX = 1.15
+
+
+def duration_ratio_acceptable(ratio) -> bool:
+    """True when ``ratio`` is in the fix69 accept band."""
+    try:
+        value = float(ratio)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(value) and \
+        DURATION_RATIO_ACCEPT_MIN - 1e-9 <= value \
+        <= DURATION_RATIO_ACCEPT_MAX + 1e-9
+
+
+def retime_factor_for(ratio, expected_ratio=1.0):
+    """setpts multiplier restoring expected duration, or None.
+
+    Measured duration * factor == expected duration, so
+    factor = 1/ratio (A: 1/0.77 stretches 1.95s to 2.52s;
+    B: 1/1.05 compresses 2.63s to 2.52s).  Variant E records
+    at 0.5x replay speed, so its raw ratio is ~2.0 and
+    ``expected_ratio=2.0`` normalizes the accept check while
+    the factor stays 1/raw (~0.5, back to 1x).  None when
+    the normalized ratio is outside the accept band --
+    never retime a discarded take."""
+    try:
+        raw = float(ratio)
+        expected = float(expected_ratio)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(raw) or not math.isfinite(expected) \
+            or raw <= 0 or expected <= 0:
+        return None
+    if not duration_ratio_acceptable(raw / expected):
+        return None
+    return 1.0 / raw
+
+
+#: fix69 Gemini: record 0.75s before/after the shot window
+#: and trim after retime, so start/end instability lands in
+#: the discarded roll instead of the shot.
+PREROLL_SECONDS = 0.75
+POSTROLL_SECONDS = 0.75
+
+
+def preroll_window(start, end, *, preroll=PREROLL_SECONDS,
+                   postroll=POSTROLL_SECONDS):
+    """(record_start, record_end, pre, post) for a shot.
+
+    Pre-roll clamps at match time 0; the returned ``pre`` is
+    the actual roll to trim from the retimed take."""
+    start = float(start); end = float(end)
+    record_start = max(0.0, start - float(preroll))
+    record_end = end + float(postroll)
+    return (record_start, record_end,
+            start - record_start, record_end - end)
+
 RECORDING_VARIANTS = (
+    # 本命 (Aimin/Qwen): Replay API is camera control only
+    # (sequence bulk POST, no per-frame camera sends);
+    # filming is external FFmpeg window capture
+    # (gdigrab + NVENC) with game.cfg FrameCap=60 /
+    # WaitForVerticalSync=0.  Conventional filming's
+    # duplicates may come from camera-send vs capture
+    # contention; bulk sequence + external capture removes
+    # both per-frame sends and game-side encode load.
+    {"name": "variant_main_external_capture_framecap",
+     "label": "本命:外部FFmpegキャプチャ(gdigrab+NVENC)"
+              "+sequence一括+FrameCap60",
+     "fps": 60.0, "enforce_frame_rate": False,
+     "lossless": False, "width": None, "height": None,
+     "codec": "h264", "send_replay_speed": None,
+     "expected_ratio": 1.0, "frame_cap": True,
+     "external_capture": True},
     {"name": "variant_a_no_fps_lossless_off",
      "label": "A:no-framesPerSecond+enforce=false+lossless=false",
      "fps": None, "enforce_frame_rate": False,
-     "lossless": False},
+     "lossless": False, "width": None, "height": None,
+     "codec": "h264", "send_replay_speed": None,
+     "expected_ratio": 1.0},
     {"name": "variant_b_fps60_lossless_off",
      "label": "B:fps60+enforce=false+lossless=false",
      "fps": 60.0, "enforce_frame_rate": False,
-     "lossless": False},
-    {"name": "variant_c_current_lossless_on",
-     "label": "C:fps60+enforce=false+lossless=true(current)",
-     "fps": 60.0, "enforce_frame_rate": False,
-     "lossless": True},
+     "lossless": False, "width": None, "height": None,
+     "codec": "h264", "send_replay_speed": None,
+     "expected_ratio": 1.0},
+    # Gemini lossless=false fixed: old C (lossless=true)
+    # becomes a 30fps-target variant instead of a control
+    # already measured at 12.4 effective fps.
+    {"name": "variant_c_fps30_lossless_off",
+     "label": "C:fps30+enforce=false+lossless=false",
+     "fps": 30.0, "enforce_frame_rate": False,
+     "lossless": False, "width": None, "height": None,
+     "codec": "h264", "send_replay_speed": None,
+     "expected_ratio": 1.0},
+    # D: 720p under A conditions (Qwen: 900p or below) --
+    # quarter pixels, far less render/encode load; convert
+    # upscales to 1920x1080.
+    {"name": "variant_d_720p_no_fps_lossless_off",
+     "label": "D:720p+no-framesPerSecond+enforce=false"
+              "+lossless=false",
+     "fps": None, "enforce_frame_rate": False,
+     "lossless": False, "width": 1280, "height": 720,
+     "codec": "h264", "send_replay_speed": None,
+     "expected_ratio": 1.0},
+    # F (Qwen): A conditions + engine-side FrameCap=60 and
+    # WaitForVerticalSync=0 in game.cfg (backed up before
+    # recording, restored after).
+    {"name": "variant_f_framecap60_lossless_off",
+     "label": "F:FrameCap60+VSyncOff+no-framesPerSecond"
+              "+enforce=false+lossless=false",
+     "fps": None, "enforce_frame_rate": False,
+     "lossless": False, "width": None, "height": None,
+     "codec": "h264", "send_replay_speed": None,
+     "expected_ratio": 1.0, "frame_cap": True},
 )
 
 
@@ -234,8 +407,17 @@ def variant_experiment(variant) -> dict:
     return {"fps": variant.get("fps"),
             "enforce_frame_rate": bool(
                 variant.get("enforce_frame_rate", False)),
-            "lossless": bool(variant.get("lossless", True)),
-            "send_replay_speed": None,
+            "lossless": bool(variant.get("lossless", False)),
+            "width": variant.get("width"),
+            "height": variant.get("height"),
+            "codec": variant.get("codec") or "h264",
+            "send_replay_speed":
+                variant.get("send_replay_speed"),
+            "expected_ratio":
+                variant.get("expected_ratio") or 1.0,
+            "frame_cap": bool(variant.get("frame_cap")),
+            "external_capture": bool(
+                variant.get("external_capture")),
             "play_before_recording": True,
             "variant": variant.get("name"),
             "label": variant.get("label")
@@ -245,24 +427,44 @@ def variant_experiment(variant) -> dict:
 def probe_verdict(evidence) -> dict:
     """Pass/preferred verdict from probe evidence (pure).
 
-    Pass = duration_ratio within 1.0 +/- 2% AND effective
-    fps >= 30.  Preferred = pass with effective fps >= 50.
-    Missing measurements never pass."""
+    fix69 pass = normalized duration_ratio in [0.70, 1.15]
+    AND effective fps >= 30; the take is retimed by
+    1/raw_ratio to the expected duration (variant E raw
+    ratio ~2.0 at 0.5x speed, normalized ~1.0).  Preferred
+    = pass with effective fps >= 50 (best selection is
+    highest effective fps).  Missing measurements never
+    pass."""
     ev = evidence if isinstance(evidence, dict) else {}
     try:
         eff = float(ev.get("effective_fps"))
     except (TypeError, ValueError):
         eff = None
     ratio = ev.get("duration_ratio")
+    expected_ratio = ev.get("expected_ratio") or 1.0
+    normalized = ev.get("duration_ratio_normalized")
+    if normalized is None and ratio is not None:
+        try:
+            normalized = float(ratio) / float(expected_ratio)
+        except (TypeError, ValueError, ZeroDivisionError):
+            normalized = None
     passed = bool(
         eff is not None and math.isfinite(eff)
         and eff >= MIN_EFFECTIVE_FPS
-        and duration_ratio_within_tolerance(ratio))
+        and duration_ratio_acceptable(normalized))
+    factor = (retime_factor_for(ratio, expected_ratio)
+              if passed else None)
     return {"passed": passed,
             "preferred": bool(
                 passed and eff >= PREFERRED_EFFECTIVE_FPS),
             "effective_fps": eff,
-            "duration_ratio": ratio}
+            "duration_ratio": ratio,
+            "duration_ratio_normalized": normalized,
+            "expected_ratio": expected_ratio,
+            "retime_factor": factor,
+            "retime_required": bool(
+                passed and (float(expected_ratio) != 1.0
+                            or not duration_ratio_within_tolerance(
+                                normalized)))}
 
 
 class RecordingVariantSelector:
@@ -303,6 +505,12 @@ class RecordingVariantSelector:
                  "preferred": verdict["preferred"],
                  "effective_fps": verdict["effective_fps"],
                  "duration_ratio": verdict["duration_ratio"],
+                 "duration_ratio_normalized":
+                     verdict["duration_ratio_normalized"],
+                 "expected_ratio": verdict["expected_ratio"],
+                 "retime_factor": verdict["retime_factor"],
+                 "retime_required":
+                     verdict["retime_required"],
                  "error": (str(error) if error else None)}
         self.trials.append(trial)
         if verdict["passed"]:
@@ -340,7 +548,11 @@ class RecordingVariantSelector:
                 "trials": list(self.trials),
                 "min_effective_fps": MIN_EFFECTIVE_FPS,
                 "preferred_effective_fps":
-                    PREFERRED_EFFECTIVE_FPS}
+                    PREFERRED_EFFECTIVE_FPS,
+                "duration_ratio_accept_min":
+                    DURATION_RATIO_ACCEPT_MIN,
+                "duration_ratio_accept_max":
+                    DURATION_RATIO_ACCEPT_MAX}
 
 
 def playback_slope(samples) -> dict:
@@ -398,10 +610,11 @@ def frame_interval_stats(pts_times, fps=60) -> dict:
 #: not (yet) a hard rejection gate on its own.
 DUPLICATE_TARGET_RATIO = 0.005
 
-#: fix64: the ONLY duration ratio a game-side take may ship
-#: with.  Outside 1.0 +/- this, the take is discarded and
-#: conventional filming takes over; retime is a small
-#: correction inside the band, never a 4x compression.
+#: fix64 exactness band: inside 1.0 +/- this no retime is
+#: needed.  fix69 widened acceptance to
+#: [DURATION_RATIO_ACCEPT_MIN, DURATION_RATIO_ACCEPT_MAX]
+#: with a setpts retime; outside that the take is discarded
+#: (never a multi-x compression).
 DURATION_RATIO_TOLERANCE = 0.02
 
 #: Failure categories that are deterministic for the whole
@@ -645,9 +858,10 @@ def normalize_recording_path(path) -> str:
 
 
 def build_recording_request(path, start, end, *, fps=60,
-                            width=1920, height=1080,
-                            codec="webm", enforce_frame_rate=False,
-                            replay_speed=1.0, lossless=True,
+                            width=None, height=None,
+                            codec="h264",
+                            enforce_frame_rate=False,
+                            replay_speed=1.0, lossless=False,
                             send_replay_speed=None) -> dict:
     """Validated /replay/recording POST body (recording=True).
 
@@ -677,17 +891,20 @@ def build_recording_request(path, start, end, *, fps=60,
             raise ValueError(
                 f"framesPerSecond が範囲外です: {fps}")
     for what, value in (("width", width), ("height", height)):
-        if not isinstance(value, int) or isinstance(value, bool) \
-                or not 16 <= value <= 7680:
+        if value is not None and (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or not 16 <= value <= 7680):
             raise ValueError(f"{what} が不正です: {value!r}")
     replay_speed = _finite(replay_speed, "replaySpeed")
     if not 0.05 <= replay_speed <= 8.0:
         raise ValueError(f"replaySpeed が範囲外です: {replay_speed}")
-    # width/height/replay_speed validated above, deliberately
-    # not sent (official LeagueDirector parity, fix66).
-    # send_replay_speed is the P0 experiment opt-in only
-    # (+replaySpeed one-variable test); default sends none.
-    del width, height, replay_speed
+    # replay_speed validated above, deliberately not sent
+    # (official LeagueDirector parity, fix66);
+    # send_replay_speed is the experiment opt-in (variant E
+    # 0.5x).  width/height are sent only when explicit
+    # (variant D 720p); default sends neither, as official.
+    del replay_speed
     body = {
         "recording": True,
         "codec": codec,
@@ -697,6 +914,10 @@ def build_recording_request(path, start, end, *, fps=60,
         "lossless": bool(lossless),
         "path": path,
     }
+    if width is not None:
+        body["width"] = width
+    if height is not None:
+        body["height"] = height
     if fps is not None:
         # fix68 variant A omits framesPerSecond entirely.
         body["framesPerSecond"] = fps
@@ -751,7 +972,18 @@ def _evidence_duration_ratio(reason):
             continue
         probe = value.get("probe") if isinstance(
             value.get("probe"), dict) else value
-        ratio = probe.get("duration_ratio")
+        # fix69 variant E: raw ratio ~2.0 is expected at 0.5x
+        # speed; classification uses the normalized ratio.
+        ratio = probe.get("duration_ratio_normalized")
+        if ratio is None:
+            ratio = probe.get("duration_ratio")
+            expected_ratio = probe.get("expected_ratio")
+            if ratio is not None and expected_ratio:
+                try:
+                    ratio = float(ratio) / float(expected_ratio)
+                except (TypeError, ValueError,
+                        ZeroDivisionError):
+                    pass
         if ratio is None:
             try:
                 ratio = (float(probe["duration"])
@@ -773,14 +1005,15 @@ def classify_game_recording_failure(reason) -> str:
 
     Numbers differ every take (14.55s, 18.69s, ...), so the
     breaker must compare categories, not raw messages.
-    fix64: a duration_ratio outside 1.0 +/- 2% is its own
-    category (``duration_ratio_mismatch``) -- deterministic
-    for the session, so the breaker opens on the first one.
-    It is recognised from the probe evidence when present,
-    not only from the message wording."""
+    fix64: a duration_ratio outside the accept band
+    (fix69: [0.70, 1.15]) is its own category
+    (``duration_ratio_mismatch``) -- deterministic for the
+    session, so the breaker opens on the first one.  It is
+    recognised from the probe evidence when present, not
+    only from the message wording."""
     ratio = _evidence_duration_ratio(reason)
     if ratio is not None and not \
-            duration_ratio_within_tolerance(ratio):
+            duration_ratio_acceptable(ratio):
         return "duration_ratio_mismatch"
     text = str(reason or "")
     if "duration_ratio異常" in text \
@@ -822,7 +1055,8 @@ class GameRecordingCircuitBreaker:
     category) resets the streak.
 
     fix64: DETERMINISTIC_FAILURE_CATEGORIES (duration_ratio
-    outside 1.0 +/- 2%, measured 4.0-4.5x on the PC) open the
+    outside the fix69 accept band [0.70, 1.15], measured
+    4.0-4.5x on the PC) open the
     breaker on the FIRST failure -- the client stamps every
     take the same wrong way in a session, so two more wasted
     game-side takes would only re-prove it before the same
@@ -912,7 +1146,8 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
                               width=None, height=None,
                               duration=None, expected_seconds=None,
                               audio_seconds=None,
-                              retime_applied=False) -> dict:
+                              retime_applied=False,
+                              expected_ratio=1.0) -> dict:
     """Self-scorer / quality gate for one game-recorded take.
 
     fix56 (Claude perfect-10 P0, scoped to what this layer can
@@ -971,16 +1206,20 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
               (width, height) == (1920, 1080), 1.0)
     if duration is None or not expected_seconds:
         check("duration", duration, "expected±0.35s", None, 1.0)
-        check("duration_ratio", None, "1.00±0.02", None, 2.0)
+        check("duration_ratio", None, "0.70-1.15(retime)",
+              None, 2.0)
     else:
+        # fix69: inside the accept band the retime restores
+        # the expected duration, so both checks use the band.
+        # A 4x take must still score as failed here too.
+        ratio = (duration / expected_seconds
+                 / (expected_ratio or 1.0))
         check("duration", duration,
-              f"{expected_seconds:.2f}±0.35s",
-              abs(duration - expected_seconds) <= 0.35, 1.0)
-        # fix64: the ratio is the hard gate.  A 4x take must
-        # score as failed here too, not merely "long".
-        ratio = duration / expected_seconds
-        check("duration_ratio", round(ratio, 4), "1.00±0.02",
-              duration_ratio_within_tolerance(ratio), 2.0)
+              f"{expected_seconds:.2f}x0.70-1.15(retime)",
+              duration_ratio_acceptable(ratio), 1.0)
+        check("duration_ratio", round(ratio, 4),
+              "0.70-1.15(retime)",
+              duration_ratio_acceptable(ratio), 2.0)
     if audio_seconds is None or duration is None:
         check("av_length_diff_ms", None, "<=100ms(take)", None, 1.0)
     else:
@@ -1010,42 +1249,294 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
 
 
 def retime_eligible(evidence, *, fps=60) -> bool:
-    """True only for a SMALL timestamp correction (fix64).
+    """True when a setpts retime may restore expected duration.
 
-    All of these must hold: frame count within +/-2% of
-    expectation, ``duration_ratio`` within 1.0 +/- 2%, and
-    the absolute duration error large enough to matter
-    (>0.35s, i.e. a long take slightly stretched/compressed;
-    inside 0.35s the normal gate already passes it without
-    retime).  Repacking frames at 60fps
-    (setpts=N/(60*TB)) then restores the intended timing
-    with the first frame still at t=0.
-
-    fix56 rescued ANY stretched duration this way, including
-    the real-machine 4.0-4.5x takes; compressing those into
-    shape shipped the flicker, so a ratio outside +/-2% is
-    now never eligible -- probe_game_recording() discards
-    the take and the caller falls back to conventional
-    filming.  A frame count far from expectation is likewise
-    never rescued."""
+    fix69: duration_ratio in [0.70, 1.15] AND effective fps
+    (frames/duration) >= 30, and a retime is actually needed
+    (ratio outside 1.0 +/- 2%, or a long take whose absolute
+    error exceeds 0.35s).  Variant A (89f/1.95s, ratio 0.77,
+    45.6fps) and B (92f/2.63s, ratio 1.05) are eligible;
+    variant C (ratio 1.31) and the old 4.0-5.22x takes never
+    are -- probe_game_recording() discards those and the
+    caller falls back to conventional filming.  Frame count
+    vs the 60fps plan is NOT checked: native-rate variants
+    legitimately carry fewer frames."""
     try:
         frames = float(evidence["frames"])
-        want = float(evidence["expected_frames"])
         duration = float(evidence["duration"])
         expected = float(evidence["expected_seconds"])
     except (KeyError, TypeError, ValueError):
         return False
-    if want <= 0 or expected <= 0:
+    if duration <= 0 or expected <= 0 or frames <= 0:
         return False
     if not all(math.isfinite(v)
-               for v in (frames, want, duration, expected)):
+               for v in (frames, duration, expected)):
         return False
-    if abs(frames - want) > want * 0.02:
+    ratio = duration / expected
+    try:
+        expected_ratio = float(
+            evidence.get("expected_ratio") or 1.0)
+    except (TypeError, ValueError):
         return False
-    if not duration_ratio_within_tolerance(
-            duration / expected):
+    normalized = ratio / expected_ratio
+    if not duration_ratio_acceptable(normalized):
         return False
-    return abs(duration - expected) > 0.35
+    if frames / duration < MIN_EFFECTIVE_FPS:
+        return False
+    return (expected_ratio != 1.0
+            or not duration_ratio_within_tolerance(normalized)
+            or abs(duration - expected) > 0.35)
+
+def find_game_cfg(env=None):
+    """Path to game.cfg, or None (fix69 Qwen FrameCap).
+
+    MONTAGE_GAME_CFG overrides; otherwise the standard
+    install location.  Existence is required -- never guess
+    a path to write."""
+    from pathlib import Path as _Path
+    source = os.environ if env is None else env
+    override = source.get("MONTAGE_GAME_CFG")
+    candidates = ([override] if override else []) + [
+        r"C:\Riot Games\League of Legends\Config\game.cfg"]
+    for candidate in candidates:
+        if candidate and _Path(candidate).is_file():
+            return str(candidate)
+    return None
+
+
+def apply_frame_cap_cfg(path, *, frame_cap=60):
+    """Set FrameCap/WaitForVerticalSync in game.cfg [General].
+
+    Returns the original file bytes for exact restore.
+    Other lines/sections are preserved verbatim.  Raises
+    OSError on read/write failure (caller fails the
+    variant, never films with a half-written cfg)."""
+    from pathlib import Path as _Path
+    cfg = _Path(path)
+    original = cfg.read_bytes()
+    text = original.decode("utf-8", "replace")
+    lines = text.splitlines()
+    wanted = {"framecap": f"FrameCap={int(frame_cap)}",
+              "waitforverticalsync": "WaitForVerticalSync=0"}
+    out = []
+    in_general = False
+    general_at = None
+    seen = set()
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            in_general = stripped.lower() == "[general]"
+            if in_general:
+                general_at = len(out)
+            out.append(line)
+            continue
+        if in_general and "=" in stripped:
+            key = stripped.split("=", 1)[0].strip().lower()
+            if key in wanted:
+                out.append(wanted[key])
+                seen.add(key)
+                continue
+        out.append(line)
+    missing = [wanted[k] for k in
+               ("framecap", "waitforverticalsync")
+               if k not in seen]
+    if missing:
+        if general_at is None:
+            out += ["[General]"] + missing
+        else:
+            out[general_at + 1:general_at + 1] = missing
+    cfg.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return original
+
+
+def restore_game_cfg(path, original) -> bool:
+    """Restore exact game.cfg bytes; True on success."""
+    from pathlib import Path as _Path
+    try:
+        if original is None:
+            _Path(path).unlink()
+        else:
+            _Path(path).write_bytes(original)
+        return True
+    except OSError:
+        return False
+
+
+#: LoL game window title for gdigrab title capture.
+#: MONTAGE_CAPTURE_WINDOW_TITLE overrides.
+DEFAULT_CAPTURE_WINDOW_TITLE = "League of Legends (TM) Client"
+
+
+def external_capture_args(ffmpeg, dst, seconds, *,
+                          window_title=None, fps=60,
+                          encode_args=None):
+    """FFmpeg gdigrab window-capture argv (本命 variant).
+
+    Replay API does camera only (sequence bulk); filming is
+    external: gdigrab at 60fps, NVENC encode when
+    ``encode_args`` is given (media.nvenc_cq_encode_args),
+    libx264 otherwise.  Output is scaled to 1920x1080 (the
+    window may include borders) and capped at ``seconds``
+    by -t; the caller also stops it gracefully."""
+    title = window_title or DEFAULT_CAPTURE_WINDOW_TITLE
+    args = [str(ffmpeg), "-hide_banner", "-v", "error",
+            "-nostdin", "-y",
+            "-f", "gdigrab", "-framerate", str(int(fps)),
+            "-draw_mouse", "0",
+            "-i", f"title={title}",
+            "-an", "-t", f"{float(seconds):.3f}",
+            "-vf", "scale=1920:1080:flags=lanczos",
+            "-fps_mode", "passthrough"]
+    if encode_args:
+        args += [str(a) for a in encode_args]
+    else:
+        args += ["-c:v", "libx264", "-preset", "veryfast",
+                 "-crf", "12", "-pix_fmt", "yuv420p"]
+    return args + [str(dst)]
+
+
+def record_external_capture(api, ffmpeg, dst, start, end, *,
+                            stop=None, progress=None,
+                            env=None, popen=None,
+                            sleep=time.sleep,
+                            clock=time.monotonic,
+                            startup_seconds=0.3):
+    """Film [start, end] by external FFmpeg window capture.
+
+    The caller has already POSTed the sequence in bulk
+    (camera control only, no per-frame sends).  Here:
+    game.cfg FrameCap=60/VSync off (backup, restored after),
+    seek to ``start`` paused, start gdigrab+NVENC, play at
+    1x, capture the window length, stop gracefully, pause.
+    Returns diagnostics including ``play_offset_seconds``
+    (wall time from capture start to play, for trim sync).
+    Raises GameRecordingError on any failure; cfg and
+    playback state are restored either way."""
+    import subprocess as _sp
+    from pathlib import Path as _Path
+    progress = progress or (lambda _s: None)
+    source = os.environ if env is None else env
+    duration = float(end) - float(start)
+    if duration <= 0:
+        raise GameRecordingError(
+            f"外部キャプチャ区間が不正です: {start}..{end}")
+    _Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    diag = {"capture_method": "external_ffmpeg_gdigrab",
+            "camera_control": "replay_api_sequence_bulk",
+            "expected_seconds": duration,
+            "output": str(dst)}
+    cfg_backup = None
+    cfg_path = find_game_cfg(source)
+    if cfg_path:
+        try:
+            cfg_backup = (cfg_path,
+                          apply_frame_cap_cfg(cfg_path))
+            diag["frame_cap"] = {
+                "applied": True, "path": cfg_path,
+                "frame_cap": 60, "wait_for_vertical_sync": 0,
+                "restored": False,
+                "note": "client restart may be required "
+                        "for cfg to take effect"}
+        except OSError as exc:
+            raise GameRecordingError(
+                f"game.cfg書き換え失敗: {exc}",
+                diagnostics=diag) from exc
+    else:
+        diag["frame_cap"] = {"applied": False,
+                             "reason": "game.cfg not found"}
+    encode_args = None
+    try:
+        from . import media as _media
+        nvenc = _media.nvenc_cq_encode_args(
+            ffmpeg, CONVERT_NVENC_CQ)
+        if nvenc is not None:
+            encode_args = nvenc["args"]
+            diag["encoder"] = "h264_nvenc"
+    except Exception as exc:
+        diag["nvenc_unavailable_reason"] = str(exc)
+    if encode_args is None:
+        diag.setdefault("encoder", "libx264")
+    title = (source.get("MONTAGE_CAPTURE_WINDOW_TITLE")
+             or DEFAULT_CAPTURE_WINDOW_TITLE)
+    diag["window_title"] = title
+    args = external_capture_args(
+        ffmpeg, dst, duration + startup_seconds + 1.0,
+        window_title=title, encode_args=encode_args)
+    diag["capture_args"] = args
+    proc = None
+    try:
+        seek = getattr(api, "seek", None)
+        if callable(seek):
+            seek(float(start))
+        play = getattr(api, "set_playback", None)
+        if callable(play):
+            play(paused=True, speed=1.0)
+        progress("外部FFmpegキャプチャ（gdigrab+NVENC）で"
+                 f"撮影します（{duration:.1f}秒、"
+                 "カメラはsequence一括）")
+        capture_started = clock()
+        proc = (popen or _sp.Popen)(
+            args, stdin=_sp.PIPE, stdout=_sp.DEVNULL,
+            stderr=_sp.PIPE)
+        sleep(startup_seconds)
+        if proc.poll() is not None:
+            err = ""
+            try:
+                err = proc.stderr.read().decode(
+                    "utf-8", "replace")[-300:]
+                proc.stderr.close()
+            except Exception:
+                pass
+            raise GameRecordingError(
+                "外部キャプチャを開始できませんでした: "
+                + err, diagnostics=diag)
+        play_started = clock()
+        if callable(play):
+            play(paused=False, speed=1.0)
+        diag["play_offset_seconds"] = round(
+            play_started - capture_started, 3)
+        deadline = play_started + duration
+        while clock() < deadline:
+            if stop is not None and stop.is_set():
+                raise GameRecordingError(
+                    "CANCELLED_NO_RETRY", diagnostics=diag)
+            if proc.poll() is not None:
+                break
+            sleep(min(0.1, max(0.0, deadline - clock())))
+        if callable(play):
+            try:
+                play(paused=True, speed=1.0)
+            except Exception:
+                pass
+        try:
+            proc.communicate(input=b"q", timeout=30)
+        except Exception:
+            proc.kill()
+            proc.communicate()
+        if not _Path(dst).is_file() \
+                or _Path(dst).stat().st_size <= 0:
+            raise GameRecordingError(
+                "外部キャプチャの出力がありません",
+                diagnostics=diag)
+        diag["status"] = "finished"
+        diag["output_bytes"] = _Path(dst).stat().st_size
+        return diag
+    except GameRecordingError:
+        raise
+    except Exception as exc:
+        raise GameRecordingError(
+            f"外部キャプチャ失敗: {exc}",
+            diagnostics=diag) from exc
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if cfg_backup is not None:
+            restored = restore_game_cfg(*cfg_backup)
+            if isinstance(diag.get("frame_cap"), dict):
+                diag["frame_cap"]["restored"] = restored
 
 
 class GameRecordingSession:
@@ -1069,6 +1560,7 @@ class GameRecordingSession:
         self.enabled = game_recording_enabled(env)
         self.started = False
         self._previous = None
+        self._cfg_backup = None  # (path, original bytes)
         self.diagnostics = {
             "recording_method": RECORDING_METHOD,
             "recording_experiment": self.experiment,
@@ -1093,7 +1585,14 @@ class GameRecordingSession:
             self.experiment["enforce_frame_rate"])
         kwargs.setdefault(
             "lossless",
-            self.experiment.get("lossless", True))
+            self.experiment.get("lossless", False))
+        kwargs.setdefault("width",
+                          self.experiment.get("width"))
+        kwargs.setdefault("height",
+                          self.experiment.get("height"))
+        kwargs.setdefault("codec",
+                          self.experiment.get("codec")
+                          or "h264")
         if self.experiment["send_replay_speed"] is not None:
             kwargs.setdefault(
                 "send_replay_speed",
@@ -1113,6 +1612,35 @@ class GameRecordingSession:
             # A client that cannot report state may still
             # accept the start; restore then just stops.
             self._previous = None
+        # fix69 Qwen variant F: FrameCap=60 +
+        # WaitForVerticalSync=0 in game.cfg, backed up here
+        # and restored in stop() (or on start failure).
+        if self.experiment.get("frame_cap"):
+            cfg_path = find_game_cfg(self.env)
+            if not cfg_path:
+                self.diagnostics.update(
+                    status="disabled",
+                    frame_cap={"applied": False,
+                               "reason": "game.cfg not found"},
+                    reason="FrameCap用game.cfgが見つかりません")
+                return False
+            try:
+                original = apply_frame_cap_cfg(cfg_path)
+            except OSError as exc:
+                self.diagnostics.update(
+                    status="disabled",
+                    frame_cap={"applied": False,
+                               "path": cfg_path,
+                               "reason": str(exc)},
+                    reason=f"game.cfg書き換え失敗: {exc}")
+                return False
+            self._cfg_backup = (cfg_path, original)
+            self.diagnostics["frame_cap"] = {
+                "applied": True, "path": cfg_path,
+                "frame_cap": 60, "wait_for_vertical_sync": 0,
+                "restored": False,
+                "note": "client restart may be required "
+                        "for cfg to take effect"}
         # fix66 official procedure: playback.play() (paused=
         # False, no seek, no speed) immediately before the
         # recording POST.  Starting from paused is candidate
@@ -1127,18 +1655,40 @@ class GameRecordingSession:
                 play(paused=False)
                 played = True
             except Exception as exc:
+                self._restore_cfg()
                 self.diagnostics.update(
                     status="disabled",
                     reason=("ゲーム側録画前の再生開始"
                             f"（playback.play）に失敗: {exc}"))
                 return False
+        codec_used = request.get("codec")
         try:
             self.api.post("/replay/recording", request)
         except Exception as exc:
-            self.diagnostics.update(
-                status="disabled",
-                reason=f"ゲーム側録画の開始失敗のため無効化: {exc}")
-            return False
+            # fix69 Gemini h264 priority: official schema is
+            # webm/png, so a refused h264 POST retries once
+            # as webm instead of losing the variant.
+            if request.get("codec") != "h264":
+                self._restore_cfg()
+                self.diagnostics.update(
+                    status="disabled",
+                    reason=("ゲーム側録画の開始失敗のため"
+                            f"無効化: {exc}"))
+                return False
+            request = dict(request, codec="webm")
+            codec_used = "webm"
+            self.diagnostics["codec_fallback"] = (
+                f"h264 refused ({exc}); webm")
+            try:
+                self.api.post("/replay/recording", request)
+            except Exception as exc2:
+                self._restore_cfg()
+                self.diagnostics.update(
+                    status="disabled",
+                    reason=("ゲーム側録画の開始失敗のため"
+                            f"無効化: {exc2}"))
+                return False
+        self.diagnostics["codec_used"] = codec_used
         self.started = True
         self.diagnostics.update(
             status="recording", reason="",
@@ -1149,9 +1699,20 @@ class GameRecordingSession:
             playback_play_before_recording=played)
         return True
 
+    def _restore_cfg(self):
+        if self._cfg_backup is None:
+            return
+        cfg_path, original = self._cfg_backup
+        self._cfg_backup = None
+        restored = restore_game_cfg(cfg_path, original)
+        frame_cap = self.diagnostics.get("frame_cap")
+        if isinstance(frame_cap, dict):
+            frame_cap["restored"] = restored
+
     def stop(self) -> bool:
         """Stop recording and restore prior state; never raises."""
         if not self.started:
+            self._restore_cfg()
             return True
         self.started = False
         try:
@@ -1167,11 +1728,13 @@ class GameRecordingSession:
             self.diagnostics.update(
                 status="stop_failed",
                 reason=f"ゲーム側録画の停止失敗: {exc}")
+            self._restore_cfg()
             return False
         # fix56: do not erase finished/timeout evidence.
         if self.diagnostics.get("status") in (
                 "recording", "not_started", None):
             self.diagnostics["status"] = "stopped"
+        self._restore_cfg()
         return True
 
     def wait_finished(self, path, *, timeout, stop=None,
@@ -1342,20 +1905,21 @@ def _header_frames_trusted(frames, duration, rate, *,
 def probe_game_recording(path, ffprobe, *, expected_seconds,
                          fps=60, width=1920, height=1080,
                          runner=None,
-                         measure_frame_intervals=False):
+                         measure_frame_intervals=False,
+                         expected_ratio=1.0):
     """ffprobe evidence for a game-recorded file, or raise.
 
     Returns evidence when the file really is a full-size
-    ~60fps video of the expected length.  fix64 hard gate:
-    ``duration_ratio`` must be within 1.0 +/- 2%; outside
-    that (the real-machine 4.0-4.5x takes) this raises
-    GameRecordingProbeError and the take is discarded --
-    never retime-compressed -- so the caller falls back to
-    conventional filming (live_capture records the reason
-    and the circuit breaker opens after this one failure).
-    Inside the ratio band, an absolute error >0.35s with
-    frames within +/-2% is accepted with
-    ``retime_required=True`` as a small correction only.
+    video of acceptable length and rate.  fix69 gate:
+    effective fps >= 30 AND ``duration_ratio`` in
+    [0.70, 1.15]; inside the band but outside 1.0 +/- 2%
+    the evidence carries ``retime_required=True`` and
+    ``retime_factor=1/ratio`` so convert restores the
+    expected duration exactly.  Outside the band (variant C
+    1.31, the old 4.0-5.22x takes) this raises
+    GameRecordingProbeError and the take is discarded, so
+    the caller tries the next variant / conventional
+    filming.
     fix56: every mismatch raises with message AND
     ``evidence`` carrying duration/frames/fps/codec/
     resolution plus the expected values -- evidence is
@@ -1375,6 +1939,9 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
     expected = _finite(expected_seconds, "expected_seconds")
     if expected <= 0:
         raise ValueError("expected_seconds が不正です")
+    expected_ratio = _finite(expected_ratio, "expected_ratio")
+    if expected_ratio <= 0:
+        raise ValueError("expected_ratio が不正です")
     run = runner or _sp.run
     probe_started = time.monotonic()
     want_frames = expected * fps
@@ -1384,6 +1951,7 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             "expected_frames": want_frames,
             "expected_fps": fps,
             "expected_width": width, "expected_height": height,
+            "expected_ratio": expected_ratio,
             "path": str(path)}
 
     def _probe(count):
@@ -1478,9 +2046,22 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
                         measured_fps=rate),
                 "duration_ratio_tolerance":
                     DURATION_RATIO_TOLERANCE,
+                "duration_ratio_normalized": (
+                    duration / expected / expected_ratio
+                    if expected else None),
                 "duration_ratio_within_tolerance": bool(
                     expected and duration_ratio_within_tolerance(
-                        duration / expected)),
+                        duration / expected / expected_ratio)),
+                "duration_ratio_acceptable": bool(
+                    expected and duration_ratio_acceptable(
+                        duration / expected / expected_ratio)),
+                "duration_ratio_accept_min":
+                    DURATION_RATIO_ACCEPT_MIN,
+                "duration_ratio_accept_max":
+                    DURATION_RATIO_ACCEPT_MAX,
+                "retime_factor": retime_factor_for(
+                    duration / expected if expected else None,
+                    expected_ratio),
                 "retime_required": False}
     evidence["retime_eligible"] = retime_eligible(
         evidence, fps=fps)
@@ -1510,24 +2091,28 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
               f"{w}x{h}（期待 {expected:.2f}秒/"
               f"約{want_frames:.0f}フレーム/{fps}fps/"
               f"{width}x{height}、"
-              f"duration比={evidence['duration_ratio']:.2f}倍）")
+              f"duration比={evidence['duration_ratio']:.2f}倍"
+            f"（正規化{evidence['duration_ratio_normalized']:.2f}"
+            "倍））")
     if (w, h) != (width, height):
         raise GameRecordingProbeError(
             f"ゲーム側録画の解像度が違います: {w}x{h}"
             f"（期待 {width}x{height}）。{detail}",
             evidence=evidence)
-    if not evidence["duration_ratio_within_tolerance"]:
-        # fix64 root-cause gate: discard, do not compress.
-        # The caller (live_capture) catches this, records the
-        # evidence, opens the breaker after this one failure,
-        # and films the shot conventionally instead.
+    if not evidence["duration_ratio_acceptable"]:
+        # fix64/fix69 root-cause gate: outside [0.70, 1.15]
+        # discard, do not retime.  The caller tries the next
+        # variant, then conventional filming.
         evidence["deterministic_failure"] = True
+        evidence["retime_factor"] = None
         raise GameRecordingProbeError(
             f"ゲーム側録画の長さが違います"
             f"（duration_ratio異常）: {duration:.2f}秒"
             f"（期待 {expected:.2f}秒、duration比="
-            f"{evidence['duration_ratio']:.2f}倍、許容"
-            f"1.00±{DURATION_RATIO_TOLERANCE:.2f}倍）。"
+            f"{evidence['duration_ratio']:.2f}倍、正規化"
+            f"{evidence['duration_ratio_normalized']:.2f}倍、"
+            f"許容{DURATION_RATIO_ACCEPT_MIN:.2f}〜"
+            f"{DURATION_RATIO_ACCEPT_MAX:.2f}倍）。"
             "retimeで圧縮して使わず破棄し、従来方式へ"
             f"切り替えます。{detail}",
             evidence=evidence)
@@ -1544,28 +2129,20 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"{MIN_EFFECTIVE_FPS:.0f}fps以上、"
             f"{PREFERRED_EFFECTIVE_FPS:.0f}fps以上が望ましい）。"
             f"{detail}", evidence=evidence)
-    if abs(duration - expected) > 0.35:
-        # fix67 VFR: ratio within tolerance is enough; PTS
-        # resample preserves seconds, no frame-count retime.
-        if evidence["duration_ratio_within_tolerance"]:
-            return evidence
-        if evidence["retime_eligible"]:
-            # fix64 small correction only: ratio and frames
-            # both already within +/-2%.  Convert repacks
-            # from frame 0.
-            evidence.update(
-                retime_required=True,
-                retime_basis=(
-                    "duration_ratio_within_2pct_"
-                    "frames_within_2pct"),
-                retime_target_fps=fps,
-                original_duration=duration,
-                original_fps=rate)
-            return evidence
-        raise GameRecordingProbeError(
-            f"ゲーム側録画の長さが違います: {duration:.2f}秒"
-            f"（期待 {expected:.2f}秒）。{detail}",
-            evidence=evidence)
+    if expected_ratio != 1.0 or not evidence[
+            "duration_ratio_within_tolerance"]:
+        # fix69: normalized ratio in [0.70, 1.15] but outside
+        # +/-2% (or variant E at 0.5x speed) -- accepted;
+        # convert retimes by 1/raw_ratio so the take lands on
+        # the expected duration exactly (A: 1.95s stretched
+        # to 2.52s, E: ~2x duration compressed back to 1x).
+        evidence.update(
+            retime_required=True,
+            retime_basis="duration_ratio_in_accept_band_"
+                         "setpts_factor",
+            retime_target_seconds=expected,
+            original_duration=duration,
+            original_fps=rate)
     return evidence
 
 
@@ -1654,17 +2231,23 @@ def parse_freezedetect(stderr, *, fps=60):
 
 def convert_args(ffmpeg, src, dst, *, retime=False, fps=60,
                  encode_args=None, gpu_decode=False,
-                 duplicate_check=False):
+                 duplicate_check=False, retime_factor=None,
+                 expected_ratio=1.0, trim_start_seconds=0.0,
+                 trim_duration_seconds=None,
+                 scale_width=None, scale_height=None):
     """FFmpeg argv converting a game-recorded webm to the
-    h264 MP4 shape the renderer expects (60fps CFR).
+    h264 MP4 shape the renderer expects (native rate).
 
-    fix64 retime (small correction only, probe-gated to
-    duration_ratio within 1.0 +/- 2%): ``setpts=N/(60*TB),
-    fps=60`` repacks frames back to 60fps.  It must never
-    be used to compress a multi-x stretched take -- probe
-    discards those.  Frame N=0 lands at t=0, so the sync
-    point (start frame / kill offset) is preserved exactly;
-    no frames are dropped or invented beyond CFR rounding.
+    fix69 retime (probe-gated to duration_ratio in
+    [0.70, 1.15] and effective fps >= 30):
+    ``setpts=(PTS-STARTPTS)*retime_factor`` with
+    retime_factor=1/ratio scales every timestamp so the
+    take lands on the expected duration exactly; native
+    frame spacing ratios are preserved, no frames are
+    dropped or invented, and the first frame stays at t=0
+    (sync point preserved).  It must never be used on a
+    multi-x stretched take -- probe discards those, and a
+    factor outside the accept band is refused here too.
 
     fix59 speed: ``encode_args`` splices a caller-resolved
     encoder (media.nvenc_cq_encode_args cq16, tail included)
@@ -1692,7 +2275,39 @@ def convert_args(ffmpeg, src, dst, *, retime=False, fps=60,
     # fix67 (Aimin): enforce=false output is native-rate;
     # pass it through untouched -- no 60fps resample, no
     # frame-count renumber.  PTS/seconds carry timing.
-    filters = ["setpts=PTS-STARTPTS"]
+    # fix69: only the probe-accepted retime factor scales
+    # timestamps, by exactly 1/duration_ratio.
+    factor = None
+    if retime and retime_factor is not None:
+        try:
+            factor = float(retime_factor)
+        except (TypeError, ValueError):
+            factor = None
+        if factor is not None and not (
+                math.isfinite(factor) and factor > 0
+                and duration_ratio_acceptable(
+                    (1.0 / factor) / (expected_ratio or 1.0))):
+            raise ValueError(
+                f"retime倍率が許容範囲外です: {retime_factor!r}"
+                "（正規化duration比0.70〜1.15の逆数のみ）")
+    if factor is not None and abs(factor - 1.0) > 1e-9:
+        filters = [f"setpts=(PTS-STARTPTS)*{factor:.6f}"]
+    else:
+        filters = ["setpts=PTS-STARTPTS"]
+    # fix69 preroll: trim in the retimed timeline, so
+    # trim_start is the pre-roll seconds at 1x.
+    trim_start = float(trim_start_seconds or 0.0)
+    if trim_start > 0 or trim_duration_seconds:
+        trim = f"trim=start={trim_start:.6f}"
+        if trim_duration_seconds:
+            trim += (":end="
+                     f"{trim_start + float(trim_duration_seconds):.6f}")
+        filters += [trim, "setpts=PTS-STARTPTS"]
+    if scale_width and scale_height:
+        # Variant D 720p -> renderer 1920x1080 shape.
+        filters.append(
+            f"scale={int(scale_width)}:{int(scale_height)}"
+            ":flags=lanczos")
     if duplicate_check:
         filters.append("freezedetect=n=0.002:d=0.01")
     if filters:
@@ -1793,13 +2408,19 @@ CONVERT_NVENC_CQ = 16
 def convert_game_recording(ffmpeg, src, dst, *, runner=None,
                            retime=False, encoder="auto",
                            diagnostics=None,
-                           duplicate_check=False):
+                           duplicate_check=False,
+                           retime_factor=None,
+                           expected_ratio=1.0,
+                           trim_start_seconds=0.0,
+                           trim_duration_seconds=None,
+                           scale_width=None,
+                           scale_height=None):
     """Convert a game-recorded webm to renderer MP4, or raise.
 
-    ``retime=True`` is the fix64 small timestamp correction
-    (probe-gated to duration_ratio within +/-2%; see
-    convert_args).  Callers must not pass it for a discarded
-    ratio-abnormal take.
+    ``retime=True`` + ``retime_factor=1/ratio`` is the fix69
+    timestamp scaling (probe-gated to duration_ratio in
+    [0.70, 1.15]; see convert_args).  Callers must not pass
+    it for a discarded ratio-abnormal take.
 
     fix59 speed: the conversion was libx264 CRF12 on CPU for
     every take (normal + direction angles, ~1h for 3 videos
@@ -1846,6 +2467,14 @@ def convert_game_recording(ffmpeg, src, dst, *, runner=None,
               "cq": None, "gpu_decode": False,
               "convert_seconds": 0.0, "attempts": attempts,
               "retime": bool(retime),
+              "retime_factor": (float(retime_factor)
+                                if retime and retime_factor
+                                is not None else None),
+              "expected_ratio": expected_ratio,
+              "trim_start_seconds": trim_start_seconds,
+              "trim_duration_seconds": trim_duration_seconds,
+              "scale_width": scale_width,
+              "scale_height": scale_height,
               "convert_source": str(src),
               "convert_destination": str(dst)}
     plan = []  # (encoder name, encode_args|None, gpu_decode)
@@ -1873,7 +2502,14 @@ def convert_game_recording(ffmpeg, src, dst, *, runner=None,
                        ffmpeg, src, dst, retime=retime,
                        encode_args=encode_args,
                        gpu_decode=gpu_decode,
-                       duplicate_check=duplicate_check),
+                       duplicate_check=duplicate_check,
+                       retime_factor=retime_factor,
+                       expected_ratio=expected_ratio,
+                       trim_start_seconds=trim_start_seconds,
+                       trim_duration_seconds=
+                           trim_duration_seconds,
+                       scale_width=scale_width,
+                       scale_height=scale_height),
                    capture_output=True, text=True, timeout=1200)
         seconds = round(time.monotonic() - attempt_started, 3)
         ok = not proc.returncode and dst_path.is_file() \
@@ -1921,20 +2557,35 @@ def convert_game_recording(ffmpeg, src, dst, *, runner=None,
 # (official/enforce=true baseline etc.), so env overrides
 # are explicit now that the production default flipped to
 # enforce=false.
-RECORDING_DIAGNOSTIC_CONDITIONS = (
-    ("variant_a_no_fps_lossless_off",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0",
-      "MONTAGE_RECORDING_NO_FPS": "1",
-      "MONTAGE_RECORDING_LOSSLESS": "0"}),
-    ("variant_b_fps60_lossless_off",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0",
-      "MONTAGE_RECORDING_FPS": "60",
-      "MONTAGE_RECORDING_LOSSLESS": "0"}),
-    ("variant_c_current_lossless_on",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0",
-      "MONTAGE_RECORDING_FPS": "60",
-      "MONTAGE_RECORDING_LOSSLESS": "1"}),
-)
+def _variant_env_overrides(variant):
+    env = {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE":
+           "1" if variant.get("enforce_frame_rate") else "0",
+           "MONTAGE_RECORDING_LOSSLESS":
+           "1" if variant.get("lossless") else "0",
+           "MONTAGE_RECORDING_CODEC":
+           variant.get("codec") or "h264"}
+    if variant.get("fps") is None:
+        env["MONTAGE_RECORDING_NO_FPS"] = "1"
+    else:
+        env["MONTAGE_RECORDING_FPS"] = f"{variant['fps']:g}"
+    if variant.get("width"):
+        env["MONTAGE_RECORDING_WIDTH"] = str(variant["width"])
+    if variant.get("height"):
+        env["MONTAGE_RECORDING_HEIGHT"] = str(variant["height"])
+    if variant.get("send_replay_speed") is not None:
+        env["MONTAGE_RECORDING_SEND_REPLAY_SPEED"] = (
+            f"{variant['send_replay_speed']:g}")
+    if variant.get("frame_cap"):
+        env["MONTAGE_RECORDING_FRAME_CAP"] = "1"
+    if variant.get("external_capture"):
+        env["MONTAGE_RECORDING_EXTERNAL_CAPTURE"] = "1"
+    return env
+
+
+#: Diagnostic conditions mirror production variants A-F.
+RECORDING_DIAGNOSTIC_CONDITIONS = tuple(
+    (v["name"], _variant_env_overrides(v))
+    for v in RECORDING_VARIANTS)
 
 
 def run_recording_diagnostics(api, output_dir, start, end, *,
@@ -1948,8 +2599,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
     Desktop/GUI entry point (fix66, Aimin runs it once):
     records a short clip of the same [start, end] match-time
     window (clamped to ``max_seconds``) for every condition
-    in RECORDING_DIAGNOSTIC_CONDITIONS -- official baseline,
-    +replaySpeed, enforceFrameRate=false, fps=144 -- with
+    in RECORDING_DIAGNOSTIC_CONDITIONS -- production
+    variants (external-capture main, A-D, FrameCap F) -- with
+    0.75s pre/post-roll (trimmed in production),
     the sequence POSTed in bulk once per clip when given,
     play() before each recording (official procedure), and
     writes recording-diagnostics.json into ``output_dir``.
@@ -1984,7 +2636,12 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                 "MONTAGE_RECORDING_SEND_REPLAY_SPEED",
                 "MONTAGE_RECORDING_NO_PLAY",
                 "MONTAGE_RECORDING_NO_FPS",
-                "MONTAGE_RECORDING_LOSSLESS"):
+                "MONTAGE_RECORDING_LOSSLESS",
+                "MONTAGE_RECORDING_WIDTH",
+                "MONTAGE_RECORDING_HEIGHT",
+                "MONTAGE_RECORDING_CODEC",
+                "MONTAGE_RECORDING_FRAME_CAP",
+                "MONTAGE_RECORDING_EXTERNAL_CAPTURE"):
         base_env.pop(key, None)
     if ffmpeg is None or ffprobe is None:
         # fix67: desktop caller passed neither, so probe
@@ -2012,7 +2669,16 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                  "duration": None, "nb_frames": None,
                  "duration_ratio": None, "diagnosis": None,
                  "frame_intervals": None,
+                 "effective_fps": None, "probe_passed": False,
+                 "preferred": False, "retime_factor": None,
+                 "retime_required": False,
                  "duplicate_qa": None, "duplicate_ratio": None}
+        record_start, record_end, pre, post = preroll_window(
+            start, end)
+        entry["preroll_seconds"] = pre
+        entry["postroll_seconds"] = post
+        entry["record_window"] = {
+            "start": record_start, "end": record_end}
         progress(f"自動診断：{name}（{experiment['label']}）"
                  "を撮影します")
         try:
@@ -2021,18 +2687,36 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                 post_sequence(api, sequence)
             seek = getattr(api, "seek", None)
             if callable(seek):
-                seek(start)
-            diag = record_game_take(
-                api, str(clip), start, end, stop=stop,
-                progress=progress, timeout=timeout, env=cond_env)
+                seek(record_start)
+            if experiment.get("external_capture"):
+                clip = clip.with_suffix(".mp4")
+                entry["output"] = str(clip)
+                diag = record_external_capture(
+                    api, ffmpeg, str(clip),
+                    record_start, record_end,
+                    stop=stop, progress=progress, env=cond_env)
+            else:
+                diag = record_game_take(
+                    api, str(clip), record_start, record_end,
+                    stop=stop, progress=progress,
+                    timeout=timeout, env=cond_env)
             entry["playback_slope"] = diag.get("playback_slope")
             entry["request"] = diag.get("request")
+            entry["codec_used"] = diag.get("codec_used")
+            entry["codec_fallback"] = diag.get("codec_fallback")
+            entry["frame_cap"] = diag.get("frame_cap")
+            entry["capture_method"] = diag.get("capture_method")
+            entry["play_offset_seconds"] = diag.get(
+                "play_offset_seconds")
             entry["status"] = "recorded"
         except Exception as exc:
             entry["error"] = str(exc)
             diag = getattr(exc, "diagnostics", None) or {}
             entry["playback_slope"] = diag.get("playback_slope")
             entry["request"] = diag.get("request")
+            entry["codec_used"] = diag.get("codec_used")
+            entry["codec_fallback"] = diag.get("codec_fallback")
+            entry["frame_cap"] = diag.get("frame_cap")
         finally:
             if sequence:
                 try:
@@ -2046,8 +2730,12 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
             try:
                 evidence = probe_game_recording(
                     clip, ffprobe,
-                    expected_seconds=end - start,
+                    expected_seconds=record_end - record_start,
                     fps=experiment["fps"] or 60,
+                    width=experiment.get("width") or 1920,
+                    height=experiment.get("height") or 1080,
+                    expected_ratio=experiment.get(
+                        "expected_ratio") or 1.0,
                     measure_frame_intervals=True)
                 entry["probe"] = evidence
                 entry["status"] = "probe_passed"
@@ -2064,6 +2752,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
             entry["nb_frames"] = probe.get(
                 "nb_frames", probe.get("frames"))
             entry["duration_ratio"] = probe.get("duration_ratio")
+            entry["duration_ratio_normalized"] = probe.get(
+                "duration_ratio_normalized")
+            entry["expected_ratio"] = probe.get("expected_ratio")
             entry["diagnosis"] = probe.get(
                 "duration_ratio_diagnosis")
             entry["frame_intervals"] = probe.get(
@@ -2072,6 +2763,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
             entry["effective_fps"] = verdict["effective_fps"]
             entry["probe_passed"] = verdict["passed"]
             entry["preferred"] = verdict["preferred"]
+            entry["retime_factor"] = verdict["retime_factor"]
+            entry["retime_required"] = \
+                verdict["retime_required"]
         if ffmpeg and clip.is_file() and clip.stat().st_size > 0:
             try:
                 from .camera_diagnostics import (
@@ -2103,12 +2797,23 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
         "conditions": results,
         "probe_passed_conditions": passed,
         "best_variant": (best["name"] if best else None),
+        "duration_ratio_accept_min":
+            DURATION_RATIO_ACCEPT_MIN,
+        "duration_ratio_accept_max":
+            DURATION_RATIO_ACCEPT_MAX,
+        "min_effective_fps": MIN_EFFECTIVE_FPS,
+        "preroll_seconds": PREROLL_SECONDS,
+        "postroll_seconds": POSTROLL_SECONDS,
         "summary_ja": (
-            "録画バリアントA/B/Cの比較です。合格は長さ比"
-            "1.00±0.02かつ実効30fps以上（50fps以上が望ましい）。"
+            "撮影バリアント（本命外部キャプチャ+A〜D+F）の"
+            "比較です。合格は正規化長さ比"
+            "0.70〜1.15かつ実効30fps以上（50fps以上が望ましい、"
+            "長さ比が1.00±0.02の外はretimeで期待尺に合わせます）。"
             f"probe合格：{passed or 'なし'}。"
             + (f"最良：{best['name']}"
-               f"（実効{best.get('effective_fps')}fps）。"
+               f"（実効{best.get('effective_fps')}fps、"
+               f"長さ比{best.get('duration_ratio')}倍、"
+               f"retime倍率{best.get('retime_factor')}）。"
                if best else "")
             + "条件ごとの長さ比・実効fps・playback slope・"
               "フレーム間隔・重複率を比較してください。"),

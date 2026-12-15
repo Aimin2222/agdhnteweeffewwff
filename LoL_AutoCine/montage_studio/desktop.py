@@ -1404,7 +1404,7 @@ class Studio:
         self.simple_cancel_btn=ttk.Button(btns,text="停止予約",command=self.cancel,state="disabled")
         self.simple_cancel_btn.pack(side="left")
         # fix66/68: one-click recording diagnostics (same
-        # scene, recording variants A/B/C).
+        # scene, recording variants 本命外部キャプチャ+A〜D+F).
         self.recording_diag_btn=ttk.Button(
             btns,text="録画診断",command=self.start_recording_diagnostics)
         self.recording_diag_btn.pack(side="left",padx=(6,0))
@@ -1422,7 +1422,7 @@ class Studio:
 
     def start_recording_diagnostics(self):
         """fix66/68: film the current scene under recording
-        variants A/B/C once, save recording-diagnostics.json."""
+        variants 本命外部キャプチャ+A〜D+F once, save recording-diagnostics.json."""
         if self.running or self._replay_loading or self._scanning:
             return
         out=self.output_dir.get().strip()
@@ -1430,7 +1430,7 @@ class Studio:
             self.simple_status.set(
                 "録画診断: 先に保存先フォルダを選んでください")
             return
-        self.simple_status.set("録画診断中…（同じ場面を録画バリアントA/B/Cで撮影）")
+        self.simple_status.set("録画診断中…（同じ場面を録画バリアント本命外部キャプチャ+A〜D+Fで撮影）")
         def worker():
             try:
                 from core.replay_api import ReplayAPI

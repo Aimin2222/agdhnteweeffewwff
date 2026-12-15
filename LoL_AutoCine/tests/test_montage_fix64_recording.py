@@ -89,10 +89,18 @@ class RetimeEligibleTests(unittest.TestCase):
             self.ev(29.4, 30.0)))   # exactly 0.98
 
     def test_outside_band_or_frames_off_not_eligible(self):
-        self.assertFalse(game_recording.retime_eligible(
+        # fix69: ratio 1.021 is inside the [0.70, 1.15]
+        # accept band and retimes; frame count vs the 60fps
+        # plan no longer gates (native-rate variants).
+        self.assertTrue(game_recording.retime_eligible(
             self.ev(30.63, 30.0)))  # 1.021
-        self.assertFalse(game_recording.retime_eligible(
+        self.assertTrue(game_recording.retime_eligible(
             self.ev(30.45, 30.0, frames=1800 * 1.03)))
+        # Outside the accept band still never eligible.
+        self.assertFalse(game_recording.retime_eligible(
+            self.ev(30.0 * 1.31, 30.0)))
+        self.assertFalse(game_recording.retime_eligible(
+            self.ev(30.0 * 0.69, 30.0)))
         # Inside band but tiny absolute error: normal gate
         # passes it, no retime needed.
         self.assertFalse(game_recording.retime_eligible(
@@ -123,12 +131,21 @@ class ProbeRatioGateTests(unittest.TestCase):
             "duration_ratio_mismatch")
 
     def test_ratio_outside_band_discarded_even_within_0_35s(self):
-        # 2.2s vs 2.0s expected: old absolute tolerance passed
-        # it; fix64 ratio gate (1.10) discards it.
+        # fix69: 2.2s vs 2.0s expected (ratio 1.10) is inside
+        # the [0.70, 1.15] accept band: accepted with a
+        # retime factor restoring 2.0s.  Ratio 1.31 discards.
         runner = _ProbeRunner(
             _payload(duration=2.2, rate="600/11"),
             _payload("nb_read_frames", 120, duration=2.2,
                      rate="600/11"))
+        ev = _probe(runner)
+        self.assertTrue(ev["retime_required"])
+        self.assertAlmostEqual(
+            ev["duration"] * ev["retime_factor"], 2.0)
+        runner = _ProbeRunner(
+            _payload(duration=2.62, rate="600/13"),
+            _payload("nb_read_frames", 120, duration=2.62,
+                     rate="600/13"))
         with self.assertRaises(
                 game_recording.GameRecordingProbeError):
             _probe(runner)

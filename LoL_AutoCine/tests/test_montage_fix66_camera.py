@@ -335,9 +335,10 @@ class LeagueDirectorOfficialTests(unittest.TestCase):
     def test_request_body_official_exact(self):
         from montage_studio.game_recording import (
             build_recording_request)
+        # fix69: width/height sent only when explicit
+        # (720p variant D); default is official parity.
         request = build_recording_request(
-            "out.webm", 100.0, 106.0,
-            width=1920, height=1080, replay_speed=1.0)
+            "out.webm", 100.0, 106.0, replay_speed=1.0)
         self.assertEqual(set(request), {
             "recording", "codec", "startTime", "endTime",
             "framesPerSecond", "enforceFrameRate",
@@ -540,21 +541,27 @@ class AutoDiagnosticTests(unittest.TestCase):
                 progress=messages.append, env={})
             self.assertEqual(report["window"]["seconds"], 6.0)
             names = [c["name"] for c in report["conditions"]]
-            # fix68: conditions are recording variants A/B/C
+            # fix69: external main + variants A-D,F
             self.assertEqual(names, [
+                "variant_main_external_capture_framecap",
                 "variant_a_no_fps_lossless_off",
                 "variant_b_fps60_lossless_off",
-                "variant_c_current_lossless_on"])
+                "variant_c_fps30_lossless_off",
+                "variant_d_720p_no_fps_lossless_off",
+                "variant_f_framecap60_lossless_off"])
             # fix67: probe evidence always attempted, so a
             # fake clip lands in probe_failed with fields set.
             self.assertTrue(all(
                 c["status"] in ("recorded", "probe_failed",
-                                "probe_passed")
+                                "probe_passed", "failed")
                 and "nb_frames" in c and "duration" in c
                 for c in report["conditions"]))
             requests = [c[2] for c in calls
                         if c[0] == "post" and c[2].get("recording")]
-            self.assertEqual(len(requests), 3)
+            # Main is external capture (no recording POST);
+            # F fails before POST when game.cfg is absent
+            # (VM), so A-D post.
+            self.assertEqual(len(requests), 4)
             # A: no framesPerSecond, lossless off
             self.assertNotIn("framesPerSecond", requests[0])
             self.assertFalse(requests[0]["lossless"])
@@ -562,17 +569,24 @@ class AutoDiagnosticTests(unittest.TestCase):
             # B: fps60, lossless off
             self.assertEqual(requests[1]["framesPerSecond"], 60.0)
             self.assertFalse(requests[1]["lossless"])
-            # C: current, lossless on
-            self.assertEqual(requests[2]["framesPerSecond"], 60.0)
-            self.assertTrue(requests[2]["lossless"])
+            # C: fps30, lossless off (Gemini fixed off)
+            self.assertEqual(requests[2]["framesPerSecond"], 30.0)
+            self.assertFalse(requests[2]["lossless"])
+            # D: 720p sent explicitly
+            self.assertEqual(
+                (requests[3]["width"], requests[3]["height"]),
+                (1280, 720))
             self.assertTrue(all(
                 "replaySpeed" not in r for r in requests))
+            # h264 preferred on every variant
+            self.assertTrue(all(
+                r["codec"] == "h264" for r in requests))
             # play() before every recording POST.
             plays = [c for c in calls if c[0] == "play"]
-            self.assertEqual(len(plays), 3)  # fix68 A/B/C
+            self.assertGreaterEqual(len(plays), 4)  # A-D + main
             saved = _json.loads(_Path(
                 report["json_path"]).read_text(encoding="utf-8"))
             self.assertEqual(
                 saved["recording_method"],
-                "leaguedirector_official_v3_variant_trial")
-            self.assertEqual(len(saved["conditions"]), 3)
+                "leaguedirector_official_v6_external_main")
+            self.assertEqual(len(saved["conditions"]), 6)

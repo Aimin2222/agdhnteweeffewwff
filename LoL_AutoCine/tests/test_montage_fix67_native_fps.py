@@ -26,14 +26,17 @@ class EnforceDefaultTest(unittest.TestCase):
         self.assertNotIn("width", req)
 
     def test_diagnostic_conditions_maintained(self):
-        # fix68: diagnostic conditions are recording
-        # variants A/B/C.
+        # fix69: diagnostic conditions are recording
+        # variants A-F.
         conds = dict(gr.RECORDING_DIAGNOSTIC_CONDITIONS)
         self.assertEqual(
             list(conds),
-            ["variant_a_no_fps_lossless_off",
+            ["variant_main_external_capture_framecap",
+             "variant_a_no_fps_lossless_off",
              "variant_b_fps60_lossless_off",
-             "variant_c_current_lossless_on"])
+             "variant_c_fps30_lossless_off",
+             "variant_d_720p_no_fps_lossless_off",
+             "variant_f_framecap60_lossless_off"])
         a = gr.recording_experiment(
             conds["variant_a_no_fps_lossless_off"])
         self.assertIsNone(a["fps"])
@@ -44,9 +47,20 @@ class EnforceDefaultTest(unittest.TestCase):
         self.assertEqual(b["fps"], 60.0)
         self.assertFalse(b["lossless"])
         c = gr.recording_experiment(
-            conds["variant_c_current_lossless_on"])
-        self.assertEqual(c["fps"], 60.0)
-        self.assertTrue(c["lossless"])
+            conds["variant_c_fps30_lossless_off"])
+        self.assertEqual(c["fps"], 30.0)
+        self.assertFalse(c["lossless"])  # Gemini: fixed off
+        d = gr.recording_experiment(
+            conds["variant_d_720p_no_fps_lossless_off"])
+        self.assertEqual((d["width"], d["height"]),
+                         (1280, 720))
+        main = gr.recording_experiment(
+            conds["variant_main_external_capture_framecap"])
+        self.assertTrue(main["external_capture"])
+        self.assertTrue(main["frame_cap"])
+        f = gr.recording_experiment(
+            conds["variant_f_framecap60_lossless_off"])
+        self.assertTrue(f["frame_cap"])
 
 class NativePassthroughTest(unittest.TestCase):
     def test_convert_args_no_60_resample(self):
