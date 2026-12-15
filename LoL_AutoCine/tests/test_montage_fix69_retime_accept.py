@@ -312,9 +312,11 @@ class VariantDEFTest(unittest.TestCase):
                 Api(), "ffmpeg", str(Path(td) / "cap.mp4"),
                 10.0, 12.52,
                 env={"MONTAGE_GAME_CFG": str(cfg)},
-                popen=fake_popen, sleep=lambda _s: None)
+                popen=fake_popen, sleep=lambda _s: None,
+                game_audio=False)
+            # fix70: ddagrab is the main backend now.
             self.assertEqual(diag["capture_method"],
-                             "external_ffmpeg_gdigrab")
+                             "external_ffmpeg_ddagrab")
             self.assertEqual(diag["camera_control"],
                              "replay_api_sequence_bulk")
             self.assertTrue(diag["frame_cap"]["restored"])
@@ -440,7 +442,8 @@ class DiagnosticsRetimeTest(unittest.TestCase):
         def fake_probe(clip, ffprobe, *, expected_seconds,
                        fps=60, width=1920, height=1080,
                        expected_ratio=1.0,
-                       measure_frame_intervals=False):
+                       measure_frame_intervals=False,
+                       trim_accept=False):
             frames, duration, exp_ratio = next(shapes)
             scale = expected_seconds / EXPECTED
             ev = {"duration": duration * scale,

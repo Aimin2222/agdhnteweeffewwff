@@ -588,5 +588,5 @@ class AutoDiagnosticTests(unittest.TestCase):
                 report["json_path"]).read_text(encoding="utf-8"))
             self.assertEqual(
                 saved["recording_method"],
-                "leaguedirector_official_v6_external_main")
+                "leaguedirector_official_v7_ddagrab_main")
             self.assertEqual(len(saved["conditions"]), 6)

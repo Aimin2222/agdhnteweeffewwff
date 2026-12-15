@@ -52,6 +52,22 @@ The gate is now: effective fps >= 30 AND duration_ratio in
 [0.70, 1.15], with a setpts retime by 1/ratio restoring the
 expected duration exactly.  Ratio 1.31 (variant C) and the
 old multi-x takes still fail.
+
+fix70 (Aimin/Qwen 2026-12-15): the 本命 variant is external
+capture via ddagrab (DXGI Desktop Duplication, lavfi filter,
+ffmpeg 6+) + NVENC, sequence bulk, FrameCap=60 -- OBS is not
+used.  Qwen's ``wasapi=loopback=1`` lavfi source does not
+exist in stock ffmpeg, so game audio is recorded separately
+(PyAudioWPatch WASAPI loopback, else a dshow loopback device
+auto-detected, else silence with the reason recorded) and
+muxed into the take WAV by the caller.  ddagrab failure
+falls back to gdigrab window capture once.  The 10:04 PC
+external take measured 269 frames / 50.7 effective fps /
+5.30s for a 4.02s window (ratio 1.32, tail excess from the
+capture -t cap) and was discarded, falling back to 31-33%
+duplicate conventional filming; external takes with enough
+frames are now accepted by trimming the excess tail
+(offset-corrected), never by retime compression.
 """
 from __future__ import annotations
 
@@ -76,6 +92,12 @@ __all__ = [
     "restore_game_cfg",
     "external_capture_args",
     "record_external_capture",
+    "EXTERNAL_TRIM_RATIO_MAX",
+    "trim_acceptable",
+    "parse_dshow_audio_devices",
+    "choose_game_audio_device",
+    "start_game_audio_capture",
+    "extract_audio_segment",
     "DEFAULT_CAPTURE_WINDOW_TITLE",
     "duration_ratio_diagnosis",
     "RECORDING_METHOD",
@@ -144,7 +166,7 @@ _CODECS = frozenset({"webm", "png", "h264"})
 #: official LeagueDirector sequence (playback.play() first,
 #: then POST /replay/recording).  Bump this name whenever
 #: the procedure changes so PC logs prove which method ran.
-RECORDING_METHOD = "leaguedirector_official_v6_external_main"
+RECORDING_METHOD = "leaguedirector_official_v7_ddagrab_main"
 
 
 def recording_experiment(env=None) -> dict:
@@ -298,6 +320,41 @@ def duration_ratio_acceptable(ratio) -> bool:
         <= DURATION_RATIO_ACCEPT_MAX + 1e-9
 
 
+#: fix70 external-capture trim acceptance: a take longer
+#: than the window (10:04 PC: ratio 1.32, 269 frames,
+#: 50.7 effective fps) is tail excess, not a stretched
+#: take -- trimming the excess (offset-corrected) keeps
+#: real frames at native spacing.  Bounded so a genuinely
+#: multi-x take still fails; frame sufficiency is checked
+#: separately (enough frames for the window at >=30fps).
+EXTERNAL_TRIM_RATIO_MAX = 1.60
+
+
+def trim_acceptable(ratio, frames, expected_seconds) -> bool:
+    """True when an over-long external take may be trimmed.
+
+    Ratio in (accept band max, EXTERNAL_TRIM_RATIO_MAX],
+    effective fps >= MIN_EFFECTIVE_FPS, and at least
+    MIN_EFFECTIVE_FPS frames per expected second (the
+    trimmed window is fully covered by real frames)."""
+    try:
+        value = float(ratio)
+        count = float(frames)
+        expected = float(expected_seconds)
+        duration = value * expected
+    except (TypeError, ValueError):
+        return False
+    if not all(math.isfinite(v)
+               for v in (value, count, expected, duration)):
+        return False
+    if expected <= 0 or duration <= 0 or count <= 0:
+        return False
+    return (DURATION_RATIO_ACCEPT_MAX < value
+            <= EXTERNAL_TRIM_RATIO_MAX + 1e-9
+            and count / duration >= MIN_EFFECTIVE_FPS
+            and count >= MIN_EFFECTIVE_FPS * expected)
+
+
 def retime_factor_for(ratio, expected_ratio=1.0):
     """setpts multiplier restoring expected duration, or None.
 
@@ -342,22 +399,22 @@ def preroll_window(start, end, *, preroll=PREROLL_SECONDS,
             start - record_start, record_end - end)
 
 RECORDING_VARIANTS = (
-    # 本命 (Aimin/Qwen): Replay API is camera control only
-    # (sequence bulk POST, no per-frame camera sends);
-    # filming is external FFmpeg window capture
-    # (gdigrab + NVENC) with game.cfg FrameCap=60 /
-    # WaitForVerticalSync=0.  Conventional filming's
-    # duplicates may come from camera-send vs capture
-    # contention; bulk sequence + external capture removes
-    # both per-frame sends and game-side encode load.
+    # 本命 (Aimin/Qwen fix70): Replay API is camera control
+    # only (sequence bulk POST, no per-frame camera sends);
+    # filming is external FFmpeg ddagrab (DXGI Desktop
+    # Duplication, GPU-direct) + NVENC with game.cfg
+    # FrameCap=60 / WaitForVerticalSync=0, game audio
+    # recorded separately (WASAPI loopback).  No OBS.
+    # ddagrab failure falls back to gdigrab once.
     {"name": "variant_main_external_capture_framecap",
-     "label": "本命:外部FFmpegキャプチャ(gdigrab+NVENC)"
-              "+sequence一括+FrameCap60",
+     "label": "本命:外部FFmpegキャプチャ(ddagrab+NVENC"
+              "+ゲーム音)+sequence一括+FrameCap60",
      "fps": 60.0, "enforce_frame_rate": False,
      "lossless": False, "width": None, "height": None,
      "codec": "h264", "send_replay_speed": None,
      "expected_ratio": 1.0, "frame_cap": True,
-     "external_capture": True},
+     "external_capture": True,
+     "capture_backend": "ddagrab", "game_audio": True},
     {"name": "variant_a_no_fps_lossless_off",
      "label": "A:no-framesPerSecond+enforce=false+lossless=false",
      "fps": None, "enforce_frame_rate": False,
@@ -418,6 +475,9 @@ def variant_experiment(variant) -> dict:
             "frame_cap": bool(variant.get("frame_cap")),
             "external_capture": bool(
                 variant.get("external_capture")),
+            "capture_backend":
+                variant.get("capture_backend"),
+            "game_audio": bool(variant.get("game_audio")),
             "play_before_recording": True,
             "variant": variant.get("name"),
             "label": variant.get("label")
@@ -447,11 +507,19 @@ def probe_verdict(evidence) -> dict:
             normalized = float(ratio) / float(expected_ratio)
         except (TypeError, ValueError, ZeroDivisionError):
             normalized = None
+    # fix70: an over-long external take accepted by tail
+    # trim (probe sets trim_accepted) passes with factor
+    # 1.0 -- no retime compression, excess is cut.
+    trim_accepted = bool(ev.get("trim_accepted")) and bool(
+        eff is not None and math.isfinite(eff)
+        and eff >= MIN_EFFECTIVE_FPS)
     passed = bool(
         eff is not None and math.isfinite(eff)
         and eff >= MIN_EFFECTIVE_FPS
-        and duration_ratio_acceptable(normalized))
-    factor = (retime_factor_for(ratio, expected_ratio)
+        and (duration_ratio_acceptable(normalized)
+             or trim_accepted))
+    factor = (1.0 if trim_accepted and passed else
+              retime_factor_for(ratio, expected_ratio)
               if passed else None)
     return {"passed": passed,
             "preferred": bool(
@@ -460,11 +528,13 @@ def probe_verdict(evidence) -> dict:
             "duration_ratio": ratio,
             "duration_ratio_normalized": normalized,
             "expected_ratio": expected_ratio,
+            "trim_accepted": trim_accepted,
             "retime_factor": factor,
             "retime_required": bool(
-                passed and (float(expected_ratio) != 1.0
-                            or not duration_ratio_within_tolerance(
-                                normalized)))}
+                passed and not trim_accepted
+                and (float(expected_ratio) != 1.0
+                     or not duration_ratio_within_tolerance(
+                         normalized)))}
 
 
 class RecordingVariantSelector:
@@ -1369,24 +1439,42 @@ DEFAULT_CAPTURE_WINDOW_TITLE = "League of Legends (TM) Client"
 
 def external_capture_args(ffmpeg, dst, seconds, *,
                           window_title=None, fps=60,
-                          encode_args=None):
-    """FFmpeg gdigrab window-capture argv (本命 variant).
+                          encode_args=None,
+                          backend="gdigrab",
+                          output_idx=0):
+    """FFmpeg external-capture argv (本命 variant, fix70).
 
     Replay API does camera only (sequence bulk); filming is
-    external: gdigrab at 60fps, NVENC encode when
-    ``encode_args`` is given (media.nvenc_cq_encode_args),
-    libx264 otherwise.  Output is scaled to 1920x1080 (the
-    window may include borders) and capped at ``seconds``
-    by -t; the caller also stops it gracefully."""
-    title = window_title or DEFAULT_CAPTURE_WINDOW_TITLE
+    external.  ``backend="ddagrab"`` (本命): DXGI Desktop
+    Duplication via the lavfi ddagrab filter (ffmpeg 6+,
+    GPU-direct, no CPU copy), hwdownload to system memory,
+    scaled to 1920x1080.  ``backend="gdigrab"``: window
+    title capture (fallback; also the pre-fix70 default so
+    existing callers/tests keep their argv).  NVENC encode
+    when ``encode_args`` is given, libx264 otherwise.
+    Capped at ``seconds`` by -t; caller stops gracefully.
+    Game audio is NOT in this argv: stock ffmpeg has no
+    WASAPI loopback source (Qwen's wasapi=loopback=1 does
+    not exist), so audio is recorded separately -- see
+    start_game_audio_capture()."""
     args = [str(ffmpeg), "-hide_banner", "-v", "error",
-            "-nostdin", "-y",
-            "-f", "gdigrab", "-framerate", str(int(fps)),
-            "-draw_mouse", "0",
-            "-i", f"title={title}",
-            "-an", "-t", f"{float(seconds):.3f}",
-            "-vf", "scale=1920:1080:flags=lanczos",
-            "-fps_mode", "passthrough"]
+            "-nostdin", "-y"]
+    if backend == "ddagrab":
+        args += ["-f", "lavfi", "-i",
+                 f"ddagrab=output_idx={int(output_idx)}"
+                 f":framerate={int(fps)}:dup_frames=0",
+                 "-an", "-t", f"{float(seconds):.3f}",
+                 "-vf", "hwdownload,format=bgra,"
+                        "scale=1920:1080:flags=lanczos",
+                 "-fps_mode", "passthrough"]
+    else:
+        title = window_title or DEFAULT_CAPTURE_WINDOW_TITLE
+        args += ["-f", "gdigrab", "-framerate", str(int(fps)),
+                 "-draw_mouse", "0",
+                 "-i", f"title={title}",
+                 "-an", "-t", f"{float(seconds):.3f}",
+                 "-vf", "scale=1920:1080:flags=lanczos",
+                 "-fps_mode", "passthrough"]
     if encode_args:
         args += [str(a) for a in encode_args]
     else:
@@ -1395,23 +1483,317 @@ def external_capture_args(ffmpeg, dst, seconds, *,
     return args + [str(dst)]
 
 
+#: dshow device-name fragments that carry desktop/game
+#: audio (loopback), best first.  A plain microphone is
+#: never chosen -- that would record the room, not the game.
+_GAME_AUDIO_DEVICE_HINTS = (
+    "ステレオ ミキサー", "stereo mix",
+    "デスクトップ オーディオ", "desktop audio",
+    "cable output", "loopback", "what u hear",
+    "仮想オーディオ", "virtual-audio", "virtual audio",
+)
+
+
+def parse_dshow_audio_devices(stderr_text):
+    """Audio device names from `ffmpeg -list_devices` output.
+
+    Pure parse of the dshow listing: names on lines under
+    the audio section, in listing order, de-duplicated."""
+    import re as _re
+    devices = []
+    in_audio = False
+    for line in (stderr_text or "").splitlines():
+        low = line.lower()
+        if "directshow audio devices" in low:
+            in_audio = True
+            continue
+        if "directshow video devices" in low:
+            in_audio = False
+            continue
+        if not in_audio:
+            continue
+        match = _re.search(r'"([^"]+)"', line)
+        if match and "alternative name" not in low:
+            name = match.group(1).strip()
+            if name and name not in devices:
+                devices.append(name)
+    return devices
+
+
+def choose_game_audio_device(devices, override=None):
+    """Pick a loopback dshow device, or None (pure).
+
+    ``override`` (MONTAGE_GAME_AUDIO_DEVICE) wins verbatim;
+    otherwise the first device matching a loopback hint in
+    hint order.  No hint match -> None: never guess a
+    microphone."""
+    if override:
+        return str(override)
+    lowered = [(str(d), str(d).lower()) for d in (devices or [])]
+    for hint in _GAME_AUDIO_DEVICE_HINTS:
+        for name, low in lowered:
+            if hint in low:
+                return name
+    return None
+
+
+class _WasapiLoopbackRecorder:
+    """PyAudioWPatch WASAPI-loopback WAV recorder (fix70).
+
+    Records the default render endpoint (what the game
+    plays) in a thread.  ``module`` is injectable for
+    tests; the real import is pyaudiowpatch (optional --
+    absence is a recorded fallback, never a failure)."""
+
+    def __init__(self, dst, module):
+        self.dst = str(dst)
+        self._module = module
+        self._pa = None
+        self._stream = None
+        self._thread = None
+        self._stop = None
+        self._frames = []
+        self.channels = 2
+        self.rate = 48000
+        self.device_name = None
+
+    def start(self):
+        import threading as _threading
+        pa = self._module.PyAudio()
+        self._pa = pa
+        try:
+            device = pa.get_default_wasapi_loopback()
+        except Exception:
+            # Older PyAudioWPatch: find a loopback device.
+            device = None
+            wasapi = pa.get_host_api_info_by_type(
+                self._module.paWASAPI)
+            default_out = pa.get_device_info_by_index(
+                wasapi["defaultOutputDevice"])
+            for i in range(pa.get_device_count()):
+                cand = pa.get_device_info_by_index(i)
+                if cand.get("isLoopbackDevice") and \
+                        default_out["name"] in cand["name"]:
+                    device = cand
+                    break
+            if device is None:
+                raise RuntimeError(
+                    "WASAPIループバックデバイスがありません")
+        self.device_name = device.get("name")
+        self.channels = max(
+            1, int(device.get("maxInputChannels") or 2))
+        self.rate = int(device.get("defaultSampleRate")
+                        or 48000)
+        self._stream = pa.open(
+            format=self._module.paInt16,
+            channels=self.channels, rate=self.rate,
+            input=True, input_device_index=device["index"],
+            frames_per_buffer=1024)
+        self._stop = _threading.Event()
+
+        def _pump():
+            while not self._stop.is_set():
+                try:
+                    data = self._stream.read(
+                        1024, exception_on_overflow=False)
+                except Exception:
+                    break
+                if data:
+                    self._frames.append(data)
+
+        self._thread = _threading.Thread(
+            target=_pump, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        """Stop and write the WAV; returns byte count."""
+        import wave as _wave
+        if self._stop is not None:
+            self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        try:
+            if self._stream is not None:
+                self._stream.stop_stream()
+                self._stream.close()
+        except Exception:
+            pass
+        try:
+            if self._pa is not None:
+                self._pa.terminate()
+        except Exception:
+            pass
+        payload = b"".join(self._frames)
+        with _wave.open(self.dst, "wb") as writer:
+            writer.setnchannels(self.channels)
+            writer.setsampwidth(2)
+            writer.setframerate(self.rate)
+            writer.writeframes(payload)
+        return len(payload)
+
+
+def start_game_audio_capture(ffmpeg, dst, *, env=None,
+                             popen=None, runner=None,
+                             audio_module=None):
+    """Start separate game-audio recording; never raises.
+
+    Order: PyAudioWPatch WASAPI loopback (no OBS, no
+    virtual cable) -> dshow loopback device auto-detected
+    from `ffmpeg -list_devices` -> none.  Returns a handle
+    dict {source, path, device, reason, _stop} where
+    ``_stop()`` finalizes the WAV and returns its byte
+    count (0 when nothing was recorded).  MONTAGE_GAME_AUDIO=0
+    disables; MONTAGE_GAME_AUDIO_DEVICE forces a dshow
+    device name.  The caller aligns the WAV by the same
+    play_offset + pre-roll trim as the video."""
+    import subprocess as _sp
+    from pathlib import Path as _Path
+    source = os.environ if env is None else env
+    handle = {"source": "none", "path": str(dst),
+              "device": None, "reason": "", "_stop": None}
+    if str(source.get("MONTAGE_GAME_AUDIO") or "") \
+            .strip().lower() in _DISABLED_VALUES:
+        handle["reason"] = "MONTAGE_GAME_AUDIO=0"
+        return handle
+    _Path(dst).parent.mkdir(parents=True, exist_ok=True)
+    module = audio_module
+    if module is None:
+        try:
+            import pyaudiowpatch as module
+        except Exception as exc:
+            handle["reason"] = (
+                f"PyAudioWPatchなし（{exc}）")
+            module = None
+    if module is not None:
+        try:
+            recorder = _WasapiLoopbackRecorder(
+                dst, module).start()
+            handle.update(
+                source="wasapi_loopback_pyaudiowpatch",
+                device=recorder.device_name, reason="")
+            handle["_stop"] = recorder.stop
+            return handle
+        except Exception as exc:
+            handle["reason"] = (
+                f"WASAPIループバック開始失敗（{exc}）")
+    # dshow fallback: auto-detect a loopback device.
+    override = source.get("MONTAGE_GAME_AUDIO_DEVICE")
+    device = choose_game_audio_device([], override)
+    if device is None and ffmpeg:
+        try:
+            proc = (runner or _sp.run)(
+                [str(ffmpeg), "-hide_banner",
+                 "-list_devices", "true", "-f", "dshow",
+                 "-i", "dummy"],
+                capture_output=True, text=True, timeout=30)
+            devices = parse_dshow_audio_devices(
+                (proc.stderr or "") + (proc.stdout or ""))
+            device = choose_game_audio_device(devices)
+            handle["dshow_devices"] = devices
+        except Exception as exc:
+            handle["reason"] = (
+                (handle["reason"] + " / " if handle["reason"]
+                 else "")
+                + f"dshowデバイス列挙失敗（{exc}）")
+    if device is None:
+        handle["reason"] = (
+            (handle["reason"] + " / " if handle["reason"]
+             else "")
+            + "ループバック音声デバイスが見つかりません")
+        return handle
+    args = [str(ffmpeg), "-hide_banner", "-v", "error",
+            "-nostdin", "-y",
+            "-f", "dshow", "-i", f"audio={device}",
+            "-vn", "-ac", "2", "-ar", "48000",
+            "-c:a", "pcm_s16le", str(dst)]
+    try:
+        proc = (popen or _sp.Popen)(
+            args, stdin=_sp.PIPE, stdout=_sp.DEVNULL,
+            stderr=_sp.PIPE)
+    except Exception as exc:
+        handle["reason"] = (
+            (handle["reason"] + " / " if handle["reason"]
+             else "") + f"dshow音声開始失敗（{exc}）")
+        return handle
+
+    def _stop_dshow():
+        try:
+            proc.communicate(input=b"q", timeout=15)
+        except Exception:
+            try:
+                proc.kill()
+                proc.communicate()
+            except Exception:
+                pass
+        try:
+            return _Path(dst).stat().st_size
+        except OSError:
+            return 0
+
+    handle.update(source="dshow_loopback", device=device,
+                  reason="")
+    handle["_stop"] = _stop_dshow
+    return handle
+
+
+def extract_audio_segment(ffmpeg, src, dst, start, seconds, *,
+                          tempo=1.0, runner=None):
+    """Trim [start, start+seconds] of a WAV to dst (48kHz).
+
+    ``tempo`` >1 speeds audio up (atempo) to follow a
+    retimed video; 1.0 is a plain trim.  Raises
+    GameRecordingError on failure -- the caller falls back
+    to dor/silence audio and records the reason."""
+    import subprocess as _sp
+    filters = []
+    if tempo and abs(float(tempo) - 1.0) > 1e-6:
+        # atempo accepts 0.5-100 per instance in modern
+        # ffmpeg; our factors are near 1.0 by construction.
+        filters.append(f"atempo={float(tempo):.6f}")
+    args = [str(ffmpeg), "-hide_banner", "-v", "error",
+            "-nostdin", "-y",
+            "-ss", f"{max(0.0, float(start)):.6f}",
+            "-i", str(src),
+            "-t", f"{float(seconds):.6f}", "-vn"]
+    if filters:
+        args += ["-af", ",".join(filters)]
+    args += ["-ac", "2", "-ar", "48000",
+             "-c:a", "pcm_s16le", str(dst)]
+    proc = (runner or _sp.run)(
+        args, capture_output=True, text=True, timeout=300)
+    if proc.returncode:
+        raise GameRecordingError(
+            "ゲーム音の切り出しに失敗しました: "
+            + (proc.stderr or "")[-300:])
+    return str(dst)
+
+
 def record_external_capture(api, ffmpeg, dst, start, end, *,
                             stop=None, progress=None,
                             env=None, popen=None,
                             sleep=time.sleep,
                             clock=time.monotonic,
-                            startup_seconds=0.3):
-    """Film [start, end] by external FFmpeg window capture.
+                            startup_seconds=0.3,
+                            backend="ddagrab",
+                            game_audio=True,
+                            audio_starter=None):
+    """Film [start, end] by external FFmpeg capture (fix70).
 
     The caller has already POSTed the sequence in bulk
     (camera control only, no per-frame sends).  Here:
     game.cfg FrameCap=60/VSync off (backup, restored after),
-    seek to ``start`` paused, start gdigrab+NVENC, play at
-    1x, capture the window length, stop gracefully, pause.
+    seek to ``start`` paused, start ddagrab+NVENC and the
+    separate game-audio recording, play at 1x, capture the
+    window length, stop gracefully, pause.  ddagrab failing
+    to start (old ffmpeg / no DXGI) retries once with
+    gdigrab window capture from the same seek point.
     Returns diagnostics including ``play_offset_seconds``
-    (wall time from capture start to play, for trim sync).
-    Raises GameRecordingError on any failure; cfg and
-    playback state are restored either way."""
+    (wall time from capture start to play, for trim sync),
+    ``capture_backend`` actually used, and ``game_audio``
+    {source, path, device, reason, bytes}.  Raises
+    GameRecordingError on any failure; cfg and playback
+    state are restored either way.  No OBS."""
     import subprocess as _sp
     from pathlib import Path as _Path
     progress = progress or (lambda _s: None)
@@ -1421,7 +1803,12 @@ def record_external_capture(api, ffmpeg, dst, start, end, *,
         raise GameRecordingError(
             f"外部キャプチャ区間が不正です: {start}..{end}")
     _Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    diag = {"capture_method": "external_ffmpeg_gdigrab",
+    backend = (source.get("MONTAGE_CAPTURE_BACKEND")
+               or backend or "ddagrab").strip().lower()
+    if backend not in ("ddagrab", "gdigrab"):
+        backend = "ddagrab"
+    diag = {"capture_method": f"external_ffmpeg_{backend}",
+            "capture_backend": backend,
             "camera_control": "replay_api_sequence_bulk",
             "expected_seconds": duration,
             "output": str(dst)}
@@ -1459,19 +1846,30 @@ def record_external_capture(api, ffmpeg, dst, start, end, *,
     title = (source.get("MONTAGE_CAPTURE_WINDOW_TITLE")
              or DEFAULT_CAPTURE_WINDOW_TITLE)
     diag["window_title"] = title
-    args = external_capture_args(
-        ffmpeg, dst, duration + startup_seconds + 1.0,
-        window_title=title, encode_args=encode_args)
-    diag["capture_args"] = args
-    proc = None
-    try:
-        seek = getattr(api, "seek", None)
+    audio_dst = str(_Path(dst).with_name(
+        _Path(dst).stem + "-game-audio.wav"))
+    diag["game_audio"] = {"source": "none",
+                          "path": audio_dst,
+                          "device": None,
+                          "reason": "not started"}
+    seek = getattr(api, "seek", None)
+    play = getattr(api, "set_playback", None)
+
+    def attempt(use_backend):
+        """One capture attempt; returns (proc, started, play_at)."""
+        args = external_capture_args(
+            ffmpeg, dst, duration + startup_seconds + 1.0,
+            window_title=title, encode_args=encode_args,
+            backend=use_backend)
+        diag["capture_args"] = args
+        diag["capture_backend"] = use_backend
+        diag["capture_method"] = (
+            f"external_ffmpeg_{use_backend}")
         if callable(seek):
             seek(float(start))
-        play = getattr(api, "set_playback", None)
         if callable(play):
             play(paused=True, speed=1.0)
-        progress("外部FFmpegキャプチャ（gdigrab+NVENC）で"
+        progress(f"外部FFmpegキャプチャ（{use_backend}+NVENC）で"
                  f"撮影します（{duration:.1f}秒、"
                  "カメラはsequence一括）")
         capture_started = clock()
@@ -1488,8 +1886,37 @@ def record_external_capture(api, ffmpeg, dst, start, end, *,
             except Exception:
                 pass
             raise GameRecordingError(
-                "外部キャプチャを開始できませんでした: "
-                + err, diagnostics=diag)
+                f"外部キャプチャ（{use_backend}）を"
+                "開始できませんでした: " + err,
+                diagnostics=diag)
+        return proc, capture_started
+
+    proc = None
+    audio_handle = None
+    try:
+        try:
+            proc, capture_started = attempt(backend)
+        except GameRecordingError:
+            if backend != "ddagrab":
+                raise
+            # ddagrab unavailable (ffmpeg <6 / DXGI):
+            # one gdigrab retry from the same seek point.
+            diag["capture_fallback"] = (
+                "ddagrab start failed; gdigrab retry")
+            progress("ddagrabを開始できなかったため"
+                     "gdigrabで撮り直します")
+            proc, capture_started = attempt("gdigrab")
+        if game_audio:
+            starter = audio_starter or start_game_audio_capture
+            audio_handle = starter(
+                ffmpeg, audio_dst, env=source)
+            diag["game_audio"] = {
+                k: v for k, v in audio_handle.items()
+                if not k.startswith("_")}
+            if audio_handle.get("source") == "none":
+                progress("ゲーム音は録れませんでした"
+                         f"（{audio_handle.get('reason')}）。"
+                         "映像のみで続けます")
         play_started = clock()
         if callable(play):
             play(paused=False, speed=1.0)
@@ -1513,6 +1940,14 @@ def record_external_capture(api, ffmpeg, dst, start, end, *,
         except Exception:
             proc.kill()
             proc.communicate()
+        if audio_handle is not None \
+                and callable(audio_handle.get("_stop")):
+            try:
+                diag["game_audio"]["bytes"] = \
+                    audio_handle["_stop"]()
+            except Exception as exc:
+                diag["game_audio"]["stop_error"] = str(exc)
+            audio_handle = None
         if not _Path(dst).is_file() \
                 or _Path(dst).stat().st_size <= 0:
             raise GameRecordingError(
@@ -1528,6 +1963,12 @@ def record_external_capture(api, ffmpeg, dst, start, end, *,
             f"外部キャプチャ失敗: {exc}",
             diagnostics=diag) from exc
     finally:
+        if audio_handle is not None \
+                and callable(audio_handle.get("_stop")):
+            try:
+                audio_handle["_stop"]()
+            except Exception:
+                pass
         if proc is not None and proc.poll() is None:
             try:
                 proc.kill()
@@ -1906,7 +2347,8 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
                          fps=60, width=1920, height=1080,
                          runner=None,
                          measure_frame_intervals=False,
-                         expected_ratio=1.0):
+                         expected_ratio=1.0,
+                         trim_accept=False):
     """ffprobe evidence for a game-recorded file, or raise.
 
     Returns evidence when the file really is a full-size
@@ -2099,7 +2541,23 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"ゲーム側録画の解像度が違います: {w}x{h}"
             f"（期待 {width}x{height}）。{detail}",
             evidence=evidence)
-    if not evidence["duration_ratio_acceptable"]:
+    # fix70: external capture over-long tail (ratio 1.32
+    # measured) is trimmed, not retimed/discarded, when
+    # frames suffice.  Game-side takes never trim-accept:
+    # their over-long shape is the stretched-take defect.
+    evidence["trim_accepted"] = bool(
+        trim_accept
+        and not evidence["duration_ratio_acceptable"]
+        and trim_acceptable(
+            evidence["duration_ratio_normalized"],
+            frames, expected))
+    if evidence["trim_accepted"]:
+        evidence["trim_basis"] = (
+            "external_capture_tail_excess_trim_"
+            "offset_corrected")
+        evidence["retime_factor"] = 1.0
+    if not evidence["duration_ratio_acceptable"] \
+            and not evidence["trim_accepted"]:
         # fix64/fix69 root-cause gate: outside [0.70, 1.15]
         # discard, do not retime.  The caller tries the next
         # variant, then conventional filming.
@@ -2129,8 +2587,9 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"{MIN_EFFECTIVE_FPS:.0f}fps以上、"
             f"{PREFERRED_EFFECTIVE_FPS:.0f}fps以上が望ましい）。"
             f"{detail}", evidence=evidence)
-    if expected_ratio != 1.0 or not evidence[
-            "duration_ratio_within_tolerance"]:
+    if not evidence.get("trim_accepted") and (
+            expected_ratio != 1.0 or not evidence[
+                "duration_ratio_within_tolerance"]):
         # fix69: normalized ratio in [0.70, 1.15] but outside
         # +/-2% (or variant E at 0.5x speed) -- accepted;
         # convert retimes by 1/raw_ratio so the take lands on
@@ -2706,6 +3165,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
             entry["codec_fallback"] = diag.get("codec_fallback")
             entry["frame_cap"] = diag.get("frame_cap")
             entry["capture_method"] = diag.get("capture_method")
+            entry["capture_backend"] = diag.get(
+                "capture_backend")
+            entry["game_audio"] = diag.get("game_audio")
             entry["play_offset_seconds"] = diag.get(
                 "play_offset_seconds")
             entry["status"] = "recorded"
@@ -2736,7 +3198,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                     height=experiment.get("height") or 1080,
                     expected_ratio=experiment.get(
                         "expected_ratio") or 1.0,
-                    measure_frame_intervals=True)
+                    measure_frame_intervals=True,
+                    trim_accept=bool(
+                        experiment.get("external_capture")))
                 entry["probe"] = evidence
                 entry["status"] = "probe_passed"
             except GameRecordingProbeError as exc:
@@ -2807,7 +3271,8 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
         "summary_ja": (
             "撮影バリアント（本命外部キャプチャ+A〜D+F）の"
             "比較です。合格は正規化長さ比"
-            "0.70〜1.15かつ実効30fps以上（50fps以上が望ましい、"
+            "0.70〜1.15（外部キャプチャの長尺は余分トリムで採用可）"
+            "かつ実効30fps以上（50fps以上が望ましい、"
             "長さ比が1.00±0.02の外はretimeで期待尺に合わせます）。"
             f"probe合格：{passed or 'なし'}。"
             + (f"最良：{best['name']}"

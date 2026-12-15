@@ -71,7 +71,10 @@ EVENT_SYNC_CORRECTION_MAX=1.0
 #   effective fps <30) discarded at probe; inside the band a
 #   setpts retime restores the expected duration (fix69).
 #   camera-solve qa_failed, buried-dark, duplicate
-#   >5%, freeze run >=20, flicker (median/jump excess), and
+#   (fix70: judged by effective fps -- a 46-50fps take with
+#   18-23% duplicates beats the 31-33% conventional fallback
+#   and is accepted; below 40 effective fps it rejects),
+#   freeze run >=20, flicker (median/jump excess), and
 #   glitches unrepairable/remaining all raise PlanError and
 #   the shot falls back to conventional filming.  Glitch
 #   repair is insurance only, by neighbour replacement
@@ -162,12 +165,20 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
                 "QA不合格のためこのテイクは採用せず、"
                 "従来方式で撮り直します")
     if strict:
+        # fix70: duplicate judged by effective fps, not the
+        # old 5% ratio -- 10:04 PC game-side/external takes
+        # at 46-50 effective fps (18-23% duplicates) were
+        # discarded for 31-33% conventional filming, which
+        # is strictly jerkier.  Accept >=40 effective fps;
+        # below that (or unmeasured over the 5% target)
+        # still rejects.  Freeze/dark/flicker unchanged.
         dup=pre_duplicate.get("duplicate_ratio")
-        if dup is not None and dup>TAKE_DUPLICATE_RATIO_MAX:
+        eff=pre_duplicate.get("effective_fps")
+        if dup is not None and dup>TAKE_DUPLICATE_RATIO_MAX \
+                and not (eff is not None and eff>=40):
             raise PlanError(
-                f"{label}重複フレーム過多（{dup:.0%}、許容"
-                f"{TAKE_DUPLICATE_RATIO_MAX:.0%}、実効約"
-                f"{pre_duplicate.get('effective_fps')}fps）。"
+                f"{label}重複フレーム過多（{dup:.0%}、"
+                f"実効約{eff}fps、許容は実効40fps以上）。"
                 "QA不合格のためこのテイクは採用せず、"
                 "従来方式へ切り替えます")
         freeze=pre_duplicate.get("duplicate_longest_run")
@@ -266,7 +277,9 @@ def _accept_defect_warnings(info,shot_id,progress,
         dup_qa=info.get("duplicate_qa") or {}
         dup=dup_qa.get("duplicate_ratio")
         freeze=dup_qa.get("duplicate_longest_run")
-        if (dup is not None and dup>0.05) or \
+        eff=dup_qa.get("effective_fps")
+        if (dup is not None and dup>0.05
+                and not (eff is not None and eff>=40)) or \
                 (freeze is not None and freeze>=20) or \
                 (info.get("dark_qa") or {}).get("buried_dark"):
             raise PlanError(
@@ -1433,6 +1446,55 @@ def _write_game_take_wav(wav,seconds,ffmpeg,recording,sync,
             "reason":reason}
 
 
+def _write_take_audio(wav,seconds,ffmpeg,recording,sync,
+                      match_start,progress,*,diag=None,
+                      external=False,pre_roll=0.0,
+                      retime_factor=None):
+    """Take WAV, game audio first (fix70 ddagrab-centred).
+
+    External capture records game audio separately
+    (WASAPI loopback / dshow, see
+    game_recording.start_game_audio_capture); when that
+    WAV exists it is trimmed by the same offset as the
+    video (play_offset + pre-roll) and tempo-matched to a
+    retimed video, so the take carries real game sound
+    for the renderer's gated game-audio mix.  Any failure
+    falls back to the dor.gg extract / silence path with
+    the reason recorded -- never silent."""
+    game_audio=(diag or {}).get("game_audio") or {}
+    src=game_audio.get("path")
+    if external and src and game_audio.get("source") not in (
+            None,"none") and Path(src).is_file() \
+            and Path(src).stat().st_size>44:
+        try:
+            from .game_recording import extract_audio_segment
+            offset=float((diag or {}).get(
+                "play_offset_seconds") or 0.0)+float(pre_roll)
+            factor=float(retime_factor or 1.0)
+            # Video timestamps scale by factor; audio must
+            # scale the same way (atempo = 1/factor).
+            tempo=(1.0/factor if factor>0 else 1.0)
+            extract_audio_segment(
+                ffmpeg,src,wav,offset,seconds,tempo=tempo)
+            with wave.open(str(wav),"rb") as reader:
+                got=reader.getnframes()/reader.getframerate()
+            if got>=float(seconds)-0.10:
+                return {"source":"external_capture_game_audio",
+                        "capture_source":game_audio.get("source"),
+                        "device":game_audio.get("device"),
+                        "seconds":round(got,6),
+                        "offset_seconds":round(offset,6),
+                        "tempo":round(tempo,6)}
+            raise PlanError(
+                f"ゲーム音が短すぎます（{got:.2f}秒）")
+        except Exception as exc:
+            progress("ゲーム音を切り出せなかったため"
+                     f"録画音声/無音で補います（理由：{exc}）")
+    return _write_game_take_wav(
+        wav,seconds,ffmpeg,recording,sync,match_start,
+        progress)
+
+
 def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
                         audio_info,progress):
     """QA info for a converted game-recorded take (fix51).
@@ -1519,7 +1581,7 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "duration_overhead_seconds":round(measured_seconds-d,6),
             "native_audio_seconds":audio_seconds,
             "native_audio_rate":rate,"native_audio_offset":0.0,
-            "native_audio":"GAME_RECORDING_NO_AUDIO_FALLBACK",
+            "native_audio":("EXTERNAL_CAPTURE_GAME_AUDIO" if (audio_info or {}).get("source")=="external_capture_game_audio" else "GAME_RECORDING_NO_AUDIO_FALLBACK"),
             "audio_fallback":audio_info,
             "visual_subject_qa":"NOT_RUN",
             "camera_diagnostics":None,
@@ -1644,7 +1706,8 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
             width=experiment.get("width") or 1920,
             height=experiment.get("height") or 1080,
             expected_ratio=expected_ratio,
-            measure_frame_intervals=True)
+            measure_frame_intervals=True,
+            trim_accept=external)
         evidence["preroll_seconds"]=pre_roll
         evidence["postroll_seconds"]=post_roll
         evidence["shot_expected_seconds"]=expected
@@ -1668,7 +1731,8 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
         normalized=evidence.get("duration_ratio_normalized")
         if normalized is None and ratio is not None:
             normalized=float(ratio)/float(expected_ratio)
-        if not duration_ratio_acceptable(normalized):
+        if not duration_ratio_acceptable(normalized) \
+                and not evidence.get("trim_accepted"):
             exc=PlanError(
                 "ゲーム側録画の長さが違います"
                 "（duration_ratio異常）: duration比="
@@ -1709,9 +1773,11 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
                               else None),
                 diagnostics=convert_diag)
             audio_future=pool.submit(
-                _write_game_take_wav,raw.with_suffix(".wav"),
+                _write_take_audio,raw.with_suffix(".wav"),
                 expected,ffmpeg,recording,sync,req.start,
-                progress)
+                progress,diag=diag,external=external,
+                pre_roll=pre_roll,
+                retime_factor=retime_factor)
             convert_future.result()
             audio_info=audio_future.result()
         timings["convert_audio_parallel_seconds"]=round(
@@ -1784,6 +1850,13 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
                 codec_fallback=(diag or {}).get(
                     "codec_fallback"),
                 frame_cap=(diag or {}).get("frame_cap"),
+                capture_backend=(diag or {}).get(
+                    "capture_backend"),
+                capture_fallback=(diag or {}).get(
+                    "capture_fallback"),
+                game_audio=(diag or {}).get("game_audio"),
+                trim_accepted=bool(
+                    evidence.get("trim_accepted")),
                 duplicate_target_ratio=info.get(
                     "duplicate_target_ratio"),
                 duplicate_within_target=info.get(
@@ -1801,6 +1874,13 @@ def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
     except OSError:
         pass
     dup=(info.get("duplicate_qa") or {}).get("duplicate_ratio")
+    if evidence.get("trim_accepted"):
+        progress(f"{req.shot_id}：外部キャプチャの長さの比が"
+                 f"{evidence.get('duration_ratio')}倍のため、"
+                 "余分をカットして使います"
+                 f"（実測{evidence.get('duration')}秒/"
+                 f"{evidence.get('frames')}フレーム、"
+                 f"実効{evidence.get('effective_fps'):.1f}fps）")
     if evidence.get("retime_required"):
         progress(f"{req.shot_id}：ゲーム側録画の長さの比が"
                  f"{evidence.get('duration_ratio')}倍"
@@ -1825,8 +1905,10 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
                       shot=None,variant_selector=None):
     """fix68: try recording variants on this shot in order.
 
-    本命) external FFmpeg gdigrab+NVENC capture, Replay API
-       camera only (sequence bulk), FrameCap=60 (Qwen/Aimin;
+    本命) external FFmpeg ddagrab+NVENC capture + separate
+       game-audio recording (WASAPI loopback), Replay API
+       camera only (sequence bulk), FrameCap=60 (Qwen/Aimin
+       fix70; gdigrab is the in-variant fallback, OBS unused,
        half-speed recording rejected by Aimin)
     A) no framesPerSecond + enforce=false + lossless=false
     B) fps60, C) fps30 (lossless=false fixed, Gemini)
@@ -1837,8 +1919,9 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     0.75s pre/post-roll trimmed after retime.
 
     Probe pass = duration_ratio in [0.70, 1.15] (retimed
-    by 1/ratio to the expected duration, fix69) and
-    effective fps >=30; >=50 is preferred and the best
+    by 1/ratio to the expected duration, fix69), or an
+    over-long external take trimmed of its excess tail
+    (fix70), and effective fps >=30; >=50 is preferred and the best
     passing take is the highest effective fps.  During
     initial selection
     a 30-50 pass is kept as a candidate while the remaining
