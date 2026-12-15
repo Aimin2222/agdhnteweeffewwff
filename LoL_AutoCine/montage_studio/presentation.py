@@ -627,7 +627,11 @@ def impact_filter_fragments(impact, event_times=(),
     # fix76: chromatic aberration at the peak only (narrow
     # gate around each moment, small shift scaled to width).
     if zoom > 0.001:
-        px = max(2, min(5, round(zoom * 45 * int(size[0]) / 1920)))
+        # fix82 skillshot emphasis: AA/skill moments get one
+        # extra px of peak chromatic aberration (cap unchanged,
+        # same narrow gate -- no wider window, no text).
+        px = max(2, min(5, round(zoom * 45 * int(size[0]) / 1920)
+                        + (1 if impact["aa_moments"] else 0)))
         narrow = "+".join(
             f"between(t,{max(0.0, centre - half * 0.45):.4f},"
             f"{centre + half * 0.45:.4f})"
@@ -1022,6 +1026,25 @@ def _beat_period_seconds(beat_frames, bpm):
     return None
 
 
+def beat_phase_seconds(beat_frames, target_frame, period):
+    """fix82: true music-grid phase of a frame, in [0, period).
+
+    Seconds since the preceding beat (extrapolated by whole
+    periods when the target sits outside the measured grid).
+    The old phase was shot-local anchor % period, which says
+    nothing about where the kill sits on the music.  None when
+    no usable grid/period -- callers keep the neutral fallback,
+    never a guessed phase.
+    """
+    frames = sorted(int(f) for f in beat_frames or ()
+                    if isinstance(f, int)
+                    and not isinstance(f, bool))
+    if not frames or not period or not 0.25 <= period <= 2.0:
+        return None
+    offset = (int(target_frame) - frames[0]) / FPS
+    return round(offset % period, 4)
+
+
 def judge_slow_motion(*, tier, energy, motion, bpm, beat_frames=(),
                       downbeat_frames=(), kill_output_frame=None,
                       kill_count=0, pre_seconds=0.0, post_seconds=0.0,
@@ -1404,6 +1427,16 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # in the shot are not slowed) and gets the deepest dip.
     highlight = bool(row.get("is_final") or row.get("multi_kill")
                      or len(kill_frames) >= 2)
+    # fix82 skillshot emphasis: planner AA/skill intervals are
+    # the skill-action signal (no skillshot flag exists in the
+    # event data).  Their presence deepens the slow dip a step
+    # and lifts the impact table below; DeepSeek's SKILLSHOT /
+    # multi-kill text and step flashes are NOT adopted (kill
+    # text abolished, steps flicker).
+    aa_source = aa_intervals if aa_intervals is not None \
+        else shot.get("aa_intervals")
+    skill_action = bool(normalize_aa_intervals(
+        aa_source, n_frames / FPS))
     if highlight and kill_frames:
         ramp_at = kill_frames[-1]
     elif kill_frames:
@@ -1425,6 +1458,10 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         min_speed = _clamp(float(ai_slow_min_speed), 0.40, 0.80)
     if highlight:
         min_speed = min(min_speed, 0.45)
+    elif skill_action:
+        # DeepSeek proposed 0.42; 0.50 keeps the skill readable
+        # inside the established 0.40-0.80 slow bounds.
+        min_speed = min(min_speed, 0.50)
     judgment = judge_slow_motion(
         tier=tier, energy=energy, motion=motion, bpm=row.get("bpm"),
         beat_frames=beat_frames, downbeat_frames=downbeat_frames,
@@ -1565,9 +1602,14 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     if zoom > 0.001 and kill_frames:
         if not period or not 0.25 <= period <= 2.0:
             period = 0.5
+        phase = beat_phase_seconds(
+            beat_frames,
+            int(shot["output_start"]) + anchor_frame, period)
+        if phase is None:
+            phase = round((anchor_frame / FPS) % period, 4)
         pres["beat_motion"] = {
             "period": round(period, 4),
-            "phase": round((anchor_frame / FPS) % period, 4),
+            "phase": phase,
             "zoom": round(min(0.05, zoom), 4),
             "shake_px": 0.0,
         }
@@ -1579,9 +1621,10 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
     # uses it INSTEAD of the beat_motion Gaussian zoom, the
     # accent brightness pulse and the glow step pulse, so the
     # moment gets one coherent hill instead of stacked pulses.
-    aa_source = aa_intervals if aa_intervals is not None \
-        else shot.get("aa_intervals")
-    impact = build_impact(tier, highlight=highlight,
+    impact = build_impact(
+        tier,
+        highlight=highlight or (skill_action
+                                and tier in ("medium", "hot")),
                           aa_intervals=aa_source,
                           duration_seconds=n_frames / FPS)
     if impact and isinstance(ai_punch, (int, float)) \

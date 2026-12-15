@@ -2460,6 +2460,54 @@ def _audio_fade_filter(plan):
 
 
 
+# fix82 beat pulse (DeepSeek): a smooth raised-cosine brightness
+# hill on STRONG beats only, applied once in the unified assemble
+# encode.  DeepSeek's between() step + rgbashift gate is NOT
+# adopted (hard ON/OFF flickers and the CA gate ghosts); amplitude
+# 0.02 / half-width 0.07s keeps it punctuation, not strobe.
+# MONTAGE_BEAT_PULSE=0 disables.  No extra encode: it rides the
+# existing full re-encode, so mosaic risk does not grow.
+BEAT_PULSE_AMPLITUDE=0.02
+BEAT_PULSE_HALF_SECONDS=0.07
+BEAT_PULSE_MIN_GAP_SECONDS=0.8
+BEAT_PULSE_MAX=64
+
+
+def _beat_pulse_parts(current_v,plan):
+    """(parts, label): eq pulse on strong beats, or ([], current)."""
+    if os.environ.get("MONTAGE_BEAT_PULSE")=="0":
+        return [],current_v
+    if not isinstance(plan,dict):
+        return [],current_v
+    frames=plan.get("strong_beat_frames") or plan.get("downbeat_frames") or []
+    duration=plan.get("duration_frames")
+    beats=[]
+    for f in frames:
+        if type(f) is not int or f<=0:
+            continue
+        if type(duration) is int and f>=duration:
+            continue
+        t=f/FPS
+        if beats and t-beats[-1]<BEAT_PULSE_MIN_GAP_SECONDS:
+            continue
+        beats.append(t)
+        if len(beats)>=BEAT_PULSE_MAX:
+            break
+    if not beats:
+        return [],current_v
+    half=BEAT_PULSE_HALF_SECONDS
+    hills=[
+        f"(0.5+0.5*cos(3.14159265*clip((t-{t:.4f})/{half:.4f},-1,1)))"
+        for t in beats]
+    env=hills[0] if len(hills)==1 else "max("+",".join(hills)+")"
+    gate="+".join(f"between(t,{max(0.0,t-half):.4f},{t+half:.4f})"
+                  for t in beats)
+    part=(f"[{current_v}]eq=brightness="
+          f"'{BEAT_PULSE_AMPLITUDE:.4f}*({env})':eval=frame"
+          f":enable='{gate}'[vpulse]")
+    return [part],"vpulse"
+
+
 def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draft=False,aspect=ASPECT_HORIZONTAL,progress_fraction=None,segment_encoder=None):
     """Join rendered segments and mix the continuous music track.
 
@@ -2519,6 +2567,13 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
     # no landing dip / 800Hz lowpass), final ceiling
     # media.FINAL_LIMITER -- all inside media.audio_mix_parts.
     envelope,duck_events=_music_envelope_ducks(plan)
+    pulse_parts,_pulse_label=_beat_pulse_parts("v",plan)
+    if pulse_parts:
+        vg=vg+";"+pulse_parts[0].replace("[vpulse]","[v]")
+        # eq output must keep the [v] label the map expects; the
+        # input label is also [v], so rename the graph input.
+        vg=vg.replace("setpts=PTS-STARTPTS[v];[v]eq=",
+                      "setpts=PTS-STARTPTS[vraw];[vraw]eq=",1)
     ag=";".join([
         vg,
         "[0:a]aresample=48000,aformat=channel_layouts=stereo,"
@@ -2912,6 +2967,8 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
         cumulative_frames += lengths[i]
     # fix44: no tmix inside the scene blend either (same
     # mosaic-like ghosting as the cutaway switch).
+    pulse_parts,current_v=_beat_pulse_parts(current_v,plan)
+    parts+=pulse_parts
     parts+=_game_music_mix_parts(current_a,len(segments),plan,d)
     candidate=media.prepare_candidate(root/"candidate.mp4")
     # fix35-A/fix66: follow the NVENC profile adopted upstream
