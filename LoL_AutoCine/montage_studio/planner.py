@@ -71,9 +71,10 @@ ACTION_LEAD_SECONDS = 1.2
 # chained within CHAIN_GAP_SECONDS are one continuous scene
 # (one shot), not separate cuts that replay the same fight.
 TARGET_DURATION_SECONDS = (25.0, 30.0)
-# fix72 (Qwen/Aimin): kill-only framing was too tight; show
-# 2.0s before / 1.5s after the kill by default.
-STANDARD_PRE_SECONDS = 2.0
+# fix72: 2.0s before. fix76 (Aimin): still sudden -- show
+# 4.0s before / 1.5s after; longer shots mean fewer, better
+# kills are selected for the same 25-30s target.
+STANDARD_PRE_SECONDS = 4.0
 STANDARD_POST_SECONDS = 1.5
 CHAIN_GAP_SECONDS = 8.0
 SCENE_SCOPES = ("auto", "kill", "kill_assist")
@@ -179,15 +180,15 @@ def target_shot_seconds(roles, energy=0.5, index=0, is_finale=False):
     if is_finale:
         target = STANDARD_PRE_SECONDS + FINALE_POST_SECONDS
     elif kills >= 3:
-        target = 5.4
+        target = 7.4
     elif kills == 2:
-        target = 4.2
+        target = 6.2
     elif kills == 1:
-        target = 3.6 + 0.2 * energy  # fix75: 2.0 pre + 1.5 post + beat room
-        return round(max(3.5, min(3.9, target + cycle)), 3)
+        target = 5.6 + 0.2 * energy  # fix76: 4.0 pre + 1.5 post + beat room
+        return round(max(5.5, min(5.9, target + cycle)), 3)
     else:
-        target = 2.8  # fix72 assist scaled from 2.0/1.5 caps
-        return round(max(2.6, min(3.0, target + cycle / 2.0)), 3)
+        target = 4.2  # fix76 assist scaled from 4.0/1.5 caps
+        return round(max(4.0, min(4.4, target + cycle / 2.0)), 3)
     return round(max(2.0, min(MAX_SHOT_SECONDS, target + cycle)), 3)
 
 
@@ -1033,17 +1034,17 @@ def estimate_group_seconds(group, preferences, is_finale=False):
         raise PlanError("制作設定（Preferences）が不正です")
     kills = sum(1 for e in group if e.role == "kill")
     span = (group[-1].video_frame - group[0].video_frame) / FPS
-    # fix72: calibrated to 2.0s pre / 1.5s post standard.
+    # fix76: calibrated to 4.0s pre / 1.5s post standard.
     if is_finale and kills >= 2:
-        estimate = span + 3.5
+        estimate = span + 5.5
     elif len(group) >= 2:
-        estimate = max(3.5 if is_finale else 0.0, span + 3.2)
+        estimate = max(5.5 if is_finale else 0.0, span + 5.2)
     elif is_finale:
-        estimate = 3.5
+        estimate = 5.5
     elif kills == 1:
-        estimate = 3.4
+        estimate = 5.4
     else:
-        estimate = 2.8
+        estimate = 4.2
     return round(min(MAX_SHOT_SECONDS, estimate), 3)
 
 
@@ -1934,7 +1935,7 @@ def make_plan(events, sync: Sync, video_frames: int, beat_times, music_frames: i
                 for end in ends:
                     if end-b<min_after or end-cursor<frame(.7) or end>music_frames:continue
                     if end-cursor>MAX_SHOT_FRAMES:continue
-                    if _roles.count("kill")==1 and len(_roles)==1 and end-cursor>frame(3.9):continue  # fix75 lead-in without bloating shot
+                    if _roles.count("kill")==1 and len(_roles)==1 and end-cursor>frame(5.9):continue  # fix75 lead-in without bloating shot
                     score=(2.0*abs((end-cursor)-_target)
                            + abs(before-_before_want)
                            + 0.5*abs((end-b)-_post_want))

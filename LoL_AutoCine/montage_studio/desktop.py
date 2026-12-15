@@ -524,7 +524,7 @@ class Studio:
         # fix72 (Qwen UI): direction style + kill lead in/out.
         self.style_preset=tk.StringVar(
             value="lolnam_cinema（じゃねっとさん風）")
-        self.lead_in_sec=tk.DoubleVar(value=2.0)
+        self.lead_in_sec=tk.DoubleVar(value=4.0)
         self.lead_out_sec=tk.DoubleVar(value=1.5)
         self.game_rec_status=tk.StringVar(
             value="ゲーム側録画: 有効（フルスクリーン1920x1080推奨・"

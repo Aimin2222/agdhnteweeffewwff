@@ -251,18 +251,20 @@ IMPACT_BOOSTS = {
     # top of the base chain (eq multipliers 1+boost*env, except
     # brightness which is additive); zoom is the scale add;
     # vignette_angle is the peak FFmpeg vignette angle.
-    "quiet": {"saturation_boost": 0.16, "contrast_boost": 0.035,
-              "brightness_boost": 0.018, "zoom": 0.045,
-              "vignette_angle": 0.14, "half_width_seconds": 0.24},
-    "medium": {"saturation_boost": 0.26, "contrast_boost": 0.060,
-               "brightness_boost": 0.024, "zoom": 0.060,
-               "vignette_angle": 0.20, "half_width_seconds": 0.30},
-    "hot": {"saturation_boost": 0.34, "contrast_boost": 0.085,
-            "brightness_boost": 0.032, "zoom": 0.070,
-            "vignette_angle": 0.26, "half_width_seconds": 0.32},
-    "highlight": {"saturation_boost": 0.40, "contrast_boost": 0.105,
-                  "brightness_boost": 0.040, "zoom": 0.080,
-                  "vignette_angle": 0.30, "half_width_seconds": 0.34},
+    # fix76 (Aimin/DeepSeek): flashier skill/skin colour --
+    # stronger saturation/contrast/zoom-punch/vignette peak.
+    "quiet": {"saturation_boost": 0.22, "contrast_boost": 0.050,
+              "brightness_boost": 0.024, "zoom": 0.060,
+              "vignette_angle": 0.18, "half_width_seconds": 0.26},
+    "medium": {"saturation_boost": 0.34, "contrast_boost": 0.085,
+               "brightness_boost": 0.032, "zoom": 0.080,
+               "vignette_angle": 0.26, "half_width_seconds": 0.32},
+    "hot": {"saturation_boost": 0.44, "contrast_boost": 0.115,
+            "brightness_boost": 0.042, "zoom": 0.095,
+            "vignette_angle": 0.33, "half_width_seconds": 0.36},
+    "highlight": {"saturation_boost": 0.50, "contrast_boost": 0.140,
+                  "brightness_boost": 0.050, "zoom": 0.110,
+                  "vignette_angle": 0.38, "half_width_seconds": 0.40},
 }
 # AA (auto-attack / skill action) moments, when the planner
 # supplies their intervals, ride the same envelope at reduced
@@ -407,7 +409,7 @@ def build_impact(tier, highlight=False, aa_intervals=None,
             _clamp(table["contrast_boost"] * intensity, 0.0, 0.15), 4),
         "brightness_boost": round(
             _clamp(table["brightness_boost"] * intensity, 0.0, 0.05), 4),
-        "zoom": round(_clamp(table["zoom"] * intensity, 0.0, 0.06), 4),
+        "zoom": round(_clamp(table["zoom"] * intensity, 0.0, 0.11), 4),
         "vignette_angle": round(
             _clamp(table["vignette_angle"] * intensity, 0.0, 0.35), 4),
         "half_width_seconds": table["half_width_seconds"],
@@ -425,7 +427,7 @@ def _validate_impact(value):
     for key, hi in (("saturation_boost", 0.5),
                     ("contrast_boost", 0.15),
                     ("brightness_boost", 0.05),
-                    ("zoom", 0.06),
+                    ("zoom", 0.11),
                     ("vignette_angle", 0.35)):
         checked = number(value[key], f"インパクト {key}")
         if not 0 <= checked <= hi:
@@ -560,7 +562,7 @@ def impact_filter_fragments(impact, event_times=(),
     """
     fragments = {"envelope": "0", "eq": "", "zoom": "",
                  "vignette": "", "glow_pulse": "",
-                 "background": ""}
+                 "background": "", "chroma": ""}
     moments = impact_moments(impact, event_times, aa_intervals)
     if not moments:
         return fragments
@@ -622,6 +624,16 @@ def impact_filter_fragments(impact, event_times=(),
             f":h='{height}*(1+{zoom:.4f}*({env}))':eval=frame"
             f",setsar=1,format=yuv420p"
             f",crop={width}:{height}:x='(iw-ow)/2':y='(ih-oh)/2'")
+    # fix76: chromatic aberration at the peak only (narrow
+    # gate around each moment, small shift scaled to width).
+    if zoom > 0.001:
+        px = max(2, min(5, round(zoom * 45 * int(size[0]) / 1920)))
+        narrow = "+".join(
+            f"between(t,{max(0.0, centre - half * 0.45):.4f},"
+            f"{centre + half * 0.45:.4f})"
+            for centre, half, _w in moments)
+        fragments["chroma"] = (
+            f"rgbashift=rh={px}:bh=-{px}:enable='{narrow}'")
     angle = impact["vignette_angle"]
     if angle > 0.001:
         fragments["vignette"] = (

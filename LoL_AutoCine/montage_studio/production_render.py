@@ -1164,7 +1164,9 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 lut_path=str(_auto)
     lut=find_grade_lut(lut_path)
     if lut:
-        vf=(f"eq=contrast={1.0+.04*grade:.6f},"
+        # fix76: flashier base (saturation/contrast up) so
+        # skill/skin effects read as montage, not raw footage.
+        vf=(f"eq=contrast={1.05+.04*grade:.6f}:saturation=1.16,"
             +_lut3d_filter(lut))
     else:
         # fix56 grade (mirror of presentation.UNIFIED_GRADE;
@@ -1177,7 +1179,7 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
         # the filter is absent the selective step is skipped
         # rather than failing the whole render (the eq/curves/
         # colorbalance core still applies).
-        vf=(f"eq=contrast={1.06+.04*grade:.6f}:saturation=0.84"
+        vf=(f"eq=contrast={1.10+.04*grade:.6f}:saturation=1.02"
             ":brightness=0.015"
             ",curves=all='0/0.045 0.25/0.255 0.5/0.53 0.75/0.785 1/0.99'"
             ",colorbalance=rs=0.03:gs=-0.01:bs=-0.04"
@@ -1218,6 +1220,8 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # before the glow split, so the glow source is boosted too.
     if frag["eq"]:
         vf+=","+frag["eq"]
+    if frag.get("chroma"):
+        vf+=","+frag["chroma"]  # fix76 peak chromatic aberration
     # fix66: background desaturation (huesaturation) right
     # after the impact eq, guarded for older FFmpeg builds.
     if frag.get("background") and (ffmpeg is None or
@@ -1425,9 +1429,9 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                  f"max(0,1-(t-{t+0.9:.3f})/0.3)))'"
                  f":enable='between(t,{t:.3f},{t+1.2:.3f})'"
                  f":box=1:boxcolor=black@0.45:boxborderw=10")
-    # fix72 (Qwen): cinema bars on the opening shot only
-    # (output_start==0); MONTAGE_CINEMA_BARS=0 disables.
-    if shot.get("output_start")==0 and os.environ.get(
+    # fix76 (Aimin): cinema on every shot, unified look
+    # (landscape only; MONTAGE_CINEMA_BARS=0 disables).
+    if size[0]>=size[1] and os.environ.get(
             "MONTAGE_CINEMA_BARS","1")!="0":
         vf=apply_cinema_bars(vf,size)
     return vf

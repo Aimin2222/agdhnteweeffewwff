@@ -39,7 +39,7 @@ AUTO_DIRECTOR_FORCED = {
 
 # Filled only when absent/blank: kill lead-in/out (fix72).
 AUTO_DIRECTOR_DEFAULTS = {
-    "lead_in_sec": 2.0,
+    "lead_in_sec": 4.0,  # fix76
     "lead_out_sec": 1.5,
     "music_start": "0",
     "music_duration": "",
