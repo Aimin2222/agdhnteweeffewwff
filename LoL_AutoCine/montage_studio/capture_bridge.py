@@ -30,11 +30,14 @@ SCENE_STYLES = ("lolnam_cinema", "third", "cinema_top")
 # values are the proven ones, so they are used as-is.
 _SCENE_PARAMS = {
     "lolnam_cinema": {"motion_arc": 8.0, "motion_dolly": 2.0,
-                      "motion_profile": "smooth", "intensity": "natural"},
+                      "motion_profile": "smooth", "intensity": "natural",
+                      "yaw_rate_max_deg_s": 2.5, "pitch_rate_max_deg_s": 2.5},
     "third": {"motion_arc": 6.0, "motion_dolly": 2.0,
-              "motion_profile": "smooth", "intensity": "natural"},
+              "motion_profile": "smooth", "intensity": "natural",
+                      "yaw_rate_max_deg_s": 2.5, "pitch_rate_max_deg_s": 2.5},
     "cinema_top": {"motion_arc": 5.0, "motion_dolly": 2.0,
-                   "motion_profile": "smooth", "intensity": "natural"},
+                   "motion_profile": "smooth", "intensity": "natural",
+                      "yaw_rate_max_deg_s": 2.5, "pitch_rate_max_deg_s": 2.5},
 }
 _FINALE_PARAMS = {"motion_arc": 14.0, "motion_dolly": 5.0,
                   "motion_profile": "auto", "intensity": "standard"}

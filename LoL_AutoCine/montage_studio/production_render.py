@@ -1095,6 +1095,14 @@ def _ffmpeg_has_filter(ffmpeg, name):
         return False
 
 
+def _choose_lolnam_lut_auto(shot, events):
+    """Qwen fix71: scene LUT auto-select (kill->warm, else greencut)."""
+    if not events:
+        return None
+    roles=[e.get("role") for e in events if isinstance(e,dict)]
+    return "warm" if "kill" in roles else "greencut"
+
+
 def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                   lut_path=None,ffmpeg=None):
     if not isinstance(shot,dict) or type(shot.get("output_start")) is not int \
@@ -1122,6 +1130,16 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # fix36-E: a present .cube LUT replaces this unified grade
     # (only the direction contrast nudge stays); no LUT, or an
     # invalid one, keeps the exact chain below.
+    # fix71 (Qwen): auto-select lolnam LUT by scene when no
+    # explicit lut_path; MONTAGE_LOLNAM_LUT_AUTO=0 disables.
+    if lut_path is None and os.environ.get(
+            "MONTAGE_LOLNAM_LUT_AUTO","1")!="0":
+        _preset=_choose_lolnam_lut_auto(shot,shot.get("events",()))
+        if _preset:
+            _auto=(Path(__file__).resolve().parent.parent
+                   /"lut"/f"lolnam_{_preset}.cube")
+            if _auto.is_file():
+                lut_path=str(_auto)
     lut=find_grade_lut(lut_path)
     if lut:
         vf=(f"eq=contrast={1.0+.04*grade:.6f},"

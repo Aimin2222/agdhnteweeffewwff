@@ -3334,6 +3334,13 @@ class Studio:
 
     def start(self):
         if self.running:return
+        # fix71 (Qwen): LUT auto-select visibility
+        if self.effects_state.is_auto:
+            self.append("エフェクト「おまかせ」: LUTはシーンに応じて自動選択されます")
+            self.append("  - キルシーン → warm（暖色強調）")
+            self.append("  - 通常シーン → greencut（緑抑え）")
+        else:
+            self.append("エフェクト「手動」: 統一グレードが適用されます")
         if self._preview_building:
             messagebox.showwarning("下書きプレビュー","下書きプレビューの作成中です。終わってから制作を開始してください");return
         # Simple mode (design 1.3): the production mode is forced to
