@@ -1260,9 +1260,17 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
     # and never the old continuous motion-camera shake).  The
     # 1.5% crop margin (14px at 1080p) always covers the offset,
     # so no black edge can appear.
-    if pres and (pres.get("speed") or pres.get("beat_motion")) \
+    if pres and (pres.get("speed") or pres.get("beat_motion")
+                 or pres.get("shake")) \
             and _event_times(shot):
-        amp=10.0*size[1]/1080
+        # fix87: AI/rule shake scale (0-1.5), decaying landing
+        # shake only; crop margin covers 1.5x (15px < 16px).
+        _shake_scale=(pres.get("shake") or {}).get("scale",1.0)
+        try:
+            _shake_scale=max(0.0,min(1.5,float(_shake_scale)))
+        except (TypeError,ValueError):
+            _shake_scale=1.0
+        amp=10.0*size[1]/1080*_shake_scale
         terms_x=[];terms_y=[]
         for t in _event_times(shot):
             gate=f"between(t,{t:.4f},{t+0.14:.4f})"
@@ -1271,7 +1279,8 @@ def effect_filter(style,shot,*,fontfile=None,size=(1920,1080),ass_path=None,
                 f"sin(2*PI*19*(t-{t:.4f}))*{amp:.2f}*{decay}")
             terms_y.append(
                 f"cos(2*PI*17*(t-{t:.4f}))*{amp*0.6:.2f}*{decay}")
-        vf+=(f",crop=w=iw*0.985:h=ih*0.985"
+        _frac=max(0.96,1.0-2.0*(amp/max(1,size[0])+0.002))
+        vf+=(f",crop=w=iw*{_frac:.4f}:h=ih*{_frac:.4f}"
              f":x='(iw-ow)/2+{'+'.join(terms_x)}'"
              f":y='(ih-oh)/2+{'+'.join(terms_y)}'"
              f",scale={size[0]}:{size[1]}:flags=lanczos"
@@ -2467,13 +2476,14 @@ def _audio_fade_filter(plan):
 # 0.02 / half-width 0.07s keeps it punctuation, not strobe.
 # MONTAGE_BEAT_PULSE=0 disables.  No extra encode: it rides the
 # existing full re-encode, so mosaic risk does not grow.
-BEAT_PULSE_AMPLITUDE=0.02
+BEAT_PULSE_AMPLITUDE=0.03  # fix87 stronger, still smooth
+BEAT_BREATH_ZOOM=0.008  # fix87 zoom breath on strong beats
 BEAT_PULSE_HALF_SECONDS=0.07
 BEAT_PULSE_MIN_GAP_SECONDS=0.8
 BEAT_PULSE_MAX=64
 
 
-def _beat_pulse_parts(current_v,plan):
+def _beat_pulse_parts(current_v,plan,size=None):
     """(parts, label): eq pulse on strong beats, or ([], current)."""
     if os.environ.get("MONTAGE_BEAT_PULSE")=="0":
         return [],current_v
@@ -2508,9 +2518,19 @@ def _beat_pulse_parts(current_v,plan):
         env=f"max({env},{hill})"
     gate="+".join(f"between(t,{max(0.0,t-half):.4f},{t+half:.4f})"
                   for t in beats)
-    part=(f"[{current_v}]eq=brightness="
-          f"'{BEAT_PULSE_AMPLITUDE:.4f}*({env})':eval=frame"
-          f":enable='{gate}'[vpulse]")
+    # fix87: brightness + saturation hill and a smooth zoom
+    # breath (scale+crop, same envelope) in the same encode.
+    # DeepSeek's step pulse / zoompan breath flicker; not used.
+    chain=(f"eq=brightness='{BEAT_PULSE_AMPLITUDE:.4f}*({env})'"
+           f":saturation='1+0.10*({env})':eval=frame"
+           f":enable='{gate}'")
+    if size:
+        w,h=int(size[0]),int(size[1])
+        chain+=(f",scale=w='{w}*(1+{BEAT_BREATH_ZOOM:.4f}*({env}))'"
+                f":h='{h}*(1+{BEAT_BREATH_ZOOM:.4f}*({env}))'"
+                f":eval=frame,setsar=1,format=yuv420p"
+                f",crop={w}:{h}:x='(iw-ow)/2':y='(ih-oh)/2'")
+    part=f"[{current_v}]{chain}[vpulse]"
     return [part],"vpulse"
 
 
@@ -2573,7 +2593,7 @@ def _assemble_concat(root,segments,music,plan,start,ffmpeg,ffprobe,progress,draf
     # no landing dip / 800Hz lowpass), final ceiling
     # media.FINAL_LIMITER -- all inside media.audio_mix_parts.
     envelope,duck_events=_music_envelope_ducks(plan)
-    pulse_parts,_pulse_label=_beat_pulse_parts("v",plan)
+    pulse_parts,_pulse_label=_beat_pulse_parts("v",plan,size=_size_for(draft,aspect))
     if pulse_parts:
         vg=vg+";"+pulse_parts[0].replace("[vpulse]","[v]")
         # eq output must keep the [v] label the map expects; the
@@ -2973,7 +2993,7 @@ def _assemble_xfade(root,segments,music,plan,start,ffmpeg,ffprobe,progress,
         cumulative_frames += lengths[i]
     # fix44: no tmix inside the scene blend either (same
     # mosaic-like ghosting as the cutaway switch).
-    pulse_parts,current_v=_beat_pulse_parts(current_v,plan)
+    pulse_parts,current_v=_beat_pulse_parts(current_v,plan,size=_size_for(draft,aspect))
     parts+=pulse_parts
     parts+=_game_music_mix_parts(current_a,len(segments),plan,d)
     candidate=media.prepare_candidate(root/"candidate.mp4")

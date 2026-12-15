@@ -253,17 +253,21 @@ IMPACT_BOOSTS = {
     # vignette_angle is the peak FFmpeg vignette angle.
     # fix76 (Aimin/DeepSeek): flashier skill/skin colour --
     # stronger saturation/contrast/zoom-punch/vignette peak.
-    "quiet": {"saturation_boost": 0.22, "contrast_boost": 0.050,
-              "brightness_boost": 0.024, "zoom": 0.060,
+    # fix87 (Aimin/DeepSeek): flashier peak, same smooth hill.
+    # DeepSeek's step flash (brightness 0.45 between()) and
+    # sustained CA are NOT adopted -- they flicker; the peak
+    # rises inside the raised-cosine envelope instead.
+    "quiet": {"saturation_boost": 0.26, "contrast_boost": 0.060,
+              "brightness_boost": 0.034, "zoom": 0.065,
               "vignette_angle": 0.18, "half_width_seconds": 0.26},
-    "medium": {"saturation_boost": 0.34, "contrast_boost": 0.085,
-               "brightness_boost": 0.032, "zoom": 0.080,
+    "medium": {"saturation_boost": 0.40, "contrast_boost": 0.100,
+               "brightness_boost": 0.048, "zoom": 0.085,
                "vignette_angle": 0.26, "half_width_seconds": 0.32},
-    "hot": {"saturation_boost": 0.44, "contrast_boost": 0.115,
-            "brightness_boost": 0.042, "zoom": 0.095,
+    "hot": {"saturation_boost": 0.50, "contrast_boost": 0.130,
+            "brightness_boost": 0.064, "zoom": 0.100,
             "vignette_angle": 0.33, "half_width_seconds": 0.36},
-    "highlight": {"saturation_boost": 0.50, "contrast_boost": 0.140,
-                  "brightness_boost": 0.050, "zoom": 0.110,
+    "highlight": {"saturation_boost": 0.56, "contrast_boost": 0.155,
+                  "brightness_boost": 0.080, "zoom": 0.110,
                   "vignette_angle": 0.38, "half_width_seconds": 0.40},
 }
 # AA (auto-attack / skill action) moments, when the planner
@@ -319,9 +323,9 @@ IMPACT_AA_MAX_INTERVALS = 32
 #   reviews.  The zoom punch + hit-stop blend interpolation
 #   already give the moment its motion feel without smearing.
 IMPACT_GLOW_MULTIPLIER = 2.0
-IMPACT_GLOW_PEAK_CAP = 0.30
+IMPACT_GLOW_PEAK_CAP = 0.38  # fix87 bloom peak
 IMPACT_SATURATION_MULTIPLIER = 1.30
-IMPACT_SATURATION_PEAK_CAP = 0.50
+IMPACT_SATURATION_PEAK_CAP = 0.60  # fix87 colour peak
 IMPACT_BACKGROUND_DESAT_STEP = -0.15
 IMPACT_BACKGROUND_DESAT_THRESHOLDS = (0.2, 0.4, 0.6, 0.8)
 _IMPACT_KEYS = {"saturation_boost", "contrast_boost",
@@ -404,11 +408,11 @@ def build_impact(tier, highlight=False, aa_intervals=None,
                           else "medium"]
     impact = {
         "saturation_boost": round(
-            _clamp(table["saturation_boost"] * intensity, 0.0, 0.5), 4),
+            _clamp(table["saturation_boost"] * intensity, 0.0, 0.6), 4),
         "contrast_boost": round(
-            _clamp(table["contrast_boost"] * intensity, 0.0, 0.15), 4),
+            _clamp(table["contrast_boost"] * intensity, 0.0, 0.17), 4),
         "brightness_boost": round(
-            _clamp(table["brightness_boost"] * intensity, 0.0, 0.05), 4),
+            _clamp(table["brightness_boost"] * intensity, 0.0, 0.10), 4),
         "zoom": round(_clamp(table["zoom"] * intensity, 0.0, 0.11), 4),
         "vignette_angle": round(
             _clamp(table["vignette_angle"] * intensity, 0.0, 0.35), 4),
@@ -424,9 +428,9 @@ def _validate_impact(value):
     if not isinstance(value, dict) or set(value) != _IMPACT_KEYS:
         raise PlanError("インパクト演出の形式が不正です")
     out = {}
-    for key, hi in (("saturation_boost", 0.5),
-                    ("contrast_boost", 0.15),
-                    ("brightness_boost", 0.05),
+    for key, hi in (("saturation_boost", 0.6),
+                    ("contrast_boost", 0.17),
+                    ("brightness_boost", 0.10),
                     ("zoom", 0.11),
                     ("vignette_angle", 0.35)):
         checked = number(value[key], f"インパクト {key}")
@@ -518,8 +522,10 @@ def impact_envelope_expression(moments):
         f"{weight:.3f}*(0.5+0.5*cos(PI*clip("
         f"(t-{centre:.4f})/{half:.4f},-1,1)))"
         for centre, half, weight in moments]
-    return hills[0] if len(hills) == 1 \
-        else "max(" + ",".join(hills) + ")"
+    env = hills[0]
+    for hill in hills[1:]:
+        env = f"max({env},{hill})"  # FFmpeg max() is 2-arg
+    return env
 
 
 def impact_filter_fragments(impact, event_times=(),
@@ -1389,7 +1395,9 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                        downbeat_frames=(), aa_intervals=None,
                        ai_lut=None, ai_punch=None,
                        ai_slow_min_speed=None,
-                       ai_transition_seconds=None):
+                       ai_transition_seconds=None,
+                       ai_bloom_opacity=None, ai_shake=None,
+                       ai_flash_brightness=None):
     """Presentation dict for one judged shot (auto mode only).
 
     ``aa_intervals`` (fix64, default None = unchanged behaviour):
@@ -1537,9 +1545,19 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         boost_factor = _clamp(factor, 0.0, 1.0)
         if highlight:
             boost_factor = max(boost_factor, 0.9)
+        # fix87 bloom: AI bloom_opacity (0.05-0.30) maps to the
+        # existing thresholded-highlight screen blend, never a
+        # whole-frame wash (DeepSeek 0.22 full-frame would fog).
+        bloom_base = 0.065
+        bloom_boost = 0.13 if highlight else 0.10
+        if isinstance(ai_bloom_opacity, (int, float)) \
+                and not isinstance(ai_bloom_opacity, bool):
+            bloom = _clamp(float(ai_bloom_opacity), 0.05, 0.30)
+            bloom_base = 0.02 + 0.30 * bloom
+            bloom_boost = 0.05 + 0.45 * bloom
         pres["glow"] = {
-            "base": round(0.05 * glow_factor, 4),  # fix53: less fog
-            "kill_boost": round((0.11 if highlight else 0.085) * glow_factor * boost_factor, 4),  # fix50 skill emphasis; fix54 flash on every kill; fix63 janetto skill bloom a step stronger (opacity only, no new filter)
+            "base": round(bloom_base * glow_factor, 4),
+            "kill_boost": round(bloom_boost * glow_factor * boost_factor, 4),
             # Linger through the slow exit on highlighted shots
             # instead of decaying before the dip bottoms out.
             "decay_seconds": 1.5 if highlight else
@@ -1638,6 +1656,25 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
             and not isinstance(ai_punch, bool):
         impact["zoom"] = round(
             _clamp(float(ai_punch), 0.0, 0.11), 4)
+    # fix87 flash: AI flash_brightness (0.30-0.65) maps to a
+    # smooth-hill brightness peak 0.05-0.10, never a step.
+    if impact and isinstance(ai_flash_brightness, (int, float)) \
+            and not isinstance(ai_flash_brightness, bool):
+        flash = _clamp(float(ai_flash_brightness), 0.30, 0.65)
+        impact["brightness_boost"] = round(
+            0.05 + (flash - 0.30) / 0.35 * 0.05, 4)
+    # fix87 shake scale: rule default by tier, AI overrides.
+    # Renderer keeps the decaying 19Hz landing shake; DeepSeek
+    # 100Hz/10px constant shake is not adopted (jerk/flicker).
+    shake_scale = {"quiet": 0.5, "medium": 0.8,
+                   "hot": 1.1}.get(tier, 0.8)
+    if highlight:
+        shake_scale = 1.3
+    if isinstance(ai_shake, (int, float)) \
+            and not isinstance(ai_shake, bool):
+        shake_scale = _clamp(float(ai_shake), 0.0, 1.5)
+    if kill_frames:
+        pres["shake"] = {"scale": round(shake_scale, 4)}
     if impact and (kill_frames or impact["aa_moments"]):
         pres["impact"] = impact
 
@@ -1728,7 +1765,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
                       "glow", "beat_motion", "callout", "audio_events",
                       "transition", "slow_judgment", "selection",
-                      "impact", "lut"}
+                      "impact", "lut", "shake"}
 _TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"smoothleft", "squeezeh"}
 
 
@@ -1917,6 +1954,14 @@ def validate_presentation(value):
     if "impact" in value:
         # fix64; absent in old plans, which stay valid unchanged.
         out["impact"] = _validate_impact(value["impact"])
+    if "shake" in value:
+        shake = value["shake"]
+        if not isinstance(shake, dict) or set(shake) != {"scale"}:
+            raise PlanError("シェイクの形式が不正です")
+        scale = number(shake["scale"], "シェイク scale")
+        if not 0 <= scale <= 1.5:
+            raise PlanError("シェイク scale が範囲外です")
+        out["shake"] = {"scale": scale}
     if "lut" in value:
         lut = value["lut"]
         if not isinstance(lut, dict) or set(lut) != {"name"} \

@@ -483,11 +483,22 @@ def presentation_schema(shot_ids):
                         "camera_preset": {
                             "type": "string",
                             "enum": list(PRESET_NAMES)},
+                        # fix87 effect strength (bounded)
+                        "bloom_opacity": {
+                            "type": "number",
+                            "minimum": 0.05, "maximum": 0.30},
+                        "shake": {"type": "number",
+                                  "minimum": 0.0, "maximum": 1.5},
+                        "flash_brightness": {
+                            "type": "number",
+                            "minimum": 0.30, "maximum": 0.65},
                     },
                     "required": ["shot_id", "tier", "lut",
                                  "transition",
                                  "transition_seconds", "punch",
-                                 "slow_min_speed", "camera_preset"],
+                                 "slow_min_speed", "camera_preset",
+                                 "bloom_opacity", "shake",
+                                 "flash_brightness"],
                 },
             },
         },
@@ -530,7 +541,12 @@ def validate_presentation_choice(value, shot_ids):
                      "slow_min_speed"},
                     {"shot_id", "tier", "lut", "transition",
                      "transition_seconds", "punch",
-                     "slow_min_speed", "camera_preset"}):
+                     "slow_min_speed", "camera_preset"},
+                    {"shot_id", "tier", "lut", "transition",
+                     "transition_seconds", "punch",
+                     "slow_min_speed", "camera_preset",
+                     "bloom_opacity", "shake",
+                     "flash_brightness"}):
             if row["lut"] not in LUT_NAMES:
                 return None
             transition_seconds = _bounded_number(
@@ -545,10 +561,24 @@ def validate_presentation_choice(value, shot_ids):
             preset = row.get("camera_preset")
             if preset is not None and preset not in PRESET_NAMES:
                 return None
+            bloom = _bounded_number(
+                row.get("bloom_opacity"), 0.05, 0.30) \
+                if "bloom_opacity" in row else None
+            shake = _bounded_number(row.get("shake"), 0.0, 1.5) \
+                if "shake" in row else None
+            flash = _bounded_number(
+                row.get("flash_brightness"), 0.30, 0.65) \
+                if "flash_brightness" in row else None
+            if "bloom_opacity" in row and (
+                    bloom is None or shake is None
+                    or flash is None):
+                return None
             picked = {"lut": row["lut"],
                       "transition_seconds": transition_seconds,
                       "punch": punch, "slow_min_speed": slow,
-                      "camera_preset": preset}
+                      "camera_preset": preset,
+                      "bloom_opacity": bloom, "shake": shake,
+                      "flash_brightness": flash}
         elif keys == {"shot_id", "tier", "grade", "transition",
                       "callout_scale"}:
             if row["grade"] not in GRADE_NAMES \
@@ -557,7 +587,9 @@ def validate_presentation_choice(value, shot_ids):
                 return None
             picked = {"lut": None, "transition_seconds": None,
                       "punch": None, "slow_min_speed": None,
-                      "camera_preset": None}
+                      "camera_preset": None,
+                      "bloom_opacity": None, "shake": None,
+                      "flash_brightness": None}
         else:
             return None
         if row["shot_id"] not in shot_ids or row["shot_id"] in seen:
@@ -617,8 +649,12 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         + "Choose montage presentation and camera for each shot: "
         "tier, LUT (warm/greencut/sun), zoom punch (0-0.11), "
         "transition length (0.08-0.15s), slow depth "
-        "(slow_min_speed 0.40 deep to 0.80 shallow) and "
-        "camera_preset. Finale must be hot with the deepest "
+        "(slow_min_speed 0.40 deep to 0.80 shallow), "
+        "camera_preset, bloom_opacity (0.05-0.30; glowing "
+        "skin/skill effects 0.25+, dark scenes 0.15), shake "
+        "(0-1.5; multi-kill/finale 1.3+, quiet 0.5) and "
+        "flash_brightness (0.30-0.65 kill flash). Finale "
+        "must be hot with the deepest "
         "slow; climax/multi-kill shots hot/sun; quiet shots "
         "restrained with greencut and small punch. Camera: "
         "wide shots read positioning, push in only at the peak, "

@@ -599,12 +599,18 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
                 ai_slow_min_speed=picked.get("slow_min_speed"),
                 ai_transition_seconds=picked.get(
                     "transition_seconds"),
+                ai_bloom_opacity=picked.get("bloom_opacity"),
+                ai_shake=picked.get("shake"),
+                ai_flash_brightness=picked.get(
+                    "flash_brightness"),
                 downbeat_frames=plan.get("downbeat_frames") or ())
             row["ai_choice"] = {
                 key: picked.get(key) for key in (
                     "tier", "lut", "transition",
                     "transition_seconds", "punch",
-                    "slow_min_speed", "camera_preset")}
+                    "slow_min_speed", "camera_preset",
+                    "bloom_opacity", "shake",
+                    "flash_brightness")}
             if shot.get("ai_camera"):
                 row["ai_camera"] = shot["ai_camera"]
             _attach_slow_judgment(row)
