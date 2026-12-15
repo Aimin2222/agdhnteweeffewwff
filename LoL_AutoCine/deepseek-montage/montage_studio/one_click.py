@@ -243,8 +243,9 @@ def _parse_replay(replay_path):
     try:
         proc = subprocess.run(
             ["node", "rofl-parser/dist/cli.js", replay_path, "--json"],
-            capture_output=True, text=True, timeout=60)
-        if proc.returncode == 0 and proc.stdout.strip():
+            capture_output=True, text=True, timeout=60,
+            encoding="utf-8", errors="replace")
+        if proc.returncode == 0 and (proc.stdout or "").strip():
             return json.loads(proc.stdout)
     except Exception:
         pass
@@ -1354,9 +1355,10 @@ def _audio_duration(audio_file):
     p = subprocess.run(
         [FFPROBE, "-v", "quiet", "-show_entries",
          "format=duration", "-of", "csv=p=0", audio_file],
-        capture_output=True, text=True)
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
     try:
-        return float(p.stdout.strip())
+        return float((p.stdout or "").strip())
     except ValueError:
         return 60.0
 
@@ -1368,9 +1370,10 @@ def _energy_curve(audio_file, total):
                 "ametadata=print:key=lavfi.astats.Overall."
                 "RMS_level",
          "-f", "null", "-"],
-        capture_output=True, text=True)
+        capture_output=True, text=True,
+        encoding="utf-8", errors="replace")
     vals = []
-    for line in p.stderr.splitlines():
+    for line in (p.stderr or "").splitlines():
         m = re.search(r"RMS_level=([-0-9.]+)", line)
         if m:
             try:
