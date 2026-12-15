@@ -104,6 +104,175 @@ EFFECT_LABELS = {
 }
 
 
+
+# fix80 (DeepSeek UI案をtkinterへ移植): ダークLoLテーマ、AIバッジ、
+# ショット計画表示、ファイルスロット、進捗フェーズ。PySide6等の
+# 新規依存は入れない（既存tkinterのまま見た目だけ変える）。
+THEME = {
+    "bg": "#0a0e1a", "surface": "#131a2b", "surface2": "#1e2a44",
+    "border": "#2a3a5a", "text": "#e8e0d0", "muted": "#8a94a8",
+    "gold": "#c8aa6e", "gold_light": "#f0e6d2",
+    "ready": "#00b87a", "warn": "#f4a261", "dim": "#4a5568",
+}
+
+# 進捗メッセージ -> フェーズ表示（DeepSeek PHASE_MAPの日本語版）。
+PHASE_LABELS = (
+    ("音楽", "音楽を解析中"), ("ビート", "音ハメ解析中"),
+    ("ローカルAI演出判断", "AI演出判断中"), ("AI", "AI演出判断中"),
+    ("計画", "ショットを計画中"), ("カメラ", "カメラを解決中"),
+    ("撮影", "3D撮影中"), ("録画", "録画処理中"),
+    ("レンダ", "レンダリング中"), ("書き出", "書き出し中"),
+    ("完了", "完了"),
+)
+
+def phase_label_for_message(message):
+    """Progress string -> short phase label ('' when unknown)."""
+    text = str(message or "")
+    for key, label in PHASE_LABELS:
+        if key in text:
+            return label
+    return ""
+
+def ai_badge_state(model, available):
+    """(text, state) for the header AI badge. Pure logic."""
+    model = str(model or "").strip()
+    if not model:
+        return ("AI: なし（ルール判断）", "disabled")
+    if available is None:
+        return (f"AI: {model} 確認中…", "checking")
+    if available:
+        return (f"AI: {model} 接続OK", "ready")
+    return (f"AI: {model} 未接続（ルール判断）", "not_ready")
+
+def file_slot_filled(path):
+    """True when a file-slot value is set (display only)."""
+    return bool(str(path or "").strip())
+
+def shot_plan_rows(plan):
+    """Display rows for the shot-plan table from a plan dict.
+
+    Reads plan["shots"] plus plan["auto_judgment"]["shots"]
+    (tier / ai_choice). Missing judgment shows rule values, never
+    invents an AI choice. Pure logic: headless-testable.
+    """
+    if not isinstance(plan, dict):
+        return []
+    judgment = plan.get("auto_judgment") or {}
+    by_id = {}
+    if isinstance(judgment, dict):
+        for row in judgment.get("shots") or []:
+            if isinstance(row, dict) and row.get("shot_id"):
+                by_id[row["shot_id"]] = row
+    rows = []
+    for shot in plan.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        row = by_id.get(shot.get("shot_id")) or {}
+        ai = row.get("ai_choice") or {}
+        events = [e for e in shot.get("events") or []
+                  if isinstance(e, dict)]
+        kills = [e for e in events if e.get("role") == "kill"]
+        anchor = shot.get("anchor_output")
+        start = shot.get("output_start")
+        if isinstance(anchor, (int, float)) and \
+                isinstance(start, (int, float)):
+            kill_at = f"{(anchor - start) / 60:.1f}s"
+        else:
+            kill_at = "-"
+        punch = ai.get("punch")
+        rows.append((
+            str(shot.get("shot_id") or ""),
+            kill_at,
+            "最終" if row.get("is_final") else "",
+            str(len(kills)) if len(kills) >= 2 else "",
+            str(ai.get("tier") or row.get("tier") or "(rule)"),
+            str(ai.get("lut") or "(rule)"),
+            f"{punch:.2f}" if isinstance(punch, (int, float))
+            else "-",
+            "AI" if ai else "ルール",
+        ))
+    return rows
+
+def apply_dark_theme(root):
+    """Dark LoL theme for ttk + tk widgets (fix80)."""
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except tk.TclError:
+        pass
+    t = THEME
+    root.configure(bg=t["bg"])
+    style.configure(".", background=t["bg"], foreground=t["text"],
+                    fieldbackground=t["surface"],
+                    bordercolor=t["border"],
+                    font=("Yu Gothic UI", 10))
+    style.configure("TFrame", background=t["bg"])
+    style.configure("TLabel", background=t["bg"],
+                    foreground=t["text"])
+    style.configure("Header.TLabel", background=t["bg"],
+                    foreground=t["gold"],
+                    font=("Segoe UI", 22, "bold"))
+    style.configure("Muted.TLabel", background=t["bg"],
+                    foreground=t["muted"])
+    style.configure("TLabelframe", background=t["bg"],
+                    bordercolor=t["border"])
+    style.configure("TLabelframe.Label", background=t["bg"],
+                    foreground=t["gold"])
+    style.configure("TButton", background=t["surface2"],
+                    foreground=t["text"], bordercolor=t["border"],
+                    padding=(10, 5))
+    style.map("TButton",
+              background=[("active", t["border"]),
+                          ("disabled", t["bg"])],
+              foreground=[("disabled", t["dim"])])
+    style.configure("Accent.TButton", background=t["gold"],
+                    foreground=t["bg"],
+                    font=("Yu Gothic UI", 11, "bold"),
+                    padding=(14, 9))
+    style.map("Accent.TButton",
+              background=[("active", t["gold_light"]),
+                          ("disabled", t["dim"])])
+    style.configure("TEntry", fieldbackground=t["surface"],
+                    foreground=t["gold_light"],
+                    insertcolor=t["text"])
+    style.configure("TCombobox", fieldbackground=t["surface"],
+                    foreground=t["text"],
+                    selectbackground=t["surface2"],
+                    selectforeground=t["text"])
+    for name in ("TRadiobutton", "TCheckbutton"):
+        style.configure(name, background=t["bg"],
+                        foreground=t["text"],
+                        indicatorbackground=t["surface"],
+                        indicatorforeground=t["gold"],
+                        indicatormargin=2)
+        style.map(name,
+                  background=[("active", t["bg"])],
+                  indicatorbackground=[
+                      ("selected", t["gold"]),
+                      ("disabled", t["bg"])])
+    style.configure("TProgressbar", background=t["gold"],
+                    troughcolor=t["surface"],
+                    bordercolor=t["border"])
+    style.configure("Treeview", background=t["surface"],
+                    fieldbackground=t["surface"],
+                    foreground=t["text"], rowheight=22)
+    style.configure("Treeview.Heading",
+                    background=t["surface2"],
+                    foreground=t["gold"])
+    style.map("Treeview",
+              background=[("selected", t["surface2"])])
+    style.configure("TScrollbar", background=t["surface2"],
+                    troughcolor=t["surface"],
+                    bordercolor=t["border"])
+    root.option_add("*Listbox.background", t["surface"])
+    root.option_add("*Listbox.foreground", t["text"])
+    root.option_add("*Listbox.selectBackground", t["surface2"])
+    root.option_add("*Listbox.selectForeground", t["gold_light"])
+    root.option_add("*Text.background", t["surface"])
+    root.option_add("*Text.foreground", t["text"])
+    root.option_add("*Text.insertBackground", t["text"])
+    return style
+
 class DerivedSyncCache:
     """Cache for a GUI auto-detected Sync, keyed by recording path.
 
@@ -444,6 +613,7 @@ class Studio:
         self.selected_preset=tk.StringVar(value="")
         self.oneclick_status=tk.StringVar(value="")
         self.root=root
+        apply_dark_theme(root)
         root.title("AutoCine | Montage Studio（制作候補版）")
         root.geometry("960x820");root.minsize(780,680);root.protocol("WM_DELETE_WINDOW",self.close)
         self.messages=queue.Queue();self.running=False;self.result=None
@@ -571,6 +741,10 @@ class Studio:
         self._music_analyzed_path=""
         self.production_progress_value=tk.DoubleVar(value=0)
         self.production_progress_label=tk.StringVar(value="制作進捗：待機中")
+        # fix80: phase line + AI badge state.
+        self.phase_label=tk.StringVar(value="")
+        self.ai_badge_text=tk.StringVar(value="AI: 確認中…")
+        self._ai_badge_state="checking"
         self.climax_state=ClimaxState()
         self._climax_detecting=False
         self.climax_canvas=None
@@ -615,8 +789,19 @@ class Studio:
         self._ffplay_proc=None
         self._preview_root=None
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
-        ttk.Label(p,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(anchor="w")
-        ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
+        header=ttk.Frame(p);header.pack(fill="x")
+        ttk.Label(header,text="Montage Studio",
+                  style="Header.TLabel").pack(side="left")
+        self._ai_badge=tk.Label(
+            header,textvariable=self.ai_badge_text,cursor="hand2",
+            bg=THEME["surface"],fg=THEME["muted"],
+            padx=10,pady=3,highlightthickness=1,
+            highlightbackground=THEME["border"])
+        self._ai_badge.pack(side="right")
+        self._ai_badge.bind("<Button-1>",
+                            lambda _e:self.refresh_ai_badge())
+        ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理",
+                  style="Muted.TLabel").pack(anchor="w",pady=(0,8))
         beat_row=ttk.Frame(p);beat_row.pack(anchor="w",fill="x",pady=(0,8))
         ttk.Label(beat_row,textvariable=self.beat_engine_status).pack(side="left",padx=(0,8))
         self.beat_setup_btn=ttk.Button(
@@ -641,7 +826,7 @@ class Studio:
         # always visible while every production step remains reachable.
         scroll_frame=ttk.Frame(p);scroll_frame.pack(fill="both",expand=True)
         self._main_scroll_canvas=tk.Canvas(
-            scroll_frame,highlightthickness=0,bd=0,bg=root.cget("bg"))
+            scroll_frame,highlightthickness=0,bd=0,bg=THEME["bg"])
         self._main_scrollbar=ttk.Scrollbar(
             scroll_frame,orient="vertical",
             command=self._main_scroll_canvas.yview)
@@ -689,9 +874,14 @@ class Studio:
             progress_row,maximum=100,mode="determinate",
             variable=self.production_progress_value)
         self.production_progress_bar.pack(side="left",fill="x",expand=True)
+        self._phase_label_widget=ttk.Label(
+            p,textvariable=self.phase_label,style="Muted.TLabel")
+        self._phase_label_widget.pack(anchor="w")
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="x",expand=False,pady=(6,0))
         self._preview_frame=preview
         self._build_simple_frame(content)
+        self._build_shot_plan_frame(content)
+        self.refresh_ai_badge()
         self.toggle_input_mode()
         self._apply_edit_mode()
         root.after(150,self.poll)
@@ -1192,6 +1382,96 @@ class Studio:
             side="left")
         return row
 
+
+    # fix80: AI badge / file slots / shot plan display.
+    def _file_slot_indicator(self,parent,var):
+        """Filled/empty dot beside a file entry (display only)."""
+        dot=tk.Label(parent,text="○",bg=THEME["bg"],
+                     fg=THEME["dim"],padx=4)
+        dot.pack(side="left")
+        def refresh(*_args):
+            filled=file_slot_filled(var.get())
+            dot.configure(text="●" if filled else "○",
+                          fg=THEME["gold"] if filled
+                          else THEME["dim"])
+        var.trace_add("write",refresh)
+        refresh()
+        return dot
+
+    def _apply_ai_badge(self,model,available):
+        text,state=ai_badge_state(model,available)
+        self.ai_badge_text.set(text)
+        self._ai_badge_state=state
+        colors={"ready":(THEME["ready"],"#0a2a1a"),
+                "not_ready":(THEME["warn"],"#2a1a0a"),
+                "disabled":(THEME["muted"],THEME["surface"]),
+                "checking":(THEME["muted"],THEME["surface"])}
+        fg,bg=colors.get(state,colors["checking"])
+        badge=getattr(self,"_ai_badge",None)
+        if badge is not None:
+            badge.configure(fg=fg,bg=bg,highlightbackground=fg)
+
+    def refresh_ai_badge(self):
+        """Check local Ollama in a thread; badge only, never blocks."""
+        model=self.model.get().strip()
+        self._apply_ai_badge(model,None if model else False)
+        if not model:
+            return
+        def worker():
+            available=False
+            try:
+                from .direction import _request
+                entries=_request("GET","/api/tags",
+                                 timeout=5).get("models")
+                available=isinstance(entries,list) and any(
+                    isinstance(x,dict) and x.get("name")==model
+                    for x in entries)
+            except Exception:
+                available=False
+            self.messages.put(("ai_badge",(model,available)))
+        threading.Thread(target=worker,daemon=True).start()
+
+    def _build_shot_plan_frame(self,p):
+        frame=ttk.LabelFrame(
+            p,text="ショット計画（AI演出判断）",padding=8)
+        frame.pack(fill="x",pady=(8,0))
+        self._shot_plan_frame=frame
+        self._shot_plan_empty=ttk.Label(
+            frame,style="Muted.TLabel",wraplength=740,
+            text="プレビューか制作をすると、ここにショットごとの"
+                 "tier・LUT・パンチと、AI／ルールのどちらが"
+                 "決めたかが表示されます")
+        self._shot_plan_empty.pack(anchor="w")
+        columns=("shot","kill","final","multi","tier","lut",
+                 "punch","judge")
+        tree=ttk.Treeview(frame,columns=columns,show="headings",
+                          height=6)
+        for col,label,width in (
+                ("shot","Shot",110),("kill","キル位置",80),
+                ("final","最終",60),("multi","連続キル",80),
+                ("tier","Tier",90),("lut","LUT",100),
+                ("punch","パンチ",80),("judge","判断",80)):
+            tree.heading(col,text=label)
+            tree.column(col,width=width,anchor="center")
+        self._shot_plan_tree=tree
+
+    def _show_shot_plan(self,plan):
+        rows=shot_plan_rows(plan)
+        tree=getattr(self,"_shot_plan_tree",None)
+        if tree is None:
+            return
+        for item in tree.get_children():
+            tree.delete(item)
+        if not rows:
+            tree.pack_forget()
+            self._shot_plan_empty.pack(anchor="w")
+            return
+        self._shot_plan_empty.pack_forget()
+        tree.configure(height=min(10,max(3,len(rows))))
+        for row in rows:
+            tree.insert("","end",values=row)
+        tree.pack(fill="x")
+
     def _build_simple_frame(self, p):
         """Simple (かんたん) production frame: steps 1-5, click-only.
 
@@ -1202,7 +1482,7 @@ class Studio:
         own layout uses grid, so hiding a step (grid_remove) never
         disturbs the order of the others.
         """
-        frame=ttk.LabelFrame(p,text="★ Montage制作",padding=8)
+        frame=ttk.LabelFrame(p,text="Montage制作",padding=8)
         self._simple_frame=frame
         frame.columnconfigure(0,weight=1)
         mode_row=ttk.Frame(frame)
@@ -1361,6 +1641,8 @@ class Studio:
         rec_row.grid(row=1,column=0,sticky="ew")
         self._simple_rec_row=rec_row
         ttk.Label(rec_row,text="録画").pack(side="left")
+        self._slot_recording=self._file_slot_indicator(
+            rec_row,self.fields["recording"])
         ttk.Entry(rec_row,textvariable=self.fields["recording"]).pack(side="left",fill="x",expand=True,padx=6)
         ttk.Button(rec_row,text="選択",command=lambda:self.pick(
             "recording",(("動画","*.mp4 *.mkv *.mov *.avi *.webm"),))).pack(side="left")
@@ -1368,6 +1650,8 @@ class Studio:
         mus_row.grid(row=2,column=0,sticky="ew",pady=(2,0))
         self._simple_music_row=mus_row
         ttk.Label(mus_row,text="楽曲").pack(side="left")
+        self._slot_music=self._file_slot_indicator(
+            mus_row,self.fields["music"])
         ttk.Entry(mus_row,textvariable=self.fields["music"]).pack(side="left",fill="x",expand=True,padx=6)
         ttk.Button(mus_row,text="選択",command=lambda:self.pick(
             "music",(("音声","*.wav *.mp3 *.flac *.m4a *.aac *.ogg *.opus *.mp4"),))).pack(side="left")
@@ -1386,6 +1670,8 @@ class Studio:
         out_row=ttk.Frame(step5);out_row.pack(fill="x",pady=(2,0))
         self._simple_output_row=out_row
         ttk.Label(out_row,text="保存先フォルダ").pack(side="left")
+        self._slot_output=self._file_slot_indicator(
+            out_row,self.output_dir)
         self._simple_output_entry=ttk.Entry(
             out_row,textvariable=self.output_dir)
         self._simple_output_entry.pack(side="left",fill="x",expand=True,padx=6)
@@ -1423,6 +1709,16 @@ class Studio:
         self._simple_effects_combo.bind("<<ComboboxSelected>>",self._on_effects_preset)
         # fix59 B: kill text abolished -- checkbox stays visible
         # (so its absence is not a mystery) but disabled and off.
+        ttk.Label(eff,text="AI演出").pack(side="left",padx=(8,0))
+        self._ai_model_combo=ttk.Combobox(
+            eff,textvariable=self.model,state="readonly",width=12,
+            values=("", "qwen3:1.7b", "qwen3:4b"))
+        self._ai_model_combo.pack(side="left",padx=(0,4))
+        self._ai_model_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _e:self.refresh_ai_badge())
+        ttk.Label(eff,text="（空欄=ルール判断）",
+                  style="Muted.TLabel").pack(side="left")
         ttk.Checkbutton(eff,text="キル表示（廃止）",
                         variable=self.effects_callout,
                         command=self._on_effects_callout,
@@ -1433,7 +1729,7 @@ class Studio:
             "区間を自動で選びます。",
             wraplength=740).pack(anchor="w",pady=(2,0))
         btns=ttk.Frame(step5);btns.pack(fill="x",pady=(6,0))
-        self.simple_btn=ttk.Button(btns,text="Montage制作開始",command=self.start)
+        self.simple_btn=ttk.Button(btns,text="Montage制作開始",command=self.start,style="Accent.TButton")
         self.simple_btn.pack(side="left",fill="x",expand=True,padx=(0,6))
         self.simple_oneclick_btn=ttk.Button(btns,text="ワンクリック制作",command=self.start_one_click)
         self.simple_oneclick_btn.pack(side="left",padx=(0,6))
@@ -1505,13 +1801,23 @@ class Studio:
         """Repack the one-screen layout in canonical order."""
         self._preview_frame.pack_forget()
         self._simple_frame.pack_forget()
+        shot_plan=getattr(self,"_shot_plan_frame",None)
+        if shot_plan is not None:
+            shot_plan.pack_forget()
         self._status_label.pack_forget()
         self._progress_row.pack_forget()
+        phase=getattr(self,"_phase_label_widget",None)
+        if phase is not None:
+            phase.pack_forget()
         self.log.pack_forget()
         self._simple_frame.pack(fill="x")
+        if shot_plan is not None:
+            shot_plan.pack(fill="x",pady=(8,0))
         self._preview_frame.pack(fill="x",pady=(8,0))
         self._status_label.pack(anchor="w")
         self._progress_row.pack(fill="x",pady=(4,0))
+        if phase is not None:
+            phase.pack(anchor="w")
         self.log.pack(fill="x",expand=False,pady=(6,0))
         self._refresh_main_scroll()
         self._hide_simple_sync_fail()
@@ -4806,6 +5112,11 @@ class Studio:
         if tag=="progress":
             if not self._handle_progress_message(data):
                 self.status.set(data);self.append(data)
+                phase=phase_label_for_message(data)
+                if phase:
+                    self.phase_label.set(phase)
+                if "ローカルAI演出判断" in str(data):
+                    self.refresh_ai_badge()
         elif tag=="beat_setup_progress":
             self.append(data)
         elif tag=="beat_setup_done":
@@ -4953,6 +5264,7 @@ class Studio:
             plan, model, key = data
             self._apply_music_section(plan)
             self._show_plan_beats(plan)
+            self._show_shot_plan(plan)
             self.preview_state.set_building(plan, key)
             self.preview_timeline = model
             self._preview_selected = model["shots"][0]["shot_id"] if model["shots"] else None
@@ -4961,6 +5273,8 @@ class Studio:
         elif tag=="preview_thumbnails":
             self.preview_thumbs = data
             self._refresh_preview_window()
+        elif tag=="ai_badge":
+            self._apply_ai_badge(*data)
         elif tag=="preview_progress":
             if self._handle_progress_message(data):
                 self.preview_status.set(
@@ -5010,6 +5324,8 @@ class Studio:
                 self._set_production_progress(100,"制作完了")
                 self._apply_music_section(data.get("plan"))
                 self._show_plan_beats(data.get("plan"))
+                self._show_shot_plan(data.get("plan"))
+                self.refresh_ai_badge()
                 capture=data["qa"].get("captured_shots",0)
                 self.status.set(f"MP4・客観QA PASS / 3D撮影 {capture}件 / 実機目視の正式受入は未実施")
                 enc=data["qa"].get("video_encoder","libx264")
