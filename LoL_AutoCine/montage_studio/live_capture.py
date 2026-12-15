@@ -97,6 +97,17 @@ EVENT_SYNC_CORRECTION_MAX=1.0
 #   truncates to completed shots / skips a tolerant angle /
 #   stops on the first shot -- it never ships the flickering
 #   take as if it had passed.
+#
+# fix73 (DeepSeek+Qwen, PC 2026-12-15 13:16): a soft-only
+# camera QA failure (velocity_change x1) no longer discards
+# the shot -- with conventional fallback banned (fix72) it
+# truncated shots 2-5 into a 2.6s video.  Soft violations
+# keep the shot as degraded (gentler re-solve first, weaker
+# presentation after capture); hard framing violations
+# still raise.  Duplicate/flicker take QA is judged on
+# unique frames (dedup_qa, judgment only -- the video is
+# never time-packed); unique effective fps >=30 accepts as
+# degraded.  External/conventional fallback stays banned.
 
 
 def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
@@ -132,6 +143,7 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
         repair_single_frame_glitches)
     repair_mode=GLITCH_REPAIR_DEFAULT_MODE
     timings={}
+    degraded_reasons=[]
     qa=measure_take_qa(raw,ffmpeg,start_frame=start_frame,
                        frame_count=frame_count,
                        kill_frames=kill_frames)
@@ -174,13 +186,25 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
         # still rejects.  Freeze/dark/flicker unchanged.
         dup=pre_duplicate.get("duplicate_ratio")
         eff=pre_duplicate.get("effective_fps")
-        if dup is not None and dup>TAKE_DUPLICATE_RATIO_MAX \
-                and not (eff is not None and eff>=40):
-            raise PlanError(
-                f"{label}重複フレーム過多（{dup:.0%}、"
-                f"実効約{eff}fps、許容は実効40fps以上）。"
-                "QA不合格のためこのテイクは採用せず、"
-                "従来方式へ切り替えます")
+        # fix73: judged after duplicate removal (unique
+        # frames); >=30 unique effective fps is degraded-
+        # accepted instead of discarding the shot (which,
+        # with fallback banned, truncated the montage).
+        dedup=qa.get("dedup_qa") or {}
+        unique_eff=dedup.get("effective_fps")
+        if dup is not None and dup>TAKE_DUPLICATE_RATIO_MAX:
+            if unique_eff is not None and unique_eff>=30:
+                degraded_reasons.append(
+                    f"重複{dup:.0%}を除去後判定で採用"
+                    f"（ユニーク実効{unique_eff}fps、"
+                    "演出を弱めます）")
+            elif not (eff is not None and eff>=40):
+                raise PlanError(
+                    f"{label}重複フレーム過多（{dup:.0%}、"
+                    f"実効約{eff}fps、許容は除去後実効"
+                    "30fps以上）。"
+                    "QA不合格のためこのテイクは採用せず、"
+                    "従来方式へ切り替えます")
         freeze=pre_duplicate.get("duplicate_longest_run")
         if freeze is not None and freeze>=TAKE_FREEZE_RUN_MAX:
             raise PlanError(
@@ -237,14 +261,27 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
                          "remaining_count":0,"mode":repair_mode}
     flicker=qa.get("flicker_qa") or {}
     if flicker.get("flicker"):
-        raise PlanError(
-            f"{label}チラつき検出（カメラ跳ね）"
-            f"diff1中央値{flicker.get('diff1_median')}"
-            f"（許容{flicker.get('diff1_median_max')}以下）／"
-            f"跳ねフレーム{flicker.get('jump_frame_count')}枚"
-            f"（率{flicker.get('jump_frame_ratio')}、許容"
-            f"{flicker.get('jump_ratio_max')}以下）。"
-            "QA不合格のためこのテイクは採用しません")
+        # fix73: duplicate runs distort the raw flicker
+        # stats; if unique-frame flicker passes, keep the
+        # shot degraded instead of discarding it.
+        unique_flicker=((qa.get("dedup_qa") or {})
+                        .get("flicker_unique") or {})
+        if unique_flicker and not unique_flicker.get("flicker"):
+            degraded_reasons.append(
+                "チラつき判定は重複除去後（ユニーク"
+                "フレーム）で合格のため弱い演出で採用")
+            flicker=dict(flicker)
+            flicker["dedup_accepted"]=True
+            qa["flicker_qa"]=flicker
+        else:
+            raise PlanError(
+                f"{label}チラつき検出（カメラ跳ね）"
+                f"diff1中央値{flicker.get('diff1_median')}"
+                f"（許容{flicker.get('diff1_median_max')}以下）／"
+                f"跳ねフレーム{flicker.get('jump_frame_count')}枚"
+                f"（率{flicker.get('jump_frame_ratio')}、許容"
+                f"{flicker.get('jump_ratio_max')}以下）。"
+                "QA不合格のためこのテイクは採用しません")
     qa["strict_gate"]={
         "strict":bool(strict),
         "duplicate_reject_ratio":duplicate_reject_ratio,
@@ -253,6 +290,11 @@ def _qa_and_repair_take(raw,ffmpeg,start_frame,frame_count,
         "pre_repair_duplicate_qa":pre_duplicate,
         "repair_mode":repair_mode}
     qa["phase_timings"]=timings
+    if degraded_reasons:
+        qa["degraded"]=True
+        qa["degraded_reasons"]=degraded_reasons
+        for reason in degraded_reasons:
+            progress(f"{label}QA degraded採用：{reason}")
     return qa
 
 
@@ -278,8 +320,15 @@ def _accept_defect_warnings(info,shot_id,progress,
         dup=dup_qa.get("duplicate_ratio")
         freeze=dup_qa.get("duplicate_longest_run")
         eff=dup_qa.get("effective_fps")
+        # fix73: dedup-judged degraded takes (unique eff
+        # >=30) were already accepted in _qa_and_repair_take;
+        # this guard must not re-reject them into truncation.
+        unique_eff=(info.get("dedup_qa") or {}).get(
+            "effective_fps")
         if (dup is not None and dup>0.05
-                and not (eff is not None and eff>=40)) or \
+                and not (eff is not None and eff>=40)
+                and not (unique_eff is not None
+                         and unique_eff>=30)) or \
                 (freeze is not None and freeze>=20) or \
                 (info.get("dark_qa") or {}).get("buried_dark"):
             raise PlanError(
@@ -798,6 +847,9 @@ def validate_take(take,raw,request,ffmpeg,ffprobe,progress=lambda s:None,
             "flicker_qa":flicker_qa,
             "glitch_qa":glitch_qa,
             "strict_gate":qa.get("strict_gate"),
+            "dedup_qa":qa.get("dedup_qa"),
+            "degraded":bool(qa.get("degraded")),
+            "degraded_reasons":qa.get("degraded_reasons"),
             "phase_timings":qa["phase_timings"]}
 
 
@@ -1013,20 +1065,24 @@ def _kill_event_position(kill):
 
 
 def _raise_if_camera_qa_failed(distance_diag,shot_id):
-    """PlanError when the camera solve failed its QA gate.
+    """PlanError on HARD camera QA failure; degraded dict on
+    soft-only failure; None when the solve passed.
 
-    fix64: qa_failed (distance_diag from the sequence solve,
-    after its internal re-solves) used to warn and film
-    anyway.  A known-bad solve is exactly the flicker/close-
-    camera take QA exists to stop, so it now raises before
-    filming: game-side falls back to conventional, sequence
-    conventional falls back to per-frame conventional (the
-    final fallback, which builds no sequence and so cannot
-    re-trip this gate).  The gate summary rides on the
-    exception as ``camera_qa`` for diagnostics."""
+    fix64: a known-bad solve raised before filming.
+    fix73 (PC 2026-12-15 13:16): one soft velocity_change
+    violation, with conventional fallback banned (fix72),
+    truncated shots 2-5 into a 2.6s video.  Soft-only
+    violations (motion smoothness under the hard ceiling,
+    after gentler re-solves in sequence_capture) now keep
+    the shot as degraded -- filmed, with weaker
+    presentation after capture -- and return the verdict
+    for diagnostics.  Hard framing violations (pitch /
+    occupancy / centre / dark, or motion over the hard
+    ceiling) still raise; the gate summary rides on the
+    exception as ``camera_qa``."""
     if not isinstance(distance_diag,dict) or \
             not distance_diag.get("qa_failed"):
-        return
+        return None
     gate=distance_diag.get("qa_gate") or {}
     violations=gate.get("violations") or []
     kinds={}
@@ -1036,17 +1092,35 @@ def _raise_if_camera_qa_failed(distance_diag,shot_id):
                 row.get("check"),0)+1
     kind_text="／".join(f"{k}×{v}" for k,v in kinds.items()
                         if k) or "詳細不明"
+    hard=gate.get("hard_violation_count")
+    if hard is None:
+        hard=sum(1 for row in violations
+                 if isinstance(row,dict)
+                 and row.get("severity")=="hard")
+        # Legacy diag without severity: treat as hard
+        # (never silently film an unclassified failure).
+        if violations and not any(
+                isinstance(row,dict) and "severity" in row
+                for row in violations):
+            hard=len(violations)
+    summary={"qa_failed":True,
+             "qa_gate":{k:gate.get(k) for k in (
+                 "passed","degraded","hard_violation_count",
+                 "soft_violation_count","violation_count",
+                 "violations","keys_checked","dark_ratio")},
+             "qa_attempts":distance_diag.get("qa_attempts")}
+    if not hard:
+        return {"degraded":True,
+                "reason":(f"{shot_id}：カメラQA soft違反"
+                          f"（{kind_text}）のため弱い演出で"
+                          "このショットを残します"),
+                **summary}
     exc=PlanError(
         f"{shot_id}：カメラQAゲート不合格"
         f"（違反{gate.get('violation_count')}件：{kind_text}、"
         "再解決済み）。QA不合格のキーフレームでは撮影せず、"
         "従来方式へ切り替えます")
-    exc.camera_qa={"qa_failed":True,
-                   "qa_gate":{k:gate.get(k) for k in (
-                       "passed","violation_count","violations",
-                       "keys_checked","dark_ratio")},
-                   "qa_attempts":distance_diag.get(
-                       "qa_attempts")}
+    exc.camera_qa=summary
     raise exc
 
 
@@ -1210,11 +1284,15 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
     cached_seq=entry["sequences"].get(seq_key)
     if cached_seq is not None:
         sequence,info=cached_seq
-        # fix64: a cached QA-failed solve must raise again,
-        # not slip through on the mode switch.
-        _raise_if_camera_qa_failed(
+        # fix64: a cached hard-QA-failed solve must raise
+        # again, not slip through on the mode switch.
+        # fix73: soft-only returns the degraded verdict.
+        degraded=_raise_if_camera_qa_failed(
             info.get("effective_distance"),req.shot_id)
         info=dict(info)
+        if degraded:
+            info["camera_qa_degraded"]=degraded
+            progress(degraded["reason"])
         info["trajectory_shared"]=True
         info["sequence_cache_hit"]=True
         info["phase_timings"]={
@@ -1280,7 +1358,11 @@ def _build_take_sequence(api,player,tpl,req,stop,progress,
                   time.monotonic()-started,3)}}
     entry["sequences"][seq_key]=(sequence,info)
     if qa_failed:
-        _raise_if_camera_qa_failed(distance_diag,req.shot_id)
+        degraded=_raise_if_camera_qa_failed(
+            distance_diag,req.shot_id)
+        if degraded:
+            info["camera_qa_degraded"]=degraded
+            progress(degraded["reason"])
     return sequence,info
 
 
@@ -1602,6 +1684,9 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "flicker_qa":flicker_qa,
             "glitch_qa":glitch_qa,
             "strict_gate":qa.get("strict_gate"),
+            "dedup_qa":qa.get("dedup_qa"),
+            "degraded":bool(qa.get("degraded")),
+            "degraded_reasons":qa.get("degraded_reasons"),
             "phase_timings":qa["phase_timings"],
             "duplicate_target_ratio":DUPLICATE_TARGET_RATIO,
             "duplicate_within_target":(

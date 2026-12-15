@@ -19,7 +19,8 @@ import time
 import uuid
 
 from . import media
-from .auto_judgment import auto_judgment_summary, styles_for_plan
+from .auto_judgment import (auto_judgment_summary, styles_for_plan,
+                            weaken_degraded_styles)
 from .direction import choose_direction, shot_style, validate_style, revision_range, with_effects
 from .live_capture import (capture_multiangle_shots, capture_shots,
                            capture_shots_with_multiangle,
@@ -2748,6 +2749,14 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
             if set(styles)!={s["shot_id"] for s in plan["shots"]}:
                 styles={s["shot_id"]:styles[s["shot_id"]]
                         for s in plan["shots"]}
+            # fix73: QA-degraded shots (soft camera QA /
+            # dedup-judged takes) keep their footage with
+            # weaker presentation instead of being dropped.
+            styles,_weakened=weaken_degraded_styles(styles,raw)
+            if _weakened:
+                progress("QA degradedショットは弱い演出で"
+                         "残します："+", ".join(_weakened))
+                plan["degraded_shots"]=_weakened
             # Multi-angle direction takes were filmed in the same
             # session as the normal takes above; composite them
             # per shot now.  Every failure here is recorded in

@@ -840,7 +840,7 @@ def build_sequence_keyframes(samples, plan, start, end,
                 max(SEQUENCE_FOV_MIN_DEG, row[0]))
             for row in fov_rows]
 
-    def attempt(pitch_bonus, yaw_offset):
+    def attempt(pitch_bonus, yaw_offset, sigma_scale=1.0):
         return solve_camera(
             key_times, targets, focus_points, offsets, fovs,
             kill_times=kill_times,
@@ -850,7 +850,8 @@ def build_sequence_keyframes(samples, plan, start, end,
             victim_points=victim_points,
             pitch_bonus_deg=pitch_bonus,
             yaw_offset_deg=yaw_offset,
-            smooth_sigma=max(0.20, curve_preset["position_sigma"]),
+            smooth_sigma=max(0.20, curve_preset["position_sigma"])
+            * sigma_scale,
             aa_windows=aa_windows)
 
     solved_offsets, rotations, rows, solver_diag = attempt(0.0, None)
@@ -863,17 +864,28 @@ def build_sequence_keyframes(samples, plan, start, end,
         # but never crash the whole production either.
         base_yaw = solver_diag["occlusion_yaw_offset_deg"]
         alt_yaw = base_yaw + 22.5 if base_yaw <= 0 else base_yaw - 22.5
-        for pitch_bonus, yaw_off in ((8.0, alt_yaw), (12.0, 0.0)):
+        # fix73 (Qwen): gentler camera first -- wider smoothing
+        # sigma calms velocity_change at the source; then the
+        # fix61 pitch/yaw retries.  Keep the best by
+        # (hard violations, total violations).
+        for pitch_bonus, yaw_off, sigma_scale in (
+                (0.0, None, 1.8), (0.0, None, 2.8),
+                (8.0, alt_yaw, 1.8), (12.0, 0.0, 2.8)):
             if gate["passed"]:
                 break
             try:
-                o2, r2, rows2, diag2 = attempt(pitch_bonus, yaw_off)
+                o2, r2, rows2, diag2 = attempt(
+                    pitch_bonus, yaw_off, sigma_scale)
                 gate2 = camera_qa_gate(rows2)
                 attempts += 1
-                if gate2["violation_count"] < gate["violation_count"]:
+                if (gate2.get("hard_violation_count", 0),
+                        gate2["violation_count"]) < (
+                        gate.get("hard_violation_count", 0),
+                        gate["violation_count"]):
                     solved_offsets, rotations, rows = o2, r2, rows2
                     solver_diag, gate = diag2, gate2
                     solver_diag["qa_resolve_kept"] = True
+                    solver_diag["qa_resolve_sigma_scale"] = sigma_scale
             except Exception:
                 pass
     positions_xyz = [
@@ -887,12 +899,18 @@ def build_sequence_keyframes(samples, plan, start, end,
     if diagnostics is not None:
         diagnostics.update(solver_diag)
         diagnostics.update({
-            "qa_gate": {k: gate[k] for k in (
-                "passed", "violation_count", "violations",
-                "keys_checked", "dark_ratio")},
+            "qa_gate": {k: gate.get(k) for k in (
+                "passed", "degraded", "hard_violation_count",
+                "soft_violation_count", "violation_count",
+                "violations", "keys_checked", "dark_ratio")},
             "qa_gate_csv": gate["csv"],
             "qa_attempts": attempts,
             "qa_failed": not gate["passed"],
+            # fix73: soft-only = degraded (keep, gentler
+            # presentation); hard = still a filming failure.
+            "qa_degraded": bool(gate.get("degraded")),
+            "qa_hard_failed": bool(
+                gate.get("hard_violation_count")),
             "effective_distance_start": rows[0]["distance"],
             "effective_distance_min":
                 solver_diag["effective_distance"]["min"],

@@ -115,24 +115,60 @@ TAKE_FREEZE_RUN_MAX = 20
 # impossible -- may accept it, always with a warning and the
 # verdict recorded (duplicate_gate_verdict), never as a pass.
 TAKE_DUPLICATE_REJECT_RATIO = 0.20
+# fix73 (DeepSeek): game-side recording (enforceFrameRate=
+# false, ~39 effective fps, ~19% duplicates on PC) is judged
+# AFTER duplicate removal, on unique frames only.  This is a
+# JUDGMENT basis only -- mpdecimate-style time packing is
+# never applied to the shipped video (same family as the
+# earlier flicker cause).  Unique-frame effective fps at or
+# above this floor is accepted as degraded, not discarded.
+DEDUP_MIN_EFFECTIVE_FPS = 30.0
 
 
 def duplicate_gate_verdict(ratio, *, final_fallback=False,
-                           strict=False):
+                           strict=False, dedup=None):
     """Pure duplicate-frame gate verdict for one take.
 
     Returns {duplicate_ratio, limit, strict_limit,
     effective_fps, verdict} where verdict is "pass",
-    "reject", or "final_fallback_accepted_with_warning".
+    "reject", "dedup_accepted_with_warning", or
+    "final_fallback_accepted_with_warning".
     ``strict`` (game-side) uses the 5% limit; otherwise the
     fix66 20% reject limit applies, waived only for the
-    final fallback (recorded, warned -- not a pass)."""
+    final fallback (recorded, warned -- not a pass).
+    fix73: with ``dedup`` (unique-frame info from
+    measure_take_qa) the verdict is by unique-frame
+    effective fps: >= DEDUP_MIN_EFFECTIVE_FPS accepts as
+    degraded (warning recorded, never a pass)."""
     try:
         value = float(ratio) if ratio is not None else None
     except (TypeError, ValueError):
         value = None
     limit = (TAKE_DUPLICATE_RATIO_MAX if strict
              else TAKE_DUPLICATE_REJECT_RATIO)
+    if isinstance(dedup, dict) and dedup.get("unique_frames"):
+        try:
+            eff = float(dedup.get("effective_fps"))
+        except (TypeError, ValueError):
+            eff = None
+        if eff is None:
+            verdict = "unmeasured"
+        elif eff < DEDUP_MIN_EFFECTIVE_FPS:
+            verdict = "reject"
+        else:
+            verdict = "dedup_accepted_with_warning"
+        return {
+            "duplicate_ratio": (round(value, 4)
+                                if value is not None else None),
+            "limit": limit,
+            "strict_limit": TAKE_DUPLICATE_RATIO_MAX,
+            "reject_limit": TAKE_DUPLICATE_REJECT_RATIO,
+            "effective_fps": (round(eff, 1)
+                              if eff is not None else None),
+            "final_fallback": bool(final_fallback),
+            "dedup": dedup,
+            "verdict": verdict,
+        }
     if value is None:
         verdict = "unmeasured"
     elif value <= limit:
@@ -1210,8 +1246,26 @@ def measure_take_qa(path, ffmpeg, start_frame=0, frame_count=None,
     flicker_qa["window"] = window
     glitch_qa = analyze_single_frame_glitches(frames)
     glitch_qa["window_start_frame"] = max(0, int(start_frame))
+    # fix73 dedup judgment basis: unique frames only (a frame
+    # whose diff from the previous KEPT frame is >= 0.5).
+    # Computed from the already-extracted gray frames; the
+    # video itself is never time-packed.  Flicker on unique
+    # frames is not diluted/inflated by duplicate runs.
+    unique = [frames[0]]
+    for i in range(1, n):
+        if d1[i - 1] >= 0.5:
+            unique.append(frames[i])
+    dedup_qa = {
+        "source_frames": n,
+        "unique_frames": len(unique),
+        "removed_ratio": round(1.0 - len(unique) / max(1, n), 4),
+        "effective_fps": round(FPS * len(unique) / max(1, n), 1),
+        "flicker_unique": analyze_frame_flicker(unique),
+        "basis": "unique_frames_judgment_only",
+    }
     return {"duplicate_qa": duplicate_qa, "dark_qa": dark_qa,
             "flicker_qa": flicker_qa, "glitch_qa": glitch_qa,
+            "dedup_qa": dedup_qa,
             "qa_measure_seconds": round(
                 time.monotonic() - started, 3)}
 

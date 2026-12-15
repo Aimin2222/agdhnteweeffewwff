@@ -616,3 +616,59 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
             style["callout"] = True
         styles[shot["shot_id"]] = validate_style(style)
     return styles, judgment
+
+
+# fix73: QA-degraded shots keep their footage with weaker
+# presentation (DeepSeek degraded mode).  Punctuation
+# effects that amplify camera jerk are dropped; LUT/grade
+# and the basic camera work stay.
+DEGRADED_DROP_EFFECTS = frozenset({
+    "flash", "chroma_leak", "zoom_blur", "radial_blur",
+    "spin_motion", "film_burn", "glitch", "kaleidoscope",
+    "mirror", "slice", "wiggle", "shake"})
+
+
+def _take_degraded(qa):
+    if not isinstance(qa, dict):
+        return False
+    if qa.get("degraded"):
+        return True
+    seq = qa.get("sequence_camera") or {}
+    return bool(isinstance(seq, dict)
+                and seq.get("camera_qa_degraded"))
+
+
+def weaken_degraded_styles(styles, captures):
+    """Drop jerk-amplifying effects on QA-degraded shots.
+
+    ``captures`` is the capture result mapping shot_id ->
+    {video, audio, qa}.  Returns (styles, weakened_ids);
+    non-degraded styles are returned unchanged (same
+    objects), so normal output hashes do not move."""
+    weakened = []
+    out = dict(styles or {})
+    for shot_id, take in (captures or {}).items():
+        if shot_id not in out or not isinstance(take, dict):
+            continue
+        if not _take_degraded(take.get("qa")):
+            continue
+        style = dict(out[shot_id])
+        effects = dict(style.get("effects") or {})
+        kept = {k: v for k, v in effects.items()
+                if k not in DEGRADED_DROP_EFFECTS}
+        if kept != effects:
+            if kept:
+                style["effects"] = kept
+            else:
+                style.pop("effects", None)
+        pres = style.get("presentation")
+        # beat_motion punch dropped; "speed" (slow-mo
+        # breakpoints) is kept -- removing it would desync
+        # the planned shot duration.
+        if isinstance(pres, dict) and "beat_motion" in pres:
+            pres = dict(pres)
+            pres.pop("beat_motion", None)
+            style["presentation"] = pres
+        out[shot_id] = validate_style(style)
+        weakened.append(shot_id)
+    return out, weakened

@@ -62,6 +62,15 @@ STILLNESS_YAW_RATE_MAX = 4.0
 STILLNESS_PITCH_RATE_MAX = 3.0
 STILLNESS_DIST_LOG_RATE_MAX = 0.05
 ANGULAR_VELOCITY_MAX = 12.0  # combined yaw+pitch, deg/s
+# fix73 (DeepSeek+Qwen, PC 2026-12-15 13:16): one
+# velocity_change violation truncated shots 2-5 (2.6s video).
+# Motion-smoothness violations are SOFT up to a hard ceiling:
+# the shot is kept with gentler presentation (degraded)
+# instead of discarding it and every later shot.  Framing
+# violations (pitch/occupancy/centre/dark) stay HARD.
+VELOCITY_CHANGE_MAX = 200.0
+VELOCITY_CHANGE_HARD_MAX = 600.0
+ANGULAR_VELOCITY_HARD_MAX = 24.0
 # fix64 AA強調: during an AA-rush window (planner
 # detect_aa_rush) the desired distance is capped at the
 # occupancy for 12% + 6%*emphasis -- inside the kill band
@@ -866,11 +875,13 @@ def camera_qa_gate(rows, dark_ratio=None):
         if not (PITCH_MIN_DEG - 0.01 <= row["pitch_deg"]
                 <= PITCH_MAX_DEG + 0.01):
             violations.append({"time": row["time"], "check": "pitch",
-                               "value": row["pitch_deg"]})
+                               "value": row["pitch_deg"],
+                               "severity": "hard"})
         if row["occupancy"] > occ_hi * 1.08:
             violations.append({"time": row["time"],
                                "check": "occupancy",
                                "value": row["occupancy"],
+                               "severity": "hard",
                                "band": [round(occ_lo, 3),
                                         round(occ_hi, 3)]})
         # Centre offset: victim-blend focus legitimately
@@ -881,18 +892,29 @@ def camera_qa_gate(rows, dark_ratio=None):
         if row["centre_offset"] > CENTRE_OFFSET_MAX:
             violations.append({"time": row["time"],
                                "check": "centre_offset",
-                               "value": row["centre_offset"]})
-        if row.get("velocity_change", 0.0) > 200.0:
+                               "value": row["centre_offset"],
+                               "severity": "hard"})
+        if row.get("velocity_change", 0.0) > VELOCITY_CHANGE_MAX:
             violations.append({"time": row["time"],
                                "check": "velocity_change",
-                               "value": row["velocity_change"]})
+                               "value": row["velocity_change"],
+                               "severity": (
+                                   "hard" if row["velocity_change"]
+                                   > VELOCITY_CHANGE_HARD_MAX
+                                   else "soft")})
         if row.get("angular_velocity_deg_s", 0.0) > ANGULAR_VELOCITY_MAX:
             violations.append({"time": row["time"],
                                "check": "angular_velocity",
-                               "value": row["angular_velocity_deg_s"]})
+                               "value": row["angular_velocity_deg_s"],
+                               "severity": (
+                                   "hard"
+                                   if row["angular_velocity_deg_s"]
+                                   > ANGULAR_VELOCITY_HARD_MAX
+                                   else "soft")})
     if dark_ratio is not None and dark_ratio > 0.10:
         violations.append({"time": None, "check": "dark_ratio",
-                           "value": dark_ratio})
+                           "value": dark_ratio,
+                           "severity": "hard"})
     header = ("time,yaw_deg,pitch_deg,distance,occupancy,"
               "centre_offset,kill_weight,angular_velocity_deg_s")
     lines = [header] + [
@@ -900,8 +922,15 @@ def camera_qa_gate(rows, dark_ratio=None):
             "time", "yaw_deg", "pitch_deg", "distance", "occupancy",
             "centre_offset", "kill_weight",
             "angular_velocity_deg_s")) for row in rows]
+    hard = sum(1 for v in violations
+               if v.get("severity") == "hard")
     return {
         "passed": not violations,
+        # fix73: soft-only failure = degraded (keep the shot,
+        # gentler presentation), never a truncation reason.
+        "degraded": bool(violations) and hard == 0,
+        "hard_violation_count": hard,
+        "soft_violation_count": len(violations) - hard,
         "violation_count": len(violations),
         "violations": violations[:50],
         "keys_checked": len(rows),
