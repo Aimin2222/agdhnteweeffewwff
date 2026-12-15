@@ -552,8 +552,35 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
     choice, ai_report = choose_presentation_ollama(
         plan, judgment, tool_config, request=ollama_request)
     judgment["ollama_presentation"] = ai_report
+    if not choice:
+        # No AI this run: drop any stale AI camera from an
+        # earlier plan reuse so filming stays rule-chosen.
+        for shot in plan["shots"]:
+            shot.pop("ai_camera", None)
+            shot.pop("ai_camera_preset", None)
     if choice:
         choice_by_id = {row["shot_id"]: row for row in choice}
+        # fix81: resolve AI camera presets BEFORE filming (this
+        # runs in the pre-filming design phase; capture reads
+        # shot["ai_camera"]).  Orbit direction is unified across
+        # shots in plan order -- never reversed (janetto).
+        from .camera_presets import resolve_preset
+        orbit_sign = 0
+        for shot in plan["shots"]:
+            picked_cam = choice_by_id[shot["shot_id"]].get(
+                "camera_preset")
+            resolved = (resolve_preset(picked_cam,
+                                       orbit_sign=orbit_sign)
+                        if picked_cam else None)
+            if resolved:
+                cam_style, cam_params, cam_record = resolved
+                orbit_sign = cam_record["orbit_sign"] or orbit_sign
+                shot["ai_camera_preset"] = picked_cam
+                shot["ai_camera"] = {
+                    **cam_record, "params": cam_params}
+            else:
+                shot.pop("ai_camera", None)
+                shot.pop("ai_camera_preset", None)
         judged = []
         for shot, row in zip(plan["shots"], judgment["shots"]):
             picked = choice_by_id[row["shot_id"]]
@@ -577,10 +604,12 @@ def styles_for_plan(plan, base_style, *, effects=None, callout=False,
                 key: picked.get(key) for key in (
                     "tier", "lut", "transition",
                     "transition_seconds", "punch",
-                    "slow_min_speed")}
+                    "slow_min_speed", "camera_preset")}
+            if shot.get("ai_camera"):
+                row["ai_camera"] = shot["ai_camera"]
             _attach_slow_judgment(row)
             row["reasons"] = list(row.get("reasons") or []) + [
-                "ローカルAIが演出を選択（tier/LUT/パンチ/転換/スロー）"]
+                "ローカルAIが演出とカメラを選択（tier/LUT/パンチ/転換/スロー/カメラ）"]
             judged.append(row)
         judgment["shots"] = judged
         if isinstance(judgment.get("summary"), dict):

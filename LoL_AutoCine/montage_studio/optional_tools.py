@@ -45,8 +45,11 @@ SCHEMA = "AC_MONTAGE_OPTIONAL_TOOLS_V1"
 TRANSITIONS = ("dissolve",)  # fix61: xfade fade = through black
 GRADE_NAMES = ("unified",)
 # fix79 (DeepSeek): local AI decides tier / LUT / punch /
-# transition / slow depth only.  No kill text (abolished
-# fix59), no camera/beat/audio decisions.
+# transition / slow depth.  fix81 adds camera_preset: the AI
+# picks one of eight preset names, rules convert it to filming
+# params under janetto-measured caps (camera_presets.py).
+# No kill text (abolished fix59), no beat/audio decisions,
+# and the AI never emits raw angles or distances.
 LUT_NAMES = ("warm", "greencut", "sun")
 TIERS = ("quiet", "medium", "hot")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$")
@@ -430,7 +433,9 @@ def presentation_schema(shot_ids):
     depth.  Bounds mirror the renderer caps (punch zoom
     <=0.11, xfade <=0.15s mosaic cap, slow 0.40-0.80) so a
     valid AI answer can never exceed what rules may emit.
+    fix81: camera_preset is one of the eight preset names.
     """
+    from .camera_presets import PRESET_NAMES
     return {
         "type": "object",
         "additionalProperties": False,
@@ -458,11 +463,14 @@ def presentation_schema(shot_ids):
                         "slow_min_speed": {
                             "type": "number",
                             "minimum": 0.40, "maximum": 0.80},
+                        "camera_preset": {
+                            "type": "string",
+                            "enum": list(PRESET_NAMES)},
                     },
                     "required": ["shot_id", "tier", "lut",
                                  "transition",
                                  "transition_seconds", "punch",
-                                 "slow_min_speed"],
+                                 "slow_min_speed", "camera_preset"],
                 },
             },
         },
@@ -482,8 +490,8 @@ def _bounded_number(value, lo, hi):
 def validate_presentation_choice(value, shot_ids):
     """Validate an Ollama choice exactly; return rows or None.
 
-    fix79 rows carry tier/lut/transition/transition_seconds/
-    punch/slow_min_speed.  The pre-fix79 shape (grade +
+    fix81 rows add camera_preset (eight names); fix79 rows
+    (without it) and the pre-fix79 shape (grade +
     callout_scale) is still accepted and normalised with
     rule defaults (None = keep rule value), so old plans /
     recorded choices stay readable; kill text itself is
@@ -500,9 +508,12 @@ def validate_presentation_choice(value, shot_ids):
         if not isinstance(row, dict):
             return None
         keys = set(row)
-        if keys == {"shot_id", "tier", "lut", "transition",
-                    "transition_seconds", "punch",
-                    "slow_min_speed"}:
+        if keys in ({"shot_id", "tier", "lut", "transition",
+                     "transition_seconds", "punch",
+                     "slow_min_speed"},
+                    {"shot_id", "tier", "lut", "transition",
+                     "transition_seconds", "punch",
+                     "slow_min_speed", "camera_preset"}):
             if row["lut"] not in LUT_NAMES:
                 return None
             transition_seconds = _bounded_number(
@@ -513,9 +524,14 @@ def validate_presentation_choice(value, shot_ids):
             if transition_seconds is None or punch is None \
                     or slow is None:
                 return None
+            from .camera_presets import PRESET_NAMES
+            preset = row.get("camera_preset")
+            if preset is not None and preset not in PRESET_NAMES:
+                return None
             picked = {"lut": row["lut"],
                       "transition_seconds": transition_seconds,
-                      "punch": punch, "slow_min_speed": slow}
+                      "punch": punch, "slow_min_speed": slow,
+                      "camera_preset": preset}
         elif keys == {"shot_id", "tier", "grade", "transition",
                       "callout_scale"}:
             if row["grade"] not in GRADE_NAMES \
@@ -523,7 +539,8 @@ def validate_presentation_choice(value, shot_ids):
                         row["callout_scale"], 0.7, 1.4) is None:
                 return None
             picked = {"lut": None, "transition_seconds": None,
-                      "punch": None, "slow_min_speed": None}
+                      "punch": None, "slow_min_speed": None,
+                      "camera_preset": None}
         else:
             return None
         if row["shot_id"] not in shot_ids or row["shot_id"] in seen:
@@ -562,8 +579,10 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
     if request is None:
         from .direction import _request
         request = _request
+    from .camera_presets import preset_menu_text, rule_suggested_preset
     features = [{
         "shot_id": row["shot_id"],
+        "camera_preset_rule": rule_suggested_preset(row),
         "position": row.get("position"),
         "tier_rule": row.get("tier"),
         "energy": row.get("energy"),
@@ -577,13 +596,19 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
     } for row in rows]
     schema = presentation_schema(shot_ids)
     prompt = (
-        "Choose montage presentation for each shot: tier, LUT "
-        "(warm/greencut/sun), zoom punch (0-0.11), transition "
-        "length (0.08-0.15s) and slow depth (slow_min_speed "
-        "0.40 deep to 0.80 shallow). Finale must be hot with "
-        "the deepest slow; climax/multi-kill shots hot/sun; "
-        "quiet shots restrained with greencut and small punch. "
+        "Choose montage presentation and camera for each shot: "
+        "tier, LUT (warm/greencut/sun), zoom punch (0-0.11), "
+        "transition length (0.08-0.15s), slow depth "
+        "(slow_min_speed 0.40 deep to 0.80 shallow) and "
+        "camera_preset. Finale must be hot with the deepest "
+        "slow; climax/multi-kill shots hot/sun; quiet shots "
+        "restrained with greencut and small punch. Camera: "
+        "wide shots read positioning, push in only at the peak, "
+        "multi-kill/teamfight stays wide, low_hero only for "
+        "the finale, orbit direction never reverses between "
+        "shots; camera_preset_rule is the rule suggestion. "
         "Use only the schema values. Return JSON only.\n"
+        "Camera presets:\n" + preset_menu_text() + "\n"
         "Features: " + json.dumps(features, ensure_ascii=False,
                                   allow_nan=False)
         + "\nSchema: " + json.dumps(schema))

@@ -477,6 +477,57 @@ def bind_capture_arguments(shot, sync, source_events, scan, player, aliases, app
         req["event_roles"], span, is_finale, approved_styles,
         scene_index=scene_index,
         shot_seconds=req["expected_frames"] / FPS)
+    # fix81: AI camera preset (resolved pre-filming in
+    # auto_judgment.styles_for_plan) takes precedence over the
+    # rule scene camera, but only inside the same guardrails:
+    # approved-style ledger, validated param ranges, angular cap,
+    # assist/death widening, decide_camera below.  An unapproved
+    # or malformed AI camera silently keeps the rule camera.
+    # Explicit multi-angle takes (angle_style) still win.
+    ai_camera = shot.get("ai_camera") if isinstance(shot, dict) else None
+    if angle_style is None and angle_params is None \
+            and isinstance(ai_camera, dict):
+        ai_style = ai_camera.get("style")
+        if ai_style in SCENE_STYLES and ai_style in approved_styles:
+            try:
+                overrides = _validated_angle_params(
+                    ai_camera.get("params"))
+            except PlanError:
+                overrides = None
+            if overrides:
+                style = ai_style
+                params = dict(_FINALE_PARAMS
+                              if (is_finale
+                                  and style == "lolnam_cinema")
+                              else _SCENE_PARAMS[style])
+                if req["event_roles"].count("kill") == 0 \
+                        and not is_finale \
+                        and "third_dist" not in overrides:
+                    params.update({"third_dist": 1250.0,
+                                   "third_elev": 44.0,
+                                   "dist_scale": 1.0})
+                # Finale push stays at least as strong as the
+                # proven finale params when AI chose a gentle
+                # preset for the last shot.
+                params.update(overrides)
+                window = max(1.0, min(
+                    req["expected_frames"] / FPS, 8.0))
+                arc_cap = ANGULAR_SPEED_CAP * window / 2.0
+                if abs(params["motion_arc"]) > arc_cap:
+                    params["motion_arc"] = round(
+                        arc_cap if params["motion_arc"] >= 0
+                        else -arc_cap, 2)
+                if "yaw_sweep" in params:
+                    sweep_cap = ANGLE_SWEEP_SPEED_CAP * window
+                    if abs(params["yaw_sweep"]) > sweep_cap:
+                        params["yaw_sweep"] = round(
+                            sweep_cap if params["yaw_sweep"] >= 0
+                            else -sweep_cap, 2)
+                reason = (
+                    f"AIカメラ {ai_camera.get('preset')}"
+                    + ("（回り込み方向を統一）"
+                       if ai_camera.get("direction_unified")
+                       else ""))
     if angle_style is not None or angle_params is not None:
         _need(angle_style in SCENE_STYLES
               and angle_style in approved_styles,
