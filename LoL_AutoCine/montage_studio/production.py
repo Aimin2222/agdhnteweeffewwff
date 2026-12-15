@@ -1030,6 +1030,55 @@ def _replayonly_styles(styles):
     return out
 
 
+def _replayonly_plan(plan,diag):
+    """fix86: replayonly purity -- unfilmed shots are EXCLUDED.
+
+    Aimin 2026-12-15: the replay-only version contained actual
+    play (recording) footage for shot-004, whose 3D filming
+    failed camera QA (centre_offset) and was recording-filled
+    by fix84.  That fill is right for multiangle but breaks
+    replayonly's definition (all 3D, no recording).  No black
+    placeholder either: the shot is dropped from this version
+    only, remaining shots are re-timed contiguously (music
+    truncates to the shorter cut, the standing rule when
+    clips run out), and the exclusion is recorded.
+    """
+    excluded=list((diag or {}).get("excluded_shots") or [])
+    if not excluded:
+        return plan
+    out=copy.deepcopy(plan)
+    # Removed output ranges, for shifting anchors/beats with
+    # the shots (media._validate_plan requires anchor_output
+    # to stay a beat frame and output to stay contiguous).
+    removed=[(int(sh["output_start"]),int(sh["output_end"]))
+             for sh in out["shots"]
+             if sh["shot_id"] in excluded]
+    def shift(frame):
+        return frame-sum(b-a for a,b in removed if b<=frame)
+    shots=[];cursor=0
+    for shot in out["shots"]:
+        if shot["shot_id"] in excluded:
+            continue
+        length=int(shot["output_end"])-int(shot["output_start"])
+        if isinstance(shot.get("anchor_output"),int):
+            shot["anchor_output"]=shift(shot["anchor_output"])
+        shot["output_start"]=cursor
+        shot["output_end"]=cursor+length
+        cursor+=length
+        shots.append(shot)
+    out["shots"]=shots
+    out["duration_frames"]=cursor
+    for key in ("beat_frames","downbeat_frames"):
+        frames=out.get(key)
+        if isinstance(frames,list):
+            out[key]=sorted({shift(f) for f in frames
+                             if isinstance(f,int)
+                             and not any(a<=f<b for a,b in removed)
+                             and shift(f)<cursor})
+    out["replayonly_excluded_shots"]=excluded
+    return out
+
+
 def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
     """Capture records for the replay-only bundle, or (None, diag).
 
@@ -1049,10 +1098,11 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
         video/audio files, source "normal_take_shared"),
       * a real dedicated take (unfilmed shots, or the old
         fix38 session), which still wins for that shot.
-    A shot that could not be filmed is filled with recording
-    footage at render time and recorded here with its reason,
-    so the version is never silently impure; when no shot has
-    a 3D take at all, no replay-only version is made.  The
+    fix86: a shot that could not be filmed is EXCLUDED from
+    this version (never recording-filled, never a black
+    placeholder); _replayonly_plan re-times the rest.  When
+    no shot has a 3D take at all, no replay-only version is
+    made.  The
     diagnostics dict is recorded in plan["replayonly"]."""
     failures=list((extra or {}).get("failures") or [])
     takes=(extra or {}).get("takes") or {}
@@ -1096,7 +1146,7 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
                 if failure.get("shot_id")==sid:
                     reason=failure.get("reason")
             diag["shots"][sid]={
-                "filmed":False,"source":"recording_fallback",
+                "filmed":False,"source":"excluded_unfilmed",
                 "reason":reason or "3D撮影できませんでした"}
     if not planned:
         diag["status"]="no_filmed_shots"
@@ -1125,13 +1175,18 @@ def _replayonly_captures(root,replay_root,plan,captures,extra,progress):
     diag["dedicated_take_shots"]=[
         sid for sid,row in diag["shots"].items()
         if row.get("source")=="replayonly_take"]
-    diag["recording_fallback_shots"]=fallback
-    diag["status"]=("ready_with_recording_fallback" if fallback
+    # fix86: recording never enters replayonly; the legacy key
+    # stays empty so old readers see purity, exclusions are
+    # the recorded fact.
+    diag["recording_fallback_shots"]=[]
+    diag["excluded_shots"]=fallback
+    diag["status"]=("ready_with_excluded_shots" if fallback
                     else "ready")
     if fallback:
         progress("リプレイのみ版："
                  f"{len(fallback)}ショットは3D撮影できなかったため"
-                 "録画映像で補います（理由は制作履歴に記録します）")
+                 "リプレイのみ版から外します"
+                 "（録画映像は入れません。理由は制作履歴に記録します）")
     return _capture_record(replay_root,raw),diag
 
 
@@ -1685,6 +1740,10 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
         # fallback below replaces actual_source_ranges.
         _rec_source,_rec_available,_rec_reason=\
             _recording_source(project,shot)
+        if replay_bundle and capture is None:
+            raise PlanError(
+                "リプレイのみ版に3D撮影のないショットは"
+                f"入れられません（{sid}）")
         # A multiangle capture in a replay_only *input* is the
         # multiangle sibling bundle: no recording material, so
         # its contrast plan is the all-3D fallback (recorded),
@@ -1762,36 +1821,11 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
                                encoder_policy=encoder_policy,aspect=aspect,
                                progress_fraction=encode_progress.segment_fraction(i,len(shots),n))
             except media.MediaError as exc:
-                # fix45: a black dedicated take must not kill the
-                # whole replay-only version (1403).  Supplement
-                # that one shot with the recording footage and
-                # record it; replay_only input mode has no
-                # recording, so it still stops loudly.
-                if (replay_only or not replay_bundle
-                        or "sustained black" not in str(exc)
-                        or not project.get("recording")):
-                    raise
-                progress(f"リプレイのみ版 {sid} の3D映像が黒いため"
-                         f"録画映像で補います（{exc}）")
-                shot_source=shot.get("source_file") or project["recording"]
-                has_audio=True
-                if shot.get("source_file"):
-                    try:
-                        media.stream(media.probe(
-                            media.local_file(shot_source),ffprobe),
-                            "audio")
-                    except Exception:
-                        has_audio=False
-                row=render_checked(
-                    shot_source,shot,root,name,ffmpeg,ffprobe,style,
-                    capture=None,encoder_policy=encoder_policy,
-                    aspect=aspect,source_has_audio=has_audio,
-                    progress_fraction=encode_progress.segment_fraction(
-                        i,len(shots),n))
-                row["replayonly_recording_fallback"]=True
-                row["replayonly_fallback_reason"]=str(exc)
-                actual_source_ranges=_whole_source_range(
-                    shot,"recording","recording_fallback_black")
+                # fix86: replayonly purity beats completeness --
+                # a black take fails this version (multiangle
+                # still ships) instead of recording-filling it.
+                # fix45's recording supplement is abolished.
+                raise
             encode_progress.segment_done(i,len(shots),n)
             row.update({"shot_id":sid,"filename":name,"cache_key":key,"file":_file_info(root/name),"reused":False})
         elif _is_multiangle_shot:
@@ -3066,8 +3100,11 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     vproject["_render_aspect"]=raspect
                     vproject["_replayonly_bundle"]=True
                     replay_styles=_replayonly_styles(styles)
+                    replay_plan=_replayonly_plan(plan,replay_diag)
+                    replay_styles={sid:replay_styles[sid]
+                                   for sid in replay_captures}
                     rows,candidate,qa=_render_bundle(
-                        replay_root,vproject,plan,replay_styles,
+                        replay_root,vproject,replay_plan,replay_styles,
                         replay_captures,assets,engine,ffmpeg,
                         ffprobe,start,stop,progress)
                     phase["replayonly_render_seconds"]=round(
@@ -3077,8 +3114,9 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                         "status":replay_diag.get("status"),
                         "filmed_shots":replay_diag.get(
                             "filmed_shots"),
-                        "recording_fallback_shots":replay_diag.get(
-                            "recording_fallback_shots")}
+                        "recording_fallback_shots":[],
+                        "excluded_shots":replay_diag.get(
+                            "excluded_shots")}
                     qa["versions"]=_versions_diag(
                         version_mode,"replayonly",["replayonly"])
                     qa["phase_seconds"]={

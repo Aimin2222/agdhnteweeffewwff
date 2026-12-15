@@ -532,7 +532,7 @@ class Studio:
         self.stop=threading.Event()
         self.preset=tk.StringVar(value="auto")
         self.instruction=tk.StringVar(value="")
-        self.model=tk.StringVar(value="")
+        self.model=tk.StringVar(value="qwen3:4b")  # fix86: AI default
         self.input_mode=tk.StringVar(value="both")
         self.capture_scope=tk.StringVar(value="off")
         # The preview timeline colours planned filming ranges, so a
@@ -717,8 +717,6 @@ class Studio:
             command=self.start_beat_this_setup)
         self.beat_setup_btn.pack(side="left")
         self._refresh_beat_engine()
-        ttk.Label(p,text="制作候補版：録画編集・任意の3D撮影・区間修正。実機未検証の撮影は本人の事前確認が必要です。",
-                  wraplength=740).pack(anchor="w",pady=(0,8))
         # One-screen layout (combined design 6.1): no simple/detailed
         # screen switch. The main production flow is always visible;
         # detailed sections are folded below it and closed at startup.
@@ -754,7 +752,12 @@ class Studio:
         root.bind_all("<MouseWheel>",self._on_main_mousewheel,add="+")
         root.bind_all("<Button-4>",self._on_main_mousewheel,add="+")
         root.bind_all("<Button-5>",self._on_main_mousewheel,add="+")
-        preview=ttk.LabelFrame(content,text="下書きプレビュー",padding=8);preview.pack(fill="x",pady=(8,0))
+        preview=ttk.LabelFrame(content,text="下書きプレビュー",padding=8)
+        self._preview_visible=False
+        self._preview_toggle=ttk.Button(
+            content,text="下書きプレビューを表示",
+            command=self._toggle_preview)
+        self._preview_toggle.pack(anchor="w",pady=(8,0))
         self.preview_build_btn=ttk.Button(preview,text="プレビューを作る",command=self.build_preview)
         self.preview_build_btn.grid(row=0,column=0,sticky="w",padx=(0,6))
         self.preview_open_btn=ttk.Button(preview,text="プレビューを開く",command=self.open_preview_window)
@@ -797,6 +800,20 @@ class Studio:
     # ------------------------------------------------------------------
     # Simple / detailed edit mode (replay-integration design 1 / 6).
     # ------------------------------------------------------------------
+
+    def _toggle_preview(self):
+        # fix86: preview folded by default (simple screen).
+        self._preview_visible=not self._preview_visible
+        if self._preview_visible:
+            self._preview_frame.pack(fill="x",pady=(8,0),
+                                     after=self._preview_toggle)
+            self._preview_toggle.configure(
+                text="下書きプレビューを隠す")
+        else:
+            self._preview_frame.pack_forget()
+            self._preview_toggle.configure(
+                text="下書きプレビューを表示")
+        self._refresh_main_scroll()
 
     def _is_simple_mode(self):
         return self.edit_mode.get()=="simple"

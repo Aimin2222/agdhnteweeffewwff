@@ -426,6 +426,23 @@ def measure_scene_motion(plan, default_source, config=None, *,
         return None, _report("pyscenedetect", "FAILED", type(exc).__name__)
 
 
+# fix86: the local model does not know "janetto" -- embed the
+# measured definition (janetto study v3.1, 830 clips) in every
+# prompt instead of assuming the name means anything.  NOT
+# DeepSeek's guess (1-3s cuts / film grain): grain was abolished
+# as block noise and one fight is one cut.
+JANETTO_STYLE = (
+    "Reference style (janetto, measured from 830 clips): "
+    "open wide so positioning reads, push in and shift colour "
+    "only at the peak; one fight is one cut, no rapid cutting; "
+    "camera moves slowly (orbit about 2 deg/s, push-in "
+    "occupancy +20-35%/s for 1-2.5s at the kill); pitch falls "
+    "from about 56deg wide toward 20deg on the push; subject "
+    "depth-of-field and fog, warm fog colour; skill and skin "
+    "effects are the colour peak -- emphasise them with sun "
+    "LUT, stronger punch and deeper slow on skill moments, "
+    "while quiet build-up stays restrained greencut. ")
+
 def presentation_schema(shot_ids):
     """JSON schema for the bounded Ollama presentation choice.
 
@@ -596,7 +613,8 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
     } for row in rows]
     schema = presentation_schema(shot_ids)
     prompt = (
-        "Choose montage presentation and camera for each shot: "
+        JANETTO_STYLE
+        + "Choose montage presentation and camera for each shot: "
         "tier, LUT (warm/greencut/sun), zoom punch (0-0.11), "
         "transition length (0.08-0.15s), slow depth "
         "(slow_min_speed 0.40 deep to 0.80 shallow) and "

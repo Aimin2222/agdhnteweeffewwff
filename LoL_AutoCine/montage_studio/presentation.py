@@ -581,8 +581,15 @@ def impact_filter_fragments(impact, event_times=(),
         # peak-capped (the multiplier shrinks instead of the
         # plan value changing, so old plans render stronger
         # too and the recorded boost stays the contract).
-        sat_mult = (min(IMPACT_SATURATION_MULTIPLIER,
-                        IMPACT_SATURATION_PEAK_CAP / sat)
+        # fix86: skill/AA moments are the colour peak (janetto):
+        # raise the saturation peak cap a step only when AA/skill
+        # moments exist, inside the same smooth envelope -- no
+        # step flash, no wider gate.
+        peak_cap = IMPACT_SATURATION_PEAK_CAP * (
+            1.20 if impact["aa_moments"] else 1.0)
+        sat_mult = (min(IMPACT_SATURATION_MULTIPLIER * (
+                            1.15 if impact["aa_moments"] else 1.0),
+                        peak_cap / sat)
                     if sat > 0.001 else 1.0)
         fragments["eq"] = (
             f"eq=saturation='1+{sat:.4f}*({env})*{sat_mult:.4f}'"
