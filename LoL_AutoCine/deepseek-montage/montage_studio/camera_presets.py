@@ -1,0 +1,174 @@
+"""Camera presets with janetto physics (fix82)."""
+from __future__ import annotations
+
+import math
+
+_YAW_RATE_MAX = 2.5
+_PITCH_RATE_MAX = 2.5
+_ANGULAR_MAX = 2.5
+_DIST_LOG_RATE_MAX = 0.10
+DIST_FLOOR = 950.0
+
+CAMERA_PRESETS = {
+    "orbit_left": {
+        "description": "左回り込み（被写体を斜め左から）",
+        "offset_start": (-6.0, 32.0, 1000.0),
+        "offset_end": (-14.0, 36.0, 950.0),
+    },
+    "orbit_right": {
+        "description": "右回り込み（被写体を斜め右から）",
+        "offset_start": (6.0, 32.0, 1000.0),
+        "offset_end": (14.0, 36.0, 950.0),
+    },
+    "push_in": {
+        "description": "前進（被写体に寄る）",
+        "offset_start": (0.0, 32.0, 1250.0),
+        "offset_end": (0.0, 30.0, 950.0),
+    },
+    "pull_back": {
+        "description": "後退（余韻を残して引く）",
+        "offset_start": (0.0, 30.0, 950.0),
+        "offset_end": (0.0, 40.0, 1300.0),
+    },
+    "low_hero": {
+        "description": "ローアングル（低い位置から見上げる）",
+        "offset_start": (5.0, 26.0, 1050.0),
+        "offset_end": (8.0, 28.0, 950.0),
+    },
+    "high_crane": {
+        "description": "俯瞰（高い位置から見下ろす）",
+        "offset_start": (0.0, 45.0, 1100.0),
+        "offset_end": (0.0, 55.0, 1200.0),
+    },
+    "close_quarter": {
+        "description": "寄り（正面斜め45度、密着）",
+        "offset_start": (20.0, 30.0, 1100.0),
+        "offset_end": (28.0, 33.0, 950.0),
+    },
+    "wide_establish": {
+        "description": "引き（広い画角で状況を見せる）",
+        "offset_start": (8.0, 35.0, 1250.0),
+        "offset_end": (12.0, 40.0, 1400.0),
+    },
+}
+DEFAULT_PRESET = "orbit_right"
+
+
+def get_preset_names():
+    return list(CAMERA_PRESETS.keys())
+
+
+def preset_menu_text():
+    return "\n".join(
+        f"  - {name}: {spec['description']}"
+        for name, spec in CAMERA_PRESETS.items())
+
+
+def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
+                          dist_mult=1.0, is_first_shot=False):
+    preset = CAMERA_PRESETS.get(preset_name,
+                                  CAMERA_PRESETS[DEFAULT_PRESET])
+    yaw0, pitch0, dist0 = preset["offset_start"]
+    yaw1, pitch1, dist1 = preset["offset_end"]
+    mult = max(0.75, min(1.35, float(dist_mult)))
+    n = max(3, int(round(total_dur * fps)))
+    if is_first_shot:
+        settle_hold_s = min(0.5, total_dur * 0.15)
+    else:
+        settle_hold_s = min(0.3, total_dur * 0.10)
+    settle_hold_frames = int(round(settle_hold_s * fps))
+    motion_start = settle_hold_s
+    motion_dur = max(0.1, kill_rel - motion_start)
+    after_dur = max(0.1, total_dur - kill_rel)
+    peak_ease = 0.85
+    keys = []
+    for i in range(n):
+        t = i / fps
+        if i < settle_hold_frames:
+            ease = 0.0
+        elif t < kill_rel:
+            u = max(0.0, min(1.0, (t - motion_start) / motion_dur))
+            ease = peak_ease * (3 * u * u - 2 * u * u * u)
+        else:
+            u = max(0.0, min(1.0, (t - kill_rel) / after_dur))
+            ease = peak_ease + (1 - peak_ease) * (
+                3 * u * u - 2 * u * u * u)
+        yaw = yaw0 + (yaw1 - yaw0) * ease
+        pitch = pitch0 + (pitch1 - pitch0) * ease
+        dist = max(DIST_FLOOR,
+                   (dist0 + (dist1 - dist0) * ease) * mult)
+        keys.append({
+            "t": round(t, 4),
+            "yaw": round(yaw, 3),
+            "pitch": round(pitch, 3),
+            "dist": round(dist, 1),
+            "zoom": 1.0,
+        })
+    return keys
+
+
+def apply_rate_limits(keys, yaw_rate_max=_YAW_RATE_MAX,
+                       pitch_rate_max=_PITCH_RATE_MAX,
+                       angular_max=_ANGULAR_MAX,
+                       dist_log_max=_DIST_LOG_RATE_MAX):
+    if len(keys) < 2:
+        return keys
+    out = [dict(keys[0])]
+    for i in range(1, len(keys)):
+        prev = out[-1]
+        cur = dict(keys[i])
+        dt = max(1e-4, cur["t"] - prev["t"])
+        dyaw = cur["yaw"] - prev["yaw"]
+        max_dyaw = yaw_rate_max * dt
+        if abs(dyaw) > max_dyaw:
+            cur["yaw"] = round(
+                prev["yaw"] + max_dyaw * (1 if dyaw > 0 else -1), 3)
+        dpitch = cur["pitch"] - prev["pitch"]
+        max_dpitch = pitch_rate_max * dt
+        if abs(dpitch) > max_dpitch:
+            cur["pitch"] = round(
+                prev["pitch"] + max_dpitch * (1 if dpitch > 0 else -1), 3)
+        d_ang = math.hypot(
+            cur["yaw"] - prev["yaw"],
+            cur["pitch"] - prev["pitch"]) / dt
+        if d_ang > angular_max:
+            scale = angular_max / d_ang
+            cur["yaw"] = round(
+                prev["yaw"] + (cur["yaw"] - prev["yaw"]) * scale, 3)
+            cur["pitch"] = round(
+                prev["pitch"] + (cur["pitch"] - prev["pitch"]) * scale, 3)
+        if prev["dist"] > 0 and cur["dist"] > 0:
+            log_ratio = math.log(cur["dist"] / prev["dist"])
+            max_log = dist_log_max * dt
+            if abs(log_ratio) > max_log:
+                new_dist = prev["dist"] * math.exp(
+                    max_log * (1 if log_ratio > 0 else -1))
+                cur["dist"] = round(new_dist, 1)
+        cur["dist"] = round(max(DIST_FLOOR, cur["dist"]), 1)
+        out.append(cur)
+    return out
+
+
+def compute_velocity_profile(keys):
+    if len(keys) < 3:
+        return {"max_velocity_deg_per_s": 0.0,
+                "max_acceleration_deg_per_s2": 0.0,
+                "velocity_change_frames": 0}
+    velocities = []
+    for i in range(1, len(keys)):
+        dt = max(1e-4, keys[i]["t"] - keys[i - 1]["t"])
+        dyaw = keys[i]["yaw"] - keys[i - 1]["yaw"]
+        dpitch = keys[i]["pitch"] - keys[i - 1]["pitch"]
+        velocities.append(math.hypot(dyaw, dpitch) / dt)
+    accelerations = []
+    for i in range(1, len(velocities)):
+        dt = max(1e-4, keys[i]["t"] - keys[i - 1]["t"])
+        accelerations.append(
+            abs(velocities[i] - velocities[i - 1]) / dt)
+    jump_frames = sum(1 for a in accelerations if a > 150.0)
+    return {
+        "max_velocity_deg_per_s": round(max(velocities), 3),
+        "max_acceleration_deg_per_s2": round(
+            max(accelerations) if accelerations else 0, 3),
+        "velocity_change_frames": jump_frames,
+    }
