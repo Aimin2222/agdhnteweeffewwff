@@ -540,9 +540,11 @@ class AutoDiagnosticTests(unittest.TestCase):
                 progress=messages.append, env={})
             self.assertEqual(report["window"]["seconds"], 6.0)
             names = [c["name"] for c in report["conditions"]]
+            # fix68: conditions are recording variants A/B/C
             self.assertEqual(names, [
-                "official_baseline", "plus_replay_speed",
-                "enforce_frame_rate_false", "fps_144"])
+                "variant_a_no_fps_lossless_off",
+                "variant_b_fps60_lossless_off",
+                "variant_c_current_lossless_on"])
             # fix67: probe evidence always attempted, so a
             # fake clip lands in probe_failed with fields set.
             self.assertTrue(all(
@@ -552,17 +554,25 @@ class AutoDiagnosticTests(unittest.TestCase):
                 for c in report["conditions"]))
             requests = [c[2] for c in calls
                         if c[0] == "post" and c[2].get("recording")]
-            self.assertEqual(len(requests), 4)
-            self.assertNotIn("replaySpeed", requests[0])
-            self.assertEqual(requests[1]["replaySpeed"], 1.0)
-            self.assertFalse(requests[2]["enforceFrameRate"])
-            self.assertEqual(requests[3]["framesPerSecond"], 144.0)
+            self.assertEqual(len(requests), 3)
+            # A: no framesPerSecond, lossless off
+            self.assertNotIn("framesPerSecond", requests[0])
+            self.assertFalse(requests[0]["lossless"])
+            self.assertFalse(requests[0]["enforceFrameRate"])
+            # B: fps60, lossless off
+            self.assertEqual(requests[1]["framesPerSecond"], 60.0)
+            self.assertFalse(requests[1]["lossless"])
+            # C: current, lossless on
+            self.assertEqual(requests[2]["framesPerSecond"], 60.0)
+            self.assertTrue(requests[2]["lossless"])
+            self.assertTrue(all(
+                "replaySpeed" not in r for r in requests))
             # play() before every recording POST.
             plays = [c for c in calls if c[0] == "play"]
-            self.assertEqual(len(plays), 4)
+            self.assertEqual(len(plays), 3)  # fix68 A/B/C
             saved = _json.loads(_Path(
                 report["json_path"]).read_text(encoding="utf-8"))
             self.assertEqual(
                 saved["recording_method"],
-                "leaguedirector_official_v2_enforce_false")
-            self.assertEqual(len(saved["conditions"]), 4)
+                "leaguedirector_official_v3_variant_trial")
+            self.assertEqual(len(saved["conditions"]), 3)

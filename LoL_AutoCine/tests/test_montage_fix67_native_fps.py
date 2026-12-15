@@ -26,21 +26,27 @@ class EnforceDefaultTest(unittest.TestCase):
         self.assertNotIn("width", req)
 
     def test_diagnostic_conditions_maintained(self):
+        # fix68: diagnostic conditions are recording
+        # variants A/B/C.
         conds = dict(gr.RECORDING_DIAGNOSTIC_CONDITIONS)
         self.assertEqual(
             list(conds),
-            ["official_baseline", "plus_replay_speed",
-             "enforce_frame_rate_false", "fps_144"])
-        # exact PC-measured conditions reproduced via env
-        base = gr.recording_experiment(conds["official_baseline"])
-        self.assertTrue(base["enforce_frame_rate"])
-        off = gr.recording_experiment(
-            conds["enforce_frame_rate_false"])
-        self.assertFalse(off["enforce_frame_rate"])
-        f144 = gr.recording_experiment(conds["fps_144"])
-        self.assertEqual(f144["fps"], 144.0)
-        self.assertTrue(f144["enforce_frame_rate"])
-
+            ["variant_a_no_fps_lossless_off",
+             "variant_b_fps60_lossless_off",
+             "variant_c_current_lossless_on"])
+        a = gr.recording_experiment(
+            conds["variant_a_no_fps_lossless_off"])
+        self.assertIsNone(a["fps"])
+        self.assertFalse(a["lossless"])
+        self.assertFalse(a["enforce_frame_rate"])
+        b = gr.recording_experiment(
+            conds["variant_b_fps60_lossless_off"])
+        self.assertEqual(b["fps"], 60.0)
+        self.assertFalse(b["lossless"])
+        c = gr.recording_experiment(
+            conds["variant_c_current_lossless_on"])
+        self.assertEqual(c["fps"], 60.0)
+        self.assertTrue(c["lossless"])
 
 class NativePassthroughTest(unittest.TestCase):
     def test_convert_args_no_60_resample(self):
@@ -127,9 +133,10 @@ class DiagnosticsJsonTest(unittest.TestCase):
                 report = gr.run_recording_diagnostics(
                     Api(), td, 10.0, 16.0,
                     ffmpeg="ffmpeg", ffprobe="ffprobe",
-                    conditions=[("enforce_frame_rate_false",
+                    conditions=[("variant_b_fps60_lossless_off",
                                  {"MONTAGE_RECORDING_"
-                                  "ENFORCE_FRAME_RATE": "0"})])
+                                  "ENFORCE_FRAME_RATE": "0",
+                                  "MONTAGE_RECORDING_LOSSLESS": "0"})])
             entry = report["conditions"][0]
             for key in ("probe", "duration", "nb_frames",
                         "duration_ratio", "frame_intervals",

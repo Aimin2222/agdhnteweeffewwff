@@ -56,6 +56,10 @@ __all__ = [
     "duration_ratio_within_tolerance",
     "duration_ratio_diagnosis",
     "RECORDING_METHOD",
+    "RECORDING_VARIANTS",
+    "RecordingVariantSelector",
+    "probe_verdict",
+    "variant_experiment",
     "recording_experiment",
     "playback_slope",
     "frame_interval_stats",
@@ -113,7 +117,7 @@ _CODECS = frozenset({"webm", "png"})
 #: official LeagueDirector sequence (playback.play() first,
 #: then POST /replay/recording).  Bump this name whenever
 #: the procedure changes so PC logs prove which method ran.
-RECORDING_METHOD = "leaguedirector_official_v2_enforce_false"
+RECORDING_METHOD = "leaguedirector_official_v3_variant_trial"
 
 
 def recording_experiment(env=None) -> dict:
@@ -138,6 +142,21 @@ def recording_experiment(env=None) -> dict:
     distinguishable from baseline takes."""
     source = os.environ if env is None else env
     fps, enforce, send_speed, play = 60.0, False, None, True
+    lossless = True
+    # fix68 variant axes: omit framesPerSecond entirely
+    # (MONTAGE_RECORDING_NO_FPS=1) and/or lossless=false
+    # (MONTAGE_RECORDING_LOSSLESS=0).  The 2026-12-15 09:22
+    # PC take (enforce=false, fps=60 sent, lossless=true)
+    # measured 3.30s/41 frames for a 2.52s request =
+    # 12.4 effective fps: duration improved but the
+    # lossless VP9 encode load starves rendering.
+    if str(source.get("MONTAGE_RECORDING_NO_FPS") or "") \
+            .strip().lower() in ("1", "true", "on", "yes"):
+        fps = None
+    raw_lossless = source.get("MONTAGE_RECORDING_LOSSLESS")
+    if raw_lossless is not None and str(raw_lossless).strip() \
+            .lower() in ("0", "false", "off", "no"):
+        lossless = False
     raw_fps = source.get("MONTAGE_RECORDING_FPS")
     if raw_fps:
         try:
@@ -163,8 +182,12 @@ def recording_experiment(env=None) -> dict:
             .strip().lower() in ("1", "true", "on", "yes"):
         play = False
     changes = []
-    if fps != 60.0:
+    if fps is None:
+        changes.append("no-framesPerSecond")
+    elif fps != 60.0:
         changes.append(f"fps={fps:g}")
+    if not lossless:
+        changes.append("lossless=false")
     if enforce:
         changes.append("enforceFrameRate=true")
     if send_speed is not None:
@@ -173,11 +196,151 @@ def recording_experiment(env=None) -> dict:
         changes.append("-play")
     return {
         "fps": fps, "enforce_frame_rate": enforce,
+        "lossless": lossless,
         "send_replay_speed": send_speed,
         "play_before_recording": play,
         "label": ("official_baseline" if not changes
                   else "experiment:" + ",".join(changes)),
     }
+
+
+#: fix68 production variant trial.  One failed variant no
+#: longer abandons game-side recording for the session:
+#: variants are tried in order on the same shot, the first
+#: probe-passing one is adopted for the session, and a
+#: >=50 effective-fps pass is preferred over a 30-50 pass
+#: (remaining variants still get tried for a better take).
+MIN_EFFECTIVE_FPS = 30.0
+PREFERRED_EFFECTIVE_FPS = 50.0
+
+RECORDING_VARIANTS = (
+    {"name": "variant_a_no_fps_lossless_off",
+     "label": "A:no-framesPerSecond+enforce=false+lossless=false",
+     "fps": None, "enforce_frame_rate": False,
+     "lossless": False},
+    {"name": "variant_b_fps60_lossless_off",
+     "label": "B:fps60+enforce=false+lossless=false",
+     "fps": 60.0, "enforce_frame_rate": False,
+     "lossless": False},
+    {"name": "variant_c_current_lossless_on",
+     "label": "C:fps60+enforce=false+lossless=true(current)",
+     "fps": 60.0, "enforce_frame_rate": False,
+     "lossless": True},
+)
+
+
+def variant_experiment(variant) -> dict:
+    """Experiment-shaped config dict for one variant."""
+    return {"fps": variant.get("fps"),
+            "enforce_frame_rate": bool(
+                variant.get("enforce_frame_rate", False)),
+            "lossless": bool(variant.get("lossless", True)),
+            "send_replay_speed": None,
+            "play_before_recording": True,
+            "variant": variant.get("name"),
+            "label": variant.get("label")
+                     or variant.get("name")}
+
+
+def probe_verdict(evidence) -> dict:
+    """Pass/preferred verdict from probe evidence (pure).
+
+    Pass = duration_ratio within 1.0 +/- 2% AND effective
+    fps >= 30.  Preferred = pass with effective fps >= 50.
+    Missing measurements never pass."""
+    ev = evidence if isinstance(evidence, dict) else {}
+    try:
+        eff = float(ev.get("effective_fps"))
+    except (TypeError, ValueError):
+        eff = None
+    ratio = ev.get("duration_ratio")
+    passed = bool(
+        eff is not None and math.isfinite(eff)
+        and eff >= MIN_EFFECTIVE_FPS
+        and duration_ratio_within_tolerance(ratio))
+    return {"passed": passed,
+            "preferred": bool(
+                passed and eff >= PREFERRED_EFFECTIVE_FPS),
+            "effective_fps": eff,
+            "duration_ratio": ratio}
+
+
+class RecordingVariantSelector:
+    """Session state for the fix68 variant trial.
+
+    ``variants_to_try`` order: adopted variant first (then
+    the rest as same-shot fallback if it regresses), else
+    A -> B -> C.  The caller stops early on a preferred
+    (>=50fps) pass during initial selection, otherwise
+    tries every variant and adopts the best passing one.
+    ``exhausted`` (all tried, none passing) is the only
+    state that gives up game-side recording."""
+
+    def __init__(self, variants=None):
+        self.variants = [dict(v) for v in
+                         (variants or RECORDING_VARIANTS)]
+        self.adopted = None
+        self.best_passing = None  # (name, effective_fps)
+        self.exhausted = False
+        self.trials = []
+
+    def variants_to_try(self):
+        if self.exhausted:
+            return []
+        if self.adopted:
+            head = [v for v in self.variants
+                    if v["name"] == self.adopted]
+            return head + [v for v in self.variants
+                           if v["name"] != self.adopted]
+        return list(self.variants)
+
+    def record_trial(self, variant, *, evidence=None,
+                     error=None):
+        verdict = probe_verdict(evidence)
+        trial = {"variant": variant.get("name"),
+                 "label": variant.get("label"),
+                 "passed": verdict["passed"],
+                 "preferred": verdict["preferred"],
+                 "effective_fps": verdict["effective_fps"],
+                 "duration_ratio": verdict["duration_ratio"],
+                 "error": (str(error) if error else None)}
+        self.trials.append(trial)
+        if verdict["passed"]:
+            eff = verdict["effective_fps"]
+            if self.best_passing is None \
+                    or eff > self.best_passing[1]:
+                self.best_passing = (variant["name"], eff)
+            if verdict["preferred"]:
+                self.adopted = variant["name"]
+                self.exhausted = False
+        return trial
+
+    def adopt(self, name):
+        self.adopted = name
+        self.exhausted = False
+
+    def adopt_best(self):
+        if self.best_passing:
+            self.adopt(self.best_passing[0])
+        return self.adopted
+
+    def mark_exhausted(self):
+        if not self.best_passing:
+            self.exhausted = True
+        return self.exhausted
+
+    @property
+    def diagnostics(self):
+        return {"adopted_variant": self.adopted,
+                "best_passing": (
+                    {"variant": self.best_passing[0],
+                     "effective_fps": self.best_passing[1]}
+                    if self.best_passing else None),
+                "exhausted": self.exhausted,
+                "trials": list(self.trials),
+                "min_effective_fps": MIN_EFFECTIVE_FPS,
+                "preferred_effective_fps":
+                    PREFERRED_EFFECTIVE_FPS}
 
 
 def playback_slope(samples) -> dict:
@@ -508,9 +671,11 @@ def build_recording_request(path, start, end, *, fps=60,
     if codec not in _CODECS:
         raise ValueError(
             f"codec が不正です: {codec!r}（{sorted(_CODECS)}）")
-    fps = _finite(fps, "framesPerSecond")
-    if not 1 <= fps <= 240:
-        raise ValueError(f"framesPerSecond が範囲外です: {fps}")
+    if fps is not None:
+        fps = _finite(fps, "framesPerSecond")
+        if not 1 <= fps <= 240:
+            raise ValueError(
+                f"framesPerSecond が範囲外です: {fps}")
     for what, value in (("width", width), ("height", height)):
         if not isinstance(value, int) or isinstance(value, bool) \
                 or not 16 <= value <= 7680:
@@ -528,11 +693,13 @@ def build_recording_request(path, start, end, *, fps=60,
         "codec": codec,
         "startTime": start,
         "endTime": end,
-        "framesPerSecond": fps,
         "enforceFrameRate": bool(enforce_frame_rate),
         "lossless": bool(lossless),
         "path": path,
     }
+    if fps is not None:
+        # fix68 variant A omits framesPerSecond entirely.
+        body["framesPerSecond"] = fps
     if send_replay_speed is not None:
         speed = _finite(send_replay_speed, "replaySpeed")
         if not 0.05 <= speed <= 8.0:
@@ -625,6 +792,8 @@ def classify_game_recording_failure(reason) -> str:
         return "frame_count_mismatch"
     if "解像度" in text:
         return "resolution_mismatch"
+    if "実効fps" in text:
+        return "effective_fps_too_low"
     if "fpsが違います" in text:
         return "fps_mismatch"
     if "ffprobe" in text or "probe" in text.lower():
@@ -778,17 +947,23 @@ def score_game_recording_take(*, frames=None, expected_frames=None,
         check("duplicate_ratio", duplicate_ratio,
               f"<{DUPLICATE_TARGET_RATIO}",
               duplicate_ratio < DUPLICATE_TARGET_RATIO, 3.0)
+    # fix68: native rate -- >=30 passes, >=50 preferred;
+    # frame expectation follows the measured rate.
     if fps is None:
-        check("fps", None, "60±1", None, 2.0)
+        check("fps", None, ">=30", None, 2.0)
     else:
-        check("fps", fps, "60±1", abs(fps - 60) <= 1.0, 2.0)
-    if frames is None or not expected_frames:
+        check("fps", fps, ">=30(50+preferred)",
+              fps >= MIN_EFFECTIVE_FPS, 2.0)
+    want_frames = expected_frames
+    if fps and expected_seconds:
+        want_frames = expected_seconds * fps
+    if frames is None or not want_frames:
         check("frames", frames, "expected±2%", None, 2.0)
     else:
         check("frames", frames,
-              f"{expected_frames:.0f}±2%",
-              abs(frames - expected_frames)
-              <= max(12, expected_frames * 0.02), 2.0)
+              f"{want_frames:.0f}±2%",
+              abs(frames - want_frames)
+              <= max(12, want_frames * 0.02), 2.0)
     if width is None or height is None:
         check("resolution", None, "1920x1080", None, 1.0)
     else:
@@ -883,10 +1058,13 @@ class GameRecordingSession:
     a failed start disables the session without touching
     filming (the caller keeps the conventional take)."""
 
-    def __init__(self, api, env=None):
+    def __init__(self, api, env=None, variant=None):
         self.api = api
         self.env = env
-        self.experiment = recording_experiment(env)
+        self.variant = dict(variant) if variant else None
+        self.experiment = (variant_experiment(variant)
+                           if variant
+                           else recording_experiment(env))
         self._playback_samples = []
         self.enabled = game_recording_enabled(env)
         self.started = False
@@ -913,6 +1091,9 @@ class GameRecordingSession:
         kwargs.setdefault(
             "enforce_frame_rate",
             self.experiment["enforce_frame_rate"])
+        kwargs.setdefault(
+            "lossless",
+            self.experiment.get("lossless", True))
         if self.experiment["send_replay_speed"] is not None:
             kwargs.setdefault(
                 "send_replay_speed",
@@ -964,6 +1145,7 @@ class GameRecordingSession:
             request=dict(request),
             recording_method=RECORDING_METHOD,
             recording_experiment=self.experiment,
+            recording_variant=(self.variant or {}).get("name"),
             playback_play_before_recording=played)
         return True
 
@@ -1349,6 +1531,19 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             "retimeで圧縮して使わず破棄し、従来方式へ"
             f"切り替えます。{detail}",
             evidence=evidence)
+    # fix68: effective-fps gate applies on every path --
+    # the 09:22 take (3.30s/41f, 12.4fps) must fail here so
+    # the next recording variant gets tried, whatever the
+    # duration shape.  >=30 passes, >=50 is preferred.
+    if not evidence["effective_fps"] or \
+            evidence["effective_fps"] < MIN_EFFECTIVE_FPS:
+        raise GameRecordingProbeError(
+            f"ゲーム側録画の実効fpsが低すぎます: "
+            f"{evidence['effective_fps']:.1f}fps"
+            f"（frames={frames}、合格は"
+            f"{MIN_EFFECTIVE_FPS:.0f}fps以上、"
+            f"{PREFERRED_EFFECTIVE_FPS:.0f}fps以上が望ましい）。"
+            f"{detail}", evidence=evidence)
     if abs(duration - expected) > 0.35:
         # fix67 VFR: ratio within tolerance is enough; PTS
         # resample preserves seconds, no frame-count retime.
@@ -1371,17 +1566,6 @@ def probe_game_recording(path, ffprobe, *, expected_seconds,
             f"ゲーム側録画の長さが違います: {duration:.2f}秒"
             f"（期待 {expected:.2f}秒）。{detail}",
             evidence=evidence)
-    # fix67 enforce=false premise: native-rate VFR, so frame
-    # count / avg fps need not equal 60 -- PTS resample to
-    # CFR60 happens in convert.  Gate only on duration ratio
-    # (above), resolution, and a sane effective rate: below
-    # ~30fps the take is a slideshow, not smooth footage.
-    if not evidence["effective_fps"] or \
-            evidence["effective_fps"] < 30.0:
-        raise GameRecordingProbeError(
-            f"ゲーム側録画の実効fpsが低すぎます: "
-            f"{evidence['effective_fps']}（frames={frames}）。"
-            f"{detail}", evidence=evidence)
     return evidence
 
 
@@ -1537,7 +1721,7 @@ def convert_args(ffmpeg, src, dst, *, retime=False, fps=60,
 
 def record_game_take(api, output, start, end, *, stop=None,
                      progress=lambda _s: None, timeout=None,
-                     env=None, **request_kwargs):
+                     env=None, variant=None, **request_kwargs):
     """Record one take game-side; raise GameRecordingError.
 
     Starts /replay/recording for [start, end] match seconds,
@@ -1556,7 +1740,8 @@ def record_game_take(api, output, start, end, *, stop=None,
     except OSError as exc:
         raise GameRecordingError(
             f"録画先フォルダを作れません: {output}（{exc}）")
-    session = GameRecordingSession(api, env=env)
+    session = GameRecordingSession(api, env=env,
+                                   variant=variant)
     if not session.enabled:
         raise GameRecordingError(
             "ゲーム側録画は無効化されています"
@@ -1737,16 +1922,18 @@ def convert_game_recording(ffmpeg, src, dst, *, runner=None,
 # are explicit now that the production default flipped to
 # enforce=false.
 RECORDING_DIAGNOSTIC_CONDITIONS = (
-    ("official_baseline",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1"}),
-    ("plus_replay_speed",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1",
-      "MONTAGE_RECORDING_SEND_REPLAY_SPEED": "1.0"}),
-    ("enforce_frame_rate_false",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0"}),
-    ("fps_144",
-     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "1",
-      "MONTAGE_RECORDING_FPS": "144"}),
+    ("variant_a_no_fps_lossless_off",
+     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0",
+      "MONTAGE_RECORDING_NO_FPS": "1",
+      "MONTAGE_RECORDING_LOSSLESS": "0"}),
+    ("variant_b_fps60_lossless_off",
+     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0",
+      "MONTAGE_RECORDING_FPS": "60",
+      "MONTAGE_RECORDING_LOSSLESS": "0"}),
+    ("variant_c_current_lossless_on",
+     {"MONTAGE_RECORDING_ENFORCE_FRAME_RATE": "0",
+      "MONTAGE_RECORDING_FPS": "60",
+      "MONTAGE_RECORDING_LOSSLESS": "1"}),
 )
 
 
@@ -1795,7 +1982,9 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
     for key in ("MONTAGE_RECORDING_FPS",
                 "MONTAGE_RECORDING_ENFORCE_FRAME_RATE",
                 "MONTAGE_RECORDING_SEND_REPLAY_SPEED",
-                "MONTAGE_RECORDING_NO_PLAY"):
+                "MONTAGE_RECORDING_NO_PLAY",
+                "MONTAGE_RECORDING_NO_FPS",
+                "MONTAGE_RECORDING_LOSSLESS"):
         base_env.pop(key, None)
     if ffmpeg is None or ffprobe is None:
         # fix67: desktop caller passed neither, so probe
@@ -1858,7 +2047,7 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                 evidence = probe_game_recording(
                     clip, ffprobe,
                     expected_seconds=end - start,
-                    fps=experiment["fps"],
+                    fps=experiment["fps"] or 60,
                     measure_frame_intervals=True)
                 entry["probe"] = evidence
                 entry["status"] = "probe_passed"
@@ -1879,6 +2068,10 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                 "duration_ratio_diagnosis")
             entry["frame_intervals"] = probe.get(
                 "frame_intervals")
+            verdict = probe_verdict(probe)
+            entry["effective_fps"] = verdict["effective_fps"]
+            entry["probe_passed"] = verdict["passed"]
+            entry["preferred"] = verdict["preferred"]
         if ffmpeg and clip.is_file() and clip.stat().st_size > 0:
             try:
                 from .camera_diagnostics import (
@@ -1898,6 +2091,10 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
         results.append(entry)
     passed = [r["name"] for r in results
               if r["status"] == "probe_passed"]
+    passing = [r for r in results if r.get("probe_passed")]
+    best = (max(passing,
+                key=lambda r: r.get("effective_fps") or 0)
+            if passing else None)
     report = {
         "schema": "AC_MONTAGE_RECORDING_DIAGNOSTICS_V1",
         "recording_method": RECORDING_METHOD,
@@ -1905,11 +2102,16 @@ def run_recording_diagnostics(api, output_dir, start, end, *,
                    "seconds": round(end - start, 3)},
         "conditions": results,
         "probe_passed_conditions": passed,
+        "best_variant": (best["name"] if best else None),
         "summary_ja": (
-            "公式準拠で長さ比が合えば本番はそのまま使えます。"
+            "録画バリアントA/B/Cの比較です。合格は長さ比"
+            "1.00±0.02かつ実効30fps以上（50fps以上が望ましい）。"
             f"probe合格：{passed or 'なし'}。"
-            "条件ごとの長さ比・playback slope・フレーム間隔・"
-            "重複率を比較してください。"),
+            + (f"最良：{best['name']}"
+               f"（実効{best.get('effective_fps')}fps）。"
+               if best else "")
+            + "条件ごとの長さ比・実効fps・playback slope・"
+              "フレーム間隔・重複率を比較してください。"),
     }
     json_path = out_dir / "recording-diagnostics.json"
     json_path.write_text(

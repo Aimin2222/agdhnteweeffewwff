@@ -1447,20 +1447,27 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
     try:frames=int(v["nb_read_frames"]);fps=float(Fraction(v["avg_frame_rate"]))
     except (KeyError,ValueError,ZeroDivisionError) as exc:
         raise PlanError("ゲーム側録画のフレーム計測なし") from exc
-    if not (n-12<=frames<=n+take_frame_allowance(n)
-            and abs(fps-60)<.03 and v.get("codec_name")=="h264"):
+    # fix68 native rate: a probe-passing variant may run at
+    # 30-50 effective fps, so frames/fps need not equal the
+    # 60fps plan -- duration in seconds is the invariant.
+    from .game_recording import MIN_EFFECTIVE_FPS
+    measured_seconds=frames/fps if fps else 0.0
+    if not (fps>=MIN_EFFECTIVE_FPS
+            and abs(measured_seconds-d)<=max(0.35,d*0.02)
+            and v.get("codec_name")=="h264"):
         raise PlanError(
             f"ゲーム側録画フレーム数/速度HOLD：実測{frames}フレーム／"
-            f"期待{n}フレーム前後、{fps:.3f}fps（期待60fps）、"
+            f"{fps:.3f}fps（{measured_seconds:.2f}秒、期待{d:.2f}秒・"
+            f"実効{MIN_EFFECTIVE_FPS:.0f}fps以上）、"
             f"コーデック{v.get('codec_name')}（期待h264）")
     # fix64 strict QA: buried-dark / duplicate>5% / freeze /
     # flicker / glitch-remaining all reject to conventional
     # filming (mode switch, no same-mode retake).  A game-side
     # take is never accepted over limit.
-    kill_frames=[int(round((float(k.time)-float(req.start))*FPS))
+    kill_frames=[int(round((float(k.time)-float(req.start))*fps))
                  for k in req.kills]
     qa=_qa_and_repair_take(
-        raw,ffmpeg,start_frame=0,frame_count=min(n,frames),
+        raw,ffmpeg,start_frame=0,frame_count=frames,
         kill_frames=kill_frames,progress=progress,
         label="ゲーム側録画",reject_dark=True,strict=True)
     duplicate_qa=qa["duplicate_qa"];dark_qa=qa["dark_qa"]
@@ -1476,10 +1483,10 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
     dup_ratio=(duplicate_qa or {}).get("duplicate_ratio")
     # fix56 self-scorer: measured gate + verdict in QA.
     self_score=score_game_recording_take(
-        frames=frames,expected_frames=n,fps=fps,
+        frames=frames,expected_frames=round(d*fps),fps=fps,
         duplicate_ratio=dup_ratio,
         width=v.get("width"),height=v.get("height"),
-        duration=frames/FPS,expected_seconds=d,
+        duration=measured_seconds,expected_seconds=d,
         audio_seconds=audio_seconds,
         retime_applied=bool((probe_evidence or {}).get(
             "retime_required")) if isinstance(
@@ -1497,9 +1504,9 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "event_sync_residual_max_seconds":0.0,
             "event_sync_corrected":False,
             "event_sync_basis":"planned_frame_stepped_unverified",
-            "take_duration_seconds":round(frames/FPS,6),
+            "take_duration_seconds":round(measured_seconds,6),
             "expected_duration_seconds":round(d,6),
-            "duration_overhead_seconds":round(frames/FPS-d,6),
+            "duration_overhead_seconds":round(measured_seconds-d,6),
             "native_audio_seconds":audio_seconds,
             "native_audio_rate":rate,"native_audio_offset":0.0,
             "native_audio":"GAME_RECORDING_NO_AUDIO_FALLBACK",
@@ -1521,11 +1528,11 @@ def _validate_game_take(raw,req,ffmpeg,ffprobe,probe_evidence,
             "game_recording_probe":probe_evidence}
 
 
-def _record_game_side(api,player,tpl,req,raw,stop,progress,
+def _record_game_side_once(api,player,tpl,req,raw,stop,progress,
                       ffmpeg,ffprobe,trajectory_cache=None,
                       finale=False,players=None,recording=None,
                       sync=None,kill_distance_floor=None,
-                      shot=None):
+                      shot=None,variant=None):
     """Film one take game-side (lolnam方式, fix51 primary).
 
     Sequence keyframes (same camera work as conventional
@@ -1581,7 +1588,8 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
             saved_selection=clear_camera_selection(api)
             post_sequence(api,sequence)
             diag=record_game_take(api,str(webm),req.start,req.end,
-                                  stop=stop,progress=progress)
+                                  stop=stop,progress=progress,
+                                  variant=variant)
         finally:
             timings["recording_seconds"]=round(
                 time.monotonic()-record_started,3)
@@ -1700,6 +1708,7 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
     for key in ("wait_seconds","completion_basis","output_bytes"):
         diag.setdefault(key,"" if key=="completion_basis" else 0)
     diag.update(status="used",probe=evidence,
+                recording_variant=(variant or {}).get("name"),
                 retime_applied=bool(evidence.get("retime_required")),
                 duplicate_target_ratio=info.get(
                     "duplicate_target_ratio"),
@@ -1731,6 +1740,138 @@ def _record_game_side(api,player,tpl,req,raw,stop,progress,
              f"重複フレーム{dup:.0%}）" if dup is not None else
              f"{req.shot_id}：ゲーム側録画で撮影しました")
     return info
+
+
+
+def _record_game_side(api,player,tpl,req,raw,stop,progress,
+                      ffmpeg,ffprobe,trajectory_cache=None,
+                      finale=False,players=None,recording=None,
+                      sync=None,kill_distance_floor=None,
+                      shot=None,variant_selector=None):
+    """fix68: try recording variants on this shot in order.
+
+    A) no framesPerSecond + enforce=false + lossless=false
+    B) fps60 + enforce=false + lossless=false
+    C) current (fps60 + enforce=false + lossless=true)
+
+    Probe pass = duration_ratio 1.00+/-0.02 and effective
+    fps >=30; >=50 is preferred.  During initial selection
+    a 30-50 pass is kept as a candidate while the remaining
+    variants are tried for a better take, then the best
+    passing variant is adopted for the session.  One failed
+    variant never abandons game-side recording -- only all
+    variants failing (selector exhausted) falls back to
+    conventional filming.  Camera-solve qa_failed and user
+    cancel abort immediately without counting as variant
+    failures.  Conventional fallback duplicate handling is
+    unchanged (caller)."""
+    import shutil
+    from .game_recording import (PREFERRED_EFFECTIVE_FPS,
+                                 RecordingVariantSelector,
+                                 probe_verdict)
+    selector=variant_selector or RecordingVariantSelector()
+    initial_selection=selector.adopted is None
+    candidates=[]  # (effective_fps, variant, info, mp4, wav)
+    errors=[]
+    def cleanup_attempt():
+        for failed in (raw,raw.with_suffix(".wav"),
+                       raw.with_name(raw.stem+"-game.webm")):
+            try:failed.unlink()
+            except OSError:pass
+    def discard_candidates(keep=None):
+        for _eff,_var,_info,mp4,wav in candidates:
+            if keep is not None and mp4==keep:
+                continue
+            for f in (mp4,wav):
+                try:f.unlink()
+                except OSError:pass
+    for variant in selector.variants_to_try():
+        _cancel(stop)
+        progress(f"{req.shot_id}：ゲーム側録画バリアント"
+                 f"{variant['label']}を試します")
+        try:
+            info=_record_game_side_once(
+                api,player,tpl,req,raw,stop,progress,
+                ffmpeg,ffprobe,
+                trajectory_cache=trajectory_cache,
+                finale=finale,players=players,
+                recording=recording,sync=sync,
+                kill_distance_floor=kill_distance_floor,
+                shot=shot,variant=variant)
+        except Exception as exc:
+            if str(exc)=="CANCELLED_NO_RETRY" or (
+                    stop is not None and stop.is_set()):
+                discard_candidates();raise
+            if isinstance(getattr(exc,"camera_qa",None),dict):
+                discard_candidates();raise
+            evidence=getattr(exc,"evidence",None)
+            if not evidence:
+                diag=getattr(exc,"game_recording_diagnostics",None)
+                if isinstance(diag,dict):
+                    evidence=diag.get("probe")
+            selector.record_trial(variant,evidence=evidence,
+                                  error=exc)
+            errors.append(exc)
+            progress(f"{req.shot_id}：バリアント{variant['label']}"
+                     f"は不合格（{exc}）。次の方式を試します")
+            cleanup_attempt()
+            _restore_manual_camera(api,player,progress)
+            continue
+        probe=(info.get("game_recording") or {}).get("probe")
+        verdict=probe_verdict(probe)
+        selector.record_trial(variant,evidence=probe)
+        eff=verdict["effective_fps"] or 0.0
+        if verdict["preferred"] or not initial_selection:
+            selector.adopt(variant["name"])
+            discard_candidates()
+            if isinstance(info.get("game_recording"),dict):
+                info["game_recording"]["variant_selector"]=\
+                    selector.diagnostics
+            progress(f"{req.shot_id}：録画方式{variant['label']}"
+                     f"を採用（実効{eff:.1f}fps）")
+            return info
+        # Passing but <50 during initial selection: keep the
+        # take and try the remaining variants for a better
+        # one; the best passing take wins below.
+        cand_mp4=raw.with_name(
+            raw.stem+f"-variant-{variant['name']}.mp4")
+        cand_wav=cand_mp4.with_suffix(".wav")
+        shutil.copyfile(raw,cand_mp4)
+        shutil.copyfile(raw.with_suffix(".wav"),cand_wav)
+        candidates.append((eff,variant,info,cand_mp4,cand_wav))
+        progress(f"{req.shot_id}：バリアント{variant['label']}は"
+                 f"合格（実効{eff:.1f}fps）。"
+                 f"{PREFERRED_EFFECTIVE_FPS:.0f}fps以上を探して"
+                 "残りの方式も試します")
+        cleanup_attempt()
+    if candidates:
+        eff,variant,info,cand_mp4,cand_wav=max(
+            candidates,key=lambda c:c[0])
+        shutil.copyfile(cand_mp4,raw)
+        shutil.copyfile(cand_wav,raw.with_suffix(".wav"))
+        discard_candidates()
+        selector.adopt(variant["name"])
+        if isinstance(info.get("game_recording"),dict):
+            info["game_recording"]["variant_selector"]=\
+                selector.diagnostics
+        progress(f"{req.shot_id}：録画方式{variant['label']}を"
+                 f"採用（最良、実効{eff:.1f}fps）")
+        return info
+    selector.mark_exhausted()
+    last=errors[-1] if errors else PlanError(
+        "ゲーム側録画バリアントがありません")
+    exc=PlanError(
+        "ゲーム側録画の全バリアント（A/B/C）が不合格でした。"
+        f"従来方式で撮影します（直近：{last}）")
+    diag=getattr(last,"game_recording_diagnostics",None)
+    failed=dict(diag) if isinstance(diag,dict) else {}
+    failed.update(status="all_variants_failed",
+                  variant_selector=selector.diagnostics)
+    exc.game_recording_diagnostics=failed
+    evidence=getattr(last,"evidence",None)
+    if evidence:
+        exc.evidence=evidence
+    raise exc
 
 
 def capture_selection(plan,scope,shot_ids=None,handoff=None,film_all=False):
@@ -1951,8 +2092,11 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
     # back to conventional capture; outcomes are recorded in
     # each take QA and in session_info for diagnostics.
     from .game_recording import (GameRecordingCircuitBreaker,
+                                 RecordingVariantSelector,
                                  game_recording_enabled)
     game_primary=game_recording_enabled()
+    # fix68: variant trial state for the whole session.
+    variant_selector=RecordingVariantSelector()
     # fix56: 3 same-reason failures open the breaker for the
     # rest of this session (0153 wasted 16 takes).  fix64:
     # a duration_ratio abnormality is deterministic, so it
@@ -1962,6 +2106,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         session_info["game_recording"]={
             "enabled":game_primary,"primary":game_primary,
             "circuit_breaker":game_breaker.diagnostics,
+            "variant_selector":variant_selector.diagnostics,
             "unverified_on_real_machine":True,"takes":{}}
     if game_primary:
         progress("撮影：ゲーム側録画（lolnam方式）を本命にします。"
@@ -2330,7 +2475,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 sequence_info={}
                 info=None
                 game_fallback=None
-                if game_primary and game_breaker.open:
+                if game_primary and (game_breaker.open
+                                     or variant_selector.exhausted):
                     # Circuit breaker open (3x same failure, or
                     # 1x deterministic duration_ratio abnormality
                     # in fix64): do not waste another take.
@@ -2360,7 +2506,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                             recording=project.get("recording"),
                             sync=sync,
                             kill_distance_floor=kill_distance_floor,
-                            shot=by_id.get(req.shot_id))
+                            shot=by_id.get(req.shot_id),
+                            variant_selector=variant_selector)
                         game_breaker.record_success()
                         if isinstance(info.get("game_recording"),dict):
                             info["game_recording"][
@@ -2574,6 +2721,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                     info.get("game_recording")
                 session_info["game_recording"][
                     "circuit_breaker"]=game_breaker.diagnostics
+                session_info["game_recording"][
+                    "variant_selector"]=variant_selector.diagnostics
             info["camera_style"]=req.style
             info["camera_reason"]=req.camera_reason
             if entry.get("label"):
