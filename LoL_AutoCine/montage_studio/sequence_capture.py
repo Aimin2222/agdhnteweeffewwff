@@ -918,7 +918,7 @@ def build_sequence_keyframes(samples, plan, start, end,
     else:
         key_times[-1] = end
     targets, focus_points, offsets, fovs = [], [], [], []
-    framing_points, victim_points = [], []
+    framing_points, framing_scales, victim_points = [], [], []
     for t in key_times:
         target = curve.at(t)
         offset = _finite_vec3(plan.offset_at(t), f"offset_at({t})")
@@ -927,6 +927,7 @@ def build_sequence_keyframes(samples, plan, start, end,
             _finite_float(plan.fov_at(t), f"fov_at({t})")))
         focus = target
         points = [target]
+        scales = [1.0]
         victim_point = None
         for kill_time, victim_curve in victim_curves:
             victim = victim_curve.at(t)
@@ -938,12 +939,23 @@ def build_sequence_keyframes(samples, plan, start, end,
             focus = tuple(focus[a] + weight * (victim[a] - target[a])
                           for a in range(3))
             points.append(victim)
+            # fix85: fade the victim's framing requirement in
+            # with the normalised ramp shape (weight / peak,
+            # smoothstep 0->1 across kill-1.6..-0.4, back to 0
+            # by kill+2.0).  Joining the framing set at full
+            # strength in one key jumped the hard distance
+            # floor and produced the shot-001 hard
+            # velocity_change spike no sigma re-solve could calm.
+            peak = victim_max_focus_weight(separation)
+            scales.append(min(1.0, weight / peak) if peak > 0
+                          else 1.0)
             victim_point = victim
         targets.append(target)
         focus_points.append(focus)
         offsets.append(offset)
         fovs.append(fov)
         framing_points.append(points)
+        framing_scales.append(scales)
         victim_points.append(victim_point)
     # FOV: gentle zero-phase smoothing, then re-clamp to the
     # 55-60 band (smoothing must not leave the band).
@@ -961,6 +973,7 @@ def build_sequence_keyframes(samples, plan, start, end,
             min_pitch_deg=min_elevation_deg,
             kill_distance_floor=kill_distance_floor,
             framing_points=framing_points,
+            framing_scales=framing_scales,
             victim_points=victim_points,
             pitch_bonus_deg=pitch_bonus,
             yaw_offset_deg=yaw_offset,

@@ -2972,7 +2972,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # and partial-recapture revisions (scope=changed,
                 # whose plan must stay aligned with the parent)
                 # still stop loudly, as does a failure on the very
-                # first plan shot (nothing to export).
+                # first plan shot with no recording material to
+                # fill it (nothing to export; fix85).
                 if str(exc)=="CANCELLED_NO_RETRY" or (
                         stop is not None and stop.is_set()):
                     raise
@@ -2988,7 +2989,7 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 plan_index=next(
                     (j for j,s in enumerate(shots)
                      if s["shot_id"]==req.shot_id),0)
-                if opts["scope"]=="changed" or plan_index==0:
+                if opts["scope"]=="changed":
                     raise
                 # fix84 (PC 2026-12-15 18:03): shot-004 failed
                 # hard camera QA (velocity_change x2) and the
@@ -3002,6 +3003,15 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                 # duration, and film the remaining shots.
                 # Without recording material the old
                 # truncate-and-export rule below still applies.
+                # fix85 (PC 2026-12-15 18:24): shot-001 itself
+                # failed hard camera QA (AI push_in) and the old
+                # plan_index==0 raise killed the whole production
+                # before any export, even though recording footage
+                # could fill the opening shot exactly like
+                # shot-004.  The recording fallback therefore
+                # applies to the first shot too; only with no
+                # recording material does a first-shot failure
+                # still stop (nothing to export).
                 _shot=by_id.get(req.shot_id) or {}
                 if project.get("recording") \
                         or _shot.get("source_file"):
@@ -3025,6 +3035,8 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                         "録画映像で補い、尺はそのままに残りの"
                         f"ショットを撮影します（理由：{_reason}）")
                     continue
+                if plan_index==0:
+                    raise
                 if isinstance(exc,ReplayApiError) and is_connection_error(exc):
                     reason=connection_lost_message(exc)
                 else:

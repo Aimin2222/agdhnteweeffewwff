@@ -205,8 +205,22 @@ def aa_weight(t, aa_windows):
     return best
 
 
-def framing_required_distance(offset, focus, points, fov_deg):
-    """Distance so every point stays inside the 15% margin."""
+def framing_required_distance(offset, focus, points, fov_deg,
+                              scales=None):
+    """Distance so every point stays inside the 15% margin.
+
+    ``scales`` (fix85) optionally fades each point's required
+    distance in/out (0..1, aligned with ``points``).  The victim
+    used to join the framing set in one key at kill-1.6s, so the
+    hard distance floor jumped by hundreds of units in a single
+    interval and the rate-capped majorant turned that into a
+    velocity_change spike (PC 2026-12-15 18:24, shot-001 hard
+    velocity_change x1 after every gentler re-solve -- the sigma
+    ladder cannot calm a floor discontinuity).  Fading the
+    victim's requirement with the same smoothstep ramp as the
+    focus blend makes the floor itself C1; at the kill the
+    scale is 1 and the victim framing guarantee is unchanged.
+    """
     norm = math.sqrt(sum(c * c for c in offset))
     if norm <= 1e-9 or not points:
         return 0.0
@@ -223,16 +237,22 @@ def framing_required_distance(offset, focus, points, fov_deg):
     tan_v = math.tan(math.radians(fov) / 2.0)
     tan_h = tan_v * FRAME_ASPECT
     required = 0.0
-    for point in points:
+    for index, point in enumerate(points):
+        scale = 1.0
+        if scales is not None and index < len(scales):
+            scale = max(0.0, min(1.0, float(scales[index])))
+        if scale <= 0.0:
+            continue
         rel = tuple(point[a] - focus[a] for a in range(3))
         lat = abs(sum(rel[a] * right[a] for a in range(3)))
         vert = abs(sum(rel[a] * up[a] for a in range(3)))
         required = max(
             required,
-            (lat + FRAMING_SUBJECT_RADIUS)
-            / (FRAMING_INNER_FRACTION * tan_h),
-            (vert + FRAMING_SUBJECT_RADIUS)
-            / (FRAMING_INNER_FRACTION * tan_v))
+            scale * max(
+                (lat + FRAMING_SUBJECT_RADIUS)
+                / (FRAMING_INNER_FRACTION * tan_h),
+                (vert + FRAMING_SUBJECT_RADIUS)
+                / (FRAMING_INNER_FRACTION * tan_v)))
     return required
 
 
@@ -562,7 +582,8 @@ def solve_camera(times, targets, focus_points, desired_offsets,
                  kill_distance_floor=KILL_DISTANCE_FLOOR,
                  framing_points=None, victim_points=None,
                  pitch_bonus_deg=0.0, yaw_offset_deg=None,
-                 smooth_sigma=0.20, aa_windows=None):
+                 smooth_sigma=0.20, aa_windows=None,
+                 framing_scales=None):
     """Solve spherical camera keys. Returns (offsets, rotations,
     qa_rows, diagnostics).  Offsets are focus-relative; rotations
     are analytic look-at Euler dicts per key.
@@ -600,8 +621,12 @@ def solve_camera(times, targets, focus_points, desired_offsets,
         points = (framing_points[i]
                   if framing_points and i < len(framing_points)
                   else [targets[i]])
+        scales = (framing_scales[i]
+                  if framing_scales and i < len(framing_scales)
+                  else None)
         framing_required.append(framing_required_distance(
-            desired_offsets[i], focus_points[i], points, fovs[i]))
+            desired_offsets[i], focus_points[i], points, fovs[i],
+            scales=scales))
     yaws = _unwrap(yaws)
     # Occlusion-proxy yaw candidate (constant shift, no jump).
     if yaw_offset_deg is None:

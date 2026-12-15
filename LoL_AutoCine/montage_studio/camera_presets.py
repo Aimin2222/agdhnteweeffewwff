@@ -186,14 +186,29 @@ def resolve_preset(name, *, orbit_sign=0):
     return spec["style"], params, record
 
 
-def generate_preset_keys(preset_name, kill_rel, total_dur, fps=20.0):
+def _smoothstep(u):
+    u = max(0.0, min(1.0, float(u)))
+    return u * u * (3.0 - 2.0 * u)
+
+
+def generate_preset_keys(preset_name, kill_rel, total_dur, fps=20.0,
+                         is_first_shot=False):
     """Abstract preset trajectory (diagnostics / QA reference).
 
     Sampling is for checking the preset against the physical caps,
     not a live camera send: filming still goes through the existing
     sequence keys (quasi-dense linear, Hermite inside), never a
-    fixed-rate POST.  Ease is smoothstep toward the kill, then a
-    gentle settle; rates are capped by apply_rate_limits.
+    fixed-rate POST.  Rates are capped by apply_rate_limits.
+
+    fix85 (DeepSeek): smoothstep on BOTH sides of the kill -- the
+    old post-kill settle was linear in u, so angular velocity
+    jumped from ~0 (smoothstep end) to a constant at the kill
+    instant -- plus a settle hold at the shot head (0.5s on the
+    opening shot, 0.3s otherwise) so the move never starts with
+    a velocity step.  Peak ease is 0.85 at the kill, then the
+    remaining 15% completes with its own smoothstep (janetto:
+    push, then ease out to show the result; never stay pushed
+    in, never stop dead at the kill either).
     """
     spec = CAMERA_PRESETS.get(preset_name,
                               CAMERA_PRESETS[DEFAULT_PRESET])
@@ -201,18 +216,22 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps=20.0):
     yaw1, pitch1, dist1 = spec["offset_end"]
     total = max(0.3, float(total_dur))
     kill = min(max(0.1, float(kill_rel)), total)
+    settle_hold = (min(0.5, total * 0.15) if is_first_shot
+                   else min(0.3, total * 0.10))
+    settle_hold = min(settle_hold, max(0.0, kill - 0.1))
+    peak_ease = 0.85
     n = max(3, int(round(total * fps)) + 1)
     keys = []
     for i in range(n):
         t = min(total, i / fps)
-        if t < kill:
-            u = t / kill
+        if t < settle_hold:
+            ease = 0.0
+        elif t < kill:
+            ease = peak_ease * _smoothstep(
+                (t - settle_hold) / max(kill - settle_hold, 1e-6))
         else:
-            # Settle: hold most of the move, ease back 15% after
-            # the kill (janetto: push, then pull back to show
-            # the result; never stay pushed in).
-            u = 1.0 - 0.15 * ((t - kill) / max(total - kill, 1e-6))
-        ease = u * u * (3.0 - 2.0 * u) if t < kill else u
+            ease = peak_ease + (1.0 - peak_ease) * _smoothstep(
+                (t - kill) / max(total - kill, 1e-6))
         keys.append({
             "t": round(t, 4),
             "yaw": round(yaw0 + (yaw1 - yaw0) * ease, 3),
@@ -222,6 +241,39 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps=20.0):
                               dist0 + (dist1 - dist0) * ease), 1),
         })
     return apply_rate_limits(keys)
+
+
+def compute_velocity_profile(keys):
+    """Angular velocity/acceleration diagnostics for preset keys.
+
+    fix85 (DeepSeek): lets a caller check whether a preset
+    trajectory would trip the camera QA velocity_change gate
+    before filming.  ``velocity_change_frames`` counts intervals
+    whose angular acceleration exceeds 150 deg/s^2 (a 2.5 deg/s
+    velocity step inside one 60Hz key interval).
+    """
+    if len(keys) < 3:
+        return {"max_velocity_deg_per_s": 0.0,
+                "max_acceleration_deg_per_s2": 0.0,
+                "velocity_change_frames": 0}
+    velocities = []
+    for prev, cur in zip(keys, keys[1:]):
+        dt = max(1e-4, cur["t"] - prev["t"])
+        velocities.append(math.hypot(cur["yaw"] - prev["yaw"],
+                                     cur["pitch"] - prev["pitch"])
+                          / dt)
+    accelerations = []
+    for i in range(1, len(velocities)):
+        dt = max(1e-4, keys[i + 1]["t"] - keys[i]["t"])
+        accelerations.append(
+            abs(velocities[i] - velocities[i - 1]) / dt)
+    return {
+        "max_velocity_deg_per_s": round(max(velocities), 3),
+        "max_acceleration_deg_per_s2": round(
+            max(accelerations) if accelerations else 0.0, 3),
+        "velocity_change_frames": sum(
+            1 for a in accelerations if a > 150.0),
+    }
 
 
 def apply_rate_limits(keys, yaw_rate_max=YAW_RATE_MAX,
