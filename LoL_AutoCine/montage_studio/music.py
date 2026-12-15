@@ -50,7 +50,13 @@ MUSIC_BASE_VOLUME = 0.32
 MUSIC_ENVELOPE_MAX_DB = 1.0
 MUSIC_DUCK_MAX_DB = 3.0
 MUSIC_DUCK_MIN_FACTOR = 10 ** (-MUSIC_DUCK_MAX_DB / 20)  # 0.7079
-MUSIC_DUCK_HALF_WIDTH_SECONDS = 0.12
+# fix77: half width 0.12 -> 0.40s.  The -3dB floor stays (the
+# fix66 dropout lesson), but the dip now spans the kill
+# approach/aftermath so the foreground game audio (media.py
+# +-1.6s kill window) is not fighting full-level music; a
+# wider raised cosine also reads as breathing room, not a
+# dropout hole.
+MUSIC_DUCK_HALF_WIDTH_SECONDS = 0.40
 MUSIC_ENVELOPE_TRANSITION_SECONDS = 0.6
 _MAX_GAIN_TERMS = 64
 

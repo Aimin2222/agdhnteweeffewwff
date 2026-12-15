@@ -32,31 +32,36 @@ def _finite_number(value, label):
 
 # fix48 game audio: was 0.64 (louder than music 0.32; pings/UI
 # included), then 0.25 around kills / 0.12 elsewhere.
-# fix66 (review 2357: BGM stable, game audio -6..-12dB under it,
-# limiter, no unintended ducking): 0.25 was only -2.1dB under
-# the 0.32 music base -- and louder than the old quiet-shot
-# music envelope -- so game peaks masked the BGM and the final
-# loudnorm/limiter rode the whole mix down.  Kill windows are
-# now 0.16 (-6.0dB under the music base), elsewhere 0.12
-# (-8.5dB): the whole game track stays inside -6..-12dB.
-# The old hard between() gate also stepped +6.4dB in one frame
-# at kill-0.8s and back down at kill+0.8s; the window now
-# ramps smoothly over 0.25s at both edges.
-GAME_AUDIO_KILL_VOLUME = 0.16
-GAME_AUDIO_BASE_VOLUME = 0.12
-GAME_AUDIO_GATE_SECONDS = 0.8
-GAME_AUDIO_RAMP_SECONDS = 0.25
-# Game-branch peak control (fix66): a downward compressor with
-# no makeup gain tames kill/UI peaks before they can mask the
-# music or drive the final limiter; the limiter ceiling sits
-# just above the loudest possible gated sample (0.16), so it
-# only catches float overshoot, never rides the level.
+# fix66 put kill windows at 0.16 (-6.0dB under the music base)
+# and elsewhere 0.12 (-8.5dB) so game peaks could not mask
+# the BGM.  fix77 (Aimin 2026-12-15: ゲーム音もクリップに
+# 入れる): on the real dor.gg recording extract that policy
+# made the game sound inaudible under the music -- the mix
+# measured -14 LUFS with no audible game track.  Game audio
+# is now a foreground element around kills: base 0.24
+# (-2.5dB under the 0.32 music base, skills/AA audible
+# throughout) rising to 0.48 (+3.5dB over the music base,
+# which also ducks -3dB at the kill) across a +-1.6s window
+# so the approach, the kill and the aftermath all carry
+# game sound.  Ramps are 0.5s smoothstep at both edges (no
+# one-frame gain step, the fix66 gate lesson).
+GAME_AUDIO_KILL_VOLUME = 0.48
+GAME_AUDIO_BASE_VOLUME = 0.24
+GAME_AUDIO_GATE_SECONDS = 1.6
+GAME_AUDIO_RAMP_SECONDS = 0.5
+# Game-branch peak control: a downward compressor with no
+# makeup gain tames kill/UI peaks before they can drive the
+# final limiter; threshold sits above the base level so
+# ordinary play passes untouched and only loud kill peaks
+# (gated up to 0.48) are pulled down.  The limiter ceiling
+# sits just above the loudest possible gated sample (0.48),
+# so it only catches float overshoot, never rides the level.
 # level=0 matters: alimiter's auto level (the default) quietly
 # re-gains the whole track (measured +0.5dB on a synthetic mix
 # whose peaks never reached the limit).
-GAME_AUDIO_COMPRESSOR = ("acompressor=threshold=0.06:ratio=3:"
+GAME_AUDIO_COMPRESSOR = ("acompressor=threshold=0.20:ratio=3:"
                          "attack=3:release=150:makeup=1")
-GAME_AUDIO_LIMITER = "alimiter=limit=0.18:level=0:latency=1"
+GAME_AUDIO_LIMITER = "alimiter=limit=0.52:level=0:latency=1"
 # Final mix ceiling: -1dBFS true-peak target of the loudnorm
 # stage, enforced by a plain limiter (no auto level).
 FINAL_LIMITER = "alimiter=limit=0.89:level=0:latency=1"
@@ -145,8 +150,9 @@ def audio_mix_parts(game_label, music_label, duration_seconds,
     cut, restarted, faded or lowpassed at shot boundaries; its
     gain comes from music.music_gain_expr (envelope clamped to
     +-1dB with gliding boundaries, ducking floored at -3dB).
-    Game audio goes through game_audio_filter (-6..-12dB under
-    the music base, compressed, limited).  The sum is loudnormed
+    Game audio goes through game_audio_filter (fix77: base
+    -2.5dB under the music base, +3.5dB over it across the
+    +-1.6s kill window, compressed, limited).  The sum is loudnormed
     to -14 LUFS and limited; `fade_filter` is the caller's
     finale afade fragment (leading comma) applied last, or "".
     """
@@ -189,7 +195,7 @@ def audio_boundary_join_parts(labels):
     acrossfade of real audio would shorten the track and pull
     every later kill out of sync).  The possible click is
     masked by the continuous music and the game track's
-    -6..-12dB level.  One label joins to itself with no parts.
+    foreground level.  One label joins to itself with no parts.
     """
     labels = [_audio_label(label) for label in labels or ()]
     if not labels:
@@ -1892,7 +1898,7 @@ def render(source,music,output,plan,ffmpeg,ffprobe,*,music_start=0.,progress=lam
         # Continuous music track: never cut/restart BGM between clips.
         # fix66: the shared stable mix (music constant at the base
         # level here -- this legacy path has no presentation
-        # envelope/ducking -- game audio -6..-12dB under it with
+        # envelope/ducking -- game audio foreground at kills with
         # compressor+limiter, -14 LUFS loudnorm, plain limiter).
         # Segment game audio joins by concat demuxer with exact
         # per-segment durations, so no silence is inserted at
