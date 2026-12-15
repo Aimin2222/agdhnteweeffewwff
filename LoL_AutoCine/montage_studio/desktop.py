@@ -105,15 +105,8 @@ EFFECT_LABELS = {
 
 
 
-# fix80 (DeepSeek UI案をtkinterへ移植): ダークLoLテーマ、AIバッジ、
-# ショット計画表示、ファイルスロット、進捗フェーズ。PySide6等の
-# 新規依存は入れない（既存tkinterのまま見た目だけ変える）。
-THEME = {
-    "bg": "#0a0e1a", "surface": "#131a2b", "surface2": "#1e2a44",
-    "border": "#2a3a5a", "text": "#e8e0d0", "muted": "#8a94a8",
-    "gold": "#c8aa6e", "gold_light": "#f0e6d2",
-    "ready": "#00b87a", "warn": "#f4a261", "dim": "#4a5568",
-}
+# fix80: AIバッジ、ショット計画表示、ファイルスロット、進捗フェーズ。
+# fix83: 色はfix79以前の元の色（tk/ttk既定）に戻した。機能は維持。
 
 # 進捗メッセージ -> フェーズ表示（DeepSeek PHASE_MAPの日本語版）。
 PHASE_LABELS = (
@@ -192,86 +185,6 @@ def shot_plan_rows(plan):
             "AI" if ai else "ルール",
         ))
     return rows
-
-def apply_dark_theme(root):
-    """Dark LoL theme for ttk + tk widgets (fix80)."""
-    style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except tk.TclError:
-        pass
-    t = THEME
-    root.configure(bg=t["bg"])
-    style.configure(".", background=t["bg"], foreground=t["text"],
-                    fieldbackground=t["surface"],
-                    bordercolor=t["border"],
-                    font=("Yu Gothic UI", 10))
-    style.configure("TFrame", background=t["bg"])
-    style.configure("TLabel", background=t["bg"],
-                    foreground=t["text"])
-    style.configure("Header.TLabel", background=t["bg"],
-                    foreground=t["gold"],
-                    font=("Segoe UI", 22, "bold"))
-    style.configure("Muted.TLabel", background=t["bg"],
-                    foreground=t["muted"])
-    style.configure("TLabelframe", background=t["bg"],
-                    bordercolor=t["border"])
-    style.configure("TLabelframe.Label", background=t["bg"],
-                    foreground=t["gold"])
-    style.configure("TButton", background=t["surface2"],
-                    foreground=t["text"], bordercolor=t["border"],
-                    padding=(10, 5))
-    style.map("TButton",
-              background=[("active", t["border"]),
-                          ("disabled", t["bg"])],
-              foreground=[("disabled", t["dim"])])
-    style.configure("Accent.TButton", background=t["gold"],
-                    foreground=t["bg"],
-                    font=("Yu Gothic UI", 11, "bold"),
-                    padding=(14, 9))
-    style.map("Accent.TButton",
-              background=[("active", t["gold_light"]),
-                          ("disabled", t["dim"])])
-    style.configure("TEntry", fieldbackground=t["surface"],
-                    foreground=t["gold_light"],
-                    insertcolor=t["text"])
-    style.configure("TCombobox", fieldbackground=t["surface"],
-                    foreground=t["text"],
-                    selectbackground=t["surface2"],
-                    selectforeground=t["text"])
-    for name in ("TRadiobutton", "TCheckbutton"):
-        style.configure(name, background=t["bg"],
-                        foreground=t["text"],
-                        indicatorbackground=t["surface"],
-                        indicatorforeground=t["gold"],
-                        indicatormargin=2)
-        style.map(name,
-                  background=[("active", t["bg"])],
-                  indicatorbackground=[
-                      ("selected", t["gold"]),
-                      ("disabled", t["bg"])])
-    style.configure("TProgressbar", background=t["gold"],
-                    troughcolor=t["surface"],
-                    bordercolor=t["border"])
-    style.configure("Treeview", background=t["surface"],
-                    fieldbackground=t["surface"],
-                    foreground=t["text"], rowheight=22)
-    style.configure("Treeview.Heading",
-                    background=t["surface2"],
-                    foreground=t["gold"])
-    style.map("Treeview",
-              background=[("selected", t["surface2"])])
-    style.configure("TScrollbar", background=t["surface2"],
-                    troughcolor=t["surface"],
-                    bordercolor=t["border"])
-    root.option_add("*Listbox.background", t["surface"])
-    root.option_add("*Listbox.foreground", t["text"])
-    root.option_add("*Listbox.selectBackground", t["surface2"])
-    root.option_add("*Listbox.selectForeground", t["gold_light"])
-    root.option_add("*Text.background", t["surface"])
-    root.option_add("*Text.foreground", t["text"])
-    root.option_add("*Text.insertBackground", t["text"])
-    return style
 
 class DerivedSyncCache:
     """Cache for a GUI auto-detected Sync, keyed by recording path.
@@ -613,7 +526,6 @@ class Studio:
         self.selected_preset=tk.StringVar(value="")
         self.oneclick_status=tk.StringVar(value="")
         self.root=root
-        apply_dark_theme(root)
         root.title("AutoCine | Montage Studio（制作候補版）")
         root.geometry("960x820");root.minsize(780,680);root.protocol("WM_DELETE_WINDOW",self.close)
         self.messages=queue.Queue();self.running=False;self.result=None
@@ -790,18 +702,14 @@ class Studio:
         self._preview_root=None
         p=ttk.Frame(root,padding=(18,12));p.pack(fill="both",expand=True)
         header=ttk.Frame(p);header.pack(fill="x")
-        ttk.Label(header,text="Montage Studio",
-                  style="Header.TLabel").pack(side="left")
+        ttk.Label(header,text="Montage Studio",font=("Segoe UI",22,"bold")).pack(side="left")
         self._ai_badge=tk.Label(
             header,textvariable=self.ai_badge_text,cursor="hand2",
-            bg=THEME["surface"],fg=THEME["muted"],
-            padx=10,pady=3,highlightthickness=1,
-            highlightbackground=THEME["border"])
+            padx=10,pady=3,highlightthickness=1)
         self._ai_badge.pack(side="right")
         self._ai_badge.bind("<Button-1>",
                             lambda _e:self.refresh_ai_badge())
-        ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理",
-                  style="Muted.TLabel").pack(anchor="w",pady=(0,8))
+        ttk.Label(p,text="Montage制作 · 1080p / 60FPS · ローカル処理").pack(anchor="w",pady=(0,8))
         beat_row=ttk.Frame(p);beat_row.pack(anchor="w",fill="x",pady=(0,8))
         ttk.Label(beat_row,textvariable=self.beat_engine_status).pack(side="left",padx=(0,8))
         self.beat_setup_btn=ttk.Button(
@@ -826,7 +734,7 @@ class Studio:
         # always visible while every production step remains reachable.
         scroll_frame=ttk.Frame(p);scroll_frame.pack(fill="both",expand=True)
         self._main_scroll_canvas=tk.Canvas(
-            scroll_frame,highlightthickness=0,bd=0,bg=THEME["bg"])
+            scroll_frame,highlightthickness=0,bd=0,bg=root.cget("bg"))
         self._main_scrollbar=ttk.Scrollbar(
             scroll_frame,orient="vertical",
             command=self._main_scroll_canvas.yview)
@@ -875,7 +783,7 @@ class Studio:
             variable=self.production_progress_value)
         self.production_progress_bar.pack(side="left",fill="x",expand=True)
         self._phase_label_widget=ttk.Label(
-            p,textvariable=self.phase_label,style="Muted.TLabel")
+            p,textvariable=self.phase_label)
         self._phase_label_widget.pack(anchor="w")
         self.log=tk.Text(p,height=7,wrap="word",state="disabled");self.log.pack(fill="x",expand=False,pady=(6,0))
         self._preview_frame=preview
@@ -1386,14 +1294,11 @@ class Studio:
     # fix80: AI badge / file slots / shot plan display.
     def _file_slot_indicator(self,parent,var):
         """Filled/empty dot beside a file entry (display only)."""
-        dot=tk.Label(parent,text="○",bg=THEME["bg"],
-                     fg=THEME["dim"],padx=4)
+        dot=tk.Label(parent,text="○",padx=4)
         dot.pack(side="left")
         def refresh(*_args):
             filled=file_slot_filled(var.get())
-            dot.configure(text="●" if filled else "○",
-                          fg=THEME["gold"] if filled
-                          else THEME["dim"])
+            dot.configure(text="●" if filled else "○")
         var.trace_add("write",refresh)
         refresh()
         return dot
@@ -1402,14 +1307,6 @@ class Studio:
         text,state=ai_badge_state(model,available)
         self.ai_badge_text.set(text)
         self._ai_badge_state=state
-        colors={"ready":(THEME["ready"],"#0a2a1a"),
-                "not_ready":(THEME["warn"],"#2a1a0a"),
-                "disabled":(THEME["muted"],THEME["surface"]),
-                "checking":(THEME["muted"],THEME["surface"])}
-        fg,bg=colors.get(state,colors["checking"])
-        badge=getattr(self,"_ai_badge",None)
-        if badge is not None:
-            badge.configure(fg=fg,bg=bg,highlightbackground=fg)
 
     def refresh_ai_badge(self):
         """Check local Ollama in a thread; badge only, never blocks."""
@@ -1437,7 +1334,7 @@ class Studio:
         frame.pack(fill="x",pady=(8,0))
         self._shot_plan_frame=frame
         self._shot_plan_empty=ttk.Label(
-            frame,style="Muted.TLabel",wraplength=740,
+            frame,wraplength=740,
             text="プレビューか制作をすると、ここにショットごとの"
                  "tier・LUT・パンチと、AI／ルールのどちらが"
                  "決めたかが表示されます")
@@ -1717,8 +1614,7 @@ class Studio:
         self._ai_model_combo.bind(
             "<<ComboboxSelected>>",
             lambda _e:self.refresh_ai_badge())
-        ttk.Label(eff,text="（空欄=ルール判断）",
-                  style="Muted.TLabel").pack(side="left")
+        ttk.Label(eff,text="（空欄=ルール判断）").pack(side="left")
         ttk.Checkbutton(eff,text="キル表示（廃止）",
                         variable=self.effects_callout,
                         command=self._on_effects_callout,
@@ -1729,7 +1625,7 @@ class Studio:
             "区間を自動で選びます。",
             wraplength=740).pack(anchor="w",pady=(2,0))
         btns=ttk.Frame(step5);btns.pack(fill="x",pady=(6,0))
-        self.simple_btn=ttk.Button(btns,text="Montage制作開始",command=self.start,style="Accent.TButton")
+        self.simple_btn=ttk.Button(btns,text="Montage制作開始",command=self.start)
         self.simple_btn.pack(side="left",fill="x",expand=True,padx=(0,6))
         self.simple_oneclick_btn=ttk.Button(btns,text="ワンクリック制作",command=self.start_one_click)
         self.simple_oneclick_btn.pack(side="left",padx=(0,6))
