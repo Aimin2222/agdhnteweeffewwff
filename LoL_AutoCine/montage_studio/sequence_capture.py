@@ -982,8 +982,12 @@ def build_sequence_keyframes(samples, plan, start, end,
         # sigma calms velocity_change at the source; then the
         # fix61 pitch/yaw retries.  Keep the best by
         # (hard violations, total violations).
+        # fix84: one extra, much gentler re-solve (sigma x4.5)
+        # before giving up -- shot-004 on 2026-12-15 still had
+        # hard velocity_change x2 after the x2.8 attempt.
         for pitch_bonus, yaw_off, sigma_scale in (
                 (0.0, None, 1.8), (0.0, None, 2.8),
+                (0.0, None, 4.5),
                 (8.0, alt_yaw, 1.8), (12.0, 0.0, 2.8)):
             if gate["passed"]:
                 break

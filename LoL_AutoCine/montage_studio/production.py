@@ -2692,12 +2692,26 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 else "normal",[])
             if effects_auto:
                 progress(auto_judgment_summary(judgment))
-                if model:
-                    _ai=(judgment or {}).get("ollama_presentation") or {}
-                    progress("ローカルAI演出判断："+(
-                        f"{model} を使用しました"
-                        if _ai.get("status")=="USED" else
-                        f"使えなかったためルール判断で制作します（{_ai.get('status','不明')}）"))
+                # fix84: always say whether the local AI ran.
+                # The 2026-12-15 18:03 log had no AI line at
+                # all (no model selected), so it was impossible
+                # to tell AI judgment from rule judgment.
+                _ai=(judgment or {}).get("ollama_presentation") or {}
+                if model and _ai.get("status")=="USED":
+                    progress("ローカルAI演出判断："
+                             f"{model} を使用しました")
+                elif model:
+                    progress("ローカルAI演出判断："
+                             f"{model} を使えなかったためルール判断で"
+                             f"制作します（{_ai.get('status','不明')}）")
+                else:
+                    progress("ローカルAI演出判断：モデル未選択のため"
+                             "ルール判断で制作します"
+                             "（AI演出で qwen3:4b を選ぶと"
+                             "ローカルAIが演出とカメラを決めます）")
+            elif model:
+                progress("ローカルAI演出判断：エフェクトおまかせ"
+                         "ではないため使わず、ルール判断で制作します")
             phase["direction_seconds"]=round(
                 time.monotonic()-_direction_t0,3)
             _stop(stop)

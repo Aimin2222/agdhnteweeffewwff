@@ -2499,7 +2499,13 @@ def _beat_pulse_parts(current_v,plan):
     hills=[
         f"(0.5+0.5*cos(3.14159265*clip((t-{t:.4f})/{half:.4f},-1,1)))"
         for t in beats]
-    env=hills[0] if len(hills)==1 else "max("+",".join(hills)+")"
+    # fix84: FFmpeg max() takes exactly two arguments; the
+    # multi-arg form failed on the real machine with 16 strong
+    # beats ("Missing ')' or too many args").  Fold pairwise
+    # into nested max(max(a,b),c) -- same envelope, valid expr.
+    env=hills[0]
+    for hill in hills[1:]:
+        env=f"max({env},{hill})"
     gate="+".join(f"between(t,{max(0.0,t-half):.4f},{t+half:.4f})"
                   for t in beats)
     part=(f"[{current_v}]eq=brightness="

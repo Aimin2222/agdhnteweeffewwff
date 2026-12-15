@@ -2695,7 +2695,19 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
         # One trajectory sampling per shot window, shared by the
         # normal take and every direction take of that shot.
         trajectory_cache={}
+        # fix84: normal takes that failed and will be filled
+        # with recording footage (see the except handler);
+        # their direction takes are pointless without the
+        # normal take, so they are skipped, not filmed.
+        recording_fallback_shots=set()
         for i,(req,entry) in enumerate(requests):
+            if req.shot_id in recording_fallback_shots \
+                    and entry_tolerant(entry) \
+                    and entry.get("key")!="replayonly":
+                progress(f"{req.shot_id}：通常撮影が使えなかったため"
+                         f"追加視点（{entry.get('label') or '追加視点'}）"
+                         "も飛ばします（録画映像で補います）")
+                continue
             _cancel(stop)
             if target_player(api.playerlist())!=player or abs(number(api.playback().get("length"),"length")-state[1])>.05:
                 raise PlanError("撮影途中のリプレイ/対象変更")
@@ -2978,6 +2990,41 @@ def _capture_shots_impl(project,plan,options,root,ffmpeg,ffprobe,*,shot_ids=None
                      if s["shot_id"]==req.shot_id),0)
                 if opts["scope"]=="changed" or plan_index==0:
                     raise
+                # fix84 (PC 2026-12-15 18:03): shot-004 failed
+                # hard camera QA (velocity_change x2) and the
+                # truncation below dropped it AND the finale,
+                # leaving 16.2s against a 27.9s music section.
+                # When recording footage exists for this shot,
+                # do not truncate: fill THIS shot with the
+                # recording picture at render time (the render
+                # path already does that for an unfilmed shot;
+                # no black placeholder), keep the planned
+                # duration, and film the remaining shots.
+                # Without recording material the old
+                # truncate-and-export rule below still applies.
+                _shot=by_id.get(req.shot_id) or {}
+                if project.get("recording") \
+                        or _shot.get("source_file"):
+                    for failed in (raw,raw.with_suffix(".wav")):
+                        try:failed.unlink()
+                        except OSError:pass
+                    _reason=str(exc) or exc.__class__.__name__
+                    recording_fallback_shots.add(req.shot_id)
+                    failures.append({
+                        "shot_id":req.shot_id,
+                        "key":"normal_recording_fallback",
+                        "label":None,"style":req.style,
+                        "suffix":suffix,"reason":_reason})
+                    plan.setdefault(
+                        "capture_recording_fallback",[]).append({
+                        "shot_id":req.shot_id,
+                        "reason":_reason})
+                    progress(
+                        f"{plan_index+1}ショット目（{req.shot_id}）の"
+                        "3D撮影が使えなかったため、このショットは"
+                        "録画映像で補い、尺はそのままに残りの"
+                        f"ショットを撮影します（理由：{_reason}）")
+                    continue
                 if isinstance(exc,ReplayApiError) and is_connection_error(exc):
                     reason=connection_lost_message(exc)
                 else:
