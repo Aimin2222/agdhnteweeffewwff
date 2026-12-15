@@ -6,6 +6,20 @@ import threading
 import traceback
 from pathlib import Path
 
+
+def _ensure_utf8_stdio():
+    # Windows(cp932)でも ² や絵文字の print で落ちないようにする。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_ensure_utf8_stdio()
+
 try:
     from PySide6.QtCore import Qt, QObject, Signal, QTimer
     from PySide6.QtWidgets import (
@@ -155,6 +169,38 @@ class FileSlot(QLabel):
         return self._path
 
 
+class DirSlot(FileSlot):
+    """保存場所（フォルダー）選択スロット。"""
+
+    def __init__(self):
+        super().__init__(
+            "保存場所", "",
+            "💾 保存場所を選ぶ（クリック／フォルダーをドロップ）")
+
+    def _open(self):
+        start = self._path or str(Path.home())
+        path = QFileDialog.getExistingDirectory(
+            self, "保存場所を選択", start)
+        if path:
+            self._set(path)
+
+    def dropEvent(self, event):
+        paths = [u.toLocalFile() for u in event.mimeData().urls()]
+        if paths:
+            p = Path(paths[0])
+            self._set(str(p if p.is_dir() else p.parent))
+
+    def _set(self, path, manual=True, note=""):
+        self._path = path
+        self.manual = manual
+        self.setText(f"保存場所: {path}")
+        self.setToolTip(path)
+        self.setProperty("filled", True)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.fileChanged.emit(path)
+
+
 class PipelineWorker(QObject):
     progress = Signal(str)
     phase = Signal(str)
@@ -271,6 +317,10 @@ class SimpleWindow(QMainWindow):
             "🎬 録画 (.mp4) をドロップ（任意）")
         self.recording_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.recording_slot)
+        self.save_slot = DirSlot()
+        self.save_slot.fileChanged.connect(self._update_state)
+        v.addWidget(self.save_slot)
+        # 音楽欄は一番下（保存場所の下）に置く。
         self.music_slot = FileSlot(
             "音楽",
             "Audio (*.mp3 *.wav *.flac *.m4a *.ogg);;All Files (*)",
@@ -391,7 +441,14 @@ class SimpleWindow(QMainWindow):
         music = self.music_slot.path()
         replay = self.replay_slot.path() or None
         recording = self.recording_slot.path() or None
-        output = str(Path(music).parent / "montage.mp4")
+        save_dir = Path(self.save_slot.path() or Path(music).parent)
+        save_dir.mkdir(parents=True, exist_ok=True)
+        output_path = save_dir / "montage.mp4"
+        n = 2
+        while output_path.exists():
+            output_path = save_dir / f"montage_{n}.mp4"
+            n += 1
+        output = str(output_path)
         config = {
             "replayonly_mode":
                 self.replayonly_check.isChecked(),
@@ -453,6 +510,7 @@ class SimpleWindow(QMainWindow):
 
 
 def main():
+    _ensure_utf8_stdio()
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     w = SimpleWindow()

@@ -13,6 +13,20 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+
+def _ensure_utf8_stdio():
+    # Windows(cp932)でも ² や絵文字の print で落ちないようにする。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+_ensure_utf8_stdio()
+
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 FPS = 60
@@ -495,7 +509,7 @@ def solve_camera_for_shots(shot_plan, cfg):
                 f"  [VEL] {shot['shot_id']}: "
                 f"max_vel={vp['max_velocity_deg_per_s']}deg/s, "
                 f"max_accel="
-                f"{vp['max_acceleration_deg_per_s2']}deg/s², "
+                f"{vp['max_acceleration_deg_per_s2']}deg/s^2, "
                 f"jumps={vp['velocity_change_frames']}")
     if cfg.get("replayonly_mode"):
         skipped = 0

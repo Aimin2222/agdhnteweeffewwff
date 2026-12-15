@@ -5,6 +5,8 @@ cd /d "%~dp0"
 
 set "LOG=%~dp0start.log"
 set "PYTHONUNBUFFERED=1"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 set "PYTHONFAULTHANDLER=1"
 if not defined MONTAGE_AI_MODEL set "MONTAGE_AI_MODEL=qwen3:4b"
 if not defined MONTAGE_VLM_MODEL set "MONTAGE_VLM_MODEL=ornith-1.5:9b"
