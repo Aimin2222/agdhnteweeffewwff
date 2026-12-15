@@ -443,6 +443,29 @@ JANETTO_STYLE = (
     "LUT, stronger punch and deeper slow on skill moments, "
     "while quiet build-up stays restrained greencut. ")
 
+# fix88 janetto few-shot: concrete in-cap examples teach the
+# numeric model what the measured style means per situation,
+# including beat alignment (音ハメ): accents land ON the
+# beat/downbeat, never between beats.
+JANETTO_FEWSHOT = (
+    "Examples (follow this pattern):\n"
+    "- quiet build-up, energy 0.3, kill off-beat: tier quiet, "
+    "greencut, punch 0.03, slow 0.75, bloom 0.10, shake 0.5, "
+    "flash 0.35, beat_accent 0.2, camera wide_establish.\n"
+    "- skill kill on the downbeat, energy 0.8: tier hot, sun, "
+    "punch 0.10, slow 0.45, bloom 0.28, shake 1.3, flash "
+    "0.60, beat_accent 1.0, camera push_in.\n"
+    "- multi-kill, energy 0.7, kill on a beat: tier hot, "
+    "warm, punch 0.08, slow 0.50, bloom 0.22, shake 1.2, "
+    "flash 0.55, beat_accent 0.8, camera wide_establish "
+    "(stay wide so every kill reads).\n"
+    "- finale on the downbeat: tier hot, warm, punch 0.11, "
+    "slow 0.40, bloom 0.30, shake 1.5, flash 0.65, "
+    "beat_accent 1.0, camera low_hero.\n"
+    "Weak pattern to avoid: every shot hot/sun with max "
+    "punch regardless of energy or beat position -- no "
+    "contrast, accents between beats.\n")
+
 def presentation_schema(shot_ids):
     """JSON schema for the bounded Ollama presentation choice.
 
@@ -492,6 +515,10 @@ def presentation_schema(shot_ids):
                         "flash_brightness": {
                             "type": "number",
                             "minimum": 0.30, "maximum": 0.65},
+                        # fix88 beat accent strength (音ハメ)
+                        "beat_accent": {
+                            "type": "number",
+                            "minimum": 0.0, "maximum": 1.0},
                     },
                     "required": ["shot_id", "tier", "lut",
                                  "transition",
@@ -546,7 +573,12 @@ def validate_presentation_choice(value, shot_ids):
                      "transition_seconds", "punch",
                      "slow_min_speed", "camera_preset",
                      "bloom_opacity", "shake",
-                     "flash_brightness"}):
+                     "flash_brightness"},
+                    {"shot_id", "tier", "lut", "transition",
+                     "transition_seconds", "punch",
+                     "slow_min_speed", "camera_preset",
+                     "bloom_opacity", "shake",
+                     "flash_brightness", "beat_accent"}):
             if row["lut"] not in LUT_NAMES:
                 return None
             transition_seconds = _bounded_number(
@@ -573,12 +605,18 @@ def validate_presentation_choice(value, shot_ids):
                     bloom is None or shake is None
                     or flash is None):
                 return None
+            beat_accent = _bounded_number(
+                row.get("beat_accent"), 0.0, 1.0) \
+                if "beat_accent" in row else None
+            if "beat_accent" in row and beat_accent is None:
+                return None
             picked = {"lut": row["lut"],
                       "transition_seconds": transition_seconds,
                       "punch": punch, "slow_min_speed": slow,
                       "camera_preset": preset,
                       "bloom_opacity": bloom, "shake": shake,
-                      "flash_brightness": flash}
+                      "flash_brightness": flash,
+                      "beat_accent": beat_accent}
         elif keys == {"shot_id", "tier", "grade", "transition",
                       "callout_scale"}:
             if row["grade"] not in GRADE_NAMES \
@@ -589,7 +627,8 @@ def validate_presentation_choice(value, shot_ids):
                       "punch": None, "slow_min_speed": None,
                       "camera_preset": None,
                       "bloom_opacity": None, "shake": None,
-                      "flash_brightness": None}
+                      "flash_brightness": None,
+                      "beat_accent": None}
         else:
             return None
         if row["shot_id"] not in shot_ids or row["shot_id"] in seen:
@@ -629,6 +668,16 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         from .direction import _request
         request = _request
     from .camera_presets import preset_menu_text, rule_suggested_preset
+    # fix88 音ハメ features: where the kill anchor sits against
+    # the measured beat/downbeat grid (seconds, signed).
+    from .planner import FPS as _FPS
+    _anchors = {s.get("shot_id"): s.get("anchor_output")
+                for s in (plan or {}).get("shots") or []}
+    def _beat_offset(frames, anchor):
+        if not frames or not isinstance(anchor, int):
+            return None
+        nearest = min(frames, key=lambda f: abs(f - anchor))
+        return round((anchor - nearest) / _FPS, 3)
     features = [{
         "shot_id": row["shot_id"],
         "camera_preset_rule": rule_suggested_preset(row),
@@ -642,10 +691,16 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         "climax_aligned": bool(row.get("climax_aligned")),
         "is_final": bool(row.get("is_final")),
         "motion": row.get("motion"),
+        "beat_offset_seconds": _beat_offset(
+            (plan or {}).get("beat_frames") or [],
+            _anchors.get(row["shot_id"])),
+        "downbeat_offset_seconds": _beat_offset(
+            (plan or {}).get("downbeat_frames") or [],
+            _anchors.get(row["shot_id"])),
     } for row in rows]
     schema = presentation_schema(shot_ids)
     prompt = (
-        JANETTO_STYLE
+        JANETTO_STYLE + JANETTO_FEWSHOT
         + "Choose montage presentation and camera for each shot: "
         "tier, LUT (warm/greencut/sun), zoom punch (0-0.11), "
         "transition length (0.08-0.15s), slow depth "
@@ -653,7 +708,13 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
         "camera_preset, bloom_opacity (0.05-0.30; glowing "
         "skin/skill effects 0.25+, dark scenes 0.15), shake "
         "(0-1.5; multi-kill/finale 1.3+, quiet 0.5) and "
-        "flash_brightness (0.30-0.65 kill flash). Finale "
+        "flash_brightness (0.30-0.65 kill flash) and "
+        "beat_accent (0-1: how hard the accent lands on the "
+        "beat -- kill on a downbeat "
+        "(downbeat_offset_seconds near 0) gets 0.9-1.0, on a "
+        "beat 0.6-0.8, between beats 0.1-0.3 so nothing "
+        "accents off-beat; scale punch/flash/shake with it). "
+        "Finale "
         "must be hot with the deepest "
         "slow; climax/multi-kill shots hot/sun; quiet shots "
         "restrained with greencut and small punch. Camera: "

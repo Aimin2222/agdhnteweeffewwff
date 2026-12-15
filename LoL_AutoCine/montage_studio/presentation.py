@@ -1397,7 +1397,8 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
                        ai_slow_min_speed=None,
                        ai_transition_seconds=None,
                        ai_bloom_opacity=None, ai_shake=None,
-                       ai_flash_brightness=None):
+                       ai_flash_brightness=None,
+                       ai_beat_accent=None):
     """Presentation dict for one judged shot (auto mode only).
 
     ``aa_intervals`` (fix64, default None = unchanged behaviour):
@@ -1663,6 +1664,24 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
         flash = _clamp(float(ai_flash_brightness), 0.30, 0.65)
         impact["brightness_boost"] = round(
             0.05 + (flash - 0.30) / 0.35 * 0.05, 4)
+    # fix88 音ハメ: AI beat_accent (0-1) scales how hard the
+    # accent lands.  On-downbeat kills hit at up to 1.3x
+    # (inside every cap), between-beat kills soften to 0.7x
+    # so nothing accents off-beat.  None = unchanged.
+    if isinstance(ai_beat_accent, (int, float)) \
+            and not isinstance(ai_beat_accent, bool):
+        accent = _clamp(float(ai_beat_accent), 0.0, 1.0)
+        pres["beat_accent"] = round(accent, 4)
+        scale = 0.7 + 0.6 * accent
+        if impact:
+            impact["brightness_boost"] = round(_clamp(
+                impact["brightness_boost"] * scale, 0.0, 0.10), 4)
+            impact["saturation_boost"] = round(_clamp(
+                impact["saturation_boost"] * scale, 0.0, 0.6), 4)
+        beat = pres.get("beat_motion")
+        if isinstance(beat, dict):
+            beat["zoom"] = round(min(
+                0.05, beat.get("zoom", 0) * scale), 4)
     # fix87 shake scale: rule default by tier, AI overrides.
     # Renderer keeps the decaying 19Hz landing shake; DeepSeek
     # 100Hz/10px constant shake is not adopted (jerk/flicker).
@@ -1765,7 +1784,7 @@ def build_presentation(shot, row, beat_frames=(), *, grade_name=None,
 _PRESENTATION_KEYS = {"tier", "energy", "factor", "speed", "grade",
                       "glow", "beat_motion", "callout", "audio_events",
                       "transition", "slow_judgment", "selection",
-                      "impact", "lut", "shake"}
+                      "impact", "lut", "shake", "beat_accent"}
 _TRANSITION_NAMES = set(TRANSITION_CYCLE) | {"smoothleft", "squeezeh"}
 
 
@@ -1849,6 +1868,11 @@ def validate_presentation(value):
         if value["tier"] not in TIER_FACTOR:
             raise PlanError("演出のtierが不正です")
         out["tier"] = value["tier"]
+    if "beat_accent" in value:
+        v = number(value["beat_accent"], "演出 beat_accent")
+        if not 0 <= v <= 1:
+            raise PlanError("演出 beat_accent が範囲外です")
+        out["beat_accent"] = v
     for key, hi in (("energy", 1.0), ("factor", 1.5)):
         if key in value:
             v = number(value[key], f"演出 {key}")

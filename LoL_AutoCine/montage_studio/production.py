@@ -1667,7 +1667,7 @@ def _final_frame_flicker(candidate,ffmpeg,progress):
     return record
 
 
-def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
+def _render_bundle_once(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
                    *,parent=None,parent_root=None,changed=None):
     if not isinstance(project,dict) or not isinstance(styles,dict) \
             or not styles or not isinstance(captures,dict):
@@ -2103,6 +2103,49 @@ def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprob
     selection=media.tool_selection_detail()
     if selection:qa["ffmpeg_selection"]=selection
     return rows,candidate,qa
+
+
+def _render_bundle(root,project,plan,styles,captures,assets,engine,ffmpeg,ffprobe,start,stop,progress,
+                   *,parent=None,parent_root=None,changed=None):
+    """Render one bundle, then (fix88) one VLM critic round.
+
+    Active only when produce() marks the transient project key
+    ``_video_critic`` (AI演出 model selected + effects auto);
+    MONTAGE_VLM_CRITIC=0 disables, =1 forces.  The critic
+    evaluates the assembled candidate with a local vision
+    model and boosts weak shots inside existing caps; the
+    bundle then re-renders once (unchanged segments reuse
+    cache).  Any critic failure keeps the first render.
+    Styles are updated in place so the manifest records what
+    was actually rendered.
+    """
+    rows,candidate,qa=_render_bundle_once(
+        root,project,plan,styles,captures,assets,engine,ffmpeg,
+        ffprobe,start,stop,progress,parent=parent,
+        parent_root=parent_root,changed=changed)
+    from .video_critic import critic_config,critic_round
+    config=critic_config(project)
+    enabled=config["enabled"]
+    if enabled is None:
+        enabled=bool(project.get("_video_critic"))
+    if not enabled or changed is not None:
+        return rows,candidate,qa
+    _stop(stop)
+    progress("映像評価AI：完成映像を見て演出を評価中")
+    boosted,report=critic_round(
+        plan,styles,candidate,ffmpeg,model=config["model"],
+        progress=progress)
+    qa=dict(qa);qa["video_critic"]=report
+    if not report.get("changed_shots"):
+        return rows,candidate,qa
+    for shot_id,style in boosted.items():
+        styles[shot_id]=style
+    rows,candidate,qa2=_render_bundle_once(
+        root,project,plan,styles,captures,assets,engine,ffmpeg,
+        ffprobe,start,stop,progress,parent=parent,
+        parent_root=parent_root,changed=changed)
+    qa2=dict(qa2);qa2["video_critic"]=report
+    return rows,candidate,qa2
 
 
 def _finish(root,out,candidate,manifest,assets,stop,ffmpeg=None):
@@ -2981,6 +3024,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 else:  # vertical only: the chosen output IS vertical
                     aroot,aout,acaptures=root,out,captures
                 vproject=dict(project);vproject["_render_aspect"]=aspect
+                vproject["_video_critic"]=bool(effects_auto and model)
                 bundle_progress=(_scaled_progress(progress,50*aspect_index,50)
                                  if len(aspects)>1 else progress)
                 rows,candidate,qa=_render_bundle(aroot,vproject,plan,styles,acaptures,assets,engine,ffmpeg,ffprobe,start,stop,bundle_progress)
@@ -3020,6 +3064,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     maspect=(ASPECT_VERTICAL if mode=="vertical"
                              else ASPECT_HORIZONTAL)
                     vproject=dict(project)
+                    vproject["_video_critic"]=bool(effects_auto and model)
                     vproject["_render_aspect"]=maspect
                     rows,candidate,qa=_render_bundle(
                         multi_root,vproject,plan,styles,
@@ -3097,6 +3142,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                     raspect=(ASPECT_VERTICAL if mode=="vertical"
                              else ASPECT_HORIZONTAL)
                     vproject=dict(project)
+                    vproject["_video_critic"]=bool(effects_auto and model)
                     vproject["_render_aspect"]=raspect
                     vproject["_replayonly_bundle"]=True
                     replay_styles=_replayonly_styles(styles)
