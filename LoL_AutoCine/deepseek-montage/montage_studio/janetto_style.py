@@ -32,6 +32,18 @@ JANETTO_CRITERIA = """\
 
 
 def build_critic_prompt(shot, frame_labels, n_refs=0):
+    if not isinstance(shot, dict):
+        shot = {}
+    if isinstance(frame_labels, (list, tuple)):
+        frame_labels = [str(label) for label in frame_labels]
+    elif frame_labels is None:
+        frame_labels = []
+    else:
+        frame_labels = [str(frame_labels)]
+    try:
+        n_refs = max(0, int(n_refs))
+    except (TypeError, ValueError):
+        n_refs = 0
     tier = shot.get("ai_tier", "medium")
     is_skill = shot.get("skillshot", False)
     is_final = shot.get("is_finale", False)

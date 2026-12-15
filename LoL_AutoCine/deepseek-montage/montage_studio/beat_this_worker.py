@@ -95,17 +95,17 @@ def _versions():
     versions = {}
     try:
         import torch
-        versions["torch"] = torch.__version__
+        versions["torch"] = str(torch.__version__)
     except Exception:
         pass
     try:
         import torchaudio
-        versions["torchaudio"] = torchaudio.__version__
+        versions["torchaudio"] = str(torchaudio.__version__)
     except Exception:
         pass
     try:
         from importlib.metadata import version
-        versions["beat_this"] = version("beat-this")
+        versions["beat_this"] = str(version("beat-this"))
     except Exception:
         pass
     return versions
@@ -119,10 +119,38 @@ def _make_tracker(cls, checkpoint, device):
         return cls(checkpoint_path=checkpoint)
 
 
+def _float_list(values, name):
+    """[float, ...] from tracker output; clear error otherwise.
+
+    A scalar/None/string from a broken tracker must become an
+    ok:false payload, not a confusing crash mid-serialization,
+    and NaN/inf must not leak into the JSON line (the parent
+    json.loads would accept them and poison beat math)."""
+    import math
+    if values is None or isinstance(values, (str, bytes)):
+        raise ValueError(f"{name} is not a sequence: {values!r}")
+    try:
+        out = [float(t) for t in values]
+    except TypeError:
+        raise ValueError(
+            f"{name} is not a sequence: {values!r}") from None
+    if not all(math.isfinite(t) for t in out):
+        raise ValueError(f"{name} contains non-finite times")
+    return out
+
+
 def analyze(request):
-    audio_path = request["audio_path"]
+    if not isinstance(request, dict):
+        raise ValueError("request is not a JSON object")
+    audio_path = request.get("audio_path")
+    if not audio_path or not isinstance(audio_path, str):
+        raise ValueError("audio_path is missing/not a string")
     checkpoint = request.get("checkpoint") or "final0"
+    if not isinstance(checkpoint, str):
+        checkpoint = str(checkpoint)
     device = request.get("device") or "cpu"
+    if not isinstance(device, str):
+        device = "cpu"
     if device in ("auto", "cuda"):
         import torch
         device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -151,8 +179,8 @@ def analyze(request):
             raise
     return {
         "ok": True,
-        "beats": [float(t) for t in beats],
-        "downbeats": [float(t) for t in downbeats],
+        "beats": _float_list(beats, "beats"),
+        "downbeats": _float_list(downbeats, "downbeats"),
         "versions": _versions(),
     }
 
@@ -162,13 +190,26 @@ def main():
     # Reserve stdout for the single JSON response line.
     sys.stdout = sys.stderr
     try:
-        request = json.loads(sys.stdin.read())
+        # stdin may be a cp932 console/pipe on Windows; the
+        # request JSON carries Japanese audio paths, so decode
+        # UTF-8 explicitly (parent sets PYTHONIOENCODING=utf-8,
+        # but do not rely on it alone).
+        raw = sys.stdin.buffer.read() if hasattr(
+            sys.stdin, "buffer") else sys.stdin.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        request = json.loads(raw)
         payload = analyze(request)
     except Exception as exc:  # report, never crash silently
         payload = {"ok": False,
                    "error": f"{type(exc).__name__}: {exc}"[:300]}
-    real_stdout.write(json.dumps(payload) + "\n")
-    real_stdout.flush()
+    try:
+        # ensure_ascii (default) keeps the line pure ASCII, so
+        # a cp932 stdout can never fail to encode it.
+        real_stdout.write(json.dumps(payload) + "\n")
+        real_stdout.flush()
+    except Exception:
+        return 1
     return 0 if payload.get("ok") else 1
 
 

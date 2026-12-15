@@ -38,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 from pathlib import Path
@@ -66,7 +67,10 @@ class BeatThisSetupError(RuntimeError):
 def env_root(root=None):
     """Directory holding venv/, torch_home/ and installed.json."""
     if root is not None:
-        return Path(root)
+        try:
+            return Path(root)
+        except (TypeError, ValueError):
+            pass
     override = os.environ.get("MONTAGE_BEAT_THIS_ENV_DIR", "").strip()
     if override:
         return Path(override)
@@ -122,7 +126,8 @@ def status(root=None):
         info["detail"] = "導入記録が壊れています"
         return info
     info["state"] = "ready"
-    info["versions"] = data.get("versions") or {}
+    versions = data.get("versions")
+    info["versions"] = versions if isinstance(versions, dict) else {}
     info["installed_at"] = data.get("installed_at", "")
     return info
 
@@ -131,7 +136,8 @@ def display_text(state=None, *, last_used=None):
     """Always-visible GUI line: which engine 音ハメ will use."""
     if beat_this_disabled():
         return "音ハメ：従来推定（Beat This!は無効化されています）"
-    state = state or status()
+    if not isinstance(state, dict):
+        state = status()
     if state.get("state") == "ready":
         if last_used is True:
             return "音ハメ：Beat This!（前回の制作で使用）"
@@ -146,7 +152,7 @@ def display_text(state=None, *, last_used=None):
 
 def install_commands(root=None, base_python=None):
     """The exact argv list setup runs; no shell, no user typing."""
-    base_python = base_python or sys.executable
+    base_python = str(base_python or sys.executable or "python")
     python = str(venv_python(root))
     pip = [python, "-m", "pip", "install",
            "--disable-pip-version-check", "--no-input"]
@@ -177,27 +183,73 @@ def _worker_env(root=None):
 
 def _run_streaming(argv, progress, *, env=None, timeout=None):
     """Run argv, forwarding output lines to progress; return rc."""
-    proc = subprocess.Popen(
-        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", env=env)
-    deadline = time.monotonic() + timeout if timeout else None
+    if not argv:
+        raise BeatThisSetupError("実行するコマンドがありません")
+    if not callable(progress):
+        progress = lambda line: None
     try:
-        for line in proc.stdout:
-            line = line.rstrip()
-            if line:
-                progress(line)
-            if deadline and time.monotonic() > deadline:
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env=env)
+    except OSError as exc:
+        # e.g. base python vanished / venv python is a broken
+        # stub: setup failure, not an app crash.
+        raise BeatThisSetupError(
+            f"コマンドを実行できませんでした：{argv[0]}"
+            f"（{type(exc).__name__}）") from exc
+    timed_out = []
+    timer = None
+    if timeout:
+        # The deadline must fire even when the child prints
+        # nothing (a silent pip hang); checking only between
+        # output lines would wait forever.
+        def _kill():
+            timed_out.append(True)
+            try:
                 proc.kill()
-                raise BeatThisSetupError(
-                    f"時間がかかりすぎたため中止しました：{argv[0]}")
-        return proc.wait()
+            except OSError:
+                pass
+        timer = threading.Timer(timeout, _kill)
+        timer.daemon = True
+        timer.start()
+    try:
+        if proc.stdout is not None:
+            for line in proc.stdout:
+                line = line.rstrip()
+                if line:
+                    try:
+                        progress(line)
+                    except Exception:
+                        pass  # a broken progress sink (closed
+                        # GUI/console) must not kill setup
+        rc = proc.wait()
+        if timed_out:
+            raise BeatThisSetupError(
+                f"時間がかかりすぎたため中止しました：{argv[0]}")
+        return rc
     finally:
+        if timer is not None:
+            timer.cancel()
         if proc.poll() is None:
-            proc.kill()
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 def _click_track_wav(path, seconds=8.0, rate=22050):
     """Synthetic 120 BPM click track for the setup self-test."""
+    try:
+        seconds = float(seconds)
+        rate = int(rate)
+    except (TypeError, ValueError):
+        seconds, rate = 8.0, 22050
+    if not math.isfinite(seconds) or seconds <= 0:
+        seconds = 8.0
+    if rate <= 0:
+        rate = 22050
     frames = bytearray()
     for i in range(int(seconds * rate)):
         t = i / rate
@@ -224,7 +276,8 @@ def analyze_via_worker(audio_path, config=None, *, root=None,
     back to heuristic estimation.  ``runner`` is a test seam with
     subprocess.run's signature.
     """
-    config = config or {}
+    if not isinstance(config, dict):
+        config = {}
     python = venv_python(root)
     if not python.is_file():
         raise BeatThisSetupError("Beat This!の環境がありません")
@@ -258,7 +311,17 @@ def analyze_via_worker(audio_path, config=None, *, root=None,
         raise BeatThisSetupError(
             "Beat This!の解析に失敗しました"
             + (f"（{detail}）" if detail else ""))
-    return payload.get("beats"), payload.get("downbeats"), payload
+    beats = payload.get("beats")
+    downbeats = payload.get("downbeats")
+    for name, values in (("beats", beats),
+                         ("downbeats", downbeats)):
+        if not isinstance(values, list) or not all(
+                isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and math.isfinite(v) for v in values):
+            raise BeatThisSetupError(
+                f"Beat This!の結果（{name}）が不正です")
+    return beats, downbeats, payload
 
 
 def run_setup(progress=lambda line: None, *, root=None,
@@ -271,6 +334,8 @@ def run_setup(progress=lambda line: None, *, root=None,
     so a retry resumes from pip's cache instead of starting over.
     ``runner``/``worker`` are test seams.
     """
+    if not callable(progress):
+        progress = lambda line: None
     if beat_this_disabled():
         progress("Beat This!は無効化されているため導入しません")
         return status(root)
@@ -279,8 +344,14 @@ def run_setup(progress=lambda line: None, *, root=None,
         progress("音ハメ：Beat This!は導入済みです")
         return current
     root_path = env_root(root)
-    root_path.mkdir(parents=True, exist_ok=True)
-    torch_home(root).mkdir(parents=True, exist_ok=True)
+    try:
+        root_path.mkdir(parents=True, exist_ok=True)
+        torch_home(root).mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise BeatThisSetupError(
+            "Beat This!用のフォルダを作成できませんでした"
+            f"（{type(exc).__name__}）。その間も従来推定で"
+            "制作できます") from exc
     commands = install_commands(root, base_python)
     stages = (
         "Beat This!用の隔離環境を作成しています…",
@@ -294,10 +365,18 @@ def run_setup(progress=lambda line: None, *, root=None,
         if argv[1:3] == ["-m", "venv"] and venv_python(root).is_file():
             continue
         progress(stage)
-        if runner is not None:
-            rc = runner(argv, progress)
-        else:
-            rc = _run_streaming(argv, progress, timeout=3600)
+        try:
+            if runner is not None:
+                rc = runner(argv, progress)
+            else:
+                rc = _run_streaming(argv, progress, timeout=3600)
+        except BeatThisSetupError:
+            raise
+        except Exception as exc:
+            raise BeatThisSetupError(
+                "Beat This!の導入に失敗しました"
+                f"（{stage}／{type(exc).__name__}）。"
+                "その間も従来推定で制作できます") from exc
         if rc != 0:
             raise BeatThisSetupError(
                 "Beat This!の導入に失敗しました"
@@ -320,26 +399,44 @@ def run_setup(progress=lambda line: None, *, root=None,
             raise BeatThisSetupError(
                 "Beat This!の動作確認に失敗しました"
                 f"（{type(exc).__name__}）") from exc
-    if not beats or len(beats) < 4 or not downbeats:
+    if not isinstance(beats, (list, tuple)) or len(beats) < 4 \
+            or not isinstance(downbeats, (list, tuple)) \
+            or not downbeats:
         raise BeatThisSetupError(
             "Beat This!の動作確認でビートを検出できませんでした")
+    versions = (payload.get("versions")
+                if isinstance(payload, dict) else None)
     marker = {
         "schema": SCHEMA,
         "checkpoint": CHECKPOINT,
         "python": str(venv_python(root)),
-        "versions": (payload or {}).get("versions") or {},
+        "versions": versions if isinstance(versions, dict)
+        else {},
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     tmp_marker = marker_path(root).with_suffix(".json.tmp")
-    tmp_marker.write_text(
-        json.dumps(marker, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8")
-    tmp_marker.replace(marker_path(root))
+    try:
+        tmp_marker.write_text(
+            json.dumps(marker, ensure_ascii=False, indent=2)
+            + "\n", encoding="utf-8")
+        tmp_marker.replace(marker_path(root))
+    except OSError as exc:
+        raise BeatThisSetupError(
+            "Beat This!の導入記録を保存できませんでした"
+            f"（{type(exc).__name__}）。その間も従来推定で"
+            "制作できます") from exc
     progress("音ハメ：Beat This!の導入が完了しました")
     return status(root)
 
 
 def main(argv=None):
+    # pip/progress lines may contain characters a cp932 console
+    # cannot encode; replace instead of crashing the launcher.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     argv = list(sys.argv[1:] if argv is None else argv)
     if "--status" in argv:
         print(display_text())

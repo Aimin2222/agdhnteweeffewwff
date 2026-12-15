@@ -1,4 +1,4 @@
-"""One-click montage pipeline (fix89)."""
+"""One-click montage pipeline (fix90: 実機堅牢化)."""
 from __future__ import annotations
 
 import hashlib
@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,262 @@ def _ensure_utf8_stdio():
 
 
 _ensure_utf8_stdio()
+
+# --- 堅牢化ヘルパー (fix90: 実機で落ちないための入力正規化) ---
+# 正常入力では従来と同一の値を返す。壊れた入力だけ既定値/クランプに倒す。
+
+def _safe_float(value, default=None):
+    """None/文字列/NaN/inf/bool を安全に float 化する。失敗時は default。"""
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        out = float(str(value).strip()) if isinstance(value, str) \
+            else float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def _safe_int(value, default=None):
+    out = _safe_float(value)
+    return default if out is None else int(out)
+
+
+def _clamp(value, lo, hi, default):
+    out = _safe_float(value, default)
+    return max(lo, min(hi, out))
+
+
+def _float_list(value, sort=False):
+    """list/tuple の中から有限な数値だけを float で取り出す。"""
+    if not isinstance(value, (list, tuple)):
+        return []
+    out = []
+    for item in value:
+        f = _safe_float(item)
+        if f is not None:
+            out.append(f)
+    return sorted(out) if sort else out
+
+
+def _env_int(name, default):
+    # 環境変数が壊れていても import 自体が落ちないようにする。
+    out = _safe_int(os.environ.get(name))
+    return default if out is None else out
+
+
+def _safe_print(*args, **kwargs):
+    # pythonw (stdout=None) や閉じたパイプでも落ちない print。
+    try:
+        print(*args, **kwargs)
+    except Exception:
+        pass
+
+
+def _wrap_progress(progress):
+    """progress コールバックの例外で本処理を落とさないラッパー。"""
+    if progress is None or not callable(progress):
+        return lambda msg: _safe_print(f"[montage] {msg}", flush=True)
+
+    def _cb(msg):
+        try:
+            progress(msg)
+        except Exception:
+            pass
+    return _cb
+
+
+_FFMPEG_TIMEOUT = 1800  # 1回のffmpeg実行の上限(秒)。通常は数分以内。
+
+
+def _run(cmd, timeout=_FFMPEG_TIMEOUT):
+    """ffmpeg等を実行。失敗時は stderr 末尾付き RuntimeError。
+
+    ffmpeg/ffprobe 欠如 (FileNotFoundError) やハング (timeout) も
+    分かりやすい例外に変換する。stderr は bytes のまま受けて
+    utf-8/replace で読むので cp932 環境でもデコードで落ちない。
+    """
+    cmd = [str(c) for c in cmd]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, timeout=timeout)
+    except FileNotFoundError:
+        raise RuntimeError(
+            f"{cmd[0]} が見つかりません。ffmpeg/ffprobe を"
+            f"インストールして PATH を通してください。") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(
+            f"{cmd[0]} が {timeout}秒でタイムアウトしました。") from None
+    except OSError as exc:
+        raise RuntimeError(f"{cmd[0]} の実行に失敗: {exc}") from None
+    if proc.returncode != 0:
+        tail = (proc.stderr or b"").decode(
+            "utf-8", errors="replace").strip().splitlines()
+        detail = " / ".join(tail[-3:]) if tail else "(stderrなし)"
+        raise RuntimeError(
+            f"{cmd[0]} が終了コード {proc.returncode} で失敗: "
+            f"{detail[:500]}")
+    return proc
+
+
+def _pair(value, default):
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        a = _safe_float(value[0], default[0])
+        b = _safe_float(value[1], default[1])
+        return (a, b)
+    return tuple(default)
+
+
+_X264_PRESETS = {
+    "ultrafast", "superfast", "veryfast", "faster", "fast",
+    "medium", "slow", "slower", "veryslow", "placebo"}
+
+
+def _sanitize_cfg(cfg):
+    """設定を既定値とマージし、型・範囲を正規化した dict を返す。
+
+    正常な設定では値がそのまま保たれる。未知のキーは保持する。
+    """
+    out = dict(DEFAULT_CONFIG)
+    if isinstance(cfg, dict):
+        out.update(cfg)
+    d = DEFAULT_CONFIG
+    # 解像度: yuv420p は偶数必須。奇数/不正は偶数化/既定値。
+    res = _pair(out.get("resolution"), d["resolution"])
+    w = max(16, int(res[0]) // 2 * 2)
+    h = max(16, int(res[1]) // 2 * 2)
+    out["resolution"] = (w, h)
+    out["fps"] = int(_clamp(out.get("fps"), 1, 240, d["fps"]))
+    lo, hi = _pair(out.get("target_duration_seconds"),
+                   d["target_duration_seconds"])
+    lo, hi = max(0.5, lo), max(0.5, hi)
+    if hi < lo:
+        lo, hi = hi, lo
+    out["target_duration_seconds"] = (lo, hi)
+    c0, c1 = _pair(out.get("climax_position"), d["climax_position"])
+    c0, c1 = _clamp(c0, 0.0, 1.0, 0.7), _clamp(c1, 0.0, 1.0, 0.95)
+    out["climax_position"] = (min(c0, c1), max(c0, c1))
+    for key, lo_v, hi_v in (
+            ("pre_kill_seconds", 0.0, 60.0),
+            ("post_kill_seconds", 0.0, 30.0),
+            ("min_shot_seconds", 0.1, 60.0),
+            ("pre_roll_freeze_max", 0.0, 60.0),
+            ("cinema_bar_fraction", 0.0, 0.45),
+            ("punch_normal", 0.0, 1.0),
+            ("punch_finale", 0.0, 1.0),
+            ("skillshot_saturation", 0.0, 3.0),
+            ("skillshot_contrast", 0.0, 3.0),
+            ("fade_in_seconds", 0.0, 10.0),
+            ("fade_out_seconds", 0.0, 10.0),
+            ("beat_snap_tolerance", 0.0, 2.0),
+            ("game_audio_buildup_vol", 0.0, 4.0),
+            ("game_audio_kill_vol", 0.0, 4.0),
+            ("game_audio_normal_vol", 0.0, 4.0),
+            ("game_volume", 0.0, 4.0),
+            ("bgm_volume", 0.0, 4.0),
+            ("bloom_sigma", 0.0, 200.0),
+            ("bloom_opacity", 0.0, 1.0),
+            ("shake_amplitude", 0.0, 200.0),
+            ("shake_frequency", 0.0, 1000.0),
+            ("kill_flash_brightness", -1.0, 1.0),
+            ("skillshot_overlay_alpha", 0.0, 1.0)):
+        out[key] = _clamp(out.get(key), lo_v, hi_v, d[key])
+    out["punch_half_frames"] = int(_clamp(
+        out.get("punch_half_frames"), 1, 600, d["punch_half_frames"]))
+    out["kill_ca_shift"] = int(_clamp(
+        out.get("kill_ca_shift"), 0, 64, d["kill_ca_shift"]))
+    out["film_grain"] = int(_clamp(
+        out.get("film_grain"), 0, 100, d["film_grain"]))
+    out["zoom_into_kill"] = _pair(out.get("zoom_into_kill"),
+                                  d["zoom_into_kill"])
+    out["zoom_finale"] = _pair(out.get("zoom_finale"),
+                               d["zoom_finale"])
+    out["skillshot_ca_window"] = _pair(
+        out.get("skillshot_ca_window"), d["skillshot_ca_window"])
+    out["crf"] = int(_clamp(out.get("crf"), 0, 51, d["crf"]))
+    if out.get("preset") not in _X264_PRESETS:
+        out["preset"] = d["preset"]
+    out["parallel_workers"] = int(_clamp(
+        out.get("parallel_workers"), 1, 16, d["parallel_workers"]))
+    out["critic_max_rounds"] = int(_clamp(
+        out.get("critic_max_rounds"), 0, 5, d["critic_max_rounds"]))
+    out["vlm_timeout"] = int(_clamp(
+        out.get("vlm_timeout"), 1, 3600, d["vlm_timeout"]))
+    out["ref_frames_per_shot"] = int(_clamp(
+        out.get("ref_frames_per_shot"), 0, 30,
+        d["ref_frames_per_shot"]))
+    if not isinstance(out.get("lut_dir"), (str, os.PathLike)) \
+            or not str(out.get("lut_dir")):
+        out["lut_dir"] = d["lut_dir"]
+    luts = out.get("luts")
+    out["luts"] = (
+        {k: v for k, v in luts.items()
+         if isinstance(v, (str, os.PathLike))}
+        if isinstance(luts, dict) else dict(d["luts"]))
+    colors = out.get("skillshot_colors")
+    out["skillshot_colors"] = (
+        {k: v for k, v in colors.items() if isinstance(v, str)}
+        if isinstance(colors, dict) else dict(d["skillshot_colors"]))
+    if out.get("vignette") is not None and \
+            not isinstance(out.get("vignette"), str):
+        out["vignette"] = d["vignette"]
+    for key in ("ai_director", "replayonly_mode", "bloom_enabled",
+                "zoom_breath_enabled", "critic_enabled",
+                "use_janetto_refs"):
+        if out.get(key) is None:
+            out[key] = d[key]
+    return out
+
+
+def _escape_filter_path(path):
+    """ffmpeg フィルタ内パス用エスケープ (Windows のドライブ文字対策)。"""
+    p = str(path).replace("\\", "/")
+    return "'" + p.replace("'", "\\'").replace(":", "\\:") + "'"
+
+
+def _escape_drawtext(text):
+    """drawtext の text='...' 内で壊れる文字を無害化する。"""
+    t = str(text).replace("\r", " ").replace("\n", " ")
+    # \' は後続の enable='...' の解析を壊す ffmpeg の癖があるため
+    # 見た目がほぼ同じ ’ に置き換える。
+    t = t.replace("'", "\u2019")
+    t = t.replace("\\", "\\\\")
+    t = t.replace(":", "\\:")
+    return t
+
+
+_FONT_CACHE = []
+
+
+def _drawtext_font_arg():
+    """使えるフォントがあれば fontfile 指定を返す。
+
+    Windows の ffmpeg はフォント未指定だと drawtext が失敗する
+    ことがあるため、標準フォントを探して明示する。無ければ空。
+    """
+    if _FONT_CACHE:
+        return _FONT_CACHE[0]
+    candidates = [
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\meiryob.ttc",
+        r"C:\Windows\Fonts\msgothic.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+    ]
+    arg = ""
+    for cand in candidates:
+        try:
+            if Path(cand).is_file():
+                arg = f":fontfile={_escape_filter_path(cand)}"
+                break
+        except OSError:
+            continue
+    _FONT_CACHE.append(arg)
+    return arg
+
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
@@ -95,34 +352,49 @@ DEFAULT_CONFIG = {
         "MONTAGE_VLM_MODEL", "ornith-1.5:9b"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
-    "vlm_timeout": int(os.environ.get(
-        "MONTAGE_VLM_TIMEOUT", "120")),
+    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 120),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 3,
 }
 
 
 def _duration_steps(lo, hi):
+    lo = _safe_float(lo, 0.5)
+    hi = _safe_float(hi, lo)
+    if hi < lo:
+        lo, hi = hi, lo
+    lo = max(0.5, lo)
+    hi = min(max(lo, hi), lo + 3600.0)  # 暴走防止の上限
     out, d = [], lo
     while d <= hi + 1e-6:
         out.append(round(d, 2))
         d += 0.5
-    return out
+    return out or [round(lo, 2)]
 
 
 def select_music_segment(analysis, duration_range, climax_position):
-    beats = analysis.get("beats") or []
-    downbeats = analysis.get("downbeats") or []
-    energy = analysis.get("energy_curve") or []
-    bpm = analysis.get("bpm")
-    total = analysis.get("duration", 60.0)
+    if not isinstance(analysis, dict):
+        analysis = {}
+    beats = _float_list(analysis.get("beats"), sort=True)
+    downbeats = _float_list(analysis.get("downbeats"), sort=True)
+    energy = _float_list(analysis.get("energy_curve"))
+    bpm = _safe_float(analysis.get("bpm"))
+    total = _safe_float(analysis.get("duration"), 60.0)
+    total = max(0.0, min(total, 4 * 3600.0))
+    duration_range = _pair(
+        duration_range, DEFAULT_CONFIG["target_duration_seconds"])
+    climax_position = _pair(
+        climax_position, DEFAULT_CONFIG["climax_position"])
     if not energy:
-        energy = [0.5] * int(total * 2)
+        energy = [0.5] * max(1, int(total * 2))
     climax_idx = max(range(len(energy)), key=lambda i: energy[i])
     climax_t = climax_idx * 0.5
     lo, hi = duration_range
-    rel_lo = min(climax_position[0], 0.50)
-    rel_hi = max(climax_position[1], 1.00)
+    lo, hi = max(0.5, lo), max(0.5, hi)
+    if hi < lo:
+        lo, hi = hi, lo
+    rel_lo = min(_clamp(climax_position[0], 0.0, 1.0, 0.7), 0.50)
+    rel_hi = max(_clamp(climax_position[1], 0.0, 1.0, 0.95), 1.00)
     starts = downbeats or beats or [0.0]
     candidates = []
     for s in starts:
@@ -161,7 +433,7 @@ def select_music_segment(analysis, duration_range, climax_position):
         best = candidates[0]
         best["candidate_count"] = len(candidates)
         return best
-    dur = min(total, hi)
+    dur = max(0.1, min(total, hi)) if total > 0 else 0.1
     reasons = []
     if total < lo:
         reasons.append(f"source_short({total:.1f}s<{lo:.1f}s)")
@@ -187,9 +459,13 @@ def select_music_segment(analysis, duration_range, climax_position):
 def extract_replay_events(replay_path=None, timeline_json=None):
     if timeline_json is None and replay_path:
         timeline_json = _parse_replay(replay_path)
-    if not timeline_json:
+    if not isinstance(timeline_json, dict) or not timeline_json:
         return []
     raw = timeline_json.get("frames") or timeline_json.get("events") or []
+    if isinstance(raw, dict):
+        raw = [raw]
+    elif not isinstance(raw, (list, tuple)):
+        return []
     events, kill_times = [], []
     for item in raw:
         evs = (item.get("events")
@@ -197,18 +473,26 @@ def extract_replay_events(replay_path=None, timeline_json=None):
                else [item])
         if isinstance(evs, dict):
             evs = [evs]
+        elif not isinstance(evs, (list, tuple)):
+            continue
         for e in evs:
             if not isinstance(e, dict):
                 continue
-            ts = (e.get("timestamp") or e.get("time") or
-                  (e.get("payload") or {}).get("gameTime"))
+            payload = e.get("payload")
+            if not isinstance(payload, dict):
+                payload = e
+            ts = e.get("timestamp")
             if ts is None:
+                ts = e.get("time")
+            if ts is None:
+                ts = payload.get("gameTime")
+            ts = _safe_float(ts)
+            if ts is None or ts < 0:
                 continue
-            ts = float(ts)
             if ts > 1e6:
                 ts = ts / 1000.0
-            kind = (e.get("type") or e.get("EventName") or "").upper()
-            payload = e.get("payload") or e
+            kind = str(e.get("type") or e.get("EventName")
+                       or "").upper()
             if "KILL" in kind:
                 events.append({
                     "time": round(ts, 3), "type": "kill",
@@ -216,8 +500,11 @@ def extract_replay_events(replay_path=None, timeline_json=None):
                     or payload.get("killer"),
                     "victim": payload.get("victimId")
                     or payload.get("victim"),
-                    "assists": payload.get("assistingParticipantIds")
-                    or [],
+                    "assists": (payload.get(
+                        "assistingParticipantIds")
+                        if isinstance(payload.get(
+                            "assistingParticipantIds"),
+                            (list, tuple)) else []),
                     "position": payload.get("position"),
                     "multi_kill_count": 1, "skillshot": False})
                 kill_times.append(ts)
@@ -246,27 +533,36 @@ def extract_replay_events(replay_path=None, timeline_json=None):
 
 def _parse_replay(replay_path):
     try:
+        import urllib.parse
         import urllib.request
-        mid = Path(replay_path).stem
+        mid = urllib.parse.quote(Path(str(replay_path)).stem)
         with urllib.request.urlopen(
                 f"http://127.0.0.1:8765/match/{mid}/timeline",
                 timeout=5) as r:
-            return json.loads(r.read())
+            data = json.loads(r.read())
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     try:
         proc = subprocess.run(
-            ["node", "rofl-parser/dist/cli.js", replay_path, "--json"],
+            ["node", "rofl-parser/dist/cli.js",
+             str(replay_path), "--json"],
             capture_output=True, text=True, timeout=60,
             encoding="utf-8", errors="replace")
         if proc.returncode == 0 and (proc.stdout or "").strip():
-            return json.loads(proc.stdout)
+            data = json.loads(proc.stdout)
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     return {}
 
 
 def _snap(t, grid, tol):
+    t = _safe_float(t, 0.0)
+    grid = _float_list(grid)
+    tol = _safe_float(tol, 0.0)
     if not grid:
         return t
     near = min(grid, key=lambda g: abs(g - t))
@@ -274,7 +570,11 @@ def _snap(t, grid, tol):
 
 
 def _snap_duration(dur, beats):
-    if not beats or len(beats) < 2:
+    dur = _safe_float(dur, 0.0)
+    beats = _float_list(beats, sort=True)
+    if dur <= 0:
+        return max(0.1, dur) if dur else 0.1
+    if len(beats) < 2:
         return dur
     gaps = [beats[i + 1] - beats[i]
             for i in range(len(beats) - 1)]
@@ -282,17 +582,23 @@ def _snap_duration(dur, beats):
     if not gaps:
         return dur
     period = sorted(gaps)[len(gaps) // 2]
+    if period <= 0:
+        return dur
     n = max(1, round(dur / period))
-    return round(n * period, 3)
+    return max(0.1, round(n * period, 3))
 
 
 def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
                 shot_music_start=0.0, skillshot=False):
+    dur = max(0.1, _safe_float(dur, 0.1))
+    kill_rel = _clamp(kill_rel, 0.0, dur, dur * 0.6)
     climax_slow = 0.55
+    energy_curve = _float_list(energy_curve)
     if energy_curve:
-        idx = int(shot_music_start * 2)
+        start = _safe_float(shot_music_start, 0.0)
+        idx = int(max(0.0, start) * 2)
         idx = max(0, min(len(energy_curve) - 1, idx))
-        energy = energy_curve[idx]
+        energy = _clamp(energy_curve[idx], 0.0, 1.0, 0.5)
         climax_slow = 0.80 - 0.30 * energy
     if skillshot:
         climax_slow = min(climax_slow, 0.42)
@@ -320,12 +626,21 @@ def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
 
 
 def plan_shots(events, music, cfg):
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(music, dict):
+        music = {}
+    if not isinstance(events, (list, tuple)):
+        events = []
+    events = [e for e in events if isinstance(e, dict)
+              and _safe_float(e.get("time")) is not None]
+    for e in events:
+        e["time"] = max(0.0, _safe_float(e.get("time"), 0.0))
     pre_cfg = cfg["pre_kill_seconds"]
     post_cfg = cfg["post_kill_seconds"]
-    beats = music.get("beats_in") or []
-    downbeats = music.get("downbeats_in") or []
-    duration = music["duration"]
-    climax = music.get("climax_t", duration * 0.8)
+    beats = _float_list(music.get("beats_in"), sort=True)
+    downbeats = _float_list(music.get("downbeats_in"), sort=True)
+    duration = max(0.1, _safe_float(music.get("duration"), 0.1))
+    climax = _safe_float(music.get("climax_t"), duration * 0.8)
     beat_period = None
     if len(beats) >= 2:
         gaps = [beats[i + 1] - beats[i]
@@ -339,7 +654,7 @@ def plan_shots(events, music, cfg):
         cand = round(n * beat_period, 3)
         if 2.0 <= cand <= 7.0:
             pre = cand
-    kills = [e for e in events if e["type"] == "kill"]
+    kills = [e for e in events if e.get("type") == "kill"]
     if not kills:
         kills = ([{"time": b, "type": "beat",
                    "skillshot": False, "multi_kill_count": 1}
@@ -347,13 +662,16 @@ def plan_shots(events, music, cfg):
                  or [{"time": pre, "type": "beat",
                       "skillshot": False, "multi_kill_count": 1}])
     kills.sort(key=lambda e: e["time"])
-    shot_dur = _snap_duration(pre + post_cfg, beats)
+    shot_dur = max(0.1, _snap_duration(
+        max(0.1, pre + post_cfg), beats))
     max_shots = max(1, int(duration // shot_dur))
     for k in kills:
         score = 0.0
         if k.get("skillshot"):
             score += 3.0
-        mk = k.get("multi_kill_count", 1)
+        mk = _safe_int(k.get("multi_kill_count"), 1)
+        k["multi_kill_count"] = max(1, mk)
+        mk = k["multi_kill_count"]
         if mk >= 2:
             score += 2.0 + 0.3 * (mk - 2)
         score += 0.5 * (k["time"] / max(duration, 1.0))
@@ -390,8 +708,10 @@ def plan_shots(events, music, cfg):
             "output_end": round(out_cursor + shot_dur, 3),
             "is_finale": is_final,
             "skillshot": shot_skillshot,
-            "multi_kill_count": k.get("multi_kill_count", 1),
-            "multi_kill": k.get("multi_kill_count", 1) >= 2,
+            "multi_kill_count": max(
+                1, _safe_int(k.get("multi_kill_count"), 1)),
+            "multi_kill": max(
+                1, _safe_int(k.get("multi_kill_count"), 1)) >= 2,
             "camera": {"style": "push_in" if is_final
                        else "orbit"},
             "speed_ramp": _speed_ramp(
@@ -402,7 +722,11 @@ def plan_shots(events, music, cfg):
         })
         out_cursor += shot_dur
     return {"shots": shots,
-            "music": {"start": music["start"], "end": music["end"],
+            "music": {"start": _safe_float(music.get("start"), 0.0),
+                      "end": _safe_float(
+                          music.get("end"),
+                          _safe_float(music.get("start"), 0.0)
+                          + duration),
                       "duration": duration, "bpm": music.get("bpm"),
                       "beats": beats, "downbeats": downbeats,
                       "climax_t": climax},
@@ -410,10 +734,31 @@ def plan_shots(events, music, cfg):
 
 
 def solve_camera_for_shots(shot_plan, cfg):
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(shot_plan, dict):
+        shot_plan = {"shots": []}
+    if not isinstance(shot_plan.get("shots"), list):
+        shot_plan["shots"] = []
+    shot_plan["shots"] = [
+        sh if isinstance(sh, dict) else {}
+        for sh in shot_plan["shots"]]
+    for _i, _sh in enumerate(shot_plan["shots"]):
+        _sh.setdefault("shot_id", f"shot-{_i + 1:03d}")
+        if not isinstance(_sh.get("camera"), dict):
+            _sh["camera"] = {}
+        if not isinstance(_sh.get("events"), (list, tuple)):
+            _sh["events"] = []
+        _sh["start"] = _safe_float(_sh.get("start"), 0.0)
+        _sh["end"] = _safe_float(
+            _sh.get("end"), _sh["start"] + 0.3)
+        if _sh["end"] <= _sh["start"]:
+            _sh["end"] = _sh["start"] + 0.3
+        _sh["anchor_time"] = _safe_float(
+            _sh.get("anchor_time"), _sh["start"])
     try:
         from . import camera_solver as cs
         has_solve_smooth = hasattr(cs, "solve_smooth")
-    except ImportError:
+    except Exception:
         cs = None
         has_solve_smooth = False
     try:
@@ -421,7 +766,7 @@ def solve_camera_for_shots(shot_plan, cfg):
             generate_preset_keys, apply_rate_limits,
             compute_velocity_profile)
         has_presets = True
-    except ImportError:
+    except Exception:
         has_presets = False
     preset_count = fallback_count = hermite_count = 0
     for idx, shot in enumerate(shot_plan["shots"]):
@@ -437,10 +782,14 @@ def solve_camera_for_shots(shot_plan, cfg):
                     kill_rel=kill_rel,
                     total_dur=total_dur,
                     fps=cfg["fps"],
-                    dist_mult=shot.get(
-                        "ai_camera_distance_mult", 1.0),
+                    dist_mult=_clamp(
+                        shot.get("ai_camera_distance_mult"),
+                        0.1, 10.0, 1.0),
                     is_first_shot=is_first_shot)
                 keys = apply_rate_limits(keys)
+                if not isinstance(keys, (list, tuple)) or not keys:
+                    raise ValueError("preset keys empty")
+                keys = list(keys)
                 shot["camera"]["scene_keyframes"] = keys
                 shot["camera"]["key_count"] = len(keys)
                 shot["camera"]["solver"] = f"ai_preset:{ai_preset}"
@@ -449,15 +798,24 @@ def solve_camera_for_shots(shot_plan, cfg):
                 preset_count += 1
                 continue
             except Exception as exc:
-                print(f"[WARN] preset {ai_preset} failed "
-                      f"({shot['shot_id']}): "
-                      f"{type(exc).__name__}: {exc}")
+                _safe_print(f"[WARN] preset {ai_preset} failed "
+                            f"({shot.get('shot_id')}): "
+                            f"{type(exc).__name__}: {exc}")
         pos = None
         for ev in shot["events"]:
+            if not isinstance(ev, dict):
+                continue
             p = ev.get("position")
             if isinstance(p, dict):
-                pos = (p.get("x", 0.0), p.get("y", 0.0),
-                       p.get("z", 0.0))
+                pos = (_safe_float(p.get("x"), 0.0),
+                       _safe_float(p.get("y"), 0.0),
+                       _safe_float(p.get("z"), 0.0))
+                break
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pos = (_safe_float(p[0], 0.0),
+                       _safe_float(p[1], 0.0),
+                       _safe_float(p[2], 0.0) if len(p) > 2
+                       else 0.0)
                 break
         if pos is None:
             pos = (0.0, 0.0, 0.0)
@@ -471,17 +829,21 @@ def solve_camera_for_shots(shot_plan, cfg):
                     kill_times=[shot["anchor_time"]
                                 - shot["start"]])
             except Exception as exc:
-                print(f"[WARN] solve_smooth failed "
-                      f"({shot['shot_id']}): "
-                      f"{type(exc).__name__}: {exc}")
+                _safe_print(f"[WARN] solve_smooth failed "
+                            f"({shot.get('shot_id')}): "
+                            f"{type(exc).__name__}: {exc}")
                 keys = None
-        if keys and len(keys) > 6:
+        if isinstance(keys, (list, tuple)) and len(keys) > 6:
+            keys = list(keys)
             shot["camera"]["scene_keyframes"] = keys
             shot["camera"]["key_count"] = len(keys)
             shot["camera"]["solver"] = "hermite"
             if has_presets:
-                shot["camera"]["velocity_profile"] = \
-                    compute_velocity_profile(keys)
+                try:
+                    shot["camera"]["velocity_profile"] = \
+                        compute_velocity_profile(keys)
+                except Exception:
+                    pass
             hermite_count += 1
         else:
             fallback_count += 1
@@ -499,58 +861,79 @@ def solve_camera_for_shots(shot_plan, cfg):
             shot["camera"]["key_count"] = len(keys)
             shot["camera"]["solver"] = "fallback_stub"
     total = len(shot_plan["shots"])
-    print(f"[INFO] camera: ai_preset={preset_count}, "
-          f"hermite={hermite_count}, fallback={fallback_count} "
-          f"(total={total})")
+    _safe_print(f"[INFO] camera: ai_preset={preset_count}, "
+                f"hermite={hermite_count}, "
+                f"fallback={fallback_count} (total={total})")
     for shot in shot_plan["shots"]:
         vp = (shot.get("camera") or {}).get("velocity_profile")
-        if vp:
-            print(
-                f"  [VEL] {shot['shot_id']}: "
-                f"max_vel={vp['max_velocity_deg_per_s']}deg/s, "
+        if isinstance(vp, dict) and vp:
+            _safe_print(
+                f"  [VEL] {shot.get('shot_id')}: "
+                f"max_vel={vp.get('max_velocity_deg_per_s')}deg/s, "
                 f"max_accel="
-                f"{vp['max_acceleration_deg_per_s2']}deg/s^2, "
-                f"jumps={vp['velocity_change_frames']}")
+                f"{vp.get('max_acceleration_deg_per_s2')}deg/s^2, "
+                f"jumps={vp.get('velocity_change_frames')}")
     if cfg.get("replayonly_mode"):
         skipped = 0
         for shot in shot_plan["shots"]:
-            solver = (shot.get("camera") or {}).get("solver", "")
+            solver = str((shot.get("camera") or {}).get(
+                "solver", "") or "")
             if not solver.startswith(("ai_preset", "hermite")):
                 shot["skip_render"] = True
                 shot["skip_reason"] = (
                     f"replayonly_no_3d_camera (solver={solver})")
                 skipped += 1
         if skipped:
-            print(f"  [REPLAYONLY] {skipped} shots forced to "
-                  f"placeholder (no 3D camera)")
+            _safe_print(f"  [REPLAYONLY] {skipped} shots forced "
+                        f"to placeholder (no 3D camera)")
     return shot_plan
 
 
 def _probe_video_info(path):
-    proc = subprocess.run(
-        [FFPROBE, "-v", "quiet", "-print_format", "json",
-         "-show_format", "-show_streams", str(path)],
-        capture_output=True, text=True)
+    if not path:
+        return None
     try:
-        data = json.loads(proc.stdout)
+        proc = subprocess.run(
+            [FFPROBE, "-v", "quiet", "-print_format", "json",
+             "-show_format", "-show_streams", str(path)],
+            capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace")
+    except Exception:
+        # ffprobe 欠如/タイムアウト等。呼び出し側の既定値に倒す。
+        return None
+    try:
+        data = json.loads(proc.stdout or "")
     except Exception:
         return None
-    duration = float(data.get("format", {}).get("duration", 0) or 0)
+    if not isinstance(data, dict):
+        return None
+    fmt = data.get("format")
+    duration = _safe_float(
+        fmt.get("duration") if isinstance(fmt, dict) else None,
+        0.0)
+    duration = max(0.0, duration)
+    streams = data.get("streams")
+    if not isinstance(streams, (list, tuple)):
+        streams = []
     video = audio = None
-    for stream in data.get("streams", []):
+    for stream in streams:
+        if not isinstance(stream, dict):
+            continue
         ct = stream.get("codec_type")
         if ct == "video" and video is None:
             video = {
-                "width": int(stream.get("width", 0)),
-                "height": int(stream.get("height", 0)),
-                "fps": _parse_fps(stream.get("r_frame_rate", "0/1")),
+                "width": max(0, _safe_int(stream.get("width"), 0)),
+                "height": max(
+                    0, _safe_int(stream.get("height"), 0)),
+                "fps": _parse_fps(stream.get("r_frame_rate")),
             }
         elif ct == "audio" and audio is None:
             audio = {
                 "codec": stream.get("codec_name"),
-                "channels": int(stream.get("channels", 2) or 2),
-                "sample_rate": int(stream.get("sample_rate", 48000)
-                                   or 48000),
+                "channels": max(
+                    1, _safe_int(stream.get("channels"), 2)),
+                "sample_rate": max(
+                    1, _safe_int(stream.get("sample_rate"), 48000)),
             }
     if not video:
         return None
@@ -563,39 +946,65 @@ def _has_audio(path):
 
 
 def _parse_fps(rate_str):
-    if "/" in rate_str:
-        num, den = rate_str.split("/")
-        return float(num) / max(1.0, float(den))
-    try:
-        return float(rate_str)
-    except (TypeError, ValueError):
-        return float(FPS)
+    if isinstance(rate_str, str) and "/" in rate_str:
+        num_s, _, den_s = rate_str.partition("/")
+        num = _safe_float(num_s)
+        den = _safe_float(den_s)
+        if num is None or den is None or num <= 0:
+            return float(FPS)
+        return num / max(1.0, den)
+    out = _safe_float(rate_str)
+    return out if out is not None and out > 0 else float(FPS)
 
 
 def _select_lut(shot, cfg):
+    if not isinstance(shot, dict):
+        shot = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
     name = shot.get("ai_lut") or (
         "sun" if shot.get("skillshot") else
         "warm" if shot.get("is_finale") else
         "greencut")
-    fname = (cfg.get("luts") or {}).get(name)
-    if not fname:
+    luts = cfg.get("luts")
+    fname = luts.get(name) if isinstance(luts, dict) else None
+    if not fname or not isinstance(fname, (str, os.PathLike)):
         return None
-    p = Path(cfg.get("lut_dir", "luts")) / fname
-    return str(p) if p.is_file() else None
+    lut_dir = cfg.get("lut_dir", "luts")
+    if not isinstance(lut_dir, (str, os.PathLike)) or not lut_dir:
+        lut_dir = "luts"
+    try:
+        p = Path(lut_dir) / fname
+        if "'" in str(p):
+            return None
+        return str(p) if p.is_file() else None
+    except OSError:
+        return None
 
 
 def _prepare_shot_timing(shot, source_duration, cfg):
-    anchor = shot["anchor_time"]
-    ss = shot["start"]
-    to = shot["end"]
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(shot, dict):
+        shot = {}
+    source_duration = max(
+        0.0, _safe_float(source_duration, 0.0))
+    ss = _safe_float(shot.get("start"), 0.0)
+    to = _safe_float(shot.get("end"), ss)
+    anchor = _safe_float(shot.get("anchor_time"), ss)
     pad_before = 0.0
     if ss < 0:
         pad_before = min(-ss, cfg["pre_roll_freeze_max"])
         ss = 0.0
     dur = to - ss
     if dur <= 0:
-        dur = min(cfg["min_shot_seconds"], source_duration)
-    if ss + dur > source_duration:
+        dur = cfg["min_shot_seconds"]
+        if source_duration > 0:
+            dur = min(dur, source_duration)
+    if source_duration > 0 and ss >= source_duration:
+        # 開始位置が素材の終端以降: 最後の少し手前から拾う
+        ss = max(0.0, source_duration - max(0.3, dur))
+        pad_before = 0.0
+    if source_duration > 0 and ss + dur > source_duration:
         dur = max(0.3, source_duration - ss)
     kill_rel = anchor - ss
     if kill_rel < 0 or kill_rel > dur:
@@ -606,6 +1015,7 @@ def _prepare_shot_timing(shot, source_duration, cfg):
 
 
 def _atempo_chain(speed):
+    speed = _clamp(speed, 0.05, 16.0, 1.0)
     if 0.5 <= speed <= 2.0:
         return f"atempo={speed:.4f}"
     parts = []
@@ -622,10 +1032,16 @@ def _atempo_chain(speed):
 
 
 def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(shot, dict):
+        shot = {}
+    fps = _clamp(fps, 1, 240, FPS)
+    kill_rel = max(0.0, _safe_float(kill_rel, 0.0))
+    total_dur = max(0.1, _safe_float(total_dur, 0.1))
     kill_f = max(1, round(kill_rel * fps))
     dur_f = max(1, round(total_dur * fps))
     post_f = max(1, dur_f - kill_f)
-    if shot["is_finale"]:
+    if shot.get("is_finale"):
         z_base = cfg["zoom_finale"][1]
         punch = cfg["punch_finale"]
         z_settle = z_base + punch * 0.85
@@ -637,8 +1053,8 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
         z_base = 1.0 + (z_base - 1.0) * SKILLSHOT_ZOOM_BOOST
         punch = punch * SKILLSHOT_ZOOM_BOOST
         z_settle = 1.0 + (z_settle - 1.0) * SKILLSHOT_ZOOM_BOOST
-    if "ai_punch" in shot:
-        punch = shot["ai_punch"]
+    if _safe_float(shot.get("ai_punch")) is not None:
+        punch = _clamp(shot.get("ai_punch"), 0.0, 1.0, punch)
         z_settle = z_base + punch * 0.30
     u_pre = f"clip(in/{kill_f},0,1)"
     buildup = (f"1.0+({z_base - 1.0:.4f})*"
@@ -675,9 +1091,9 @@ def _beat_params(beat_times):
     empty = {"period": None, "first": None,
              "brightness_expr": None, "ca_expr": None,
              "zoom_breath_expr": None}
-    if not beat_times or len(beat_times) < 2:
+    bt = _float_list(beat_times, sort=True)
+    if len(bt) < 2:
         return empty
-    bt = sorted(float(b) for b in beat_times)
     gaps = [bt[i + 1] - bt[i] for i in range(len(bt) - 1)]
     gaps = [g for g in gaps if 0.15 < g < 2.0]
     if not gaps:
@@ -706,6 +1122,9 @@ def _beat_params(beat_times):
 
 def _grade_final_video(in_video, out_video, cfg, beat_times,
                         fps, progress=print):
+    cfg = _sanitize_cfg(cfg)
+    progress = _wrap_progress(progress)
+    fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
     bp = _beat_params(beat_times or [])
     filters = []
@@ -736,12 +1155,12 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     has_audio = _has_audio(in_video)
     if not filters:
         progress("  [GRADE] nothing applied")
-        subprocess.run(
-            [FFMPEG, "-y", "-hide_banner", "-nostats",
-             "-i", str(in_video), "-c", "copy",
-             str(out_video)],
-            check=True, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE)
+        try:
+            _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+                  "-i", str(in_video), "-c", "copy",
+                  str(out_video)])
+        except Exception:
+            shutil.copyfile(str(in_video), str(out_video))
         return
     fc = ";".join(filters)
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
@@ -752,9 +1171,18 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     cmd += ["-c:v", "libx264", "-crf", str(cfg["crf"]),
             "-preset", cfg["preset"], "-pix_fmt", "yuv420p",
             str(out_video)]
-    subprocess.run(cmd, check=True,
-                   stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE)
+    try:
+        _run(cmd)
+    except Exception as exc:
+        # グレーディングは演出。失敗しても映像自体は捨てない。
+        progress(f"  [WARN] grading failed, using ungraded: {exc}")
+        try:
+            _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+                  "-i", str(in_video), "-c", "copy",
+                  str(out_video)])
+        except Exception:
+            shutil.copyfile(str(in_video), str(out_video))
+        return
     progress(
         f"  [GRADE] bloom={cfg.get('bloom_enabled', True)}, "
         f"pulse={bool(bp['brightness_expr'])}, "
@@ -764,6 +1192,10 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
 
 def _render_shot_base(shot, source_video, cfg, out_path,
                       fps, source_duration, has_audio):
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(shot, dict):
+        shot = {}
+    fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
     bar = cfg["cinema_bar_fraction"]
     ss, dur, kill_rel, pad_before, total_dur = \
@@ -784,7 +1216,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     lut = _select_lut(shot, cfg)
     if lut:
         filters.append(
-            f"lut3d=file={lut}:interp=tetrahedral")
+            f"lut3d=file={_escape_filter_path(lut)}"
+            f":interp=tetrahedral")
         curves = _build_lut_curves(lut_name)
         if curves:
             filters.append(curves)
@@ -792,9 +1225,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     z_expr = _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg)
     kf_a = max(0.0, kill_rel - KILL_FLASH_SECONDS / 2)
     kf_b = kill_rel + KILL_FLASH_SECONDS / 2
-    shake_scale = shot.get("ai_shake", 1.0)
+    shake_scale = _clamp(shot.get("ai_shake"), 0.0, 10.0, 1.0)
     shake_amp = cfg.get("shake_amplitude", 10.0) * shake_scale
-    shake_freq = cfg.get("shake_frequency", 100.0)
+    shake_freq = _clamp(
+        cfg.get("shake_frequency"), 0.0, 1000.0, 100.0)
     if shake_amp > 0.5:
         shake_x = (
             f"if(between(in_time,{kf_a:.3f},"
@@ -816,8 +1250,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         f"x='{x_expr}':y='{y_expr}':"
         f"s={w}x{h}:fps={fps}")
     is_skill = shot.get("skillshot")
-    kfb = shot.get("ai_flash_brightness",
-                   cfg.get("kill_flash_brightness", 0.45))
+    kfb = _clamp(
+        shot.get("ai_flash_brightness"), -1.0, 1.0,
+        cfg.get("kill_flash_brightness", 0.45))
     bright_terms = ["0.5*between(t,0,0.04)"]
     bright_terms.append(
         f"{kfb}*between(t,{kf_a:.3f},{kf_b:.3f})")
@@ -834,15 +1269,15 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     bright_expr = "+".join(bright_terms)
     eq_parts = [f"brightness='{bright_expr}'"]
     if is_skill:
-        sat_val = shot.get(
-            "ai_saturation",
+        sat_val = _clamp(
+            shot.get("ai_saturation"), 0.0, 3.0,
             cfg.get("skillshot_saturation", 1.35))
         sat_expr = (
             f"if(lt(t,{kill_rel - 0.05:.3f}),0.75,"
             f"{sat_val:.3f})")
         eq_parts.append(f"saturation='{sat_expr}'")
-        contrast_val = shot.get(
-            "ai_contrast",
+        contrast_val = _clamp(
+            shot.get("ai_contrast"), 0.0, 3.0,
             cfg.get("skillshot_contrast", 1.08))
         eq_parts.append(f"contrast={contrast_val}")
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
@@ -852,31 +1287,40 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                    - cfg["skillshot_ca_window"][0] - 0.10)
         ss_b = kill_rel + cfg["skillshot_ca_window"][1] + 0.10
         skill_val = ca + 6
-        rh = (
-            f"if(between(t,{kf_a:.3f},{kf_b:.3f}),{ca},"
-            f"if(between(t,{ss_a:.3f},{ss_b:.3f}),"
-            f"{skill_val},2))")
-        bh = (
-            f"if(between(t,{kf_a:.3f},{kf_b:.3f}),-{ca},"
-            f"if(between(t,{ss_a:.3f},{ss_b:.3f}),"
-            f"-{skill_val},-2))")
-        filters.append(f"rgbashift=rh='{rh}':bh='{bh}'")
-        color_map = cfg.get("skillshot_colors", {})
+        # rgbashift の rh/bh は int オプションで式を受け付けない
+        # (式を渡すと ffmpeg が即エラー)。enable で時間窓を切り替える。
+        filters.append(
+            f"rgbashift=rh=2:bh=-2:"
+            f"enable='not(between(t,{ss_a:.3f},{ss_b:.3f}))'")
+        filters.append(
+            f"rgbashift=rh={skill_val}:bh=-{skill_val}:"
+            f"enable='between(t,{ss_a:.3f},{ss_b:.3f})*"
+            f"not(between(t,{kf_a:.3f},{kf_b:.3f}))'")
+        filters.append(
+            f"rgbashift=rh={ca}:bh=-{ca}:"
+            f"enable='between(t,{kf_a:.3f},{kf_b:.3f})'")
+        color_map = cfg.get("skillshot_colors")
+        if not isinstance(color_map, dict):
+            color_map = {}
         color_hex = color_map.get(
             shot.get("ai_skillshot_color", "gold"),
             color_map.get("gold", "0xFFD700"))
-        overlay_a = cfg.get("skillshot_overlay_alpha", 0.22)
+        if not isinstance(color_hex, str) or not re.fullmatch(
+                r"(0x[0-9A-Fa-f]{6}|[A-Za-z]+)", color_hex):
+            color_hex = "0xFFD700"
+        overlay_a = _clamp(
+            cfg.get("skillshot_overlay_alpha"), 0.0, 1.0, 0.22)
         filters.append(
             f"drawbox=x=0:y=0:w=iw:h=ih:"
             f"color={color_hex}@{overlay_a}:t=fill:"
             f"enable='between(t,{kf_a:.3f},{kf_b:.3f})'")
     else:
         filters.append(
-            f"rgbashift="
-            f"rh='if(between(t,{kf_a:.3f},{kf_b:.3f}),"
-            f"{ca},2)':"
-            f"bh='if(between(t,{kf_a:.3f},{kf_b:.3f}),"
-            f"-{ca},-2)'")
+            f"rgbashift=rh=2:bh=-2:"
+            f"enable='not(between(t,{kf_a:.3f},{kf_b:.3f}))'")
+        filters.append(
+            f"rgbashift=rh={ca}:bh=-{ca}:"
+            f"enable='between(t,{kf_a:.3f},{kf_b:.3f})'")
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
@@ -889,13 +1333,16 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append(
             f"noise=alls={cfg['film_grain']}:allf=t+u")
     text = shot.get("ai_text")
-    if not text and shot.get("multi_kill") \
-            and shot.get("multi_kill_count", 1) >= 2:
-        text = f"{shot['multi_kill_count']} KILL"
+    if text is not None and not isinstance(text, str):
+        text = str(text)
+    mk_count = max(1, _safe_int(shot.get("multi_kill_count"), 1))
+    if not text and shot.get("multi_kill") and mk_count >= 2:
+        text = f"{mk_count} KILL"
     if text:
-        safe = text.replace("'", "\\'")
+        safe = _escape_drawtext(text)
         filters.append(
-            f"drawtext=text='{safe}':"
+            f"drawtext=text='{safe}':expansion=none"
+            f"{_drawtext_font_arg()}:"
             f"fontcolor=white:fontsize=96:"
             f"x=(w-text_w)/2:y=h*0.14:"
             f"shadowcolor=black:shadowx=4:shadowy=4:"
@@ -903,7 +1350,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             f"{kf_b + 0.8:.3f})'")
     if is_skill and not shot.get("ai_text"):
         filters.append(
-            f"drawtext=text='SKILLSHOT':"
+            f"drawtext=text='SKILLSHOT':expansion=none"
+            f"{_drawtext_font_arg()}:"
             f"fontcolor=0xFFD700:fontsize=72:"
             f"x=(w-text_w)/2:y=h*0.80:"
             f"shadowcolor=black:shadowx=3:shadowy=3:"
@@ -914,7 +1362,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
            "-accurate_seek",
            "-ss", f"{ss:.3f}", "-t", f"{dur:.3f}",
-           "-i", source_video]
+           "-i", str(source_video)]
     if has_audio:
         g_b = cfg["game_audio_buildup_vol"]
         g_k = cfg["game_audio_kill_vol"]
@@ -930,27 +1378,46 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     else:
         cmd += ["-f", "lavfi", "-i",
                 "anullsrc=channel_layout=stereo:sample_rate=48000"]
-        audio_args = ["-map", "1:a:0", "-c:a", "aac",
-                      "-b:a", "192k", "-shortest"]
+        # anullsrc は無限長。-shortest だけだと音声エンコードが
+        # 先行して数時間分生成され続けるため、明示的に -t で切る。
+        # -map を書くと映像も明示しないと音声だけのファイルになる
+        audio_args = ["-map", "0:v:0", "-map", "1:a:0",
+                      "-c:a", "aac",
+                      "-b:a", "192k",
+                      "-t", f"{total_dur:.3f}"]
     cmd += ["-vf", vf] + audio_args + [
         "-c:v", "libx264", "-crf", str(cfg["crf"]),
         "-preset", cfg["preset"], str(out_path)]
-    subprocess.run(cmd, check=True,
-                   stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE)
+    _run(cmd)
 
 
 def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                                    has_audio, target_dur=None):
-    segs = ramp.get("segments") or []
+    fps = int(_clamp(fps, 1, 240, FPS))
+    raw_segs = ramp.get("segments") if isinstance(ramp, dict) \
+        else None
+    segs = []
+    if isinstance(raw_segs, (list, tuple)):
+        for seg in raw_segs:
+            if not isinstance(seg, dict):
+                continue
+            start = max(0.0, _safe_float(seg.get("start"), 0.0))
+            end = _safe_float(seg.get("end"))
+            speed = _clamp(seg.get("speed"), 0.05, 16.0, 1.0)
+            if end is None or end <= start:
+                continue
+            segs.append({"start": start, "end": end,
+                         "speed": speed})
     if not segs or all(abs(s["speed"] - 1.0) < 0.01
                        for s in segs):
-        subprocess.run(
-            [FFMPEG, "-y", "-hide_banner", "-nostats",
-             "-i", str(in_path), "-c", "copy", str(out_path)],
-            check=True, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE)
+        try:
+            _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+                  "-i", str(in_path), "-c", "copy",
+                  str(out_path)])
+        except Exception:
+            shutil.copyfile(str(in_path), str(out_path))
         return
+    target_dur = _safe_float(target_dur)
     if target_dur and target_dur > 0:
         total_out = sum(
             (s["end"] - s["start"]) / max(0.05, s["speed"])
@@ -968,7 +1435,9 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
         parts.append(
             f"[0:v]trim=start={seg['start']:.3f}:"
             f"end={seg['end']:.3f},"
-            f"setpts=PTS/{speed:.4f}[v{i}]")
+            # STARTPTS を引かないと絶対PTSが残り、concat後の
+            # fps フィルタが隙間を複製フレームで埋めて尺が膨らむ
+            f"setpts=(PTS-STARTPTS)/{speed:.4f}[v{i}]")
         if has_audio:
             atempo = _atempo_chain(speed)
             parts.append(
@@ -1001,14 +1470,28 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                "-c:v", "libx264", "-crf", "18",
                "-preset", "medium", "-an",
                str(out_path)]
-    subprocess.run(cmd, check=True,
-                   stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE)
+    _run(cmd)
 
 
 def _xfade_chain(clips_and_durations, out_path, fade_duration,
                  transition="fade", fade_in=0.5, fade_out=1.0,
                  has_audio=False):
+    clips = []
+    if isinstance(clips_and_durations, (list, tuple)):
+        for item in clips_and_durations:
+            try:
+                path, dur = item
+            except (TypeError, ValueError):
+                continue
+            if path:
+                clips.append(
+                    (path, max(0.1, _safe_float(dur, 0.1))))
+    if not clips:
+        raise ValueError("結合するクリップがありません")
+    clips_and_durations = clips
+    fade_duration = _clamp(fade_duration, 0.0, 5.0, XFADE_DURATION)
+    fade_in = _clamp(fade_in, 0.0, 10.0, 0.5)
+    fade_out = _clamp(fade_out, 0.0, 10.0, 1.0)
     if len(clips_and_durations) == 1:
         path, dur = clips_and_durations[0]
         fo_st = max(0.5, dur - fade_out)
@@ -1029,15 +1512,13 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                    "-c:v", "libx264", "-crf", "18",
                    "-preset", "medium", "-an",
                    "-pix_fmt", "yuv420p", str(out_path)]
-        subprocess.run(cmd, check=True,
-                       stdout=subprocess.DEVNULL,
-                       stderr=subprocess.PIPE)
+        _run(cmd)
         return
     inputs = []
     for path, _ in clips_and_durations:
         inputs += ["-i", str(path)]
     shortest = min(d for _, d in clips_and_durations)
-    fade = min(fade_duration, shortest * 0.4)
+    fade = max(0.01, min(fade_duration, shortest * 0.4))
     n = len(clips_and_durations)
     vparts = []
     prev = "[0:v]"
@@ -1089,17 +1570,18 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                "-c:v", "libx264", "-crf", "18",
                "-preset", "medium", "-an",
                "-pix_fmt", "yuv420p", str(out_path)]
-    subprocess.run(cmd, check=True,
-                   stdout=subprocess.DEVNULL,
-                   stderr=subprocess.PIPE)
+    _run(cmd)
 
 
 def _generate_placeholder_shot(shot, cfg, out_path):
-    dur = max(0.3, (shot.get("output_end", 0)
-                    - shot.get("output_start", 0)))
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(shot, dict):
+        shot = {}
+    dur = max(0.3, _safe_float(shot.get("output_end"), 0.0)
+              - _safe_float(shot.get("output_start"), 0.0))
     w, h = cfg["resolution"]
     fps = cfg["fps"]
-    subprocess.run([
+    _run([
         FFMPEG, "-y", "-hide_banner", "-nostats",
         "-f", "lavfi",
         "-i", f"color=c=black:s={w}x{h}:d={dur:.3f}:r={fps}",
@@ -1110,14 +1592,16 @@ def _generate_placeholder_shot(shot, cfg, out_path):
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-shortest", str(out_path),
-    ], check=True, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE)
+    ])
 
 
 def _render_one_shot_worker(shot, idx, source_video, cfg,
                             tmp_dir, fps, source_duration,
                             has_audio):
     try:
+        if not isinstance(shot, dict):
+            shot = {}
+        tmp_dir = Path(tmp_dir)
         if shot.get("skip_render"):
             return (idx, None, 0.0, has_audio,
                     f"skipped: {shot.get('skip_reason', 'unknown')}")
@@ -1125,8 +1609,8 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
         ramped = tmp_dir / f"shot-{idx:03d}.mp4"
         _render_shot_base(shot, source_video, cfg, base, fps,
                           source_duration, has_audio)
-        target_dur = (shot.get("output_end", 0)
-                      - shot.get("output_start", 0))
+        target_dur = (_safe_float(shot.get("output_end"), 0.0)
+                      - _safe_float(shot.get("output_start"), 0.0))
         _apply_speed_ramp_per_segment(
             base, ramped, shot.get("speed_ramp") or {}, fps,
             has_audio, target_dur=target_dur)
@@ -1142,8 +1626,12 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
 
 def _mix_bgm_with_game_audio(video_with_game, audio_file,
                               out_mp4, cfg, music, progress=print):
-    m_start = music["start"]
-    m_dur = music["duration"]
+    cfg = _sanitize_cfg(cfg)
+    progress = _wrap_progress(progress)
+    if not isinstance(music, dict):
+        music = {}
+    m_start = max(0.0, _safe_float(music.get("start"), 0.0))
+    m_dur = max(0.1, _safe_float(music.get("duration"), 0.1))
     bgm_vol = cfg["bgm_volume"]
     game_vol = cfg["game_volume"]
     vid_info = _probe_video_info(video_with_game)
@@ -1156,37 +1644,90 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"({vid_dur:.2f}s)より短い → "
             f"映像を{effective_bgm:.2f}sに切り詰めます")
     fo_st = max(0.5, m_dur - 1.0)
-    fc = (
-        f"[1:a]atrim=start={m_start:.3f}:duration={m_dur:.3f},"
-        f"asetpts=PTS-STARTPTS,"
-        f"afade=t=in:st=0:d=0.5,"
-        f"afade=t=out:st={fo_st:.3f}:d=1.0,"
-        f"volume={bgm_vol}[bgm];"
-        f"[0:a]volume={game_vol}[game];"
-        f"[bgm][game]amix=inputs=2:duration=shortest:"
-        f"dropout_transition=2[aout]"
-    )
-    out_path = Path(out_mp4)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        [FFMPEG, "-y", "-hide_banner", "-nostats",
-         "-i", str(video_with_game),
-         "-i", audio_file,
-         "-filter_complex", fc,
-         "-map", "0:v:0", "-map", "[aout]",
-         "-c:v", "copy",
-         "-c:a", "aac", "-b:a", "192k",
-         "-shortest", "-movflags", "+faststart",
-         str(out_path)],
-        check=True, stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE)
-    return str(out_path)
+    # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
+    # (録画に音声が無い/placeholderのみ等)。
+    game_has_audio = _has_audio(video_with_game)
+    if game_has_audio:
+        fc = (
+            f"[1:a]atrim=start={m_start:.3f}:"
+            f"duration={m_dur:.3f},"
+            f"asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.5,"
+            f"afade=t=out:st={fo_st:.3f}:d=1.0,"
+            f"volume={bgm_vol}[bgm];"
+            f"[0:a]volume={game_vol}[game];"
+            f"[bgm][game]amix=inputs=2:duration=shortest:"
+            f"dropout_transition=2[aout]"
+        )
+    else:
+        fc = (
+            f"[1:a]atrim=start={m_start:.3f}:"
+            f"duration={m_dur:.3f},"
+            f"asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.5,"
+            f"afade=t=out:st={fo_st:.3f}:d=1.0,"
+            f"volume={bgm_vol}[aout]"
+        )
+    out_path = Path(str(out_mp4)) if out_mp4 else Path(
+        "montage.mp4")
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # ffmpeg 側のエラー/代替名リトライに任せる
+
+    def _attempt(dest):
+        _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+              "-i", str(video_with_game),
+              "-i", str(audio_file),
+              "-filter_complex", fc,
+              "-map", "0:v:0", "-map", "[aout]",
+              "-c:v", "copy",
+              "-c:a", "aac", "-b:a", "192k",
+              "-shortest", "-movflags", "+faststart",
+              str(dest)])
+
+    try:
+        _attempt(out_path)
+        return str(out_path)
+    except Exception as exc:
+        # 出力先がプレイヤー等でロックされている場合は別名で保存
+        for i in range(1, 10):
+            alt = out_path.with_name(
+                f"{out_path.stem}_{i}{out_path.suffix or '.mp4'}")
+            try:
+                _attempt(alt)
+                progress(
+                    f"  [WARN] {out_path} に書けなかったため "
+                    f"{alt} に保存しました ({exc})")
+                return str(alt)
+            except Exception:
+                continue
+        # BGMミックス自体が失敗しても映像だけは残す
+        progress(f"  [WARN] BGMミックス失敗、映像のみ保存: {exc}")
+        shutil.copyfile(str(video_with_game), str(out_path))
+        return str(out_path)
 
 
 def render_final_mp4(shot_plan, source_video, audio_file,
                      out_mp4, cfg, progress=print):
-    shots = shot_plan["shots"]
-    music = shot_plan["music"]
+    cfg = _sanitize_cfg(cfg)
+    progress = _wrap_progress(progress)
+    if not isinstance(shot_plan, dict):
+        shot_plan = {}
+    shots = shot_plan.get("shots")
+    if not isinstance(shots, list):
+        shots = []
+    shots = [sh if isinstance(sh, dict) else {} for sh in shots]
+    music = shot_plan.get("music")
+    if not isinstance(music, dict):
+        music = {}
+    if not out_mp4:
+        out_mp4 = str(Path.cwd() / "montage.mp4")
+    out_mp4 = str(out_mp4)
+    try:
+        Path(out_mp4).parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
     fps = cfg["fps"]
     info = _probe_video_info(source_video)
     source_dur = info["duration"] if info else 60.0
@@ -1195,7 +1736,12 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"{len(shots)} shots, audio="
              f"{'yes' if has_audio else 'no'}")
     max_rounds = max(1, int(cfg.get("critic_max_rounds", 1)))
-    with tempfile.TemporaryDirectory(prefix="montage-") as tmp:
+    try:
+        _tmp_ctx = tempfile.TemporaryDirectory(
+            prefix="montage-", ignore_cleanup_errors=True)
+    except TypeError:  # Python 3.9 以前
+        _tmp_ctx = tempfile.TemporaryDirectory(prefix="montage-")
+    with _tmp_ctx as tmp:
         tmp = Path(tmp)
         final_path = out_mp4
         for round_idx in range(max_rounds + 1):
@@ -1204,7 +1750,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"{max_rounds + 1}")
             rendered_by_idx = {}
             workers = max(
-                1, int(cfg.get("parallel_workers", 1)))
+                1, min(16, int(cfg.get("parallel_workers", 1))))
+            if shots:
+                workers = min(workers, len(shots))
             with ThreadPoolExecutor(
                     max_workers=workers) as ex:
                 futures = {
@@ -1214,11 +1762,16 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         fps, source_dur, has_audio): i
                     for i, shot in enumerate(shots)}
                 for fut in as_completed(futures):
-                    idx, path, dur_s, ha, err = fut.result()
+                    try:
+                        idx, path, dur_s, ha, err = fut.result()
+                    except Exception as exc:
+                        idx = futures[fut]
+                        path, dur_s, err = None, 0.0, str(exc)
                     if err:
+                        err_lines = str(err).splitlines()
                         progress(
                             f"  shot {idx + 1} FAILED: "
-                            f"{err.splitlines()[0][:160]}")
+                            f"{(err_lines[0] if err_lines else '')[:160]}")
                         placeholder = (
                             tmp / f"shot-{idx:03d}-"
                                    f"placeholder.mp4")
@@ -1227,9 +1780,12 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                                 shots[idx], cfg, placeholder)
                             ph_dur = max(
                                 0.3,
-                                shots[idx].get("output_end", 0)
-                                - shots[idx].get(
-                                    "output_start", 0))
+                                _safe_float(
+                                    shots[idx].get("output_end"),
+                                    0.0)
+                                - _safe_float(
+                                    shots[idx].get(
+                                        "output_start"), 0.0))
                             rendered_by_idx[idx] = (
                                 placeholder, ph_dur)
                             progress(
@@ -1274,16 +1830,42 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             if round_idx >= max_rounds:
                 break
             progress("  [CRITIC] evaluating rendered video...")
-            from . import video_critic
-            shots, changed = video_critic.critic_round(
-                shot_plan, round_out, cfg, tmp,
-                progress=progress)
+            try:
+                from . import video_critic
+                critic_result, changed = \
+                    video_critic.critic_round(
+                        shot_plan, round_out, cfg, tmp,
+                        progress=progress)
+                if isinstance(critic_result, dict) and \
+                        isinstance(critic_result.get("shots"),
+                                   list) and \
+                        critic_result["shots"]:
+                    shot_plan = critic_result
+                    new_shots = critic_result["shots"]
+                elif isinstance(critic_result, list) and \
+                        critic_result:
+                    new_shots = critic_result
+                else:
+                    raise ValueError("critic returned no shots")
+                changed = _safe_int(changed, 0)
+            except Exception as exc:
+                # Ollama停止/批評失敗でも完成動画はそのまま出す
+                progress(f"  [CRITIC] skipped ({exc})")
+                new_shots, changed = shots, 0
+            shots = new_shots
             if changed == 0:
                 progress("  [CRITIC] no shots boosted")
                 if round_out != out_mp4:
-                    Path(out_mp4).parent.mkdir(
-                        parents=True, exist_ok=True)
-                    Path(round_out).replace(out_mp4)
+                    try:
+                        Path(out_mp4).parent.mkdir(
+                            parents=True, exist_ok=True)
+                    except OSError:
+                        pass
+                    try:
+                        Path(round_out).replace(out_mp4)
+                    except OSError:
+                        # 別ドライブ/ロック時はコピーで代替
+                        shutil.copyfile(round_out, out_mp4)
                     final_path = out_mp4
                 break
             progress(f"  [CRITIC] {changed} shots boosted, "
@@ -1293,14 +1875,20 @@ def render_final_mp4(shot_plan, source_video, audio_file,
 
 
 def analyze_music(audio_file):
-    cache_dir = (Path.home() / ".cache" / "montage_studio"
-                 / "music_analysis")
-    cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = None
     try:
-        st = Path(audio_file).stat()
+        cache_dir = (Path.home() / ".cache" / "montage_studio"
+                     / "music_analysis")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        cache_dir = None
+    try:
+        if cache_dir is None:
+            raise OSError("no cache dir")
+        st = Path(str(audio_file)).stat()
         h = hashlib.sha256()
-        h.update(str(Path(audio_file).resolve()).encode())
+        h.update(str(Path(str(audio_file)).resolve()).encode(
+            "utf-8", errors="replace"))
         h.update(str(st.st_size).encode())
         h.update(str(int(st.st_mtime)).encode())
         cache_key = h.hexdigest()[:16]
@@ -1309,11 +1897,25 @@ def analyze_music(audio_file):
             try:
                 cached = json.loads(
                     cache_file.read_text(encoding="utf-8"))
-                if cached.get("schema") == "MUSIC_ANALYSIS_V1":
-                    data = cached.get("data") or {}
-                    if data.get("beats"):
-                        data["cache_hit"] = True
-                        return data
+                if isinstance(cached, dict) and \
+                        cached.get("schema") == "MUSIC_ANALYSIS_V1":
+                    data = cached.get("data")
+                    if isinstance(data, dict):
+                        beats = _float_list(
+                            data.get("beats"), sort=True)
+                        if beats:
+                            data["beats"] = beats
+                            data["downbeats"] = _float_list(
+                                data.get("downbeats"), sort=True)
+                            data["energy_curve"] = _float_list(
+                                data.get("energy_curve"))
+                            data["duration"] = max(
+                                0.0, _safe_float(
+                                    data.get("duration"), 0.0))
+                            data["bpm"] = _safe_float(
+                                data.get("bpm"), 120.0)
+                            data["cache_hit"] = True
+                            return data
             except Exception:
                 pass
     except Exception:
@@ -1321,8 +1923,12 @@ def analyze_music(audio_file):
     result = None
     try:
         from .beat_this_env import analyze_via_worker, status
-        if status().get("state") == "ready":
+        _status = status()
+        if isinstance(_status, dict) and \
+                _status.get("state") == "ready":
             beats, downbeats, _ = analyze_via_worker(audio_file)
+            beats = _float_list(beats, sort=True)
+            downbeats = _float_list(downbeats, sort=True)
             if beats:
                 total = _audio_duration(audio_file)
                 result = {
@@ -1342,7 +1948,8 @@ def analyze_music(audio_file):
         bpm = _estimate_bpm(energy)
         period = 60.0 / max(bpm, 60.0)
         beats, t = [], 0.0
-        while t < total:
+        total = max(0.0, min(total, 4 * 3600.0))
+        while t < total and len(beats) < 100000:
             beats.append(round(t, 3))
             t += period
         result = {
@@ -1366,40 +1973,49 @@ def analyze_music(audio_file):
 
 
 def _audio_duration(audio_file):
-    p = subprocess.run(
-        [FFPROBE, "-v", "quiet", "-show_entries",
-         "format=duration", "-of", "csv=p=0", audio_file],
-        capture_output=True, text=True,
-        encoding="utf-8", errors="replace")
     try:
-        return float((p.stdout or "").strip())
-    except ValueError:
+        p = subprocess.run(
+            [FFPROBE, "-v", "quiet", "-show_entries",
+             "format=duration", "-of", "csv=p=0",
+             str(audio_file)],
+            capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace")
+    except Exception:
         return 60.0
+    dur = _safe_float((p.stdout or "").strip())
+    if dur is None or dur < 0:
+        return 60.0
+    return min(dur, 4 * 3600.0)
 
 
 def _energy_curve(audio_file, total):
-    p = subprocess.run(
-        [FFMPEG, "-hide_banner", "-nostats", "-i", audio_file,
-         "-af", "astats=metadata=1:reset=22050,"
-                "ametadata=print:key=lavfi.astats.Overall."
-                "RMS_level",
-         "-f", "null", "-"],
-        capture_output=True, text=True,
-        encoding="utf-8", errors="replace")
+    total = max(0.0, min(_safe_float(total, 0.0), 4 * 3600.0))
+    try:
+        p = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats",
+             "-i", str(audio_file),
+             "-af", "astats=metadata=1:reset=22050,"
+                    "ametadata=print:key=lavfi.astats.Overall."
+                    "RMS_level",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=600,
+            encoding="utf-8", errors="replace")
+        stderr_text = p.stderr or ""
+    except Exception:
+        stderr_text = ""
     vals = []
-    for line in (p.stderr or "").splitlines():
+    for line in stderr_text.splitlines():
         m = re.search(r"RMS_level=([-0-9.]+)", line)
         if m:
-            try:
-                vals.append(float(m.group(1)))
-            except ValueError:
-                pass
+            v = _safe_float(m.group(1))
+            if v is not None:
+                vals.append(v)
     if not vals:
-        return [0.5] * int(total * 2)
+        return [0.5] * max(1, int(total * 2))
     lo, hi = min(vals), max(vals)
     span = max(1e-6, hi - lo)
     norm = [(v - lo) / span for v in vals]
-    target = int(total * 2)
+    target = max(1, int(total * 2))
     if len(norm) >= target:
         return norm[:target]
     return [norm[min(len(norm) - 1,
@@ -1408,6 +2024,7 @@ def _energy_curve(audio_file, total):
 
 
 def _estimate_bpm(energy):
+    energy = _float_list(energy)
     if len(energy) < 8:
         return 120.0
     peaks = [i for i in range(1, len(energy) - 1)
@@ -1422,6 +2039,8 @@ def _estimate_bpm(energy):
         return 120.0
     median = sorted(gaps)[len(gaps) // 2]
     bpm = 30.0 / max(0.1, median)
+    if not math.isfinite(bpm) or bpm <= 0:
+        return 120.0
     while bpm < 60:
         bpm *= 2
     while bpm > 180:
@@ -1430,6 +2049,7 @@ def _estimate_bpm(energy):
 
 
 def _bpm_from_beats(beats):
+    beats = _float_list(beats, sort=True)
     if len(beats) < 2:
         return 120.0
     gaps = [beats[i + 1] - beats[i]
@@ -1438,11 +2058,16 @@ def _bpm_from_beats(beats):
     if not gaps:
         return 120.0
     median = sorted(gaps)[len(gaps) // 2]
-    return round(60.0 / median, 1)
+    if median <= 0:
+        return 120.0
+    return round(_clamp(60.0 / median, 20.0, 400.0, 120.0), 1)
 
 
 def _adapt_for_short_music(audio_file, cfg, progress):
-    source_dur = _audio_duration(audio_file)
+    cfg = _sanitize_cfg(cfg)
+    progress = _wrap_progress(progress)
+    source_dur = max(0.0, _safe_float(
+        _audio_duration(audio_file), 0.0))
     target_lo, target_hi = cfg["target_duration_seconds"]
     if source_dur >= target_lo:
         return cfg, {
@@ -1450,8 +2075,9 @@ def _adapt_for_short_music(audio_file, cfg, progress):
             "source_dur": round(source_dur, 2),
             "target": (target_lo, target_hi),
         }
-    new_lo = max(8.0, round(source_dur * 0.5, 1))
-    new_hi = round(source_dur, 1)
+    new_hi = max(0.5, round(source_dur, 1))
+    # 極端に短い音楽で lo > hi にならないようにする
+    new_lo = min(max(8.0, round(source_dur * 0.5, 1)), new_hi)
     post = cfg["post_kill_seconds"]
     min_pre = 2.0
     min_shot = min_pre + post
@@ -1489,19 +2115,36 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                        audio_file=None, out_mp4=None,
                        config=None, progress=None,
                        on_plan=None):
-    cfg = dict(DEFAULT_CONFIG)
-    if config:
-        cfg.update(config)
-    if progress is None:
-        progress = lambda msg: print(f"[montage] {msg}",
-                                     flush=True)
-    if not audio_file or not Path(audio_file).is_file():
+    cfg = _sanitize_cfg(config)
+    progress = _wrap_progress(progress)
+
+    def _is_file(p):
+        if not p or not isinstance(p, (str, os.PathLike)):
+            return False
+        try:
+            return Path(p).is_file()
+        except OSError:
+            return False
+
+    if not _is_file(audio_file):
         raise FileNotFoundError(
             f"Music file not found: {audio_file}")
+    audio_file = str(audio_file)
     source_video = recording_path or replay_path
-    if not source_video or not Path(source_video).is_file():
+    if not _is_file(source_video):
         raise FileNotFoundError(
             "Neither recording nor replay file exists")
+    source_video = str(source_video)
+    if replay_path is not None:
+        replay_path = str(replay_path)
+    if not out_mp4 or not isinstance(out_mp4, (str, os.PathLike)):
+        out_mp4 = str(Path.cwd() / "montage.mp4")
+        progress(f"  [WARN] 出力先未指定のため {out_mp4} に保存")
+    out_mp4 = str(out_mp4)
+    if not shutil.which(FFMPEG):
+        progress(
+            "  [WARN] ffmpeg が PATH に見つかりません。"
+            "レンダリングに失敗する可能性があります")
     timings = {}
     t0 = time.monotonic()
     progress("Checking music duration...")
@@ -1511,6 +2154,13 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     t1 = time.monotonic()
     progress("Analyzing music...")
     analysis = analyze_music(audio_file)
+    if not isinstance(analysis, dict):
+        analysis = {}
+    analysis["bpm"] = _safe_float(analysis.get("bpm"), 120.0)
+    analysis["beats"] = _float_list(
+        analysis.get("beats"), sort=True)
+    analysis["duration"] = max(
+        0.0, _safe_float(analysis.get("duration"), 0.0))
     timings["music_analysis"] = round(
         time.monotonic() - t1, 2)
     progress(
@@ -1521,10 +2171,16 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"{', cache' if analysis.get('cache_hit') else ''})")
     t1 = time.monotonic()
     progress("Extracting replay events...")
-    events = extract_replay_events(replay_path)
+    try:
+        events = extract_replay_events(replay_path)
+    except Exception as exc:
+        progress(f"  [WARN] replay parse failed: {exc}")
+        events = []
+    if not isinstance(events, list):
+        events = []
     timings["replay_parse"] = round(
         time.monotonic() - t1, 2)
-    kills = [e for e in events if e["type"] == "kill"]
+    kills = [e for e in events if e.get("type") == "kill"]
     skills = [e for e in kills if e.get("skillshot")]
     progress(f"  {len(kills)} kills, "
              f"{len(skills)} skillshots")
@@ -1546,10 +2202,11 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     shot_plan = plan_shots(events, segment, cfg)
     timings["planning"] = round(
         time.monotonic() - t1, 2)
-    if shot_plan["shots"]:
+    if shot_plan.get("shots"):
         s0 = shot_plan["shots"][0]
         shot_dur = round(
-            s0["output_end"] - s0["output_start"], 2)
+            _safe_float(s0.get("output_end"), 0.0)
+            - _safe_float(s0.get("output_start"), 0.0), 2)
         progress(
             f"  {len(shot_plan['shots'])} shots "
             f"(shot_dur={shot_dur}s, "
@@ -1560,11 +2217,23 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3:4b')}")
     t1 = time.monotonic()
     progress("AI director judgment...")
-    from .ai_director import apply_ai_director
-    shot_plan = apply_ai_director(shot_plan, cfg, progress)
+    try:
+        from .ai_director import apply_ai_director
+        _ai_plan = apply_ai_director(shot_plan, cfg, progress)
+        if isinstance(_ai_plan, dict) and _ai_plan.get("shots"):
+            shot_plan = _ai_plan
+        else:
+            progress("  [WARN] AI director returned no plan, "
+                     "keeping rule-based plan")
+    except Exception as exc:
+        # Ollama停止/モデル欠如でもルールベースで続行する
+        progress(f"  [WARN] AI director skipped: "
+                 f"{type(exc).__name__}: {exc}")
     timings["ai_director"] = round(
         time.monotonic() - t1, 2)
-    ai_info = shot_plan.get("ai_director") or {}
+    ai_info = shot_plan.get("ai_director")
+    if not isinstance(ai_info, dict):
+        ai_info = {}
     progress(
         f"  [AI] final: enabled={ai_info.get('enabled')}, "
         f"model={ai_info.get('model')}, "
@@ -1572,7 +2241,12 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"error={ai_info.get('error', '')}")
     t1 = time.monotonic()
     progress("Solving camera keyframes...")
-    shot_plan = solve_camera_for_shots(shot_plan, cfg)
+    try:
+        _cam_plan = solve_camera_for_shots(shot_plan, cfg)
+        if isinstance(_cam_plan, dict):
+            shot_plan = _cam_plan
+    except Exception as exc:
+        progress(f"  [WARN] camera solve skipped: {exc}")
     timings["camera_solve"] = round(
         time.monotonic() - t1, 2)
     if on_plan is not None:
@@ -1592,8 +2266,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     progress(f"  Timings: {timings}")
     return {
         "output": final,
-        "shots": shot_plan["shots"],
-        "music": shot_plan["music"],
+        "shots": shot_plan.get("shots") or [],
+        "music": shot_plan.get("music") or {},
         "analysis": analysis,
         "events": events,
         "ai_director": shot_plan.get("ai_director"),
@@ -1611,13 +2285,22 @@ def main(argv=None):
     ap.add_argument("--music", required=True)
     ap.add_argument("--output", required=True)
     args = ap.parse_args(argv)
-    result = one_click_pipeline(
-        replay_path=args.replay,
-        recording_path=args.recording,
-        audio_file=args.music,
-        out_mp4=args.output)
-    print(f"[montage] Done: {result['output']}")
+    try:
+        result = one_click_pipeline(
+            replay_path=args.replay,
+            recording_path=args.recording,
+            audio_file=args.music,
+            out_mp4=args.output)
+    except KeyboardInterrupt:
+        _safe_print("[montage] 中断されました")
+        return 130
+    except Exception as exc:
+        _safe_print(f"[montage] エラー: "
+                    f"{type(exc).__name__}: {exc}")
+        return 1
+    _safe_print(f"[montage] Done: {result['output']}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

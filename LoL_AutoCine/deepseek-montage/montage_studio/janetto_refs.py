@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -19,27 +20,46 @@ SAMPLE_FRACTIONS = {
 
 
 def _probe_duration(video, ffprobe="ffprobe"):
-    p = subprocess.run(
-        [str(ffprobe), "-v", "quiet", "-show_entries",
-         "format=duration", "-of", "csv=p=0", str(video)],
-        capture_output=True, text=True)
+    # encoding/errors pinned: default locale codec on Japanese
+    # Windows is cp932; ffprobe output must never raise
+    # UnicodeDecodeError.  Missing ffprobe / hang / garbage or
+    # non-finite output all fall back to 30s instead of crashing.
     try:
-        return float(p.stdout.strip())
-    except ValueError:
+        p = subprocess.run(
+            [str(ffprobe), "-v", "quiet", "-show_entries",
+             "format=duration", "-of", "csv=p=0", str(video)],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60)
+        dur = float((p.stdout or "").strip())
+    except (OSError, subprocess.SubprocessError,
+            TypeError, ValueError):
         return 30.0
+    if not math.isfinite(dur) or dur <= 0:
+        return 30.0
+    return dur
 
 
 def _extract_frame(video, t, out_path, ffmpeg="ffmpeg"):
-    subprocess.run([
-        str(ffmpeg), "-y", "-hide_banner", "-nostats",
-        "-ss", f"{t:.3f}", "-i", str(video),
-        "-frames:v", "1", "-q:v", "2", str(out_path),
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        timeout=60)
+    try:
+        t = float(t)
+    except (TypeError, ValueError):
+        t = 0.0
+    if not math.isfinite(t) or t < 0:
+        t = 0.0
+    try:
+        subprocess.run([
+            str(ffmpeg), "-y", "-hide_banner", "-nostats",
+            "-ss", f"{t:.3f}", "-i", str(video),
+            "-frames:v", "1", "-q:v", "2", str(out_path),
+        ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        # ffmpeg missing/hung: caller checks the output file.
+        pass
 
 
 def _classify_shot(video_name, idx, total):
-    lower = video_name.lower()
+    lower = str(video_name or "").lower()
     for cat in ("skillshot", "multi_kill", "multi", "finale",
                 "opening", "normal"):
         if cat in lower:
@@ -54,13 +74,21 @@ def _classify_shot(video_name, idx, total):
 
 
 def build_library(force_rebuild=False):
-    videos = sorted(
-        list(REF_DIR.glob("*.mp4")) + list(REF_DIR.glob("*.mov")) +
-        list(REF_DIR.glob("*.mkv")))
+    try:
+        videos = sorted(
+            list(REF_DIR.glob("*.mp4"))
+            + list(REF_DIR.glob("*.mov"))
+            + list(REF_DIR.glob("*.mkv")))
+    except OSError:
+        videos = []
     if not videos:
         print(f"No videos in {REF_DIR}/")
         return
-    LIB_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        LIB_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"Cannot create {LIB_DIR}: {exc}")
+        return
     manifest = {"categories": {}, "videos": []}
     for idx, video in enumerate(videos):
         duration = _probe_duration(video)
@@ -69,12 +97,17 @@ def build_library(force_rebuild=False):
                 video_cat, SAMPLE_FRACTIONS["normal"]):
             t = duration * frac
             cat_dir = LIB_DIR / video_cat
-            cat_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                cat_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                continue
             out_path = cat_dir / (
                 f"{video.stem}_{int(frac * 100):03d}.jpg")
-            if out_path.is_file() and not force_rebuild:
-                continue
-            _extract_frame(video, t, out_path)
+            if not (out_path.is_file() and not force_rebuild):
+                _extract_frame(video, t, out_path)
+            # Already-extracted frames still belong in the
+            # manifest; skipping them emptied the library on
+            # every rebuild without --force.
             if out_path.is_file():
                 manifest["categories"].setdefault(
                     video_cat, []).append({
@@ -94,9 +127,13 @@ def build_library(force_rebuild=False):
             keep = [rows[int(i * step)]
                     for i in range(FRAMES_PER_CATEGORY)]
             manifest["categories"][cat] = keep
-    (LIB_DIR / "manifest.json").write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2),
-        encoding="utf-8")
+    try:
+        (LIB_DIR / "manifest.json").write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except OSError as exc:
+        print(f"Cannot write manifest: {exc}")
+        return
     total = sum(len(v) for v in manifest["categories"].values())
     print(f"Built library: {total} frames across "
           f"{len(manifest['categories'])} categories.")
@@ -109,24 +146,54 @@ def load_reference_paths(category, limit=3):
     if not manifest_path.is_file():
         return []
     try:
+        limit = max(0, int(limit))
+    except (TypeError, ValueError):
+        limit = 3
+    try:
         manifest = json.loads(
             manifest_path.read_text(encoding="utf-8"))
-        rows = manifest.get("categories", {}).get(category, [])
-        paths = [r["path"] for r in rows
-                 if Path(r["path"]).is_file()]
-        return paths[:limit]
     except Exception:
         return []
+    if not isinstance(manifest, dict):
+        return []
+    categories = manifest.get("categories")
+    if not isinstance(categories, dict):
+        return []
+    rows = categories.get(category, [])
+    if not isinstance(rows, list):
+        return []
+    paths = []
+    for row in rows:
+        # Skip individual broken rows instead of losing every
+        # reference to one corrupt manifest entry.
+        if not isinstance(row, dict):
+            continue
+        path = row.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        try:
+            if Path(path).is_file():
+                paths.append(path)
+        except OSError:
+            continue
+    return paths[:limit]
 
 
 def shot_category(shot):
+    if not isinstance(shot, dict):
+        return "normal"
     if shot.get("is_finale"):
         return "finale"
     if shot.get("multi_kill"):
         return "multi_kill"
     if shot.get("skillshot"):
         return "skillshot"
-    out_start = shot.get("output_start", 0)
+    try:
+        out_start = float(shot.get("output_start", 0))
+    except (TypeError, ValueError):
+        out_start = 0.0
+    if not math.isfinite(out_start):
+        out_start = 0.0
     if out_start < 1.0:
         return "opening"
     return "normal"
@@ -138,18 +205,28 @@ def status():
         return {"ready": False, "categories": {}}
     try:
         m = json.loads(manifest_path.read_text(encoding="utf-8"))
-        return {
-            "ready": True,
-            "categories": {
-                cat: len(rows)
-                for cat, rows in m.get("categories", {}).items()
-            },
-        }
     except Exception:
         return {"ready": False, "categories": {}}
+    if not isinstance(m, dict) \
+            or not isinstance(m.get("categories"), dict):
+        return {"ready": False, "categories": {}}
+    return {
+        "ready": True,
+        "categories": {
+            cat: len(rows) if isinstance(rows, list) else 0
+            for cat, rows in m["categories"].items()
+        },
+    }
 
 
 def main():
+    # Japanese paths in --status JSON must not crash a cp932
+    # console; unencodable characters become '?'.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     if "--build" in sys.argv:
         build_library(force_rebuild="--force" in sys.argv)
     elif "--status" in sys.argv:

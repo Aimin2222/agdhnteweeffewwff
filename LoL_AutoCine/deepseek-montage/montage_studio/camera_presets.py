@@ -54,6 +54,44 @@ CAMERA_PRESETS = {
 DEFAULT_PRESET = "orbit_right"
 
 
+def _finite(value, default):
+    """float(value) if it is a finite real number, else default.
+
+    Guards against None/str/NaN/inf arriving from JSON configs or
+    AI output, which otherwise crash int(round(...)) or poison
+    every generated key with NaN."""
+    if isinstance(value, bool):
+        return default
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _clean_keys(keys):
+    """Copy of keys with t/yaw/pitch/dist coerced to finite floats.
+
+    Non-dict rows are dropped; a missing/non-numeric field falls
+    back to the previous row's value (0.0 for the first row, the
+    distance floor for dist).  Well-formed keys pass through
+    unchanged apart from the copy."""
+    if not isinstance(keys, (list, tuple)):
+        return []
+    out = []
+    prev = {"t": 0.0, "yaw": 0.0, "pitch": 0.0, "dist": DIST_FLOOR}
+    for row in keys:
+        if not isinstance(row, dict):
+            continue
+        cur = dict(row)
+        for field in ("t", "yaw", "pitch", "dist"):
+            cur[field] = _finite(cur.get(field), prev[field])
+        cur["dist"] = max(DIST_FLOOR, cur["dist"])
+        out.append(cur)
+        prev = cur
+    return out
+
+
 def get_preset_names():
     return list(CAMERA_PRESETS.keys())
 
@@ -66,12 +104,20 @@ def preset_menu_text():
 
 def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
                           dist_mult=1.0, is_first_shot=False):
+    if not isinstance(preset_name, str):
+        preset_name = DEFAULT_PRESET
     preset = CAMERA_PRESETS.get(preset_name,
                                   CAMERA_PRESETS[DEFAULT_PRESET])
     yaw0, pitch0, dist0 = preset["offset_start"]
     yaw1, pitch1, dist1 = preset["offset_end"]
-    mult = max(0.75, min(1.35, float(dist_mult)))
-    n = max(3, int(round(total_dur * fps)))
+    total_dur = max(0.1, _finite(total_dur, 3.0))
+    kill_rel = max(0.0, min(total_dur, _finite(kill_rel, 0.0)))
+    fps = max(1.0, min(240.0, _finite(fps, 30.0)))
+    mult = max(0.75, min(1.35, _finite(dist_mult, 1.0)))
+    # Cap the key count so a corrupt duration/fps cannot try to
+    # build an unbounded list (10 min at 60fps is far beyond a
+    # single shot).
+    n = max(3, min(36000, int(round(total_dur * fps))))
     if is_first_shot:
         settle_hold_s = min(0.5, total_dur * 0.15)
     else:
@@ -111,6 +157,13 @@ def apply_rate_limits(keys, yaw_rate_max=_YAW_RATE_MAX,
                        pitch_rate_max=_PITCH_RATE_MAX,
                        angular_max=_ANGULAR_MAX,
                        dist_log_max=_DIST_LOG_RATE_MAX):
+    keys = _clean_keys(keys)
+    yaw_rate_max = max(0.0, _finite(yaw_rate_max, _YAW_RATE_MAX))
+    pitch_rate_max = max(
+        0.0, _finite(pitch_rate_max, _PITCH_RATE_MAX))
+    angular_max = max(0.0, _finite(angular_max, _ANGULAR_MAX))
+    dist_log_max = max(
+        0.0, _finite(dist_log_max, _DIST_LOG_RATE_MAX))
     if len(keys) < 2:
         return keys
     out = [dict(keys[0])]
@@ -150,6 +203,7 @@ def apply_rate_limits(keys, yaw_rate_max=_YAW_RATE_MAX,
 
 
 def compute_velocity_profile(keys):
+    keys = _clean_keys(keys)
     if len(keys) < 3:
         return {"max_velocity_deg_per_s": 0.0,
                 "max_acceleration_deg_per_s2": 0.0,

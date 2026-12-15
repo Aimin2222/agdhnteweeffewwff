@@ -3,18 +3,40 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+import re
 import os
 import subprocess
 import urllib.request
 from pathlib import Path
 
+def _env_int(name, default, lo, hi):
+    try:
+        value = int(os.environ.get(name, "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, value))
+
+
 VLM_ENABLED = os.environ.get(
-    "MONTAGE_VLM_CRITIC", "1").strip() not in ("0", "false", "no")
+    "MONTAGE_VLM_CRITIC", "1").strip().lower() not in (
+        "0", "false", "no", "off")
 VLM_MODEL = os.environ.get(
-    "MONTAGE_VLM_MODEL", "ornith-1.5:9b")
-VLM_URL = os.environ.get(
-    "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434")
-VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "120"))
+    "MONTAGE_VLM_MODEL", "").strip() or "ornith-1.5:9b"
+VLM_URL = (os.environ.get(
+    "MONTAGE_OLLAMA_URL", "").strip().rstrip("/")
+    or "http://127.0.0.1:11434")
+VLM_TIMEOUT = _env_int("MONTAGE_VLM_TIMEOUT", 120, 1, 3600)
+
+
+def _finite(value, default):
+    if isinstance(value, bool):
+        return default
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
 
 BOOST_BLOOM = 0.08
 BOOST_CONTRAST = 0.12
@@ -29,6 +51,7 @@ def _encode_image(path):
 
 
 def _extract_frame(video_path, t_seconds, out_path, ffmpeg):
+    t_seconds = max(0.0, _finite(t_seconds, 0.0))
     cmd = [
         str(ffmpeg), "-y", "-hide_banner", "-nostats",
         "-ss", f"{t_seconds:.3f}",
@@ -36,22 +59,34 @@ def _extract_frame(video_path, t_seconds, out_path, ffmpeg):
         "-frames:v", "1", "-q:v", "3",
         str(out_path),
     ]
-    proc = subprocess.run(
-        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        timeout=60)
-    if proc.returncode or not Path(out_path).is_file():
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        # ffmpeg missing (FileNotFoundError) or hung (timeout):
+        # no frame, critic simply skips this shot.
+        return None
+    try:
+        if proc.returncode or not Path(out_path).is_file():
+            return None
+    except OSError:
         return None
     return out_path
 
 
 def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
-    out_start = float(shot.get("output_start", 0.0))
-    out_end = float(shot.get("output_end", out_start + 3.0))
+    if not isinstance(shot, dict):
+        shot = {}
+    out_start = max(0.0, _finite(shot.get("output_start"), 0.0))
+    out_end = _finite(shot.get("output_end"), out_start + 3.0)
+    if out_end <= out_start:
+        out_end = out_start + 3.0
     dur = max(0.3, out_end - out_start)
     kill_rel = max(0.1, min(
         dur - 0.1,
-        float(shot.get("anchor_time", 0.0))
-        - float(shot.get("start", 0.0))))
+        _finite(shot.get("anchor_time"), 0.0)
+        - _finite(shot.get("start"), 0.0)))
     kill_t = out_start + kill_rel
     kill_t = max(out_start + 0.15, min(out_end - 0.15, kill_t))
     points = [
@@ -60,9 +95,18 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
         ("end", out_end - 0.15),
     ]
     frames = []
+    try:
+        tmp_dir = Path(tmp_dir)
+    except (TypeError, ValueError):
+        return []
+    # shot_id goes into a filename: strip path separators and
+    # Windows-illegal characters so it cannot escape tmp_dir
+    # or make ffmpeg fail on an invalid name.
+    safe_id = re.sub(
+        r"[^0-9A-Za-z_.-]+", "_",
+        str(shot.get("shot_id") or "shot")) or "shot"
     for label, t in points:
-        fp = Path(tmp_dir) / (
-            f"{shot.get('shot_id', 'shot')}_{label}.jpg")
+        fp = tmp_dir / f"{safe_id}_{label}.jpg"
         result = _extract_frame(video_path, t, fp, ffmpeg)
         if result:
             frames.append((label, result))
@@ -70,7 +114,15 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
 
 
 def _ask_vlm(prompt, image_paths, model, url, timeout):
-    images = [_encode_image(p) for p in image_paths]
+    model = str(model or VLM_MODEL)
+    url = str(url or VLM_URL).rstrip("/")
+    timeout = max(1.0, _finite(timeout, VLM_TIMEOUT))
+    images = []
+    for p in (image_paths or []):
+        try:
+            images.append(_encode_image(p))
+        except OSError:
+            continue  # vanished frame/ref: send the rest
     payload = {
         "model": model,
         "messages": [{
@@ -89,15 +141,33 @@ def _ask_vlm(prompt, image_paths, model, url, timeout):
         method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as r:
         body = json.loads(r.read())
-    content = (body.get("message") or {}).get("content", "{}")
+    if not isinstance(body, dict):
+        raise ValueError(f"ollama body not a dict: {type(body)}")
+    message = body.get("message")
+    content = (message.get("content", "{}")
+               if isinstance(message, dict) else "{}")
+    if isinstance(content, dict):
+        return content
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("VLM content is empty/not text")
     return json.loads(content)
 
 
 def evaluate_shot(shot, frames, cfg, progress=print):
-    if not frames:
+    if not callable(progress):
+        progress = print
+    if not isinstance(shot, dict):
+        shot = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not isinstance(frames, (list, tuple)) or not frames:
         return None
-    labels = [f[0] for f in frames]
-    paths = [f[1] for f in frames]
+    pairs = [f for f in frames
+             if isinstance(f, (list, tuple)) and len(f) >= 2]
+    if not pairs:
+        return None
+    labels = [str(f[0]) for f in pairs]
+    paths = [f[1] for f in pairs]
     ref_paths = []
     if cfg.get("use_janetto_refs", True):
         try:
@@ -105,10 +175,17 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             cat = janetto_refs.shot_category(shot)
             ref_paths = janetto_refs.load_reference_paths(
                 cat, limit=cfg.get("ref_frames_per_shot", 3))
+            if not isinstance(ref_paths, list):
+                ref_paths = []
         except Exception as exc:
             progress(f"  [CRITIC] refs load failed: {exc}")
-    from .janetto_style import build_critic_prompt
-    prompt = build_critic_prompt(shot, labels, n_refs=len(ref_paths))
+    try:
+        from .janetto_style import build_critic_prompt
+        prompt = build_critic_prompt(
+            shot, labels, n_refs=len(ref_paths))
+    except Exception as exc:
+        progress(f"  [CRITIC] prompt build failed: {exc}")
+        return None
     all_paths = paths + ref_paths
     try:
         result = _ask_vlm(
@@ -121,58 +198,83 @@ def evaluate_shot(shot, frames, cfg, progress=print):
         return result
     except Exception as exc:
         progress(
-            f"  [CRITIC] VLM failed for {shot['shot_id']}: "
+            f"  [CRITIC] VLM failed for "
+            f"{shot.get('shot_id', '?')}: "
             f"{type(exc).__name__}: {exc}")
         return None
 
 
 def apply_critic_feedback(shot_plan, evaluations, cfg,
                            progress=print):
+    if not callable(progress):
+        progress = print
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not isinstance(evaluations, dict):
+        evaluations = {}
     changed = 0
-    for shot in shot_plan.get("shots") or []:
-        ev = evaluations.get(shot["shot_id"])
-        if not ev:
+    plan_shots = (shot_plan.get("shots")
+                  if isinstance(shot_plan, dict) else None)
+    for shot in (plan_shots if isinstance(plan_shots, list)
+                 else []):
+        if not isinstance(shot, dict) or "shot_id" not in shot:
+            continue
+        try:
+            ev = evaluations.get(shot["shot_id"])
+        except TypeError:
+            continue
+        if not isinstance(ev, dict) or not ev:
             continue
         if shot.get("ai_tier") == "quiet":
             continue
-        adj = ev.get("adjustments") or []
+        adj = ev.get("adjustments")
+        if not isinstance(adj, (list, tuple)):
+            adj = []
         reason = ev.get("reason", "")
         notes = []
         if "boost_bloom" in adj:
-            cur = shot.get("ai_bloom_opacity",
-                           cfg.get("bloom_opacity", 0.22))
+            cur = _finite(shot.get(
+                "ai_bloom_opacity",
+                cfg.get("bloom_opacity", 0.22)), 0.22)
             new = min(0.40, cur + BOOST_BLOOM)
             if new > cur + 0.005:
                 shot["ai_bloom_opacity"] = round(new, 3)
                 notes.append(f"bloom {cur:.2f}->{new:.2f}")
         if "increase_contrast" in adj:
-            cur = shot.get("ai_contrast",
-                           cfg.get("skillshot_contrast", 1.08))
+            cur = _finite(shot.get(
+                "ai_contrast",
+                cfg.get("skillshot_contrast", 1.08)), 1.08)
             new = min(1.35, cur + BOOST_CONTRAST)
             if new > cur + 0.01:
                 shot["ai_contrast"] = round(new, 3)
                 notes.append(f"contrast {cur:.2f}->{new:.2f}")
         if "more_saturation" in adj:
-            cur = shot.get("ai_saturation",
-                           cfg.get("skillshot_saturation", 1.35))
+            cur = _finite(shot.get(
+                "ai_saturation",
+                cfg.get("skillshot_saturation", 1.35)), 1.35)
             new = min(1.80, cur + BOOST_SATURATION)
             if new > cur + 0.01:
                 shot["ai_saturation"] = round(new, 3)
                 notes.append(f"sat {cur:.2f}->{new:.2f}")
         if "stronger_shake" in adj:
-            cur = shot.get("ai_shake", 1.0)
+            cur = _finite(shot.get("ai_shake", 1.0), 1.0)
             new = min(2.0, cur + BOOST_SHAKE)
             if new > cur + 0.01:
                 shot["ai_shake"] = round(new, 2)
                 notes.append(f"shake {cur:.2f}->{new:.2f}")
         if "stronger_zoom" in adj:
-            cur = shot.get("ai_punch", cfg.get("punch_normal", 0.10))
+            cur = _finite(shot.get(
+                "ai_punch", cfg.get("punch_normal", 0.10)), 0.10)
             new = min(0.30, cur + BOOST_ZOOM)
             if new > cur + 0.005:
                 shot["ai_punch"] = round(new, 3)
                 notes.append(f"punch {cur:.2f}->{new:.2f}")
         if notes:
-            shot.setdefault("ai_reasons", []).append(
+            reasons = shot.get("ai_reasons")
+            if not isinstance(reasons, list):
+                reasons = []
+                shot["ai_reasons"] = reasons
+            reasons.append(
                 f"VLM評価: {reason} ({', '.join(notes)})")
             shot["critic_boosted"] = True
             changed += 1
@@ -184,16 +286,27 @@ def apply_critic_feedback(shot_plan, evaluations, cfg,
 
 def critic_round(shot_plan, video_path, cfg, tmp_dir,
                   progress=print):
+    if not callable(progress):
+        progress = print
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not isinstance(shot_plan, dict):
+        return shot_plan, 0
     if not cfg.get("critic_enabled", True):
         progress("  [CRITIC] disabled")
         return shot_plan, 0
     ffmpeg = cfg.get("ffmpeg", "ffmpeg")
     evaluations = {}
-    shots = shot_plan.get("shots") or []
+    shots = shot_plan.get("shots")
+    if not isinstance(shots, list):
+        shots = []
     eval_count = 0
     for shot in shots:
+        if not isinstance(shot, dict) or "shot_id" not in shot:
+            continue
         if shot.get("ai_tier") == "quiet":
-            progress(f"  [CRITIC] skip {shot['shot_id']} (quiet)")
+            progress(
+                f"  [CRITIC] skip {shot['shot_id']} (quiet)")
             continue
         frames = extract_shot_frames(
             video_path, shot, tmp_dir, ffmpeg)
@@ -224,13 +337,19 @@ def critic_round(shot_plan, video_path, cfg, tmp_dir,
 def status(ollama_url=None, model=None):
     if not VLM_ENABLED:
         return {"available": False, "reason": "disabled"}
-    url = ollama_url or VLM_URL
-    model = model or VLM_MODEL
+    url = str(ollama_url or VLM_URL).rstrip("/")
+    model = str(model or VLM_MODEL)
     try:
         req = urllib.request.Request(f"{url}/api/tags")
         with urllib.request.urlopen(req, timeout=2) as r:
             tags = json.loads(r.read())
-        models = [m.get("name", "") for m in tags.get("models", [])]
+        raw_models = (tags.get("models")
+                      if isinstance(tags, dict) else None)
+        models = [m["name"] for m in
+                  (raw_models if isinstance(raw_models, list)
+                   else [])
+                  if isinstance(m, dict)
+                  and isinstance(m.get("name"), str)]
         has = any(model.split(":")[0] in m for m in models)
         return {"available": has, "url": url,
                 "model": model, "models": models[:10]}

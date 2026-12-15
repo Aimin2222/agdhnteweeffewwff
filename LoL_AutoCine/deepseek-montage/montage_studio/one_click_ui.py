@@ -1,7 +1,9 @@
 """Simplified one-click UI (fix85)."""
 from __future__ import annotations
 
+import importlib
 import sys
+import tempfile
 import threading
 import traceback
 from pathlib import Path
@@ -9,7 +11,10 @@ from pathlib import Path
 
 def _ensure_utf8_stdio():
     # Windows(cp932)でも ² や絵文字の print で落ちないようにする。
+    # pythonw.exe 等では stdout/stderr が None のことがある。
     for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             try:
@@ -20,18 +25,67 @@ def _ensure_utf8_stdio():
 
 _ensure_utf8_stdio()
 
-try:
-    from PySide6.QtCore import Qt, QObject, Signal, QTimer
-    from PySide6.QtWidgets import (
-        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-        QLabel, QPushButton, QProgressBar, QTextEdit, QMessageBox,
-        QFileDialog, QCheckBox)
-except ImportError:
-    from PyQt5.QtCore import Qt, QObject, pyqtSignal as Signal, QTimer
-    from PyQt5.QtWidgets import (
-        QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-        QLabel, QPushButton, QProgressBar, QTextEdit, QMessageBox,
-        QFileDialog, QCheckBox)
+
+def _load_qt():
+    """PySide6 を優先し、壊れていれば PyQt5 に落とす。
+
+    DLL 不足などは ImportError 以外 (OSError 等) で出ることもあるため
+    Exception で受ける。両方駄目なら原因を両方出して止める
+    (片方の traceback だけだと実機で原因が分からない)。
+    """
+    errors = []
+    for binding in ("PySide6", "PyQt5"):
+        try:
+            core = importlib.import_module(f"{binding}.QtCore")
+            widgets = importlib.import_module(f"{binding}.QtWidgets")
+            signal = getattr(core, "Signal", None) or core.pyqtSignal
+            return binding, core, widgets, signal
+        except Exception as exc:  # ImportError / OSError(DLL) 等
+            errors.append(f"{binding}: {type(exc).__name__}: {exc}")
+    raise RuntimeError(
+        "Qt (PySide6 / PyQt5) を読み込めませんでした。\n"
+        + "\n".join(errors)
+        + "\nSTART.bat から起動するか、"
+          "python -m pip install PySide6 を実行してください。")
+
+
+_QT_BINDING, _QtCore, _QtWidgets, Signal = _load_qt()
+Qt = _QtCore.Qt
+QObject = _QtCore.QObject
+QTimer = _QtCore.QTimer
+# QLockFile は二重起動防止用。古い PyQt5 等で無ければ無効化して続行する。
+QLockFile = getattr(_QtCore, "QLockFile", None)
+QApplication = _QtWidgets.QApplication
+QMainWindow = _QtWidgets.QMainWindow
+QWidget = _QtWidgets.QWidget
+QVBoxLayout = _QtWidgets.QVBoxLayout
+QHBoxLayout = _QtWidgets.QHBoxLayout
+QLabel = _QtWidgets.QLabel
+QPushButton = _QtWidgets.QPushButton
+QProgressBar = _QtWidgets.QProgressBar
+QTextEdit = _QtWidgets.QTextEdit
+QMessageBox = _QtWidgets.QMessageBox
+QFileDialog = _QtWidgets.QFileDialog
+QCheckBox = _QtWidgets.QCheckBox
+
+
+def _import_sibling(name):
+    """同パッケージのモジュールを読む。
+
+    `python -m montage_studio.one_click_ui` (START.bat) でも
+    `python montage_studio/one_click_ui.py` 直接実行でも動くように、
+    相対 import が使えない場合は絶対 import に落とす。
+    """
+    if __package__:
+        return importlib.import_module(f".{name}", __package__)
+    try:
+        return importlib.import_module(f"montage_studio.{name}")
+    except ImportError:
+        # montage_studio/ の中から直接実行された場合。
+        parent = str(Path(__file__).resolve().parent.parent)
+        if parent not in sys.path:
+            sys.path.insert(0, parent)
+        return importlib.import_module(f"montage_studio.{name}")
 
 
 STYLESHEET = """
@@ -51,6 +105,9 @@ QLabel#fileDisplay {
 }
 QLabel#fileDisplay[filled="true"] {
     color: #000000; border-color: #2f6fb2;
+}
+QLabel#fileDisplay:disabled {
+    color: #a0a0a0; background-color: #f0f0f0;
 }
 QPushButton#generateButton {
     background-color: #f0f0f0; color: #000000;
@@ -97,6 +154,7 @@ QTextEdit {
     padding: 6px;
 }
 QCheckBox { color: #000000; font-size: 11px; }
+QCheckBox:disabled { color: #a0a0a0; }
 """
 
 
@@ -118,6 +176,65 @@ PHASE_MAP = [
 ]
 
 
+def _local_paths(event):
+    """ドロップ内容からローカルパスだけを取り出す。
+
+    ブラウザからの URL / テキストのドロップでは toLocalFile() が
+    空文字になる。そのまま採用すると空パスが「選択済み」になる。
+    """
+    try:
+        mime = event.mimeData()
+        if mime is None or not mime.hasUrls():
+            return []
+        paths = []
+        for url in mime.urls():
+            try:
+                path = url.toLocalFile()
+            except Exception:
+                continue
+            if path:
+                paths.append(path)
+        return paths
+    except Exception:
+        return []
+
+
+def _is_file(path):
+    try:
+        return bool(path) and Path(path).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _is_dir(path):
+    try:
+        return bool(path) and Path(path).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _show_message(parent, icon, title, text):
+    """パスに < > & が入ってもそのまま表示するメッセージボックス。
+
+    静的メソッドはリッチテキスト自動判定のため、
+    "a<b>.mp4" のようなパスが欠けて表示されることがある。
+    """
+    box = QMessageBox(icon, title, str(text), QMessageBox.Ok, parent)
+    box.setTextFormat(Qt.PlainText)
+    exec_fn = getattr(box, "exec", None) or box.exec_
+    return exec_fn()
+
+
+def _ask_yes_no(parent, title, text):
+    box = QMessageBox(
+        QMessageBox.Question, title, str(text),
+        QMessageBox.Yes | QMessageBox.No, parent)
+    box.setTextFormat(Qt.PlainText)
+    box.setDefaultButton(QMessageBox.No)
+    exec_fn = getattr(box, "exec", None) or box.exec_
+    return exec_fn() == QMessageBox.Yes
+
+
 class FileSlot(QLabel):
     fileChanged = Signal(str)
 
@@ -133,34 +250,71 @@ class FileSlot(QLabel):
         self.setAcceptDrops(True)
         self.setCursor(Qt.PointingHandCursor)
         self.setMinimumHeight(52)
+        # ファイル名に <b> 等が入ってもリッチテキストとして
+        # 解釈させない (表示が欠ける)。長い名前は折り返す。
+        self.setTextFormat(Qt.PlainText)
+        self.setWordWrap(True)
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self._open()
+        try:
+            if event.button() == Qt.LeftButton and self.isEnabled():
+                self._open()
+        except Exception:
+            traceback.print_exc()
 
     def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
+        if self.isEnabled() and _local_paths(event):
             event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        # dragEnter だけだと環境によってドロップ可否表示が
+        # 途中で外れることがある。
+        if self.isEnabled() and _local_paths(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dropEvent(self, event):
-        paths = [u.toLocalFile() for u in event.mimeData().urls()]
-        if paths:
-            self._set(paths[0])
+        try:
+            if not self.isEnabled():
+                event.ignore()
+                return
+            for path in _local_paths(event):
+                # フォルダーや消えたファイルを掴まない。
+                if _is_file(path):
+                    self._set(path)
+                    event.acceptProposedAction()
+                    return
+            event.ignore()
+        except Exception:
+            traceback.print_exc()
+            event.ignore()
 
     def _open(self):
-        start = str(Path(self._path).parent) if self._path else ""
+        start = ""
+        if self._path:
+            parent = Path(self._path).parent
+            if _is_dir(str(parent)):
+                start = str(parent)
         path, _ = QFileDialog.getOpenFileName(
             self, f"{self._label}を選択", start, self._filters)
         if path:
             self._set(path)
 
     def _set(self, path, manual=True, note=""):
+        if not path:
+            return
+        path = str(path)
         self._path = path
         self.manual = manual
         suffix = f"（{note}）" if note else ""
         self.setText(f"{self._label}{suffix}: {Path(path).name}")
         self.setToolTip(path)
-        self.setProperty("filled", True)
+        # スタイルシートの [filled="true"] に確実に合わせる
+        # (bool のまま渡すとバインディング差で効かないことがある)。
+        self.setProperty("filled", "true")
         self.style().unpolish(self)
         self.style().polish(self)
         self.fileChanged.emit(path)
@@ -178,24 +332,48 @@ class DirSlot(FileSlot):
             "💾 保存場所を選ぶ（クリック／フォルダーをドロップ）")
 
     def _open(self):
-        start = self._path or str(Path.home())
+        start = self._path if _is_dir(self._path) else ""
+        if not start:
+            try:
+                home = str(Path.home())
+            except Exception:
+                home = ""
+            start = home if _is_dir(home) else ""
         path = QFileDialog.getExistingDirectory(
             self, "保存場所を選択", start)
         if path:
             self._set(path)
 
     def dropEvent(self, event):
-        paths = [u.toLocalFile() for u in event.mimeData().urls()]
-        if paths:
-            p = Path(paths[0])
-            self._set(str(p if p.is_dir() else p.parent))
+        try:
+            if not self.isEnabled():
+                event.ignore()
+                return
+            for path in _local_paths(event):
+                p = Path(path)
+                if _is_dir(path):
+                    self._set(path)
+                    event.acceptProposedAction()
+                    return
+                if _is_file(path):
+                    # ファイルが落とされたらその親フォルダーを保存先に。
+                    self._set(str(p.parent))
+                    event.acceptProposedAction()
+                    return
+            event.ignore()
+        except Exception:
+            traceback.print_exc()
+            event.ignore()
 
     def _set(self, path, manual=True, note=""):
+        if not path:
+            return
+        path = str(path)
         self._path = path
         self.manual = manual
         self.setText(f"保存場所: {path}")
         self.setToolTip(path)
-        self.setProperty("filled", True)
+        self.setProperty("filled", "true")
         self.style().unpolish(self)
         self.style().polish(self)
         self.fileChanged.emit(path)
@@ -217,14 +395,24 @@ class PipelineWorker(QObject):
 
     def run(self):
         try:
-            from .one_click import one_click_pipeline
+            one_click_pipeline = _import_sibling(
+                "one_click").one_click_pipeline
 
             def progress_cb(msg):
-                self.progress.emit(msg)
-                stripped = msg.strip()
+                # progress(None) 等でも生成自体を落とさない。
+                # ウィンドウが閉じられた後の emit 失敗も同様。
+                text = "" if msg is None else str(msg)
+                try:
+                    self.progress.emit(text)
+                except Exception:
+                    pass
+                stripped = text.strip()
                 for prefix, label in PHASE_MAP:
                     if stripped.startswith(prefix):
-                        self.phase.emit(label)
+                        try:
+                            self.phase.emit(label)
+                        except Exception:
+                            pass
                         return
 
             result = one_click_pipeline(
@@ -234,11 +422,17 @@ class PipelineWorker(QObject):
                 out_mp4=self.output,
                 config=self.config,
                 progress=progress_cb)
+            if not isinstance(result, dict):
+                result = {"output": self.output}
             self.finished.emit(result)
         except Exception as exc:
-            self.failed.emit(
-                f"{type(exc).__name__}: {exc}\n"
-                f"{traceback.format_exc()}")
+            try:
+                self.failed.emit(
+                    f"{type(exc).__name__}: {exc}\n"
+                    f"{traceback.format_exc()}")
+            except Exception:
+                # ここで落ちると UI が「生成中」のまま固まる。
+                traceback.print_exc()
 
 
 class AIStatusWorker(QObject):
@@ -246,28 +440,44 @@ class AIStatusWorker(QObject):
 
     def run(self):
         try:
-            from .ai_director import (
-                status, AI_DIRECTOR_ENABLED, AI_MODEL)
-            s = status()
-            s["enabled"] = AI_DIRECTOR_ENABLED
-            s["checked_model"] = AI_MODEL
+            ai_director = _import_sibling("ai_director")
+            s = ai_director.status()
+            if not isinstance(s, dict):
+                s = {"available": False}
+            else:
+                s = dict(s)
+            s["enabled"] = bool(
+                getattr(ai_director, "AI_DIRECTOR_ENABLED", True))
+            s["checked_model"] = str(
+                getattr(ai_director, "AI_MODEL", "?"))
             self.status.emit(s)
         except Exception as exc:
-            self.status.emit({
-                "available": False, "enabled": False,
-                "error": f"{type(exc).__name__}: {exc}"})
+            try:
+                self.status.emit({
+                    "available": False, "enabled": False,
+                    "error": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                traceback.print_exc()
 
 
 class ReplayDetectWorker(QObject):
     detected = Signal(dict)
 
     def run(self):
+        result = {"running": False, "rofl_path": None,
+                  "basis": None, "length": None}
         try:
-            from .replay_detect import detect_current_replay
-            self.detected.emit(detect_current_replay())
+            detect = _import_sibling(
+                "replay_detect").detect_current_replay
+            found = detect()
+            if isinstance(found, dict):
+                result = found
         except Exception:
-            self.detected.emit({"running": False, "rofl_path": None,
-                                "basis": None, "length": None})
+            pass
+        try:
+            self.detected.emit(result)
+        except Exception:
+            traceback.print_exc()
 
 
 class SimpleWindow(QMainWindow):
@@ -278,10 +488,17 @@ class SimpleWindow(QMainWindow):
         self.setStyleSheet(STYLESHEET)
         self._thread = None
         self._worker = None
+        self._checker = None
+        self._replay_worker = None
+        self._detecting_replay = False
+        self._ai_checking = False
+        self._ai_check_seq = 0
+        self._closing = False
+        self._is_generating = False
+        self._initial_log = ""
         self._build()
         self._refresh_ai()
         self._log_janetto_refs()
-        self._detecting_replay = False
         self._replay_timer = QTimer(self)
         self._replay_timer.timeout.connect(self._detect_replay)
         self._replay_timer.start(3000)
@@ -296,13 +513,15 @@ class SimpleWindow(QMainWindow):
         h = QHBoxLayout()
         title = QLabel("🎬 Montage Studio")
         title.setObjectName("header")
+        title.setTextFormat(Qt.PlainText)
         h.addWidget(title)
         h.addStretch(1)
         self.ai_badge = QLabel("AI: 確認中...")
         self.ai_badge.setObjectName("aiBadge")
         self.ai_badge.setProperty("state", "checking")
+        self.ai_badge.setTextFormat(Qt.PlainText)
         self.ai_badge.setCursor(Qt.PointingHandCursor)
-        self.ai_badge.mousePressEvent = lambda e: self._refresh_ai()
+        self.ai_badge.mousePressEvent = self._on_ai_badge_clicked
         h.addWidget(self.ai_badge)
         v.addLayout(h)
         self.replay_slot = FileSlot(
@@ -339,6 +558,7 @@ class SimpleWindow(QMainWindow):
         self.phase_label = QLabel("")
         self.phase_label.setObjectName("phaseLabel")
         self.phase_label.setAlignment(Qt.AlignCenter)
+        self.phase_label.setTextFormat(Qt.PlainText)
         self.phase_label.setVisible(False)
         v.addWidget(self.phase_label)
         opts = QHBoxLayout()
@@ -351,55 +571,127 @@ class SimpleWindow(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(120)
         self.log.setVisible(False)
+        # 進捗が大量に出てもメモリと描画で固まらないよう上限を付ける。
+        try:
+            self.log.document().setMaximumBlockCount(2000)
+        except Exception:
+            pass
         v.addWidget(self.log)
 
+    # --- 状態ヘルパー -------------------------------------------------
+    def _generating(self):
+        # スレッドの is_alive() で判定しない: finished シグナルを
+        # 受けた時点ではワーカースレッドがまだ終了処理中で、
+        # 生成ボタンが無効のまま戻らなくなる競合がある。
+        return self._is_generating
+
+    def _set_inputs_enabled(self, enabled):
+        for widget in (self.replay_slot, self.recording_slot,
+                       self.save_slot, self.music_slot,
+                       self.replayonly_check):
+            widget.setEnabled(enabled)
+
+    def _append_log(self, msg):
+        # append() は HTML として解釈するので、パスに < > & が
+        # 入ると表示が欠ける。プレーンテキストで足す。
+        self.log.appendPlainText("" if msg is None else str(msg))
+        sb = self.log.verticalScrollBar()
+        if sb is not None:
+            sb.setValue(sb.maximum())
+
+    # --- リプレイ自動検出 ---------------------------------------------
     def _detect_replay(self):
         # 手動で選んだリプレイは上書きしない。生成中も触らない。
-        if self.replay_slot.manual or self._detecting_replay:
-            return
-        if self._thread and self._thread.is_alive():
-            return
-        self._detecting_replay = True
-        worker = ReplayDetectWorker()
-        worker.detected.connect(self._on_replay_detected)
-        threading.Thread(target=worker.run, daemon=True).start()
-        self._replay_worker = worker
+        try:
+            if (self._closing or self.replay_slot.manual
+                    or self._detecting_replay or self._generating()):
+                return
+            self._detecting_replay = True
+            worker = ReplayDetectWorker()
+            worker.detected.connect(self._on_replay_detected)
+            self._replay_worker = worker
+            threading.Thread(target=worker.run, daemon=True).start()
+        except Exception:
+            self._detecting_replay = False
+            traceback.print_exc()
 
     def _on_replay_detected(self, result):
+        # スロット内例外は PyQt5 ではアプリごと落ちる。必ず握る。
         self._detecting_replay = False
-        if self.replay_slot.manual:
-            return
-        if not result.get("running"):
-            return
-        rofl = result.get("rofl_path")
-        if rofl and rofl != self.replay_slot.path():
-            self.replay_slot._set(rofl, manual=False,
-                                  note="再生中を自動検出")
-            self._update_state()
-        elif not rofl and not self.replay_slot.path():
-            self.replay_slot.setText(
-                "🎮 リプレイ再生中（.rofl が見つかりません。"
-                "ドロップしてください）")
+        try:
+            if self._closing or self.replay_slot.manual:
+                return
+            if not isinstance(result, dict) or not result.get("running"):
+                # 再生が終わったら「再生中」表示だけ元に戻す
+                # (自動検出済みパスは生成に使うので残す)。
+                if not self.replay_slot.path():
+                    self.replay_slot.setText(
+                        self.replay_slot._placeholder)
+                return
+            rofl = result.get("rofl_path")
+            if rofl and _is_file(rofl):
+                if rofl != self.replay_slot.path():
+                    self.replay_slot._set(
+                        rofl, manual=False, note="再生中を自動検出")
+                    self._update_state()
+            elif not rofl and not self.replay_slot.path():
+                self.replay_slot.setText(
+                    "🎮 リプレイ再生中（.rofl が見つかりません。"
+                    "ドロップしてください）")
+        except Exception:
+            traceback.print_exc()
+
+    # --- AI 状態 --------------------------------------------------------
+    def _on_ai_badge_clicked(self, event):
+        try:
+            if event.button() == Qt.LeftButton:
+                self._refresh_ai()
+        except Exception:
+            traceback.print_exc()
 
     def _refresh_ai(self):
-        self.ai_badge.setText("AI: 確認中...")
-        self.ai_badge.setProperty("state", "checking")
-        self._repolish(self.ai_badge)
-        checker = AIStatusWorker()
-        checker.status.connect(self._on_ai_status)
-        threading.Thread(target=checker.run, daemon=True).start()
-        self._checker = checker
+        # 連打で確認スレッドを積み上げない。古い結果で
+        # 新しい表示を上書きしないよう世代番号を持つ。
+        try:
+            if self._closing or self._ai_checking:
+                return
+            self._ai_checking = True
+            self._ai_check_seq += 1
+            seq = self._ai_check_seq
+            self.ai_badge.setText("AI: 確認中...")
+            self.ai_badge.setProperty("state", "checking")
+            self._repolish(self.ai_badge)
+            checker = AIStatusWorker()
+            checker.status.connect(
+                lambda s, seq=seq: self._on_ai_status(s, seq))
+            self._checker = checker
+            threading.Thread(target=checker.run, daemon=True).start()
+        except Exception:
+            self._ai_checking = False
+            traceback.print_exc()
 
     def _log_janetto_refs(self):
         try:
-            from .janetto_refs import status as ref_status
+            ref_status = _import_sibling("janetto_refs").status
             s = ref_status()
-            if s["ready"]:
-                cats = s["categories"]
-                total = sum(cats.values())
+            if not isinstance(s, dict):
+                s = {}
+            if s.get("ready"):
+                cats = s.get("categories")
+                if not isinstance(cats, dict):
+                    cats = {}
+                total = 0
+                parts = []
+                for key, value in cats.items():
+                    try:
+                        count = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                    total += count
+                    parts.append(f"{key}:{count}")
                 self._initial_log = (
                     f"📚 janetto参照: {total}フレーム "
-                    f"({', '.join(f'{k}:{v}' for k, v in cats.items())})")
+                    f"({', '.join(parts)})")
             else:
                 self._initial_log = (
                     "📚 janetto参照: 未構築 "
@@ -408,19 +700,30 @@ class SimpleWindow(QMainWindow):
         except Exception:
             self._initial_log = ""
 
-    def _on_ai_status(self, s):
-        if not s.get("enabled", True):
-            self.ai_badge.setText("AI: 無効化")
-            self.ai_badge.setProperty("state", "disabled")
-        elif s.get("available"):
-            self.ai_badge.setText(
-                f"AI: {s.get('checked_model', '?')} ✓")
-            self.ai_badge.setProperty("state", "ready")
-        else:
-            self.ai_badge.setText(
-                f"AI: {s.get('checked_model', '?')} 未接続")
-            self.ai_badge.setProperty("state", "not_ready")
-        self._repolish(self.ai_badge)
+    def _on_ai_status(self, s, seq=None):
+        try:
+            if seq is not None and seq != self._ai_check_seq:
+                return
+            self._ai_checking = False
+            if self._closing:
+                return
+            if not isinstance(s, dict):
+                s = {}
+            if not s.get("enabled", True):
+                self.ai_badge.setText("AI: 無効化")
+                self.ai_badge.setProperty("state", "disabled")
+            elif s.get("available"):
+                self.ai_badge.setText(
+                    f"AI: {s.get('checked_model', '?')} ✓")
+                self.ai_badge.setProperty("state", "ready")
+            else:
+                self.ai_badge.setText(
+                    f"AI: {s.get('checked_model', '?')} 未接続")
+                self.ai_badge.setProperty("state", "not_ready")
+            self._repolish(self.ai_badge)
+        except Exception:
+            self._ai_checking = False
+            traceback.print_exc()
 
     def _repolish(self, w):
         w.style().unpolish(w)
@@ -429,20 +732,79 @@ class SimpleWindow(QMainWindow):
     def _on_music(self, path):
         self._update_state()
 
-    def _update_state(self):
-        has_music = bool(self.music_slot.path())
-        has_video = bool(self.replay_slot.path()
-                         or self.recording_slot.path())
-        self.generate_btn.setEnabled(has_music and has_video)
+    def _update_state(self, *_args):
+        try:
+            # 生成中にファイル変更で生成ボタンが復活しないようにする。
+            if self._generating():
+                self.generate_btn.setEnabled(False)
+                return
+            has_music = bool(self.music_slot.path())
+            has_video = bool(self.replay_slot.path()
+                             or self.recording_slot.path())
+            self.generate_btn.setEnabled(has_music and has_video)
+        except Exception:
+            traceback.print_exc()
 
-    def _generate(self):
-        if self._thread and self._thread.is_alive():
+    # --- 生成 -----------------------------------------------------------
+    def _generate(self, *_args):
+        try:
+            self._generate_inner()
+        except Exception:
+            # ここで落ちると生成ボタン無効のまま固まる/PyQt5では終了。
+            traceback.print_exc()
+            if not self._generating():
+                self._is_generating = False
+                self._set_inputs_enabled(True)
+                self.generate_btn.setText("▶ 生成する")
+                self.progress.setVisible(False)
+                self._update_state()
+            if not self._closing:
+                _show_message(
+                    self, QMessageBox.Critical, "失敗",
+                    "生成を開始できませんでした。\n"
+                    + traceback.format_exc()[-1500:])
+
+    def _generate_inner(self):
+        if self._closing or self._generating():
             return
         music = self.music_slot.path()
         replay = self.replay_slot.path() or None
         recording = self.recording_slot.path() or None
-        save_dir = Path(self.save_slot.path() or Path(music).parent)
-        save_dir.mkdir(parents=True, exist_ok=True)
+        if not music or not (replay or recording):
+            self._update_state()
+            return
+        # 選択後に移動・削除されたファイルを先に知らせる
+        # (パイプライン側の英語エラーより分かりやすく)。
+        missing = [p for p in (music, replay, recording)
+                   if p and not _is_file(p)]
+        if missing:
+            _show_message(
+                self, QMessageBox.Warning, "ファイルが見つかりません",
+                "次のファイルが見つかりません。"
+                "選び直してください:\n" + "\n".join(missing))
+            return
+        save_value = self.save_slot.path()
+        if save_value and not _is_dir(save_value):
+            _show_message(
+                self, QMessageBox.Warning, "保存場所が見つかりません",
+                "保存場所のフォルダーが見つかりません。"
+                "選び直してください:\n" + save_value)
+            return
+        try:
+            save_dir = (Path(save_value) if save_value
+                        else Path(music).parent)
+            save_dir.mkdir(parents=True, exist_ok=True)
+            if not save_dir.is_dir():
+                raise NotADirectoryError(str(save_dir))
+            # 相対パス (音楽がファイル名だけ等) でも出力先を固定する。
+            save_dir = save_dir.absolute()
+        except (OSError, ValueError) as exc:
+            _show_message(
+                self, QMessageBox.Warning, "保存場所を使えません",
+                "保存場所を作成・使用できませんでした:\n"
+                f"{save_value or Path(music).parent}\n"
+                f"{type(exc).__name__}: {exc}")
+            return
         output_path = save_dir / "montage.mp4"
         n = 2
         while output_path.exists():
@@ -453,6 +815,7 @@ class SimpleWindow(QMainWindow):
             "replayonly_mode":
                 self.replayonly_check.isChecked(),
         }
+        self._set_inputs_enabled(False)
         self.generate_btn.setEnabled(False)
         self.generate_btn.setText("生成中...")
         self.progress.setVisible(True)
@@ -460,63 +823,174 @@ class SimpleWindow(QMainWindow):
         self.phase_label.setText("🚀 開始準備中...")
         self.log.setVisible(True)
         self.log.clear()
-        if getattr(self, "_initial_log", ""):
-            self.log.append(self._initial_log)
+        if self._initial_log:
+            self._append_log(self._initial_log)
         self._worker = PipelineWorker(
             replay, recording, music, output, config)
         self._worker.progress.connect(self._on_progress)
         self._worker.phase.connect(self._on_phase)
         self._worker.finished.connect(self._on_finished)
         self._worker.failed.connect(self._on_failed)
+        self._is_generating = True
         self._thread = threading.Thread(
             target=self._worker.run, daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except Exception:
+            self._is_generating = False
+            raise
 
     def _on_progress(self, msg):
-        self.log.append(msg)
-        sb = self.log.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        try:
+            if not self._closing:
+                self._append_log(msg)
+        except Exception:
+            traceback.print_exc()
 
     def _on_phase(self, phase):
-        self.phase_label.setText(phase)
+        try:
+            if not self._closing:
+                self.phase_label.setText(
+                    "" if phase is None else str(phase))
+        except Exception:
+            traceback.print_exc()
+
+    def _finish_ui(self, phase_text):
+        self.progress.setVisible(False)
+        self.phase_label.setText(phase_text)
+        self._set_inputs_enabled(True)
+        self.generate_btn.setText("▶ 生成する")
+        self._update_state()
 
     def _on_finished(self, result):
-        self.progress.setVisible(False)
-        self.phase_label.setText("✅ 完了")
-        self.generate_btn.setEnabled(True)
-        self.generate_btn.setText("▶ 生成する")
-        ai = result.get("ai_director") or {}
-        timings = result.get("timings") or {}
-        self.log.append("")
-        self.log.append(f"✅ 完了: {result.get('output')}")
-        if ai.get("enabled"):
-            self.log.append(
-                f"🤖 AI: {ai.get('model')} "
-                f"({ai.get('applied_fields', 0)} fields)")
-        self.log.append(
-            f"⏱ 合計 {timings.get('total', '?')}s")
-        QMessageBox.information(
-            self, "完了",
-            f"書き出し完了:\n{result.get('output')}")
+        self._is_generating = False
+        try:
+            if self._closing:
+                return
+            if not isinstance(result, dict):
+                result = {}
+            self._finish_ui("✅ 完了")
+            ai = result.get("ai_director")
+            if not isinstance(ai, dict):
+                ai = {}
+            timings = result.get("timings")
+            if not isinstance(timings, dict):
+                timings = {}
+            self._append_log("")
+            self._append_log(f"✅ 完了: {result.get('output')}")
+            if ai.get("enabled"):
+                self._append_log(
+                    f"🤖 AI: {ai.get('model')} "
+                    f"({ai.get('applied_fields', 0)} fields)")
+            self._append_log(
+                f"⏱ 合計 {timings.get('total', '?')}s")
+            _show_message(
+                self, QMessageBox.Information, "完了",
+                f"書き出し完了:\n{result.get('output')}")
+        except Exception:
+            traceback.print_exc()
+            try:
+                self._finish_ui("✅ 完了")
+            except Exception:
+                pass
 
     def _on_failed(self, msg):
-        self.progress.setVisible(False)
-        self.phase_label.setText("❌ 失敗")
-        self.generate_btn.setEnabled(True)
-        self.generate_btn.setText("▶ 生成する")
-        self.log.append("")
-        self.log.append(f"❌ {msg}")
-        QMessageBox.critical(self, "失敗", msg)
+        self._is_generating = False
+        try:
+            if self._closing:
+                return
+            text = "" if msg is None else str(msg)
+            self._finish_ui("❌ 失敗")
+            self._append_log("")
+            self._append_log(f"❌ {text}")
+            # 全 traceback を出すと画面からはみ出して読めない。
+            # 全文はログ欄に残し、ダイアログは末尾だけにする。
+            shown = text if len(text) <= 1500 else "…\n" + text[-1500:]
+            _show_message(self, QMessageBox.Critical, "失敗", shown)
+        except Exception:
+            traceback.print_exc()
+            try:
+                self._finish_ui("❌ 失敗")
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        try:
+            if self._generating() or (
+                    self._thread is not None
+                    and self._thread.is_alive()):
+                if not _ask_yes_no(
+                        self, "生成中です",
+                        "生成中です。閉じると生成は中断され、"
+                        "書きかけのファイルが残ることがあります。\n"
+                        "閉じますか？"):
+                    event.ignore()
+                    return
+            self._closing = True
+            timer = getattr(self, "_replay_timer", None)
+            if timer is not None:
+                timer.stop()
+            event.accept()
+        except Exception:
+            traceback.print_exc()
+            event.accept()
+
+
+def _acquire_single_instance_lock():
+    """二重起動防止。取れなければ None、判定不能なら True を返す。
+
+    2つ同時に生成すると同じ montage.mp4 を取り合うため。
+    ロックファイルは一時フォルダーに置く (アプリフォルダーが
+    読み取り専用でも起動できるように)。
+    """
+    if QLockFile is None:
+        return True
+    try:
+        lock = QLockFile(str(
+            Path(tempfile.gettempdir())
+            / "montage_studio_one_click.lock"))
+        if lock.tryLock(100):
+            return lock
+        return None
+    except Exception:
+        return True
 
 
 def main():
     _ensure_utf8_stdio()
+    if _QT_BINDING == "PyQt5":
+        # PyQt5 は高DPI対応を QApplication 作成前に宣言しないと
+        # 高DPI画面でぼやける/小さくなる。PySide6 (Qt6) は既定で有効。
+        try:
+            QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+            QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        except Exception:
+            pass
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    try:
+        app.setStyle("Fusion")
+    except Exception:
+        pass
+    lock = _acquire_single_instance_lock()
+    if lock is None:
+        _show_message(
+            None, QMessageBox.Information, "Montage Studio",
+            "Montage Studio は既に起動しています。")
+        return 0
+    # ロックはプロセス終了まで保持する (参照を落とすと解放される)。
+    app._montage_lock = lock
     w = SimpleWindow()
     w.show()
-    sys.exit(app.exec() if hasattr(app, "exec") else app.exec_())
+    exec_fn = getattr(app, "exec", None) or app.exec_
+    return exec_fn()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except Exception:
+        # コンソール (START.bat のログ) に必ず理由を残す。
+        traceback.print_exc()
+        raise

@@ -17,10 +17,27 @@ Run in Google Colab:
 #
 # def load_dataset(jsonl_path):
 #     rows = []
+#     # errors="replace": a caption file saved on Japanese
+#     # Windows may not be clean UTF-8; skip broken rows
+#     # (blank line, bad JSON, missing caption/prompt/image)
+#     # instead of aborting the whole training run.
 #     for line in Path(jsonl_path).read_text(
-#             encoding="utf-8").splitlines():
-#         r = json.loads(line)
-#         if not r.get("caption"):
+#             encoding="utf-8",
+#             errors="replace").splitlines():
+#         if not line.strip():
+#             continue
+#         try:
+#             r = json.loads(line)
+#         except ValueError:
+#             continue
+#         if not isinstance(r, dict) or not r.get("caption") \
+#                 or not r.get("prompt") or not r.get("image"):
+#             continue
+#         if not Path(r["image"]).is_file():
+#             continue
+#         try:
+#             image = Image.open(r["image"]).convert("RGB")
+#         except Exception:
 #             continue
 #         rows.append({
 #             "messages": [
@@ -31,8 +48,12 @@ Run in Google Colab:
 #                 {"role": "assistant",
 #                  "content": r["caption"]},
 #             ],
-#             "images": [Image.open(r["image"]).convert("RGB")],
+#             "images": [image],
 #         })
+#     if not rows:
+#         raise SystemExit(
+#             "No usable rows: fill captions in "
+#             "janetto_captions.jsonl and upload janetto_frames/")
 #     return rows
 #
 # model, tokenizer = FastVisionModel.from_pretrained(

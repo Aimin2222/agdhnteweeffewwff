@@ -3,17 +3,47 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import urllib.error
 import urllib.request
 from pathlib import Path
 
+def _env_int(name, default, lo, hi):
+    """Int env var that can never crash import (bad/empty value)
+    and is clamped so urlopen never gets a non-positive timeout."""
+    try:
+        value = int(os.environ.get(name, "").strip())
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, value))
+
+
 AI_DIRECTOR_ENABLED = os.environ.get(
-    "MONTAGE_AI_DIRECTOR", "1").strip() not in ("0", "false", "no")
-AI_MODEL = os.environ.get("MONTAGE_AI_MODEL", "qwen3:4b")
-OLLAMA_URL = os.environ.get(
-    "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434")
-AI_TIMEOUT = int(os.environ.get("MONTAGE_AI_TIMEOUT", "45"))
+    "MONTAGE_AI_DIRECTOR", "1").strip().lower() not in (
+        "0", "false", "no", "off")
+AI_MODEL = os.environ.get(
+    "MONTAGE_AI_MODEL", "").strip() or "qwen3:4b"
+OLLAMA_URL = (os.environ.get(
+    "MONTAGE_OLLAMA_URL", "").strip().rstrip("/")
+    or "http://127.0.0.1:11434")
+AI_TIMEOUT = _env_int("MONTAGE_AI_TIMEOUT", 45, 1, 3600)
+
+
+def _finite(value, default):
+    if isinstance(value, bool):
+        return default
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
+def _is_number(value):
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value))
 
 VALID_TIERS = ("quiet", "medium", "hot")
 VALID_LUTS = ("warm", "greencut", "sun")
@@ -47,50 +77,79 @@ JANETTO_STYLE_DOC = """\
 
 def _cache_dir():
     p = Path.home() / ".cache" / "montage_studio" / "ai_director"
-    p.mkdir(parents=True, exist_ok=True)
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass  # cache is best-effort; reads/writes handle failure
     return p
 
 
 def _cache_key(shot_plan):
-    payload = json.dumps(shot_plan, sort_keys=True,
-                         ensure_ascii=False, default=str)
-    return hashlib.sha256(payload.encode()).hexdigest()[:16]
+    try:
+        payload = json.dumps(shot_plan, sort_keys=True,
+                             ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        # Circular refs / exotic keys: cache simply misses.
+        payload = repr(type(shot_plan))
+    return hashlib.sha256(
+        payload.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _cache_get(key):
     p = _cache_dir() / f"{key}.json"
-    if p.is_file():
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            return None
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
     return None
 
 
 def _cache_set(key, data):
-    p = _cache_dir() / f"{key}.json"
-    p.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                 encoding="utf-8")
+    # Best-effort: a failed cache write (read-only home, full
+    # disk, Japanese path issue) must not discard a good AI
+    # result that was already obtained.
+    try:
+        p = _cache_dir() / f"{key}.json"
+        p.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _summarize_energy(curve, buckets=10):
-    if not curve:
+    try:
+        buckets = max(1, int(buckets))
+    except (TypeError, ValueError):
+        buckets = 10
+    if not isinstance(curve, (list, tuple)) or not curve:
         return [0.5] * buckets
-    step = max(1, len(curve) // buckets)
+    values = [_finite(v, 0.5) for v in curve]
+    step = max(1, len(values) // buckets)
     out = []
     for i in range(buckets):
-        seg = curve[i * step:(i + 1) * step]
-        out.append(round(sum(seg) / max(1, len(seg)), 2))
+        seg = values[i * step:(i + 1) * step]
+        out.append(round(sum(seg) / max(1, len(seg)), 2)
+                   if seg else 0.5)
     return out
 
 
 def _build_prompt(shot_plan):
-    music = shot_plan.get("music") or {}
-    shots = shot_plan.get("shots") or []
+    if not isinstance(shot_plan, dict):
+        shot_plan = {}
+    music = shot_plan.get("music")
+    if not isinstance(music, dict):
+        music = {}
+    shots = shot_plan.get("shots")
+    if not isinstance(shots, list):
+        shots = []
     energy_summary = _summarize_energy(
         music.get("energy_curve") or [])
-    mux_dur = music.get("duration", 30.0)
-    mux_rel = (music.get("climax_t", 0) / max(mux_dur, 1e-6))
+    mux_dur = max(0.0, _finite(music.get("duration"), 30.0))
+    climax_t = _finite(music.get("climax_t"), 0.0)
+    mux_rel = climax_t / max(mux_dur, 1e-6)
     try:
         from .camera_presets import (
             preset_menu_text, get_preset_names)
@@ -105,20 +164,23 @@ def _build_prompt(shot_plan):
         "以下のショット計画に対し、各ショットの演出をJSONで返してください。",
         "",
         "# 音楽",
-        f"- BPM: {music.get('bpm', 120):.0f}",
-        f"- クライマックス時刻: {music.get('climax_t', 0):.1f}秒"
+        f"- BPM: {_finite(music.get('bpm'), 120.0):.0f}",
+        f"- クライマックス時刻: {climax_t:.1f}秒"
         f" (全{mux_dur:.1f}秒の{mux_rel:.0%})",
         f"- エネルギー曲線(10区間): {energy_summary}",
         "",
         "# ショット一覧",
     ]
     for s in shots:
+        if not isinstance(s, dict):
+            continue
         lines.append(
-            f"- {s['shot_id']}: kill@{s.get('anchor_time', 0):.2f}s, "
+            f"- {s.get('shot_id', '?')}: "
+            f"kill@{_finite(s.get('anchor_time'), 0.0):.2f}s, "
             f"skillshot={s.get('skillshot', False)}, "
             f"multi_kill={s.get('multi_kill_count', 1)}, "
             f"finale={s.get('is_finale', False)}, "
-            f"duration={s.get('output_end', 0) - s.get('output_start', 0):.1f}s")
+            f"duration={_finite(s.get('output_end'), 0.0) - _finite(s.get('output_start'), 0.0):.1f}s")
     lines += [
         "",
         "# カメラプリセット",
@@ -180,12 +242,22 @@ def _post_ollama(payload, url, timeout):
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
         method="POST")
+    timeout = max(1.0, _finite(timeout, AI_TIMEOUT))
     with urllib.request.urlopen(req, timeout=timeout) as r:
         body = json.loads(r.read())
-    return json.loads(body.get("response", "{}"))
+    if not isinstance(body, dict):
+        raise ValueError(f"ollama body not a dict: {type(body)}")
+    response = body.get("response", "{}")
+    if isinstance(response, dict):
+        return response
+    if not isinstance(response, str) or not response.strip():
+        raise ValueError("ollama response is empty/not text")
+    return json.loads(response)
 
 
 def _ask_ollama(prompt, model, url, timeout):
+    model = str(model or AI_MODEL)
+    url = str(url or OLLAMA_URL).rstrip("/")
     payload = {
         "model": model,
         "prompt": prompt,
@@ -205,17 +277,32 @@ def _ask_ollama(prompt, model, url, timeout):
 
 
 def _validate_and_apply(shot_plan, ai_result):
+    if not isinstance(shot_plan, dict):
+        return shot_plan
+    if not isinstance(ai_result, dict):
+        ai_result = {}
     try:
         from .camera_presets import CAMERA_PRESETS
         valid_presets = set(CAMERA_PRESETS.keys())
     except ImportError:
         valid_presets = set()
+    ai_shots = ai_result.get("shots")
     by_id = {row.get("shot_id"): row
-             for row in (ai_result.get("shots") or [])
-             if isinstance(row, dict)}
+             for row in (ai_shots if isinstance(ai_shots, list)
+                         else [])
+             if isinstance(row, dict)
+             and isinstance(row.get("shot_id"), (str, int))}
     applied, skipped = 0, 0
-    for shot in shot_plan.get("shots") or []:
-        ai = by_id.get(shot["shot_id"])
+    plan_shots = shot_plan.get("shots")
+    for shot in (plan_shots if isinstance(plan_shots, list)
+                 else []):
+        if not isinstance(shot, dict) or "shot_id" not in shot:
+            skipped += 1
+            continue
+        try:
+            ai = by_id.get(shot["shot_id"])
+        except TypeError:  # unhashable shot_id
+            ai = None
         if not ai:
             skipped += 1
             continue
@@ -226,7 +313,7 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_lut"] = ai["lut"]
             applied += 1
         preset = ai.get("camera_preset")
-        if preset in valid_presets:
+        if isinstance(preset, str) and preset in valid_presets:
             shot["ai_camera_preset"] = preset
             if isinstance(shot.get("camera"), dict):
                 shot["camera"]["style"] = preset
@@ -239,23 +326,29 @@ def _validate_and_apply(shot_plan, ai_result):
                     shot["camera"]["style"] = mapped
                 applied += 1
         cd = ai.get("camera_distance_mult")
-        if isinstance(cd, (int, float)) and not isinstance(cd, bool):
+        if _is_number(cd):
             shot["ai_camera_distance_mult"] = round(
                 max(0.75, min(1.35, cd)), 3)
             applied += 1
         ps = ai.get("punch_strength")
-        if isinstance(ps, (int, float)) and not isinstance(ps, bool):
+        if _is_number(ps):
             shot["ai_punch"] = round(max(0.04, min(0.30, ps)), 3)
             applied += 1
         if ai.get("transition_in") in VALID_TRANSITIONS:
             shot["ai_transition"] = ai["transition_in"]
             applied += 1
         slow = ai.get("speed_ramp_slow")
-        if isinstance(slow, (int, float)) and not isinstance(slow, bool):
+        if _is_number(slow):
             slow = max(0.35, min(0.85, slow))
-            ramp = shot.setdefault("speed_ramp", {})
-            segs = ramp.setdefault("segments", [])
-            if len(segs) >= 2:
+            ramp = shot.get("speed_ramp")
+            if not isinstance(ramp, dict):
+                ramp = {}
+                shot["speed_ramp"] = ramp
+            segs = ramp.get("segments")
+            if not isinstance(segs, list):
+                segs = []
+                ramp["segments"] = segs
+            if len(segs) >= 2 and isinstance(segs[1], dict):
                 segs[1]["speed"] = round(slow, 3)
                 applied += 1
         txt = ai.get("text")
@@ -263,7 +356,7 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_text"] = txt.strip()[:16]
             applied += 1
         ca = ai.get("rgbashift")
-        if isinstance(ca, (int, float)) and not isinstance(ca, bool):
+        if _is_number(ca):
             shot["ai_rgbashift"] = int(max(0, min(20, ca)))
             applied += 1
         vg = ai.get("vignette")
@@ -271,7 +364,7 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_vignette"] = vg
             applied += 1
         gr = ai.get("grain")
-        if isinstance(gr, (int, float)) and not isinstance(gr, bool):
+        if _is_number(gr):
             shot["ai_grain"] = int(max(0, min(8, gr)))
             applied += 1
         sc = ai.get("skillshot_color")
@@ -279,22 +372,25 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_skillshot_color"] = sc
             applied += 1
         bo = ai.get("bloom_opacity")
-        if isinstance(bo, (int, float)) and not isinstance(bo, bool):
+        if _is_number(bo):
             shot["ai_bloom_opacity"] = round(
                 max(0.05, min(0.40, bo)), 3)
             applied += 1
         sh = ai.get("shake")
-        if isinstance(sh, (int, float)) and not isinstance(sh, bool):
+        if _is_number(sh):
             shot["ai_shake"] = round(max(0.0, min(2.0, sh)), 2)
             applied += 1
         fb = ai.get("flash_brightness")
-        if isinstance(fb, (int, float)) and not isinstance(fb, bool):
+        if _is_number(fb):
             shot["ai_flash_brightness"] = round(
                 max(0.30, min(0.65, fb)), 3)
             applied += 1
         if ai.get("reason"):
-            shot.setdefault("ai_reasons", []).append(
-                str(ai["reason"])[:200])
+            reasons = shot.get("ai_reasons")
+            if not isinstance(reasons, list):
+                reasons = []
+                shot["ai_reasons"] = reasons
+            reasons.append(str(ai["reason"])[:200])
     shot_plan["ai_director"] = {
         "enabled": True,
         "model": AI_MODEL,
@@ -306,6 +402,12 @@ def _validate_and_apply(shot_plan, ai_result):
 
 
 def apply_ai_director(shot_plan, cfg, progress=print):
+    if not callable(progress):
+        progress = print
+    if not isinstance(shot_plan, dict):
+        return shot_plan
+    if not isinstance(cfg, dict):
+        cfg = {}
     if not AI_DIRECTOR_ENABLED:
         progress("  [AI] disabled (MONTAGE_AI_DIRECTOR=0)")
         shot_plan["ai_director"] = {
@@ -316,19 +418,20 @@ def apply_ai_director(shot_plan, cfg, progress=print):
         shot_plan["ai_director"] = {
             "enabled": False, "reason": "config_disabled"}
         return shot_plan
-    key = _cache_key(shot_plan)
-    cached = _cache_get(key)
-    if cached:
-        progress(f"  [AI] cache hit (key={key})")
-        return _validate_and_apply(shot_plan, cached)
-    prompt = _build_prompt(shot_plan)
-    progress(f"  [AI] asking {AI_MODEL} at {OLLAMA_URL}...")
     try:
+        key = _cache_key(shot_plan)
+        cached = _cache_get(key)
+        if cached:
+            progress(f"  [AI] cache hit (key={key})")
+            return _validate_and_apply(shot_plan, cached)
+        prompt = _build_prompt(shot_plan)
+        progress(f"  [AI] asking {AI_MODEL} at {OLLAMA_URL}...")
         ai_result = _ask_ollama(
             prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT)
         if not isinstance(ai_result, dict):
             raise ValueError(f"not a dict: {type(ai_result)}")
-        n = len(ai_result.get("shots") or [])
+        ai_shots = ai_result.get("shots")
+        n = len(ai_shots) if isinstance(ai_shots, list) else 0
         progress(f"  [AI] response ok ({n} shots, "
                  f"mood={ai_result.get('mood')})")
         _cache_set(key, ai_result)
@@ -350,7 +453,13 @@ def status():
         req = urllib.request.Request(f"{OLLAMA_URL}/api/tags")
         with urllib.request.urlopen(req, timeout=2) as r:
             tags = json.loads(r.read())
-        models = [m.get("name", "") for m in tags.get("models", [])]
+        raw_models = (tags.get("models")
+                      if isinstance(tags, dict) else None)
+        models = [m["name"] for m in
+                  (raw_models if isinstance(raw_models, list)
+                   else [])
+                  if isinstance(m, dict)
+                  and isinstance(m.get("name"), str)]
         has_model = any(m.startswith(AI_MODEL.split(":")[0])
                         for m in models)
         return {"available": has_model, "url": OLLAMA_URL,
