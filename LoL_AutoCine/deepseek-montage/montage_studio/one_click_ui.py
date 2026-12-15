@@ -7,13 +7,13 @@ import traceback
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import Qt, QObject, Signal
+    from PySide6.QtCore import Qt, QObject, Signal, QTimer
     from PySide6.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QLabel, QPushButton, QProgressBar, QTextEdit, QMessageBox,
         QFileDialog, QCheckBox)
 except ImportError:
-    from PyQt5.QtCore import Qt, QObject, pyqtSignal as Signal
+    from PyQt5.QtCore import Qt, QObject, pyqtSignal as Signal, QTimer
     from PyQt5.QtWidgets import (
         QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
         QLabel, QPushButton, QProgressBar, QTextEdit, QMessageBox,
@@ -22,67 +22,67 @@ except ImportError:
 
 STYLESHEET = """
 QMainWindow, QWidget {
-    background-color: #0a0e1a; color: #e8e0d0;
+    background-color: #f0f0f0; color: #000000;
     font-family: "Yu Gothic UI", "Segoe UI", sans-serif;
     font-size: 14px;
 }
 QLabel#header {
-    color: #c8aa6e; font-size: 22px; font-weight: 700;
+    color: #000000; font-size: 22px; font-weight: 700;
     padding: 8px 4px;
 }
 QLabel#fileDisplay {
-    color: #4a5568; padding: 10px;
-    background-color: #131a2b;
-    border: 1px solid #1e2a44; border-radius: 6px;
+    color: #666666; padding: 10px;
+    background-color: #ffffff;
+    border: 1px solid #c0c0c0; border-radius: 6px;
 }
 QLabel#fileDisplay[filled="true"] {
-    color: #f0e6d2; border-color: #c8aa6e;
+    color: #000000; border-color: #2f6fb2;
 }
 QPushButton#generateButton {
-    background-color: #c8aa6e; color: #0a0e1a;
+    background-color: #f0f0f0; color: #000000;
     font-size: 16px; font-weight: 700;
-    padding: 14px 32px; border: none;
+    padding: 14px 32px; border: 1px solid #adadad;
     border-radius: 6px;
 }
-QPushButton#generateButton:hover { background-color: #f0e6d2; }
+QPushButton#generateButton:hover { background-color: #e5f1fb; }
 QPushButton#generateButton:disabled {
-    background-color: #4a5568; color: #a8b0c0;
+    background-color: #f0f0f0; color: #a0a0a0;
 }
 QLabel#aiBadge {
     border-radius: 12px; padding: 4px 12px;
     font-size: 11px; font-weight: 600;
 }
 QLabel#aiBadge[state="ready"] {
-    color: #00b87a; background-color: #0a2a1a;
-    border: 1px solid #00b87a;
+    color: #137333; background-color: #e6f4ea;
+    border: 1px solid #137333;
 }
 QLabel#aiBadge[state="not_ready"] {
-    color: #f4a261; background-color: #2a1a0a;
-    border: 1px solid #f4a261;
+    color: #b06000; background-color: #fef7e0;
+    border: 1px solid #b06000;
 }
 QLabel#aiBadge[state="disabled"],
 QLabel#aiBadge[state="checking"] {
-    color: #8a94a8; background-color: #131a2b;
-    border: 1px solid #4a5568;
+    color: #666666; background-color: #ffffff;
+    border: 1px solid #c0c0c0;
 }
 QProgressBar {
-    background-color: #131a2b; border: 1px solid #1e2a44;
+    background-color: #ffffff; border: 1px solid #c0c0c0;
     border-radius: 4px; text-align: center;
-    color: #e8e0d0; height: 20px; font-size: 11px;
+    color: #000000; height: 20px; font-size: 11px;
 }
 QProgressBar::chunk {
-    background-color: #c8aa6e; border-radius: 3px;
+    background-color: #2f6fb2; border-radius: 3px;
 }
 QLabel#phaseLabel {
-    color: #c8aa6e; font-size: 13px; padding: 4px;
+    color: #000000; font-size: 13px; padding: 4px;
 }
 QTextEdit {
-    background-color: #131a2b; border: 1px solid #1e2a44;
-    border-radius: 4px; color: #c8c0b0;
+    background-color: #ffffff; border: 1px solid #c0c0c0;
+    border-radius: 4px; color: #000000;
     font-family: "Consolas", monospace; font-size: 10px;
     padding: 6px;
 }
-QCheckBox { color: #8a94a8; font-size: 11px; }
+QCheckBox { color: #000000; font-size: 11px; }
 """
 
 
@@ -113,6 +113,7 @@ class FileSlot(QLabel):
         self._filters = filters
         self._placeholder = placeholder
         self._label = label
+        self.manual = False
         self.setObjectName("fileDisplay")
         self.setAlignment(Qt.AlignCenter)
         self.setAcceptDrops(True)
@@ -139,9 +140,11 @@ class FileSlot(QLabel):
         if path:
             self._set(path)
 
-    def _set(self, path):
+    def _set(self, path, manual=True, note=""):
         self._path = path
-        self.setText(f"{self._label}: {Path(path).name}")
+        self.manual = manual
+        suffix = f"（{note}）" if note else ""
+        self.setText(f"{self._label}{suffix}: {Path(path).name}")
         self.setToolTip(path)
         self.setProperty("filled", True)
         self.style().unpolish(self)
@@ -209,6 +212,18 @@ class AIStatusWorker(QObject):
                 "error": f"{type(exc).__name__}: {exc}"})
 
 
+class ReplayDetectWorker(QObject):
+    detected = Signal(dict)
+
+    def run(self):
+        try:
+            from .replay_detect import detect_current_replay
+            self.detected.emit(detect_current_replay())
+        except Exception:
+            self.detected.emit({"running": False, "rofl_path": None,
+                                "basis": None, "length": None})
+
+
 class SimpleWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -220,6 +235,11 @@ class SimpleWindow(QMainWindow):
         self._build()
         self._refresh_ai()
         self._log_janetto_refs()
+        self._detecting_replay = False
+        self._replay_timer = QTimer(self)
+        self._replay_timer.timeout.connect(self._detect_replay)
+        self._replay_timer.start(3000)
+        self._detect_replay()
 
     def _build(self):
         w = QWidget()
@@ -242,7 +262,7 @@ class SimpleWindow(QMainWindow):
         self.replay_slot = FileSlot(
             "リプレイ",
             "League Replay (*.rofl);;All Files (*)",
-            "📁 リプレイ (.rofl) をドロップ")
+            "🎮 再生中のリプレイを自動検出中…（ドロップも可）")
         self.replay_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.replay_slot)
         self.recording_slot = FileSlot(
@@ -282,6 +302,34 @@ class SimpleWindow(QMainWindow):
         self.log.setMaximumHeight(120)
         self.log.setVisible(False)
         v.addWidget(self.log)
+
+    def _detect_replay(self):
+        # 手動で選んだリプレイは上書きしない。生成中も触らない。
+        if self.replay_slot.manual or self._detecting_replay:
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._detecting_replay = True
+        worker = ReplayDetectWorker()
+        worker.detected.connect(self._on_replay_detected)
+        threading.Thread(target=worker.run, daemon=True).start()
+        self._replay_worker = worker
+
+    def _on_replay_detected(self, result):
+        self._detecting_replay = False
+        if self.replay_slot.manual:
+            return
+        if not result.get("running"):
+            return
+        rofl = result.get("rofl_path")
+        if rofl and rofl != self.replay_slot.path():
+            self.replay_slot._set(rofl, manual=False,
+                                  note="再生中を自動検出")
+            self._update_state()
+        elif not rofl and not self.replay_slot.path():
+            self.replay_slot.setText(
+                "🎮 リプレイ再生中（.rofl が見つかりません。"
+                "ドロップしてください）")
 
     def _refresh_ai(self):
         self.ai_badge.setText("AI: 確認中...")
