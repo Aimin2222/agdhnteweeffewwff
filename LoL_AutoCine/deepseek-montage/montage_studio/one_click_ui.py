@@ -63,7 +63,7 @@ QHBoxLayout = _QtWidgets.QHBoxLayout
 QLabel = _QtWidgets.QLabel
 QPushButton = _QtWidgets.QPushButton
 QProgressBar = _QtWidgets.QProgressBar
-QTextEdit = _QtWidgets.QTextEdit
+QPlainTextEdit = _QtWidgets.QPlainTextEdit
 QMessageBox = _QtWidgets.QMessageBox
 QFileDialog = _QtWidgets.QFileDialog
 QCheckBox = _QtWidgets.QCheckBox
@@ -147,7 +147,7 @@ QProgressBar::chunk {
 QLabel#phaseLabel {
     color: #000000; font-size: 13px; padding: 4px;
 }
-QTextEdit {
+QPlainTextEdit {
     background-color: #ffffff; border: 1px solid #c0c0c0;
     border-radius: 4px; color: #000000;
     font-family: "Consolas", monospace; font-size: 10px;
@@ -567,13 +567,15 @@ class SimpleWindow(QMainWindow):
         opts.addStretch(1)
         opts.addWidget(self.replayonly_check)
         v.addLayout(opts)
-        self.log = QTextEdit()
+        # ログはプレーンテキスト専用の QPlainTextEdit を使う。
+        # QTextEdit には appendPlainText が無く生成開始時に落ちる。
+        self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumHeight(120)
         self.log.setVisible(False)
         # 進捗が大量に出てもメモリと描画で固まらないよう上限を付ける。
         try:
-            self.log.document().setMaximumBlockCount(2000)
+            self.log.setMaximumBlockCount(2000)
         except Exception:
             pass
         v.addWidget(self.log)
