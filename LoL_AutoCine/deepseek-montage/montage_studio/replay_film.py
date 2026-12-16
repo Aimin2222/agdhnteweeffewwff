@@ -188,3 +188,20 @@ def resolve_rofl(replay_path, progress=print):
         progress(f"  [FILM] リプレイフォルダから最新候補（要確認）: {rofls[0].name}")
         return str(rofls[0])
     return None
+
+def film_shot_safe(replay, ss, dur, keys=None, cfg=None, progress=print):
+    """DeepSeek render_3d interface: film or return None (never raise).
+
+    keys are camera_presets generate_preset_keys output; they are
+    passed through as scene_keyframes for build_sequence.
+    """
+    import tempfile
+    shot = {"shot_id": "deepseek-3d", "start": float(ss),
+            "end": float(ss) + float(dur), "events": [],
+            "camera": {"scene_keyframes": list(keys or [])}}
+    out = Path(tempfile.mkdtemp(prefix="montage3d_")) / "shot.webm"
+    try:
+        return film_shot(shot, out, progress=progress)
+    except Exception as exc:
+        progress(f"  [FILM] failed: {exc}")
+        return None

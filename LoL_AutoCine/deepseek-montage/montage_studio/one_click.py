@@ -440,7 +440,7 @@ DEFAULT_CONFIG = {
         "MONTAGE_VLM_MODEL", "qwen3-vl:4b"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
-    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 300),
+    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 30),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 3,
 }
@@ -3989,3 +3989,86 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# --- DeepSeek web fix92 diff (verbatim) ---
+def _build_shot_filters(shot, cfg, kill_rel, fps):
+    """fix92: per-shot フィルタ式リスト（3D版から再利用）。"""
+    bar = cfg["cinema_bar_fraction"]
+    w, h = cfg["resolution"]
+    filters = []
+    lut_name = (shot.get("ai_lut") or
+                ("sun" if shot.get("skillshot") else
+                 "warm" if shot.get("is_finale") else
+                 "greencut"))
+    lut = _select_lut(shot, cfg)
+    if lut:
+        filters.append(
+            f"lut3d=file={lut}:interp=tetrahedral")
+        curves = _build_lut_curves(lut_name)
+        if curves:
+            filters.append(curves)
+    filters.append(f"fps={fps}")
+    z_expr = _build_zoom_expr(
+        shot, kill_rel, kill_rel + 1.2, fps, cfg)
+    kf_a = max(0.0, kill_rel - 0.04)
+    kf_b = kill_rel + 0.04
+    shake_scale = shot.get("ai_shake", 1.0)
+    shake_amp = cfg.get("shake_amplitude", 10.0) * shake_scale
+    shake_freq = cfg.get("shake_frequency", 100.0)
+    if shake_amp > 0.5:
+        shake_x = (
+            f"if(between(in_time,{kf_a:.3f},"
+            f"{kf_b + 0.08:.3f}),"
+            f"{shake_amp}*sin((in_time-{kf_a:.3f})*"
+            f"{shake_freq}),0)")
+        shake_y = (
+            f"if(between(in_time,{kf_a:.3f},"
+            f"{kf_b + 0.08:.3f}),"
+            f"{shake_amp}*sin((in_time-{kf_a:.3f})*"
+            f"{shake_freq * 1.3:.0f}),0)")
+    else:
+        shake_x = shake_y = "0"
+    filters.append(
+        f"zoompan=z='{z_expr}':d=1:"
+        f"x='iw/2-(iw/zoom/2)+({shake_x})':"
+        f"y='ih/2-(ih/zoom/2)+({shake_y})':"
+        f"s={w}x{h}:fps={fps}")
+    is_skill = shot.get("skillshot")
+    kfb = shot.get("ai_flash_brightness",
+                   cfg.get("kill_flash_brightness", 0.45))
+    bright = f"{kfb}*between(t,{kf_a:.3f},{kf_b:.3f})"
+    if is_skill:
+        if kill_rel > 0.5:
+            bright += (
+                f"-0.12*between(t,{kill_rel - 0.4:.3f},"
+                f"{kill_rel - 0.15:.3f})")
+        bright += (f"+0.20*between(t,"
+                   f"{kill_rel + 0.10:.3f},"
+                   f"{kill_rel + 0.18:.3f})")
+    eq_parts = [f"brightness='{bright}'"]
+    if is_skill:
+        sat_val = shot.get(
+            "ai_saturation",
+            cfg.get("skillshot_saturation", 1.35))
+        eq_parts.append(
+            f"saturation='if(lt(t,"
+            f"{kill_rel - 0.05:.3f}),0.75,"
+            f"{sat_val:.3f})'")
+        eq_parts.append(
+            f"contrast="
+            f"{shot.get('ai_contrast', cfg.get('skillshot_contrast', 1.08))}")
+    filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
+    filters.append(
+        f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
+        "color=black:t=fill")
+    filters.append(
+        f"drawbox=x=0:y=ih*{1 - bar}:w=iw:h=ih*{bar}:"
+        "color=black:t=fill")
+    if cfg.get("vignette"):
+        filters.append(f"vignette={cfg['vignette']}")
+    if cfg.get("film_grain", 0) > 0:
+        filters.append(
+            f"noise=alls={cfg['film_grain']}:allf=t+u")
+    filters.append("format=yuv420p")
+    return filters
