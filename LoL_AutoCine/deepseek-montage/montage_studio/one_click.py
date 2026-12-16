@@ -439,7 +439,7 @@ DEFAULT_CONFIG = {
     "zoom_breath_enabled": True,
     "shake_amplitude": 10.0,
     "shake_frequency": 55.0,
-    "kill_flash_brightness": 0.45,
+    "kill_flash_brightness": 0.18,  # fix104: 0.45は白飛び (montage_6)
     "skillshot_overlay_alpha": 0.22,
     "critic_enabled": True,
     "critic_abort_on_timeout": True,
@@ -878,7 +878,9 @@ def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
         return {"segments": [{"start": 0.0, "end": dur, "speed": 1.0}]}
     segments = []
     if slow_start > 0.0:
-        fast = 1.35 if (is_final or skillshot) else 1.20
+        # fix104: 1.20/1.35 を窓の大半に掛けると早送りに見える
+        # (montage_6 Aimin指摘)。加速は控えめに。
+        fast = 1.12 if (is_final or skillshot) else 1.06
         segments.append({
             "start": 0.0, "end": slow_start, "speed": fast})
     segments.append({
@@ -993,6 +995,14 @@ def plan_shots(events, music, cfg, selected_kills=None,
         if mk >= 2:
             score += 2.0 + 0.3 * (mk - 2)
         score += 0.5 * (k["time"] / max(duration, 1.0))
+        # fix104: 窓内 (キル前pre秒〜後post秒) に主人公デスが
+        # 入るキルは強く減点し、デスシーン混入を避ける。
+        _db = _safe_float(k.get("protagonist_death_before_s"))
+        _da = _safe_float(k.get("protagonist_death_after_s"))
+        if (_db is not None and _db < pre_cfg) or \
+                (_da is not None and _da < post_cfg + 0.5):
+            score -= 10.0
+            k["protagonist_death_in_window"] = True
         k["_score"] = score
     # Spread the selected kills across the match timeline.  A pure score
     # sort picked 5 late kills (clamped to the same source tail in the
@@ -1110,6 +1120,21 @@ def plan_shots(events, music, cfg, selected_kills=None,
         pre_i = this_pre
         start_src = max(0.0, k["time"] - pre_i)
         end_src = start_src + shot_dur_i
+        # fix104: AI選択でもデスは映さない。キル後デスが窓内なら
+        # デス0.25秒前で切る (キル後0.6秒は最低残す)。キル前
+        # デスが窓内なら開始をデス後へ寄せる (pre>=2秒を守る)。
+        _da = _safe_float(k.get("protagonist_death_after_s"))
+        if _da is not None and _da < shot_dur_i - pre_i:
+            end_src = max(k["time"] + 0.6,
+                          k["time"] + _da - 0.25)
+            shot_dur_i = round(end_src - start_src, 3)
+        _db = _safe_float(k.get("protagonist_death_before_s"))
+        if _db is not None and _db < pre_i and pre_i - _db >= 0.3:
+            _new_start = k["time"] - _db + 0.3
+            if k["time"] - _new_start >= 2.0:
+                shot_dur_i = round(end_src - _new_start, 3)
+                pre_i = round(k["time"] - _new_start, 3)
+                start_src = _new_start
         shot_skillshot = bool(k.get("skillshot"))
         shots.append({
             "shot_id": f"shot-{i + 1:03d}",
@@ -2292,21 +2317,24 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
 
 
 def _build_lut_curves(lut_name):
+    # fix104: 旧カーブはRGBを大きくずらし (greencutは緑+0.08/
+    # 青-0.08) 紫・マゼンタ被りで見づらかった (montage_6)。
+    # ほぼ中立の弱い暖色/コントラストだけにし、色は素材本来を守る。
     if lut_name == "warm":
         return ("curves="
-                "r='0/0 0.4/0.45 0.8/0.88 1/1':"
-                "g='0/0 0.4/0.42 0.8/0.85 1/1':"
-                "b='0/0 0.4/0.35 0.8/0.75 1/0.95'")
+                "r='0/0 0.4/0.42 0.8/0.82 1/1':"
+                "g='0/0 0.4/0.40 0.8/0.80 1/1':"
+                "b='0/0 0.4/0.38 0.8/0.78 1/0.98'")
     if lut_name == "greencut":
         return ("curves="
-                "r='0/0 0.3/0.28 0.7/0.82 1/1':"
-                "g='0/0 0.3/0.38 0.7/0.72 1/1':"
-                "b='0/0 0.3/0.22 0.7/0.62 1/0.90'")
+                "r='0/0 0.4/0.41 0.8/0.81 1/1':"
+                "g='0/0 0.4/0.40 0.8/0.80 1/1':"
+                "b='0/0 0.4/0.39 0.8/0.79 1/0.99'")
     if lut_name == "sun":
         return ("curves="
-                "r='0/0 0.4/0.50 0.8/0.92 1/1':"
-                "g='0/0 0.4/0.50 0.8/0.90 1/1':"
-                "b='0/0 0.4/0.48 0.8/0.85 1/0.95'")
+                "r='0/0 0.4/0.43 0.8/0.83 1/1':"
+                "g='0/0 0.4/0.41 0.8/0.81 1/1':"
+                "b='0/0 0.4/0.39 0.8/0.79 1/0.98'")
     return None
 
 
@@ -2537,7 +2565,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     eq_parts = [f"brightness='{bright_expr}'"]
     if is_skill:
         sat_val = _clamp(
-            shot.get("ai_saturation"), 0.0, 1.35,
+            shot.get("ai_saturation"), 0.0, 1.18,
             cfg.get("skillshot_saturation", 1.30))
         # Smooth 0.82 -> target saturation through the kill, not a step.
         u = (f"clip((t-{max(0.0, kill_rel - 0.35):.3f})/"
@@ -2554,7 +2582,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         # fix99: AI colour call applies to every shot, not only
         # skillshots.
         eq_parts.append("saturation={:.3f}".format(_clamp(
-            shot.get("ai_saturation"), 0.80, 1.35, 1.0)))
+            shot.get("ai_saturation"), 0.80, 1.18, 1.0)))
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
@@ -2689,7 +2717,9 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
             (s["end"] - s["start"]) / max(0.05, s["speed"])
             for s in segs)
         if total_out > 0 and abs(total_out - target_dur) > 0.01:
-            factor = total_out / target_dur
+            # fix104: 尺合わせで全速度を大きく掛け直すと早送り/
+            # スロー過剰になる。補正は±10%まで、残りは尺差を許容。
+            factor = max(0.90, min(1.10, total_out / target_dur))
             segs = [
                 {"start": s["start"], "end": s["end"],
                  "speed": round(
@@ -3046,8 +3076,11 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"volume={bgm_vol}[bgm];"
             f"[0:a]{_anorm},volume={game_vol}[game];"
-            f"[bgm][game]amix=inputs=2:duration=shortest:"
-            f"dropout_transition=2[aout]"
+            # fix104: duration=shortest + -shortest が映像を
+            # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
+            f"[bgm][game]amix=inputs=2:duration=longest:"
+            f"dropout_transition=2,"
+            f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]"
         )
     else:
         fc = (

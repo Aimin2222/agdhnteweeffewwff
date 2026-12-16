@@ -53,7 +53,11 @@ AI_MODEL = os.environ.get(
 OLLAMA_URL = (os.environ.get(
     "MONTAGE_OLLAMA_URL", "").strip().rstrip("/")
     or "http://127.0.0.1:11434")
-AI_TIMEOUT = _env_int("MONTAGE_AI_TIMEOUT", 45, 1, 3600)
+# fix104: montage_6実測。45秒ではコールドロード+長大マスター
+# プロンプト生成に足りず AI-MASTER/AI director/critic が連鎖
+# timeout し、演出が全部ルールfallbackになった (Aimin指摘
+# 「ほんとにAIにやらせてるんよね」)。既定150秒。
+AI_TIMEOUT = _env_int("MONTAGE_AI_TIMEOUT", 150, 1, 3600)
 
 
 def _finite(value, default):
@@ -387,25 +391,68 @@ def _build_prompt(shot_plan):
 
 
 def _post_ollama(payload, url, timeout):
+    """fix104: /api/chat + 空think prefill + streaming。
+
+    montage_6 の連鎖timeout真因: stream=False + urlopen timeout
+    はクライアントが諦めるだけで Ollama 側の生成は続き、次の
+    AI director / critic 呼び出しがキュー待ちで全部 timeout
+    した。streaming で読み、deadline 超過時は接続を閉じて
+    サーバー側生成も止める。qwen3 は think:false を無視する
+    個体があるため critic (fix103) と同じ prefill を使う。
+    """
     if not str(url).lower().startswith(("http://", "https://")):
         raise ValueError(f"invalid Ollama URL: {url!r}")
+    timeout = max(1.0, min(3600.0, _finite(timeout, AI_TIMEOUT)))
+    payload = dict(payload)
+    payload["stream"] = True
     req = urllib.request.Request(
-        f"{url}/api/generate",
+        f"{url}/api/chat",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
         method="POST")
-    timeout = max(1.0, min(3600.0, _finite(timeout, AI_TIMEOUT)))
+    import time as _time
+    deadline = _time.monotonic() + timeout
+    chunks, total = [], 0
+    # socket timeout は残り時間に合わせ、deadline で確実に切る
     with urllib.request.urlopen(req, timeout=timeout) as r:
-        raw = r.read(4_000_001)
-    if len(raw) > 4_000_000:
-        raise ValueError("ollama response too large")
-    body = json.loads(raw)
-    if not isinstance(body, dict):
-        raise ValueError(f"ollama body not a dict: {type(body)}")
-    response = body.get("response", "{}")
-    if isinstance(response, dict):
-        return response
-    if not isinstance(response, str) or not response.strip():
+        while True:
+            remaining = deadline - _time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"AI timeout after {timeout:.0f}s "
+                    "(stream closed, server generation cancelled)")
+            try:
+                r.fp.raw._sock.settimeout(max(1.0, remaining))
+            except Exception:
+                pass
+            if not hasattr(r, "readline"):
+                raw = r.read()
+                body = json.loads(raw) if raw else {}
+                msg = (body.get("message") or {}) if isinstance(
+                    body, dict) else {}
+                chunks.append(msg.get("content")
+                              or body.get("response") or "")
+                break
+            line = r.readline(1_000_001)
+            if not line:
+                break
+            total += len(line)
+            if total > 4_000_000:
+                raise ValueError("ollama response too large")
+            try:
+                body = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(body, dict):
+                continue
+            msg = body.get("message") or {}
+            piece = msg.get("content") or body.get("response") or ""
+            if isinstance(piece, str):
+                chunks.append(piece)
+            if body.get("done"):
+                break
+    response = "".join(chunks).strip()
+    if not response:
         raise ValueError("ollama response is empty/not text")
     return json.loads(response)
 
@@ -419,16 +466,21 @@ def _ollama_payload(prompt, model):
     mandatory for qwen3 models (otherwise the JSON answer can be empty).
     """
     model = str(model or AI_MODEL)
+    messages = [{"role": "user", "content": "/no_think\n" + str(prompt)}]
+    if "qwen3" in model.lower():
+        # fix104: 空think prefill (critic fix103 と同じ)。thinking
+        # に生成枠を食われて空応答/timeout になるのを防ぐ。
+        messages.append({"role": "assistant",
+                         "content": "<think>\n\n</think>\n\n"})
     payload = {
         "model": model,
-        "prompt": prompt,
-        "stream": False,
+        "messages": messages,
+        "stream": False,  # _post_ollama がstreaming化する
         "format": "json",
         "keep_alive": 0,
-        # num_ctx: the default 4096 truncates the prompt +
-        # per-shot JSON on multi-shot plans, which surfaced
-        # as unparseable JSON and a silent rule fallback.
-        "options": {"temperature": 0.3, "num_predict": 2600,
+        # fix104: predict 2600 は長すぎて45秒timeoutの主因。
+        # 5ショット分の演出JSONは1600で足りる。
+        "options": {"temperature": 0.3, "num_predict": 1600,
                     "num_ctx": 8192},
     }
     if "qwen3" in model.lower():
@@ -455,7 +507,7 @@ def _ask_ollama(prompt, model, url, timeout):
                 # HTTP500を返すことがある。予測枠を絞って1回だけ
                 # 再試行し、それでも駄目ならルールfallback。
                 payload["options"] = {
-                    "temperature": 0.3, "num_predict": 1200,
+                    "temperature": 0.3, "num_predict": 900,
                     "num_ctx": 6144}
                 return _post_ollama(payload, url, timeout)
             raise
@@ -994,7 +1046,7 @@ def build_master_prompt(analysis, kills, cfg):
         "カメラ速度2.5度/秒以下・HUD非表示はプログラム側で"
         "必ず守る。主人公と被害者の2人が画に入るよう焦点と"
         "距離もプログラムが保証する（主人公だけのアップ禁止）",
-        "- speed_ramp_fast 1.00〜1.40（キル前加速）、"
+        "- speed_ramp_fast 1.00〜1.12（キル前加速、早送りにしない）、"
         "speed_ramp_slow 0.50〜0.85（キル瞬間スロー）",
         "- 文字・フィルムグレイン・色収差・ビネットは禁止",
     ]

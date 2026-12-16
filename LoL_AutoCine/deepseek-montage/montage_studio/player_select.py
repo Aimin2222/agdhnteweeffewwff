@@ -225,12 +225,31 @@ def filter_events_for_player(events, selected):
     key = normalize_name(selected)
     if not key:
         return events, len(kills), len(kills)
+    # fix104: 主人公のデス時刻を各キルに注記する。montage_6 で
+    # キル窓の中に主人公デスが入って「デスシーン」が混入した。
+    # デス自体は kept に入れない (既存契約) が、plan_shots が
+    # 窓回避/末尾トリムに使えるよう前後最寄りデスまでの秒数を付ける。
+    deaths = sorted(
+        float(e["time"]) for e in kills
+        if normalize_name(e.get("victim")) == key
+        and isinstance(e.get("time"), (int, float)))
     kept = []
     after = 0
     for e in events:
         if e.get("type") != "kill":
             kept.append(e)
         elif normalize_name(e.get("killer")) == key:
+            e = dict(e)
+            t = e.get("time")
+            if deaths and isinstance(t, (int, float)):
+                before = [d for d in deaths if d < t]
+                after_d = [d for d in deaths if d > t]
+                if before:
+                    e["protagonist_death_before_s"] = round(
+                        t - before[-1], 3)
+                if after_d:
+                    e["protagonist_death_after_s"] = round(
+                        after_d[0] - t, 3)
             kept.append(e)
             after += 1
     return kept, len(kills), after

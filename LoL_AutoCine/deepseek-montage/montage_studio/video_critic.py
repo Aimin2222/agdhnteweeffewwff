@@ -174,13 +174,53 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
     attempts.append(dict(base))
 
     def _post(pl):
+        # fix104: streaming + deadline。timeout時に接続を閉じて
+        # Ollama側生成も止め、次呼び出しのキュー詰まり連鎖
+        # (montage_6: master/director/critic全timeout) を防ぐ。
+        import time as _time
+        pl = dict(pl); pl["stream"] = True
         req = urllib.request.Request(
             f"{url}/api/chat",
             data=json.dumps(pl).encode(),
             headers={"Content-Type": "application/json"},
             method="POST")
+        deadline = _time.monotonic() + float(timeout)
+        content, thinking, done_reason = [], [], None
         with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read())
+            while True:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"VLM timeout after {timeout}s "
+                        "(stream closed)")
+                try:
+                    r.fp.raw._sock.settimeout(max(1.0, remaining))
+                except Exception:
+                    pass
+                if not hasattr(r, "readline"):
+                    raw = r.read()
+                    body = json.loads(raw) if raw else {}
+                    return body if isinstance(body, dict) else {}
+                line = r.readline(1_000_001)
+                if not line:
+                    break
+                try:
+                    body = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(body, dict):
+                    continue
+                msg = body.get("message") or {}
+                if isinstance(msg.get("content"), str):
+                    content.append(msg["content"])
+                if isinstance(msg.get("thinking"), str):
+                    thinking.append(msg["thinking"])
+                if body.get("done"):
+                    done_reason = body.get("done_reason")
+                    break
+        return {"message": {"content": "".join(content),
+                            "thinking": "".join(thinking)},
+                "done_reason": done_reason}
 
     last_err = None
     for i, pl in enumerate(attempts):
