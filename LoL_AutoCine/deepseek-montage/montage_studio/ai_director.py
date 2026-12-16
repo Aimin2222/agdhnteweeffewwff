@@ -450,6 +450,14 @@ def _ask_ollama(prompt, model, url, timeout):
             if e.code == 400 and "think" in payload:
                 payload.pop("think", None)
                 return _post_ollama(payload, url, timeout)
+            if e.code >= 500:
+                # fix101実測: 長いマスタープロンプトでOllamaが
+                # HTTP500を返すことがある。予測枠を絞って1回だけ
+                # 再試行し、それでも駄目ならルールfallback。
+                payload["options"] = {
+                    "temperature": 0.3, "num_predict": 1200,
+                    "num_ctx": 6144}
+                return _post_ollama(payload, url, timeout)
             raise
 
 
@@ -887,6 +895,10 @@ def build_master_prompt(analysis, kills, cfg):
         "- まず音楽を解釈すること（構成、クライマックス/ドロップ"
         "の位置、エネルギーの弧）。盛り上がりに一番強いキルが"
         "来るよう、区間の開始位置とキル順を組むこと",
+        "- 解析要約のenergy_peaks_at/climax_candidate_atが実測の"
+        "盛り上がり。解釈はそれに合わせ、区間はピークを含むよう"
+        "選ぶこと。出力形式の数値はプレースホルダでコピー禁止。"
+        "ショットごとに長さ・遷移・素材・カメラを変えること",
         "- music_interpretationのclimax_time/drop_timeとreasonに"
         "書く時刻は、選んだ区間（music_start〜music_start+"
         "music_duration）の中に収めること。区間外の盛り上がりを"
