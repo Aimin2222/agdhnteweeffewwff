@@ -1,4 +1,14 @@
-"""AI director for montage decisions (fix86; fix98 AI camera)."""
+"""AI director: the AI decides ALL presentation (fix99).
+
+fix99 design (Aimin): the local AI is the director.  It decides
+the music segment, which kills in which order, and per shot the
+camera (preset/angle/pitch/distance/tracking/push-pull), effects,
+colour, slow/fast ramps and skillshot emphasis.  The program
+only executes: filming, HUD hide, tracking, beat-synced editing,
+output, and clamping every AI value to the safe bounds below.
+Rule-based selection remains ONLY as a fallback when the AI is
+disabled/unreachable/returns an unusable plan.
+"""
 # fix98: AI decides per-shot camera preset / yaw angle / pitch /
 # distance / tracking target; program clamps to safe bounds
 # (yaw offset +-30deg, pitch 40-60deg, dist mult 0.75-1.35,
@@ -130,7 +140,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 3  # fix98: AI camera fields in prompt
+CACHE_VERSION = 4  # fix99: AI master plan (music+kills+all shots)
 
 
 def _cache_key(shot_plan):
@@ -293,6 +303,10 @@ def _build_prompt(shot_plan):
         '      "bloom_opacity": 0.24,',
         '      "shake": 0.8,',
         '      "flash_brightness": 0.45,',
+        '      "saturation": 1.25,',
+        '      "contrast": 1.08,',
+        '      "speed_ramp_fast": 1.20,',
+        '      "skillshot_emphasis": 0.7,',
         '      "reason": "日本語で理由"',
         '    }',
         '  ]',
@@ -517,6 +531,37 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_flash_brightness"] = round(
                 max(0.30, min(0.55, fb)), 3)
             applied += 1
+        # fix99: colour / speed / skillshot emphasis are AI calls too.
+        sat = ai.get("saturation")
+        if _is_number(sat):
+            shot["ai_saturation"] = round(
+                max(0.80, min(1.80, sat)), 3)
+            applied += 1
+        con = ai.get("contrast")
+        if _is_number(con):
+            shot["ai_contrast"] = round(
+                max(0.90, min(1.30, con)), 3)
+            applied += 1
+        fast = ai.get("speed_ramp_fast")
+        if _is_number(fast):
+            fast = round(max(1.00, min(1.40, fast)), 3)
+            shot["ai_speed_fast"] = fast
+            ramp = shot.get("speed_ramp")
+            segs = ramp.get("segments") if isinstance(ramp, dict) else None
+            if isinstance(segs, list) and segs and isinstance(segs[0], dict) \
+                    and _finite(segs[0].get("speed"), 1.0) >= 1.0:
+                segs[0]["speed"] = fast
+            applied += 1
+        emph = ai.get("skillshot_emphasis")
+        if _is_number(emph):
+            emph = round(max(0.0, min(1.0, emph)), 3)
+            shot["ai_skillshot_emphasis"] = emph
+            # Emphasis drives colour/glow unless the AI set them itself.
+            shot.setdefault("ai_saturation",
+                            round(1.10 + 0.60 * emph, 3))
+            shot.setdefault("ai_bloom_opacity",
+                            round(0.14 + 0.20 * emph, 3))
+            applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
             if not isinstance(reasons, list):
@@ -588,6 +633,324 @@ def apply_ai_director(shot_plan, cfg, progress=print):
             "error": f"{type(exc).__name__}: {exc}"[:200],
         }
         return shot_plan
+
+
+# ------------------------------------------------------------------
+# fix99: AI master plan.  The AI decides the music segment, the
+# kill selection/order and every shot's presentation BEFORE any
+# rule-based selection runs.  The program only validates/clamps
+# (safe bounds, beat snap, duration range) and executes.
+# ------------------------------------------------------------------
+
+def _master_shot_seconds(cfg):
+    cfg = cfg if isinstance(cfg, dict) else {}
+    pre = _finite(cfg.get("pre_kill_seconds"), 4.0)
+    post = _finite(cfg.get("post_kill_seconds"), 1.2)
+    return max(1.6, min(12.0, pre + post))
+
+
+def _master_target_range(cfg, total):
+    cfg = cfg if isinstance(cfg, dict) else {}
+    rng = cfg.get("target_duration_seconds")
+    lo = hi = None
+    if isinstance(rng, (list, tuple)) and len(rng) >= 2:
+        lo, hi = _finite(rng[0], 20.0), _finite(rng[1], 40.0)
+    if lo is None:
+        lo, hi = 20.0, 40.0
+    lo, hi = max(5.0, min(lo, hi)), max(5.0, max(lo, hi))
+    if total > 0:
+        hi = min(hi, total)
+        lo = min(lo, hi)
+    return lo, hi
+
+
+def build_master_prompt(analysis, kills, cfg):
+    """Prompt where the AI is the director of everything."""
+    analysis = analysis if isinstance(analysis, dict) else {}
+    kills = [k for k in (kills or []) if isinstance(k, dict)]
+    total = max(0.0, _finite(analysis.get("duration"), 0.0))
+    lo, hi = _master_target_range(cfg, total)
+    shot_s = _master_shot_seconds(cfg)
+    curve = analysis.get("energy_curve") or []
+    # Energy in 5-second buckets with timestamps, so the AI can
+    # actually choose where the music segment starts.
+    buckets = []
+    if isinstance(curve, (list, tuple)) and curve and total > 0:
+        per = max(1, int(round(5.0 / max(total / len(curve), 1e-6))))
+        for i in range(0, len(curve), per):
+            seg = [_finite(v, 0.5) for v in curve[i:i + per]]
+            t = i * total / len(curve)
+            buckets.append(f"{t:.0f}s:{sum(seg) / len(seg):.2f}")
+    try:
+        from .camera_presets import (
+            preset_menu_text, get_preset_names)
+        preset_options = preset_menu_text()
+        preset_names = "|".join(get_preset_names())
+    except ImportError:
+        preset_options = "  - orbit_right"
+        preset_names = "orbit_right"
+    lines = [
+        JANETTO_STYLE_DOC, "",
+        "あなたはLeague of Legendsモンタージュの演出家です。",
+        "音楽区間・使うキルと順番・カメラ・エフェクト・色味・"
+        "スロー/加速・スキルショット強調まで、全ての演出を"
+        "あなたが決めてください。プログラムは撮影・HUD消し・"
+        "追従・音ハメ編集・出力と、安全範囲へのクランプだけを"
+        "実行します。",
+        "",
+        "# 音楽",
+        f"- 全長: {total:.1f}秒, BPM: "
+        f"{_finite(analysis.get('bpm'), 120.0):.0f}",
+        f"- 使う区間の長さ: {lo:.0f}〜{hi:.0f}秒の範囲で決める",
+        f"- 1ショット約{shot_s:.1f}秒。区間長÷{shot_s:.1f}個の"
+        "キルを順番に選ぶ（最後がフィナーレ）",
+        f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
+        "- 盛り上がり（エネルギー最大付近）に一番強いキルが"
+        "来るよう、区間の開始位置とキル順を組むこと",
+        "",
+        "# キル候補（番号で選ぶ）",
+    ]
+    for i, k in enumerate(kills[:80]):
+        lines.append(
+            f"- {i}: kill@{_finite(k.get('time'), 0.0):.1f}s, "
+            f"skillshot={bool(k.get('skillshot'))}, "
+            f"multi_kill={max(1, min(99, int(_finite(k.get('multi_kill_count'), 1))))}, "
+            f"killer={str(k.get('killer') or '?')[:48]}, "
+            f"victim={str(k.get('victim') or '?')[:48]}")
+    lines += [
+        "",
+        "# カメラプリセット",
+        preset_options,
+        "",
+        "# 出力形式（JSONのみ、説明文不要）",
+        "{",
+        '  "mood": "energetic|cinematic|dramatic",',
+        '  "music_start": <開始秒>,',
+        '  "music_duration": <区間秒>,',
+        '  "kill_order": [<キル候補の番号>, ...],',
+        '  "shots": [',
+        '    {',
+        '      "tier": "quiet|medium|hot",',
+        '      "lut": "warm|greencut|sun",',
+        f'      "camera_preset": "{preset_names}",',
+        '      "camera_distance_mult": 1.0,',
+        '      "camera_yaw_offset_deg": 0,',
+        '      "camera_pitch_deg": 45,',
+        '      "camera_track_target": "protagonist|victim|midpoint",',
+        '      "punch_strength": 0.10,',
+        '      "transition_in": "fade|fadeblack|wipeleft",',
+        '      "speed_ramp_fast": 1.20,',
+        '      "speed_ramp_slow": 0.60,',
+        '      "skillshot_color": "gold|violet|cyan|orange|red",',
+        '      "skillshot_emphasis": 0.7,',
+        '      "saturation": 1.25,',
+        '      "contrast": 1.08,',
+        '      "bloom_opacity": 0.24,',
+        '      "shake": 0.8,',
+        '      "flash_brightness": 0.45,',
+        '      "reason": "日本語で理由"',
+        '    }',
+        '  ],',
+        '  "reason": "全体の構成理由を日本語で"',
+        "}",
+        "",
+        "# 判断基準",
+        f"- kill_orderの番号は0〜{max(0, len(kills) - 1)}の範囲内のみ。"
+        "出力形式の<...>はプレースホルダで、数値をコピーしないこと",
+        "- shotsはkill_orderと同じ個数・同じ順番で返す",
+        "- openingはmedium基本、finale（最後）はhot必須で"
+        "一番強いキル（マルチ/スキルショット）を置く",
+        "- 全ショットをquietにしない。音楽エネルギーが高い"
+        "位置のショットはhot/medium",
+        "- スキルショットはskillshot_emphasis高め、lut=sun、"
+        "camera_preset=close_quarterまたはpush_in、"
+        "saturation/bloomでスキル・スキンVFXを強調",
+        "- camera_yaw_offset_deg -30〜30、camera_pitch_deg "
+        "40〜60、camera_distance_mult 0.75〜1.35（寄り=小さい）。"
+        "カメラ速度2.5度/秒以下・距離フロア950・HUD非表示は"
+        "プログラム側で必ず守る",
+        "- speed_ramp_fast 1.00〜1.40（キル前加速）、"
+        "speed_ramp_slow 0.50〜0.85（キル瞬間スロー）",
+        "- 文字・フィルムグレイン・色収差・ビネットは禁止",
+    ]
+    return "\n".join(l for l in lines if l)
+
+
+def validate_master_plan(result, analysis, kills, cfg):
+    """Clamp the AI master plan to executable bounds.
+
+    Returns None when unusable (caller falls back to rules and
+    says so).  Music start/duration and kill order are the AI's;
+    only range/beat safety is enforced here.
+    """
+    if not isinstance(result, dict):
+        return None
+    analysis = analysis if isinstance(analysis, dict) else {}
+    kills = [k for k in (kills or []) if isinstance(k, dict)]
+    if not kills:
+        return None
+    total = max(0.0, _finite(analysis.get("duration"), 0.0))
+    if total <= 0:
+        return None
+    lo, hi = _master_target_range(cfg, total)
+    shot_s = _master_shot_seconds(cfg)
+    duration = _finite(result.get("music_duration"), 0.0)
+    if duration <= 0:
+        return None
+    duration = max(lo, min(hi, duration))
+    start = _finite(result.get("music_start"), -1.0)
+    if start < 0:
+        return None
+    start = max(0.0, min(start, max(0.0, total - duration)))
+    # Snap the AI-chosen start to the nearest downbeat/beat the
+    # program measured (execution detail, +-0.6s only).
+    grid = [b for b in (analysis.get("downbeats")
+                        or analysis.get("beats") or [])
+            if _is_number(b) and 0.0 <= b <= total - duration]
+    if grid:
+        near = min(grid, key=lambda b: abs(b - start))
+        if abs(near - start) <= 0.6:
+            start = float(near)
+    order_raw = result.get("kill_order")
+    if not isinstance(order_raw, list) or not order_raw:
+        return None
+    order, seen = [], set()
+    for idx in order_raw:
+        if isinstance(idx, bool) or not isinstance(idx, (int, float)):
+            continue
+        idx = int(idx)
+        if 0 <= idx < len(kills) and idx not in seen:
+            seen.add(idx)
+            order.append(idx)
+    if not order:
+        return None
+    capacity = max(1, int((duration + 1e-6) // shot_s))
+    if len(order) > capacity:
+        # AI picked more kills than its own segment holds: keep
+        # its order, drop the overflow from the middle so the
+        # opening and finale it chose survive.
+        keep = capacity
+        order = order[:max(1, keep - 1)] + order[-1:] \
+            if keep >= 2 else order[-1:]
+    elif len(order) < capacity:
+        # AI picked fewer: shrink its segment to fit its picks
+        # (still inside the allowed range when possible).
+        duration = max(lo, min(duration, len(order) * shot_s
+                                + shot_s * 0.5))
+        start = max(0.0, min(start, max(0.0, total - duration)))
+    shots_raw = result.get("shots")
+    shots = []
+    for i in range(len(order)):
+        row = {}
+        if isinstance(shots_raw, list) and i < len(shots_raw) \
+                and isinstance(shots_raw[i], dict):
+            row = dict(shots_raw[i])
+        row["shot_id"] = f"shot-{i + 1:03d}"
+        shots.append(row)
+    mood = result.get("mood")
+    return {
+        "music_start": round(start, 3),
+        "music_duration": round(duration, 3),
+        "kill_order": order,
+        "shots": shots,
+        "mood": mood[:64] if isinstance(mood, str) else None,
+        "reason": str(result.get("reason") or "")[:300],
+    }
+
+
+def ask_ai_master_plan(analysis, kills, cfg, progress=print):
+    """Ask the AI to direct everything.  None = use rule fallback."""
+    progress = _safe_progress(progress)
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if not AI_DIRECTOR_ENABLED or not cfg.get("ai_director", True):
+        progress("  [AI-MASTER] disabled, using rules")
+        return None
+    kills = [k for k in (kills or []) if isinstance(k, dict)]
+    if not kills:
+        return None
+    try:
+        key = _cache_key({"master": {
+            "duration": _finite(
+                (analysis or {}).get("duration"), 0.0),
+            "bpm": _finite((analysis or {}).get("bpm"), 0.0),
+            "kills": [[_finite(k.get("time"), 0.0),
+                       bool(k.get("skillshot")),
+                       int(_finite(k.get("multi_kill_count"), 1))]
+                      for k in kills],
+            "target": str(cfg.get("target_duration_seconds")),
+        }})
+        cached = _cache_get(key)
+        if cached:
+            plan = validate_master_plan(cached, analysis, kills, cfg)
+            if plan:
+                progress(f"  [AI-MASTER] cache hit (key={key})")
+                return plan
+        prompt = build_master_prompt(analysis, kills, cfg)
+        progress(f"  [AI-MASTER] asking {AI_MODEL} to direct "
+                 f"music/kills/camera/effects...")
+        result = _ask_ollama(prompt, AI_MODEL, OLLAMA_URL,
+                             AI_TIMEOUT)
+        plan = validate_master_plan(result, analysis, kills, cfg)
+        # Quality gate (measured 2026-12-16): the model copied
+        # example numbers, leaving 1 valid kill of 5.  Retry once
+        # with the valid index range spelled out; still bad means
+        # honest rule fallback, never a 1-shot "AI" montage.
+        lo_r, hi_r = _master_target_range(
+            cfg, _finite((analysis or {}).get("duration"), 0.0))
+        expected = min(len(kills), max(
+            1, int((hi_r + 1e-6) // _master_shot_seconds(cfg))))
+        if plan and len(plan["kill_order"]) < max(2, expected - 1) \
+                and len(kills) >= 2:
+            progress("  [AI-MASTER] kill_order too short "
+                     f"({plan['kill_order']}), retrying once")
+            retry_prompt = prompt + (
+                f"\n\n# 訂正\n前回のkill_orderは範囲外が多く"
+                f"使えませんでした。番号は0〜{len(kills) - 1}の"
+                f"範囲内で、{expected}個前後選んでください。")
+            result = _ask_ollama(retry_prompt, AI_MODEL,
+                                 OLLAMA_URL, AI_TIMEOUT)
+            plan = validate_master_plan(result, analysis, kills, cfg)
+            if plan and len(plan["kill_order"]) < max(
+                    2, expected - 1):
+                progress("  [AI-MASTER] still unusable, using rules")
+                return None
+        if not plan:
+            progress("  [AI-MASTER] unusable plan, using rules")
+            return None
+        _cache_set(key, result)
+        progress(
+            f"  [AI-MASTER] music {plan['music_start']:.1f}-"
+            f"{plan['music_start'] + plan['music_duration']:.1f}s, "
+            f"kills order={plan['kill_order']}, "
+            f"mood={plan['mood']}")
+        if plan["reason"]:
+            progress(f"  [AI-MASTER] {plan['reason']}")
+        return plan
+    except Exception as exc:
+        progress(f"  [AI-MASTER] FAILED "
+                 f"({type(exc).__name__}: {exc}), using rules")
+        return None
+
+
+def apply_master_shots(shot_plan, master):
+    """Apply the master plan's per-shot direction to a shot plan."""
+    if not isinstance(shot_plan, dict) \
+            or not isinstance(master, dict):
+        return shot_plan
+    rows = []
+    for i, row in enumerate(master.get("shots") or []):
+        row = dict(row) if isinstance(row, dict) else {}
+        row.setdefault("shot_id", f"shot-{i + 1:03d}")
+        rows.append(row)
+    _validate_and_apply(shot_plan, {
+        "mood": master.get("mood"), "shots": rows})
+    shot_plan["ai_master"] = {
+        "music_start": master.get("music_start"),
+        "music_duration": master.get("music_duration"),
+        "kill_order": master.get("kill_order"),
+        "reason": master.get("reason"),
+    }
+    return shot_plan
 
 
 def status():

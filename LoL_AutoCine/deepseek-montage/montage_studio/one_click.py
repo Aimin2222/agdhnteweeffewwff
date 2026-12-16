@@ -23,6 +23,11 @@ except ImportError:  # direct script execution / partial vendoring
     import killscene as _killscene
 
 
+
+class _MasterAlreadyApplied(Exception):
+    """fix99 control flow: AI master already directed."""
+
+
 def _ensure_utf8_stdio():
     # Windows(cp932)でも ² や絵文字の print で落ちないようにする。
     for stream in (sys.stdout, sys.stderr):
@@ -885,7 +890,49 @@ def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
     return {"segments": segments}
 
 
-def plan_shots(events, music, cfg):
+
+def build_music_segment(analysis, start, duration):
+    """Materialise an AI-chosen music segment (fix99).
+
+    The AI chose start/duration; the program only extracts the
+    measured beats/energy inside it for beat-synced editing.
+    """
+    if not isinstance(analysis, dict):
+        analysis = {}
+    total = max(0.0, min(_safe_float(analysis.get("duration"), 0.0),
+                         4 * 3600.0))
+    duration = max(0.1, min(_safe_float(duration, 0.1),
+                            total if total > 0 else 0.1))
+    start = max(0.0, min(_safe_float(start, 0.0),
+                         max(0.0, total - duration)))
+    end = start + duration
+    beats = [b for b in _float_list(analysis.get("beats"), sort=True)
+             if 0.0 <= b <= total]
+    downbeats = [b for b in _float_list(
+        analysis.get("downbeats"), sort=True) if 0.0 <= b <= total]
+    energy = [max(-1e6, min(1e6, v)) for v in
+              _float_list(analysis.get("energy_curve"))]
+    seg_e = energy[int(start * 2):int(end * 2)] or [0.5]
+    climax_idx = max(range(len(seg_e)), key=lambda i: seg_e[i])
+    bpm = _safe_float(analysis.get("bpm"))
+    if bpm is not None:
+        bpm = round(_clamp(bpm, 20.0, 400.0, 120.0), 1)
+    return {
+        "start": round(start, 3), "end": round(end, 3),
+        "duration": round(duration, 3), "bpm": bpm,
+        "beats_in": [round(b - start, 3) for b in beats
+                     if start <= b <= end],
+        "downbeats_in": [round(d - start, 3) for d in downbeats
+                         if start <= d <= end],
+        "climax_t": round(climax_idx * 0.5, 3),
+        "climax_rel": round(climax_idx * 0.5 / max(duration, 1e-6), 3),
+        "energy_curve": seg_e,
+        "score": 0.0, "candidate_count": 0,
+        "selection_reason": "ai_master",
+    }
+
+
+def plan_shots(events, music, cfg, selected_kills=None):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(music, dict):
         music = {}
@@ -927,9 +974,14 @@ def plan_shots(events, music, cfg):
                  or [{"time": pre, "type": "beat",
                       "skillshot": False, "multi_kill_count": 1}])
     kills.sort(key=lambda e: e["time"])
+    # fix99: AI master plan already chose which kills, in which
+    # order.  The program must not re-sort or re-select them.
+    ai_selected = [k for k in (selected_kills or [])
+                   if isinstance(k, dict)
+                   and _safe_float(k.get("time")) is not None]
     shot_dur = max(0.1, _snap_duration(
         max(0.1, pre + post_cfg), beats))
-    max_shots = max(1, int(duration // shot_dur))
+    max_shots = max(1, int((duration + 1e-6) // shot_dur))  # 26.0//5.2 float trap
     for k in kills:
         score = 0.0
         if k.get("skillshot"):
@@ -959,8 +1011,8 @@ def plan_shots(events, music, cfg):
             buckets.setdefault(idx, []).append(k)
     else:
         buckets[0] = list(kills)
-    selected_kills = []
-    for idx in sorted(buckets):
+    selected_kills = list(ai_selected[:max_shots]) if ai_selected else []
+    for idx in (sorted(buckets) if not ai_selected else []):
         cands = sorted(
             buckets[idx],
             key=lambda k: (-k.get("_score", 0.0), k["time"]))
@@ -969,7 +1021,8 @@ def plan_shots(events, music, cfg):
             if len(selected_kills) >= max_shots:
                 break
     spacing_target = max(shot_dur, span / max(1, max_shots - 1))
-    remaining = [k for k in kills if k not in selected_kills]
+    remaining = ([] if ai_selected else
+                 [k for k in kills if k not in selected_kills])
     while remaining and len(selected_kills) < max_shots:
         best, best_total = None, None
         for k in remaining:
@@ -993,7 +1046,10 @@ def plan_shots(events, music, cfg):
         remaining.remove(best)
     if not selected_kills:
         selected_kills = kills[:max_shots]
-    selected_kills.sort(key=lambda k: k["time"])
+    if not ai_selected:
+        selected_kills.sort(key=lambda k: k["time"])
+    # AI order: last shot is the finale the AI chose, even when
+    # its kill time is not the latest.
     shots, out_cursor = [], 0.0
     for i, k in enumerate(selected_kills):
         is_final = (i == len(selected_kills) - 1)
@@ -2365,6 +2421,14 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             shot.get("ai_contrast"), 0.0, 3.0,
             cfg.get("skillshot_contrast", 1.12))
         eq_parts.append(f"contrast={contrast_val}")
+    elif _safe_float(shot.get("ai_saturation")) is not None or \
+            _safe_float(shot.get("ai_contrast")) is not None:
+        # fix99: AI colour call applies to every shot, not only
+        # skillshots.
+        eq_parts.append("saturation={:.3f}".format(_clamp(
+            shot.get("ai_saturation"), 0.80, 1.80, 1.0)))
+        eq_parts.append("contrast={:.3f}".format(_clamp(
+            shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     ca = int(_clamp(cfg["kill_ca_shift"], 0, 32,
                     DEFAULT_CONFIG["kill_ca_shift"]))
@@ -3823,11 +3887,30 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                      "（理由不明）。リプレイが再生中か確認してください")
         progress("  [WARN] キル0件のため、音楽ビートのみで"
                  "1ショットのフォールバックになります")
+    # fix99: the AI directs everything first (music segment,
+    # kill selection/order, camera, effects, colour, ramps,
+    # skillshot emphasis).  Rules below are fallback only.
+    master = None
+    if kills:
+        try:
+            from .ai_director import ask_ai_master_plan
+            master = ask_ai_master_plan(
+                analysis, kills, cfg, progress)
+        except Exception as exc:
+            progress(f"  [AI-MASTER] skipped: "
+                     f"{type(exc).__name__}: {exc}")
+            master = None
     t1 = time.monotonic()
-    progress("Selecting music segment...")
-    segment = select_music_segment(
-        analysis, cfg["target_duration_seconds"],
-        cfg["climax_position"])
+    if master:
+        progress("Music segment + kill order: AI master plan")
+        segment = build_music_segment(
+            analysis, master["music_start"],
+            master["music_duration"])
+    else:
+        progress("Selecting music segment (rule fallback)...")
+        segment = select_music_segment(
+            analysis, cfg["target_duration_seconds"],
+            cfg["climax_position"])
     timings["segment_selection"] = round(
         time.monotonic() - t1, 2)
     progress(
@@ -3838,7 +3921,20 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"reason={segment.get('selection_reason', '?')})")
     t1 = time.monotonic()
     progress("Planning shots...")
-    shot_plan = plan_shots(events, segment, cfg)
+    if master:
+        _selected = [kills[i] for i in master["kill_order"]]
+        shot_plan = plan_shots(events, segment, cfg,
+                               selected_kills=_selected)
+        try:
+            from .ai_director import apply_master_shots
+            shot_plan = apply_master_shots(shot_plan, master)
+            progress(
+                "  [AI-MASTER] per-shot direction applied "
+                f"(applied={shot_plan.get('ai_director', {}).get('applied_fields', 0)})")
+        except Exception as exc:
+            progress(f"  [AI-MASTER] apply failed: {exc}")
+    else:
+        shot_plan = plan_shots(events, segment, cfg)
     if isinstance(shot_plan, dict):
         shot_plan["sources"] = {
             "recording": str(recording_path) if rec_ok else None,
@@ -3924,9 +4020,17 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 f"env={os.environ.get('MONTAGE_AI_DIRECTOR', '1')}, "
                 f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3:4b')}")
             t1 = time.monotonic()
-            progress(f"  {tag}AI director judgment...")
             _rule_music = vplan.get("music")
+            if isinstance(vplan.get("ai_master"), dict):
+                # fix99: one AI master plan directs both versions;
+                # sources differ, presentation is the AI's call.
+                progress(f"  {tag}[AI-MASTER] direction already "
+                         "decided by AI (music/kills/camera/"
+                         "effects), executing")
             try:
+                if isinstance(vplan.get("ai_master"), dict):
+                    raise _MasterAlreadyApplied()
+                progress(f"  {tag}AI director judgment...")
                 from .ai_director import apply_ai_director
                 _ai_plan = apply_ai_director(vplan, vcfg, progress)
                 _ai_shots = (_ai_plan.get("shots")
@@ -3941,6 +4045,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 else:
                     progress(f"  {tag}[WARN] AI director returned no plan, "
                              "keeping rule-based plan")
+            except _MasterAlreadyApplied:
+                pass
             except Exception as exc:
                 # Ollama停止/モデル欠如でもルールベースで続行する
                 # (決して ornith 等の別モデルへ黙ってフォールバックしない)
