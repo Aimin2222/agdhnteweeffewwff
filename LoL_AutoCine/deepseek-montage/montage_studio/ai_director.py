@@ -1,11 +1,15 @@
-"""AI director: the AI decides ALL presentation (fix99).
+"""AI director: the AI decides ALL presentation (fix99/fix101).
 
-fix99 design (Aimin): the local AI is the director.  It decides
-the music segment, which kills in which order, and per shot the
-camera (preset/angle/pitch/distance/tracking/push-pull), effects,
-colour, slow/fast ramps and skillshot emphasis.  The program
-only executes: filming, HUD hide, tracking, beat-synced editing,
-output, and clamping every AI value to the safe bounds below.
+fix99/fix101 design (Aimin): the local AI is the director.  It
+interprets the measured music analysis (BPM/beats/downbeats/
+energy), decides the music segment, which kills in which order,
+the edit plan (per-shot cut length, pre-kill lead-in, which beat
+the cut/kill lands on, transitions), the output composition
+(fades, BGM/game balance, multiangle source choice) and per
+shot the camera, effects, colour, slow/fast ramps and
+skillshot emphasis.  The program only measures (music analysis
+calculation, filming, HUD hide, tracking), executes the AI
+edit/output plan, and clamps every AI value to safe bounds.
 Rule-based selection remains ONLY as a fallback when the AI is
 disabled/unreachable/returns an unusable plan.
 """
@@ -97,6 +101,10 @@ VALID_CAMERA_STYLES = ("orbit", "push_in", "pull_out", "crane")
 VALID_VIGNETTES = ("PI/6", "PI/5", "PI/4", "PI/3")
 VALID_SS_COLORS = ("gold", "violet", "cyan", "orange", "red")
 VALID_TRACK_TARGETS = ("protagonist", "victim", "midpoint")
+# fix101: AI edit/output plan vocabulary (program clamps+executes)
+VALID_CUT_ON = ("downbeat", "beat", "energy_peak", "free")
+VALID_KILL_ON = ("downbeat", "beat", "free")
+VALID_SOURCES = ("recording", "replay", "auto")
 
 _STYLE_TO_PRESET = {
     "orbit": "orbit_right",
@@ -106,21 +114,34 @@ _STYLE_TO_PRESET = {
 }
 
 JANETTO_STYLE_DOC = """\
-# 参考スタイル（この説明を「janetto風」として実装する）
-- カットは1〜3秒でビートに同期、速いテンポ
-- 2.35:1シネマバー。文字・フィルムグレイン・暗いビネット・色収差は使わない
-- カメラは2.5度/秒以下のゆっくりした回り込み・寄り、距離フロア950
-- キル瞬間: 滑らかなガウス包絡のフラッシュ + ブルーム + 控えめなズームパンチ
-  （between()のステップ点滅や定数CAは禁止）
-- スキル/スキン: ハイライトのブルーム/VFXグロー + 彩度・コントラスト強調
-  + 滑らかなフラッシュ + 制御されたシェイク。文字は出さない
-- マルチキル: 2対象を収めるスイープ。キル文字は出さない
-- フィナーレ: スロー + 俯瞰 + 最大ズーム + 暖色LUT
+# 参考スタイル: じゃねっとさん実測（836投稿列挙・830本目視・直近18本モーション測定）
+# + lolnam撮影方式。ローカルAIはこの基準で判断すること。
+- 核: 派手なエフェクト盛りではなく、引いたワイドで位置関係を読ませ、
+  スキル/キルの山場だけ緩やかに寄るか色を転ばせ、すぐ引いて結果を見せる。
+- 占有率（画面高比）: ワイド4〜8%（全体の5〜7割）/ 追走ミディアム8〜15% /
+  スキル・キル寄り15〜25%（通常ピーク10〜22%）/ ヒーロー25〜50%は原則1本1回。
+  占有率だけ真似て寄り過ぎない。主人公だけのアップ禁止、2人と戦闘が読める画。
+- 俯角: ワイド50〜65° / ミディアム40〜55° / 寄り25〜40°。寄る=俯角を下げる、
+  引く=上げる。基準は56°前後、山場で20°級まで。FOV40固定（lolnam）、
+  寄り引きはズームでなくカメラ位置移動。
+- カット: 1戦闘ワンカット志向。カットは場所・局面が変わる時だけ
+  （16〜55秒でハードカット0〜2回）。画角変化はカメラ移動で作る。
+  音ハメのカット/キルはビート・ダウンビートに置くが、戦闘を細切れにしない。
+- 動き: 常時緩く動く。回り込み中央値2.1°/秒、通常上限2.5°/秒・一方向、
+  逆回転なし。山場の寄りは+20〜35%/秒を1〜2.5秒（8%→18%を2秒級）。
+  引きは-20〜-47%/秒。寄った後は引いて結果を見せる。寄りっぱなし禁止。
+- 山場: 寄りゼロ+放射ブラー/発光1発も主流。強調順は 寄り > スキルVFX発光 >
+  周辺ブラー(DoF/霧) > 白フラッシュ。全面色転びは1ショット1支配色相。
+- 色: 茶褐色の地面を低彩度に沈め、川/空のティールとスキル光
+  （紫/ピンク/水色/金/橙）だけ高彩度に残す。Warm(Fog)系。
+  黒を持ち上げ、白霧で奥行き。紫一色に染めるのは色転びの山場だけ。
+- 終わり: 決め画保持2〜4秒 / 引きの余韻 / 霧・ブラーフェード0.5〜1.5秒。
+  ブツ切りしない。フィナーレはスロー+俯瞰+暖色。
+- 表示: HUDなし、HPバーのみが現在形。キル文字なし。
 - スピードランプ: 移動1.20〜1.35x → キル0.55〜0.65x → 余韻1.0x
   （0.50未満の極端なスローは使わない）
-- LUT: warm(金)/greencut(緑橙)/sun(明るい水色)
 - 却下済み: キル文字/SKILLSHOT文字、フィルムグレイン、between()点滅、
-  定数CA、過剰なshake、mpdecimate、チーズSFX、スマートカット
+  定数CA、過剰なshake、mpdecimate、チーズSFX、スマートカット、暗いビネット
 """
 
 
@@ -140,7 +161,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 4  # fix99: AI master plan (music+kills+all shots)
+CACHE_VERSION = 5  # fix101: +music interpretation/edit/output plan, janetto measured criteria
 
 
 def _cache_key(shot_plan):
@@ -234,8 +255,20 @@ def _build_prompt(shot_plan):
     except ImportError:
         preset_options = "  - orbit_right"
         preset_names = "orbit_right"
+    try:
+        from . import janetto_refs as _jr
+        _ref_status = _jr.status()
+    except Exception:
+        _ref_status = {"ready": False, "categories": {}}
+    _ref_line = (
+        "# 参照フレーム: janetto/lolnam参照ライブラリ構築済み "
+        f"{_ref_status.get('categories')}。完成後はVLM criticが"
+        "参照フレームと比較して評価するので、上の実測基準に"
+        "沿って演出すること"
+        if _ref_status.get("ready") else
+        "# 参照フレーム: 未構築。上のじゃねっと実測基準で判断すること")
     lines = [
-        JANETTO_STYLE_DOC, "",
+        JANETTO_STYLE_DOC, _ref_line, "",
         "あなたはLeague of Legendsモンタージュの演出家です。",
         "以下のショット計画に対し、各ショットの演出をJSONで返してください。",
         "",
@@ -537,7 +570,7 @@ def _validate_and_apply(shot_plan, ai_result):
         sat = ai.get("saturation")
         if _is_number(sat):
             shot["ai_saturation"] = round(
-                max(0.80, min(1.80, sat)), 3)
+                max(0.80, min(1.80, sat)), 3)  # render caps at 1.35 (anti-purple)
             applied += 1
         con = ai.get("contrast")
         if _is_number(con):
@@ -560,7 +593,7 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_skillshot_emphasis"] = emph
             # Emphasis drives colour/glow unless the AI set them itself.
             shot.setdefault("ai_saturation",
-                            round(1.10 + 0.60 * emph, 3))
+                            round(1.05 + 0.30 * emph, 3))
             shot.setdefault("ai_bloom_opacity",
                             round(0.14 + 0.20 * emph, 3))
             applied += 1
@@ -666,6 +699,145 @@ def _master_target_range(cfg, total):
     return lo, hi
 
 
+def summarize_music_analysis(analysis):
+    """Measured music facts handed to the AI to interpret.
+
+    The program only measures (BPM/beats/downbeats/energy peaks);
+    what the structure means and where cuts/kills land is the
+    AI's call (fix101)."""
+    analysis = analysis if isinstance(analysis, dict) else {}
+    total = max(0.0, _finite(analysis.get("duration"), 0.0))
+    beats = [b for b in (analysis.get("beats") or [])
+             if _is_number(b) and 0.0 <= b <= total]
+    downbeats = [b for b in (analysis.get("downbeats") or [])
+                 if _is_number(b) and 0.0 <= b <= total]
+    curve = [_finite(v, 0.5)
+             for v in (analysis.get("energy_curve") or [])]
+    period = None
+    if len(beats) >= 2:
+        gaps = sorted(beats[i + 1] - beats[i]
+                      for i in range(len(beats) - 1)
+                      if 0.2 < beats[i + 1] - beats[i] < 1.5)
+        if gaps:
+            period = round(gaps[len(gaps) // 2], 3)
+    peaks, quiet = [], []
+    if curve and total > 0:
+        # energy_curve is ~2 samples/sec; report 5s buckets
+        per = max(1, int(round(5.0 / max(total / len(curve), 1e-6))))
+        buckets = []
+        for i in range(0, len(curve), per):
+            seg = curve[i:i + per]
+            buckets.append((round(i * total / len(curve), 1),
+                            round(sum(seg) / len(seg), 2)))
+        peaks = [t for t, v in sorted(
+            buckets, key=lambda x: -x[1])[:5]]
+        peaks.sort()
+        quiet = [t for t, v in sorted(
+            buckets, key=lambda x: x[1])[:3]]
+        quiet.sort()
+        climax_t = max(buckets, key=lambda x: x[1])[0] if buckets else None
+    else:
+        climax_t = None
+    return {
+        "duration": round(total, 1),
+        "bpm": round(_finite(analysis.get("bpm"), 120.0), 1),
+        "beat_period_s": period,
+        "beats": len(beats),
+        "downbeats_at": [round(float(d), 1)
+                         for d in downbeats[:60]],
+        "energy_peaks_at": peaks,
+        "quiet_at": quiet,
+        "climax_candidate_at": climax_t,
+        "engine": str(analysis.get("engine") or "?")[:32],
+    }
+
+
+def _clamp_num(value, lo, hi, default):
+    return round(max(lo, min(hi, _finite(value, default))), 3)
+
+
+def validate_edit_output_plan(result, n_shots, total):
+    """Clamp the AI music interpretation / edit / output plan.
+
+    Missing pieces stay None so execution falls back per-field
+    to the previous rule values instead of discarding the whole
+    AI direction."""
+    result = result if isinstance(result, dict) else {}
+    interp_raw = result.get("music_interpretation")
+    interp = None
+    if isinstance(interp_raw, dict) and interp_raw:
+        interp = {
+            "structure": str(interp_raw.get("structure") or "")[:200],
+            "climax_time": (_clamp_num(
+                interp_raw.get("climax_time"), 0.0,
+                max(total, 0.0), 0.0)
+                if _is_number(interp_raw.get("climax_time"))
+                else None),
+            "drop_time": (_clamp_num(
+                interp_raw.get("drop_time"), 0.0,
+                max(total, 0.0), 0.0)
+                if _is_number(interp_raw.get("drop_time"))
+                else None),
+            "energy_arc": str(
+                interp_raw.get("energy_arc") or "")[:200],
+            "reason": str(interp_raw.get("reason") or "")[:300],
+        }
+    edit_raw = result.get("edit_plan")
+    edit = []
+    if isinstance(edit_raw, list):
+        for i in range(n_shots):
+            row = edit_raw[i] if i < len(edit_raw) else None
+            if not isinstance(row, dict):
+                edit.append({})
+                continue
+            e = {}
+            if _is_number(row.get("shot_duration_seconds")):
+                e["shot_duration_seconds"] = _clamp_num(
+                    row["shot_duration_seconds"], 3.2, 7.5, 5.2)
+            if _is_number(row.get("pre_kill_seconds")):
+                e["pre_kill_seconds"] = _clamp_num(
+                    row["pre_kill_seconds"], 2.0, 5.5, 4.0)
+            if row.get("cut_on") in VALID_CUT_ON:
+                e["cut_on"] = row["cut_on"]
+            if row.get("kill_on") in VALID_KILL_ON:
+                e["kill_on"] = row["kill_on"]
+            if row.get("transition_in") in VALID_TRANSITIONS:
+                e["transition_in"] = row["transition_in"]
+            if _is_number(row.get("transition_seconds")):
+                # Aimin rule: crossfade never exceeds 0.15s
+                e["transition_seconds"] = _clamp_num(
+                    row["transition_seconds"], 0.0, 0.15, 0.15)
+            if row.get("source") in VALID_SOURCES:
+                e["source"] = row["source"]
+            if row.get("reason"):
+                e["reason"] = str(row["reason"])[:200]
+            edit.append(e)
+    out_raw = result.get("output_plan")
+    output = None
+    if isinstance(out_raw, dict) and out_raw:
+        output = {}
+        if _is_number(out_raw.get("fade_in_seconds")):
+            output["fade_in_seconds"] = _clamp_num(
+                out_raw["fade_in_seconds"], 0.0, 1.5, 0.5)
+        if _is_number(out_raw.get("fade_out_seconds")):
+            output["fade_out_seconds"] = _clamp_num(
+                out_raw["fade_out_seconds"], 0.3, 2.5, 1.0)
+        if _is_number(out_raw.get("bgm_volume")):
+            output["bgm_volume"] = _clamp_num(
+                out_raw["bgm_volume"], 0.25, 0.90, 0.55)
+        if _is_number(out_raw.get("game_volume")):
+            output["game_volume"] = _clamp_num(
+                out_raw["game_volume"], 0.20, 1.30, 0.90)
+        if _is_number(out_raw.get("beat_pulse")):
+            output["beat_pulse"] = _clamp_num(
+                out_raw["beat_pulse"], 0.0, 1.0, 0.5)
+        if out_raw.get("reason"):
+            output["reason"] = str(out_raw["reason"])[:200]
+        if not output:
+            output = None
+    return interp, edit, output
+
+
 def build_master_prompt(analysis, kills, cfg):
     """Prompt where the AI is the director of everything."""
     analysis = analysis if isinstance(analysis, dict) else {}
@@ -694,11 +866,15 @@ def build_master_prompt(analysis, kills, cfg):
     lines = [
         JANETTO_STYLE_DOC, "",
         "あなたはLeague of Legendsモンタージュの演出家です。",
-        "音楽区間・使うキルと順番・カメラ・エフェクト・色味・"
+        "音楽解析の解釈・音楽区間・使うキルと順番・音ハメ編集"
+        "（各ショットの長さ、カット位置、キルを置くビート、"
+        "遷移）・出力構成（フェード、BGM/ゲーム音量、"
+        "multiangleの素材選択）・カメラ・エフェクト・色味・"
         "スロー/加速・スキルショット強調まで、全ての演出を"
         "あなたが決めてください。プログラムは撮影・HUD消し・"
-        "追従・音ハメ編集・出力と、安全範囲へのクランプだけを"
-        "実行します。",
+        "追従と音楽の測定（BPM/ビート/エネルギー計算）、"
+        "あなたの編集/出力計画の実行・安全範囲へのクランプ"
+        "だけを行います。",
         "",
         "# 音楽",
         f"- 全長: {total:.1f}秒, BPM: "
@@ -707,8 +883,17 @@ def build_master_prompt(analysis, kills, cfg):
         f"- 1ショット約{shot_s:.1f}秒。区間長÷{shot_s:.1f}個の"
         "キルを順番に選ぶ（最後がフィナーレ）",
         f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
-        "- 盛り上がり（エネルギー最大付近）に一番強いキルが"
+        f"- 解析要約: {summarize_music_analysis(analysis)}",
+        "- まず音楽を解釈すること（構成、クライマックス/ドロップ"
+        "の位置、エネルギーの弧）。盛り上がりに一番強いキルが"
         "来るよう、区間の開始位置とキル順を組むこと",
+        "- music_interpretationのclimax_time/drop_timeとreasonに"
+        "書く時刻は、選んだ区間（music_start〜music_start+"
+        "music_duration）の中に収めること。区間外の盛り上がりを"
+        "理由に書かない（区間と理由のずれ禁止）",
+        "- 音ハメ: カットとキル瞬間をダウンビート/ビートに置く"
+        "かショットごとに決める。ただし1戦闘ワンカットが核で、"
+        "戦闘をビートごとに細切れにしないこと",
         "",
         "# キル候補（番号で選ぶ）",
     ]
@@ -730,6 +915,21 @@ def build_master_prompt(analysis, kills, cfg):
         '  "music_start": <開始秒>,',
         '  "music_duration": <区間秒>,',
         '  "kill_order": [<キル候補の番号>, ...],',
+        '  "music_interpretation": {"structure": "構成の解釈",'
+        ' "climax_time": <秒>, "drop_time": <秒>,'
+        ' "energy_arc": "エネルギーの弧", "reason": "理由"},',
+        '  "edit_plan": [{"shot_duration_seconds": 5.2,'
+        ' "pre_kill_seconds": 4.0,'
+        ' "cut_on": "downbeat|beat|energy_peak|free",'
+        ' "kill_on": "downbeat|beat|free",'
+        ' "transition_in": "fade|fadeblack|wipeleft",'
+        ' "transition_seconds": 0.15,'
+        ' "source": "recording|replay|auto",'
+        ' "reason": "理由"}],',
+        '  "output_plan": {"fade_in_seconds": 0.5,'
+        ' "fade_out_seconds": 1.0, "bgm_volume": 0.55,'
+        ' "game_volume": 0.90, "beat_pulse": 0.5,'
+        ' "reason": "理由"},',
         '  "shots": [',
         '    {',
         '      "tier": "quiet|medium|hot",',
@@ -759,7 +959,17 @@ def build_master_prompt(analysis, kills, cfg):
         "# 判断基準",
         f"- kill_orderの番号は0〜{max(0, len(kills) - 1)}の範囲内のみ。"
         "出力形式の<...>はプレースホルダで、数値をコピーしないこと",
-        "- shotsはkill_orderと同じ個数・同じ順番で返す",
+        "- shotsとedit_planはkill_orderと同じ個数・同じ順番で返す",
+        "- shot_duration_seconds 3.2〜7.5、pre_kill_seconds "
+        "2.0〜5.5（キル前を十分見せる）。合計が音楽区間に"
+        "収まるよう配分する。finaleは余韻長め",
+        "- transition_seconds 0〜0.15。sourceはmultiangle版の"
+        "素材選択（録画=実プレイ原寸、replay=3D撮影）。"
+        "replayonly版は常に3D",
+        "- output_plan: fade_in 0〜1.5秒、fade_out 0.3〜2.5秒"
+        "（終わりは決め画保持/引きの余韻、ブツ切り禁止）、"
+        "bgm_volume 0.25〜0.90、game_volume 0.20〜1.30、"
+        "beat_pulse 0〜1",
         "- openingはmedium基本、finale（最後）はhot必須で"
         "一番強いキル（マルチ/スキルショット）を置く",
         "- 全ショットをquietにしない。音楽エネルギーが高い"
@@ -851,6 +1061,8 @@ def validate_master_plan(result, analysis, kills, cfg):
         row["shot_id"] = f"shot-{i + 1:03d}"
         shots.append(row)
     mood = result.get("mood")
+    interp, edit, output = validate_edit_output_plan(
+        result, len(order), total)
     return {
         "music_start": round(start, 3),
         "music_duration": round(duration, 3),
@@ -858,7 +1070,28 @@ def validate_master_plan(result, analysis, kills, cfg):
         "shots": shots,
         "mood": mood[:64] if isinstance(mood, str) else None,
         "reason": str(result.get("reason") or "")[:300],
+        # fix101: AI music interpretation / edit / output plan
+        "music_interpretation": interp,
+        "music_analysis_summary": summarize_music_analysis(analysis),
+        "edit_plan": edit,
+        "output_plan": output,
     }
+
+
+def _music_mismatch(plan):
+    """AI segment vs its own interpretation mismatch (montage_5:
+    chose 0-23.4s while reason cited the 20-35s peak)."""
+    if not isinstance(plan, dict):
+        return None
+    interp = plan.get("music_interpretation") or {}
+    start = _finite(plan.get("music_start"), 0.0)
+    end = start + _finite(plan.get("music_duration"), 0.0)
+    for key in ("climax_time", "drop_time"):
+        t = interp.get(key)
+        if _is_number(t) and not (start - 0.5 <= t <= end + 0.5):
+            return (f"{key}={t:.1f}s が選んだ区間 "
+                    f"{start:.1f}-{end:.1f}s の外")
+    return None
 
 
 def ask_ai_master_plan(analysis, kills, cfg, progress=print):
@@ -920,6 +1153,28 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         if not plan:
             progress("  [AI-MASTER] unusable plan, using rules")
             return None
+        mismatch = _music_mismatch(plan)
+        if mismatch:
+            progress(f"  [AI-EDIT] 音楽区間と解釈のずれ: {mismatch}"
+                     "、訂正リトライ")
+            retry_prompt = prompt + (
+                f"\n\n# 訂正\n前回は{mismatch}でした。"
+                "music_start/music_durationと"
+                "music_interpretationのclimax_time/drop_time、"
+                "reasonの時刻を一致させてください。")
+            result2 = _ask_ollama(retry_prompt, AI_MODEL,
+                                  OLLAMA_URL, AI_TIMEOUT)
+            plan2 = validate_master_plan(
+                result2, analysis, kills, cfg)
+            if plan2 and not _music_mismatch(plan2):
+                plan, result = plan2, result2
+            elif plan2:
+                plan, result = plan2, result2
+                progress("  [AI-EDIT] ずれが残るため解釈に"
+                         "mismatchを記録して続行")
+                if isinstance(plan.get("music_interpretation"), dict):
+                    plan["music_interpretation"]["mismatch"] = \
+                        _music_mismatch(plan)
         _cache_set(key, result)
         progress(
             f"  [AI-MASTER] music {plan['music_start']:.1f}-"
@@ -928,6 +1183,22 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             f"mood={plan['mood']}")
         if plan["reason"]:
             progress(f"  [AI-MASTER] {plan['reason']}")
+        interp = plan.get("music_interpretation") or {}
+        if interp:
+            progress(
+                "  [AI-EDIT] 音楽解釈: "
+                f"climax={interp.get('climax_time')}s "
+                f"drop={interp.get('drop_time')}s "
+                f"{interp.get('structure') or ''}")
+        if plan.get("edit_plan"):
+            progress(
+                "  [AI-EDIT] 音ハメ編集計画: " + ", ".join(
+                    f"{e.get('shot_duration_seconds', '-')}s/"
+                    f"cut:{e.get('cut_on', '-')}/"
+                    f"kill:{e.get('kill_on', '-')}"
+                    for e in plan["edit_plan"]))
+        if plan.get("output_plan"):
+            progress(f"  [AI-EDIT] 出力構成: {plan['output_plan']}")
         return plan
     except Exception as exc:
         progress(f"  [AI-MASTER] FAILED "
@@ -947,12 +1218,30 @@ def apply_master_shots(shot_plan, master):
         rows.append(row)
     _validate_and_apply(shot_plan, {
         "mood": master.get("mood"), "shots": rows})
+    for shot, erow in zip(shot_plan.get("shots") or [],
+                          master.get("edit_plan") or []):
+        if isinstance(shot, dict) and isinstance(erow, dict):
+            shot.setdefault("ai_edit", erow)
+            if erow.get("transition_seconds") is not None:
+                shot["ai_transition_seconds"] = erow[
+                    "transition_seconds"]
+            if erow.get("transition_in"):
+                shot["ai_transition"] = erow["transition_in"]
+            if erow.get("source"):
+                shot["ai_source"] = erow["source"]
     shot_plan["ai_master"] = {
         "music_start": master.get("music_start"),
         "music_duration": master.get("music_duration"),
         "kill_order": master.get("kill_order"),
         "reason": master.get("reason"),
+        "music_interpretation": master.get("music_interpretation"),
+        "music_analysis_summary": master.get(
+            "music_analysis_summary"),
+        "edit_plan": master.get("edit_plan"),
+        "output_plan": master.get("output_plan"),
     }
+    if master.get("output_plan"):
+        shot_plan["ai_output_plan"] = master["output_plan"]
     return shot_plan
 
 

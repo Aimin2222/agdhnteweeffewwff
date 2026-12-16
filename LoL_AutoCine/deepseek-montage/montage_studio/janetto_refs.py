@@ -1,4 +1,12 @@
-"""Janetto reference frame library (fix89)."""
+"""Janetto / lolnam reference frame library (fix89/fix101).
+
+Reference videos OR still frames placed in janetto_refs/ are
+turned into a categorized frame library the VLM critic compares
+against.  Category comes from the filename prefix
+(opening_/skillshot_/multi_kill_/finale_/normal_) when present.
+The library is local-only: reference frames are never committed
+to the public repo.  ensure_library() auto-builds on generation
+so "未構築" no longer persists after frames are placed."""
 from __future__ import annotations
 
 import json
@@ -16,6 +24,9 @@ APP_ROOT = Path(__file__).resolve().parent.parent
 REF_DIR = APP_ROOT / "janetto_refs"
 LIB_DIR = APP_ROOT / "janetto_ref_library"
 VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv")
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
+CATEGORIES = ("opening", "skillshot", "multi_kill", "finale",
+              "normal")
 FRAMES_PER_CATEGORY = 6
 SAMPLE_FRACTIONS = {
     "opening":   [0.15, 0.45, 0.75, 0.90],
@@ -105,6 +116,68 @@ def _collect_videos(ref_dir):
     return videos
 
 
+def _collect_images(ref_dir):
+    try:
+        entries = sorted(Path(ref_dir).iterdir())
+    except OSError:
+        return []
+    out, seen = [], set()
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        if entry.suffix.lower() not in IMAGE_SUFFIXES:
+            continue
+        key = entry.name.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(entry)
+    return out
+
+
+def _image_category(name):
+    lower = str(name or "").lower()
+    for cat in CATEGORIES:
+        if lower.startswith(cat + "_") or lower.startswith(cat + "-"):
+            return cat
+    return "normal"
+
+
+def ensure_library(progress=None):
+    """Auto-build when reference material exists but the library
+    is missing/stale.  Returns status dict; never raises."""
+    try:
+        st = status()
+        videos = _collect_videos(REF_DIR)
+        images = _collect_images(REF_DIR)
+        if not videos and not images:
+            return st
+        manifest = LIB_DIR / "manifest.json"
+        newest = 0.0
+        for f in videos + images:
+            try:
+                newest = max(newest, f.stat().st_mtime)
+            except OSError:
+                pass
+        built_at = manifest.stat().st_mtime \
+            if manifest.is_file() else 0.0
+        if st.get("ready") and built_at >= newest:
+            return st
+        if progress:
+            progress("  [REFS] janetto/lolnam参照ライブラリを"
+                     f"構築します (動画{len(videos)}本/"
+                     f"フレーム{len(images)}枚)")
+        build_library()
+        return status()
+    except Exception as exc:
+        if progress:
+            progress(f"  [REFS] 参照構築をスキップ: {exc}")
+        return {"ready": False, "categories": {}}
+
+
 def build_library(force_rebuild=False):
     for stream in (sys.stdout, sys.stderr):
         try:
@@ -112,8 +185,9 @@ def build_library(force_rebuild=False):
         except Exception:
             pass
     videos = _collect_videos(REF_DIR)
-    if not videos:
-        print(f"No videos in {REF_DIR}/")
+    images = _collect_images(REF_DIR)
+    if not videos and not images:
+        print(f"No videos or frames in {REF_DIR}/")
         return
     try:
         LIB_DIR.mkdir(parents=True, exist_ok=True)
@@ -159,6 +233,41 @@ def build_library(force_rebuild=False):
             "file": video.name,
             "duration_s": round(duration, 2),
             "category": video_cat,
+        })
+    for image in images:
+        cat = _image_category(image.name)
+        cat_dir = LIB_DIR / cat
+        try:
+            cat_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        stem = re.sub(r"[^0-9A-Za-z_.-]+", "_",
+                      image.stem).strip("._-")[:80] or "ref"
+        name = f"{stem}.jpg"
+        if (cat, name.lower()) in used_names:
+            name = f"{stem}_img.jpg"
+        used_names.add((cat, name.lower()))
+        out_path = cat_dir / name
+        if force_rebuild or not out_path.is_file():
+            # normalize to jpg via ffmpeg when available; a plain
+            # copy still works for the VLM when it is not
+            _extract_frame(image, 0.0, out_path)
+            if not out_path.is_file():
+                try:
+                    import shutil
+                    shutil.copyfile(image, out_path)
+                except OSError:
+                    continue
+        if out_path.is_file():
+            manifest["categories"].setdefault(cat, []).append({
+                "path": str(out_path),
+                "source": image.name,
+                "time_s": 0.0,
+                "fraction": None,
+            })
+        manifest["videos"].append({
+            "file": image.name, "duration_s": 0.0,
+            "category": cat, "kind": "frame",
         })
     for cat, rows in manifest["categories"].items():
         if len(rows) > FRAMES_PER_CATEGORY:

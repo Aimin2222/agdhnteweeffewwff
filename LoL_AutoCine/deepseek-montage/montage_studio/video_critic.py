@@ -33,6 +33,30 @@ def _encode_image(path):
 
 
 def _extract_frame(video, t, out, ffmpeg):
+    # fix101: 3-panel consecutive strip (t-0.5 / t / t+0.5) in ONE
+    # image, so the critic can judge motion/composition change
+    # without the multi-image HTTP400 of fix94.  Total width 960.
+    t = max(0.0, float(t))
+    strip = [
+        str(ffmpeg), "-y", "-hide_banner", "-nostats",
+        "-ss", f"{max(0.0, t - 0.5):.3f}", "-i", str(video),
+        "-ss", f"{t:.3f}", "-i", str(video),
+        "-ss", f"{t + 0.5:.3f}", "-i", str(video),
+        "-filter_complex",
+        "[0:v]scale=320:-2[a];[1:v]scale=320:-2[b];"
+        "[2:v]scale=320:-2[c];[a][b][c]hstack=inputs=3,"
+        "scale=960:-2",
+        "-frames:v", "1", "-q:v", "3", str(out),
+    ]
+    try:
+        p = subprocess.run(
+            strip, stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE, timeout=60)
+        if p.returncode == 0 and Path(out).is_file() \
+                and Path(out).stat().st_size >= 200:
+            return out
+    except Exception:
+        pass
     cmd = [
         str(ffmpeg), "-y", "-hide_banner", "-nostats",
         "-ss", f"{t:.3f}", "-i", str(video),
@@ -606,8 +630,38 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
                 return shot_plan, 0
             reasons.append(f"{sid}: timeout")
             continue
+        if not ev:
+            # fix101: one retry so a transient empty VLM response
+            # does not silently drop the shot (multiangle 1/4).
+            progress(f"  [CRITIC] {sid}: no evaluation, retrying")
+            try:
+                ev = evaluate_shot(shot, frames, cfg, progress)
+            except TimeoutError as exc:
+                if cfg.get("critic_abort_on_timeout", True):
+                    diag["error"] = "timeout"
+                    diag["reason"] = str(exc)[:200]
+                    diag["evaluations"] = evaluations
+                    diag["evaluated"] = len(evaluations)
+                    if isinstance(diagnostics, dict):
+                        diagnostics.update(diag)
+                    return shot_plan, 0
+                reasons.append(f"{sid}: timeout_retry")
         if ev:
             evaluations[sid] = _normalise_evaluation(ev)
+        else:
+            reasons.append(f"{sid}: no_evaluation")
+    diag["reasons"] = reasons
+    if reasons:
+        progress("  [CRITIC] 未評価: " + "; ".join(reasons))
+    # identical scores across all shots = example copying suspect
+    _tuples = {(e.get("vividness"), e.get("color_harmony"),
+                e.get("motion_energy"))
+               for e in evaluations.values()}
+    diag["identical_scores"] = bool(
+        len(evaluations) >= 3 and len(_tuples) == 1)
+    if diag["identical_scores"]:
+        progress("  [CRITIC] 全ショット同点のため要確認"
+                 f" {_tuples}")
     diag["evaluations"] = evaluations
     diag["evaluated"] = len(evaluations)
     if not evaluations:

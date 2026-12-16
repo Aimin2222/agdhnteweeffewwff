@@ -405,8 +405,8 @@ DEFAULT_CONFIG = {
     "punch_normal": 0.10,
     "punch_finale": 0.14,
     "punch_half_frames": 12,
-    "kill_ca_shift": 8,
-    "skillshot_saturation": 1.45,
+    "kill_ca_shift": 0,  # fix101: CA fringe read as purple; janetto uses none
+    "skillshot_saturation": 1.30,
     "skillshot_contrast": 1.12,
     "skillshot_ca_window": (0.15, 0.20),
     "fade_in_seconds": 0.5,
@@ -435,7 +435,7 @@ DEFAULT_CONFIG = {
     },
     "bloom_enabled": True,
     "bloom_sigma": 18,
-    "bloom_opacity": 0.26,
+    "bloom_opacity": 0.14,  # fix101: was double bloom (per-shot + final)
     "zoom_breath_enabled": True,
     "shake_amplitude": 10.0,
     "shake_frequency": 55.0,
@@ -932,7 +932,8 @@ def build_music_segment(analysis, start, duration):
     }
 
 
-def plan_shots(events, music, cfg, selected_kills=None):
+def plan_shots(events, music, cfg, selected_kills=None,
+               edit_plan=None):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(music, dict):
         music = {}
@@ -1050,14 +1051,65 @@ def plan_shots(events, music, cfg, selected_kills=None):
         selected_kills.sort(key=lambda k: k["time"])
     # AI order: last shot is the finale the AI chose, even when
     # its kill time is not the latest.
+    # fix101: AI edit plan execution.  The AI decided each
+    # shot's length, pre-kill lead-in and which beat the cut /
+    # kill lands on; the program only snaps to the measured
+    # grid inside safe bounds (pre 2.0-5.5s, post >=0.8s).
+    edit_rows = edit_plan if isinstance(edit_plan, list) else []
+    def _edit_row(i):
+        row = edit_rows[i] if i < len(edit_rows) else None
+        return row if isinstance(row, dict) else {}
+    ai_durs = []
+    for i in range(len(selected_kills)):
+        d = _safe_float(_edit_row(i).get("shot_duration_seconds"))
+        ai_durs.append(
+            max(3.2, min(7.5, d)) if d is not None else shot_dur)
+    if ai_durs and sum(ai_durs) > duration + 0.5 and duration > 0:
+        scale = duration / sum(ai_durs)
+        ai_durs = [max(2.8, round(d * scale, 3)) for d in ai_durs]
+    # energy peaks inside the segment (for cut_on=energy_peak)
+    _curve = music.get("energy_curve") or []
+    energy_peaks = [
+        round(i * 0.5, 3) for i in range(1, len(_curve) - 1)
+        if _safe_float(_curve[i], 0.0) >= _safe_float(_curve[i - 1], 0.0)
+        and _safe_float(_curve[i], 0.0) >= _safe_float(_curve[i + 1], 0.0)
+        and _safe_float(_curve[i], 0.0) >= 0.6]
     shots, out_cursor = [], 0.0
     for i, k in enumerate(selected_kills):
         is_final = (i == len(selected_kills) - 1)
-        if beats:
+        erow = _edit_row(i)
+        this_dur = ai_durs[i] if i < len(ai_durs) else shot_dur
+        this_pre = pre
+        _ep = _safe_float(erow.get("pre_kill_seconds"))
+        if _ep is not None:
+            this_pre = max(2.0, min(5.5, _ep,
+                                    max(2.0, this_dur - 0.8)))
+        cut_on = erow.get("cut_on")
+        grid = (downbeats if cut_on == "downbeat" else
+                beats if cut_on == "beat" else
+                energy_peaks if cut_on == "energy_peak" else
+                beats if cut_on is None else [])
+        if grid and i > 0:
+            tol = max(cfg["beat_snap_tolerance"],
+                      (beat_period or 0.5) * 0.75)
+            out_cursor = max(out_cursor, _snap(
+                out_cursor, grid, tol))
+        elif beats and cut_on is None:
             out_cursor = max(out_cursor, _snap(
                 out_cursor, beats, cfg["beat_snap_tolerance"]))
-        start_src = max(0.0, k["time"] - pre)
-        end_src = start_src + shot_dur
+        kill_on = erow.get("kill_on")
+        kgrid = (downbeats if kill_on == "downbeat" else
+                 beats if kill_on == "beat" else [])
+        if kgrid:
+            want = out_cursor + this_pre
+            near = min(kgrid, key=lambda g: abs(g - want))
+            cand_pre = near - out_cursor
+            if 2.0 <= cand_pre <= min(5.5, this_dur - 0.8):
+                this_pre = round(cand_pre, 3)
+        shot_dur_i = this_dur
+        pre_i = this_pre
+        start_src = max(0.0, k["time"] - pre_i)
+        end_src = start_src + shot_dur_i
         shot_skillshot = bool(k.get("skillshot"))
         shots.append({
             "shot_id": f"shot-{i + 1:03d}",
@@ -1067,7 +1119,11 @@ def plan_shots(events, music, cfg, selected_kills=None):
             "anchor_time": k["time"],
             "kill_time": k["time"],
             "output_start": round(out_cursor, 3),
-            "output_end": round(out_cursor + shot_dur, 3),
+            "output_end": round(out_cursor + shot_dur_i, 3),
+            "ai_edit": dict(erow) if erow else None,
+            "ai_transition_seconds": erow.get(
+                "transition_seconds"),
+            "ai_source": erow.get("source"),
             "is_finale": is_final,
             "skillshot": shot_skillshot,
             "multi_kill_count": max(
@@ -1077,12 +1133,12 @@ def plan_shots(events, music, cfg, selected_kills=None):
             "camera": {"style": "push_in" if is_final
                        else "orbit"},
             "speed_ramp": _speed_ramp(
-                shot_dur, pre, is_final,
+                shot_dur_i, pre_i, is_final,
                 energy_curve=music.get("energy_curve"),
                 shot_music_start=out_cursor,
                 skillshot=shot_skillshot),
         })
-        out_cursor += shot_dur
+        out_cursor += shot_dur_i
     return {"shots": shots,
             "music": {"start": _safe_float(music.get("start"), 0.0),
                       "end": _safe_float(
@@ -1456,6 +1512,31 @@ def _looks_like_video(path):
                    ".m4v", ".mpg", ".mpeg", ".wmv")
 
 
+def _multiangle_use_replay(shots, index):
+    """fix101: one source decision for multiangle.
+
+    AI source choice wins; auto = skill/multi/finale on replay.
+    Guarantee contrast (Aimin rule): with >=2 shots never all
+    replay (montage_5 recording=0) and never all recording."""
+    shots = [sh if isinstance(sh, dict) else {} for sh in (shots or [])]
+    def _decide(sh):
+        src = sh.get("ai_source")
+        if src == "replay":
+            return True
+        if src == "recording":
+            return False
+        return bool(sh.get("skillshot") or sh.get("multi_kill")
+                    or sh.get("is_finale"))
+    decisions = [_decide(sh) for sh in shots]
+    if len(shots) >= 2 and all(decisions):
+        decisions[0] = False  # opening on recording (original size)
+    if len(shots) >= 2 and not any(decisions):
+        decisions[-1] = True  # finale on 3D replay
+    if 0 <= index < len(decisions):
+        return decisions[index]
+    return False
+
+
 def assign_render_sources(shot_plan, source_video, cfg,
                           progress=print):
     """Decide which visual source each shot uses.
@@ -1520,15 +1601,20 @@ def assign_render_sources(shot_plan, source_video, cfg,
                  "(録画は不使用)")
     elif recording and replay:
         kinds = []
-        for shot in shots:
+        for _i, shot in enumerate(shots):
             if not isinstance(shot, dict):
                 kinds.append("recording")
                 continue
-            if shot.get("filmed_3d"):
+            use_replay = _multiangle_use_replay(shots, _i)
+            if shot.get("filmed_3d") and use_replay:
                 kinds.append("3d"); continue
-            use_replay = bool(
-                shot.get("skillshot") or shot.get("multi_kill")
-                or shot.get("is_finale"))
+            if shot.get("filmed_3d") and not use_replay:
+                # fix101: filmed in replayonly/cache but this
+                # multiangle shot is recording by AI/rule decision
+                shot["filmed_3d"] = False
+                _map = shot.get("source_mapping") or {}
+                shot["source_offset"] = _safe_float(
+                    _map.get("offset"), 0.0) or 0.0
             kind = "3d" if use_replay else "recording"
             shot["source_kind"] = kind
             shot["render_source"] = str(
@@ -1803,14 +1889,12 @@ def apply_kill_mapping(shot_plan, source_video, cfg, events=None,
     kill_candidates = [ev for ev in (events or [])
                        if isinstance(ev, dict) and ev.get("type") == "kill"
                        and _safe_float(ev.get("time")) is not None]
-    for shot in shots:
+    for _shot_i, shot in enumerate(shots):
         if not isinstance(shot, dict):
             continue
-        # In multiangle mode, skillshot/multi-kill/finale shots will render
-        # from the 3D replay video, not the recording: leave them untouched.
-        if replay_present and bool(
-                shot.get("skillshot") or shot.get("multi_kill")
-                or shot.get("is_finale")):
+        # fix101: same multiangle decision as filming/assign, so
+        # recording shots (incl. guaranteed opening) get mapped.
+        if replay_present and _multiangle_use_replay(shots, _shot_i):
             shot["source_offset"] = 0.0
             continue
         sid = str(shot.get("shot_id", "?"))
@@ -2194,7 +2278,9 @@ def _build_lut_curves(lut_name):
     return None
 
 
-def _beat_params(beat_times):
+def _beat_params(beat_times, strength=0.5):
+    # fix101: strength is the AI output-plan beat_pulse (0-1);
+    # 0.5 reproduces the previous fixed amplitude.
     empty = {"period": None, "first": None,
              "brightness_expr": None,
              "zoom_breath_expr": None}
@@ -2217,8 +2303,9 @@ def _beat_params(beat_times):
         c = f"cos(2*PI*({time_var}-{first:.3f})/{period:.3f})"
         half = f"(({c}+abs({c}))/2)"
         return f"pow({half},8)"
-    brightness = f"0.022*{_pulse('t')}"
-    breath = f"1.0+0.008*{_pulse('in_time')}"
+    _st = _clamp(strength, 0.0, 1.0, 0.5)
+    brightness = f"{0.044 * _st:.4f}*{_pulse('t')}"
+    breath = f"1.0+{0.016 * _st:.4f}*{_pulse('in_time')}"
     return {
         "period": period, "first": first,
         "brightness_expr": brightness,
@@ -2232,7 +2319,8 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     progress = _wrap_progress(progress)
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
-    bp = _beat_params(beat_times or [])
+    bp = _beat_params(beat_times or [],
+                      cfg.get("ai_beat_pulse", 0.5))
     filters = []
     cur = "[0:v]"
     if cfg.get("bloom_enabled", True):
@@ -2349,11 +2437,19 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append(
             f"lut3d=file={_escape_filter_path(lut)}"
             f":interp=tetrahedral")
-    # Corrupt/lifted cube LUTs are skipped in _select_lut; the neutral-safe
-    # curves keep the warm/greencut/sun emphasis without the purple cast.
-    curves = _build_lut_curves(lut_name)
-    if curves:
-        filters.append(curves)
+    else:
+        # Corrupt/lifted cube LUTs are skipped in _select_lut; the
+        # neutral-safe curves keep warm/greencut/sun emphasis.
+        # fix101: curves only when no cube LUT (was double grade).
+        curves = _build_lut_curves(lut_name)
+        if curves:
+            filters.append(curves)
+    # fix101 anti-purple: LoL terrain + high saturation read
+    # purple (Aimin montage_5).  Pull blue/red midtones down,
+    # lift green slightly: Warm(Fog) earth/teal balance.
+    filters.append(
+        "colorbalance=rs=0.02:gs=0.0:bs=-0.04:"
+        "rm=0.01:gm=0.015:bm=-0.05:rh=0.0:gh=0.0:bh=-0.02")
     filters.append(f"fps={fps}")
     is_skill = bool(shot.get("skillshot"))
     source_kind = str(shot.get("source_kind") or "3d")
@@ -2409,8 +2505,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     eq_parts = [f"brightness='{bright_expr}'"]
     if is_skill:
         sat_val = _clamp(
-            shot.get("ai_saturation"), 0.0, 3.0,
-            cfg.get("skillshot_saturation", 1.45))
+            shot.get("ai_saturation"), 0.0, 1.35,
+            cfg.get("skillshot_saturation", 1.30))
         # Smooth 0.82 -> target saturation through the kill, not a step.
         u = (f"clip((t-{max(0.0, kill_rel - 0.35):.3f})/"
              f"0.35,0,1)")
@@ -2426,7 +2522,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         # fix99: AI colour call applies to every shot, not only
         # skillshots.
         eq_parts.append("saturation={:.3f}".format(_clamp(
-            shot.get("ai_saturation"), 0.80, 1.80, 1.0)))
+            shot.get("ai_saturation"), 0.80, 1.35, 1.0)))
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
@@ -2459,7 +2555,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             shot.get("ai_bloom_opacity"), 0.0, 0.40,
             cfg.get("bloom_opacity", 0.26))
         if is_skill:
-            opacity = max(opacity, 0.26)
+            opacity = max(opacity, 0.18)
         sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
         pre = ",".join(filters)
         vf = (
@@ -2630,7 +2726,9 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
 
 def _xfade_chain(clips_and_durations, out_path, fade_duration,
                  transition="fade", fade_in=0.5, fade_out=1.0,
-                 has_audio=False):
+                 has_audio=False, transitions=None):
+    # fix101: transitions = AI-chosen [(type, seconds), ...] per
+    # boundary (into shot 2..n); each clamped to <=0.15s.
     clips = []
     if isinstance(clips_and_durations, (list, tuple)):
         for item in clips_and_durations:
@@ -2705,21 +2803,34 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         prev = "[vin0]"
     else:
         prev = "[0:v]"
+    _valid_trans = ("fade", "fadeblack", "wipeleft", "wiperight",
+                    "slideleft", "slideright", "dissolve")
+    def _boundary(i):
+        row = None
+        if isinstance(transitions, (list, tuple)) \
+                and i - 1 < len(transitions):
+            row = transitions[i - 1]
+        if isinstance(row, (list, tuple)) and len(row) >= 2:
+            t, d = row[0], _safe_float(row[1])
+            if t in _valid_trans and d is not None:
+                return t, max(0.01, min(
+                    fade, _clamp(d, 0.0, XFADE_DURATION, fade)))
+        is_last_pair = (i == n - 1)
+        return ("fadeblack"
+                if is_last_pair and transition == "dip_finale"
+                else "fade"), fade
     cumulative = clips_and_durations[0][1]
     for i in range(1, n):
-        offset = max(0.0, cumulative - fade)
+        trans, fade_i = _boundary(i)
+        offset = max(0.0, cumulative - fade_i)
         out_label = f"[vx{i}]" if i < n - 1 else "[vx]"
-        is_last_pair = (i == n - 1)
-        trans = ("fadeblack"
-                 if is_last_pair and transition == "dip_finale"
-                 else "fade")
         _src = f"[vin{i}]" if _nw else f"[{i}:v]"
         vparts.append(
             f"{prev}{_src}xfade=transition={trans}:"
-            f"duration={fade:.3f}:offset={offset:.3f}"
+            f"duration={fade_i:.3f}:offset={offset:.3f}"
             f"{out_label}")
         prev = out_label
-        cumulative = cumulative + clips_and_durations[i][1] - fade
+        cumulative = cumulative + clips_and_durations[i][1] - fade_i
     total_dur = cumulative
     fo_st = max(fade_in, total_dur - fade_out)
     vparts.append(
@@ -2886,7 +2997,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"  [WARN] 音楽({effective_bgm:.2f}s)が映像"
             f"({vid_dur:.2f}s)より短い → "
             f"映像を{effective_bgm:.2f}sに切り詰めます")
-    fo_st = max(0.5, m_dur - 1.0)
+    _fade_in = _clamp(cfg.get("fade_in_seconds"), 0.0, 1.5, 0.5)
+    _fade_out = _clamp(cfg.get("fade_out_seconds"), 0.3, 2.5, 1.0)
+    fo_st = max(0.5, m_dur - _fade_out)
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
     game_has_audio = _has_audio(video_with_game)
@@ -2897,8 +3010,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"[1:a]atrim=start={m_start:.3f}:"
             f"duration={m_dur:.3f},"
             f"asetpts=PTS-STARTPTS,{_anorm},"
-            f"afade=t=in:st=0:d=0.5,"
-            f"afade=t=out:st={fo_st:.3f}:d=1.0,"
+            f"afade=t=in:st=0:d={_fade_in:.3f},"
+            f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"volume={bgm_vol}[bgm];"
             f"[0:a]{_anorm},volume={game_vol}[game];"
             f"[bgm][game]amix=inputs=2:duration=shortest:"
@@ -2909,8 +3022,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"[1:a]atrim=start={m_start:.3f}:"
             f"duration={m_dur:.3f},"
             f"asetpts=PTS-STARTPTS,{_anorm},"
-            f"afade=t=in:st=0:d=0.5,"
-            f"afade=t=out:st={fo_st:.3f}:d=1.0,"
+            f"afade=t=in:st=0:d={_fade_in:.3f},"
+            f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"volume={bgm_vol}[aout]"
         )
     out_path = Path(str(out_mp4)) if out_mp4 else Path(
@@ -3120,14 +3233,32 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 raise RuntimeError("全ショットが失敗しました。")
             video_only = tmp / f"video_only_r{round_idx}.mp4"
             progress("  xfade transitions + fades...")
+            # fix101: execute the AI output/edit plan (fades,
+            # per-boundary transitions); absent = previous rules
+            _out_plan = shot_plan.get("ai_output_plan") \
+                if isinstance(shot_plan.get("ai_output_plan"), dict) \
+                else {}
+            _transitions = [
+                (sh.get("ai_transition"),
+                 sh.get("ai_transition_seconds"))
+                if isinstance(sh, dict) else (None, None)
+                for sh in shots[1:]]
             _xfade_chain(
                 rendered, video_only, XFADE_DURATION,
                 transition="dip_finale",
-                fade_in=cfg["fade_in_seconds"],
-                fade_out=cfg["fade_out_seconds"],
-                has_audio=has_audio)
+                fade_in=_safe_float(
+                    _out_plan.get("fade_in_seconds"),
+                    cfg["fade_in_seconds"]),
+                fade_out=_safe_float(
+                    _out_plan.get("fade_out_seconds"),
+                    cfg["fade_out_seconds"]),
+                has_audio=has_audio,
+                transitions=_transitions)
             graded = tmp / f"video_graded_r{round_idx}.mp4"
             progress("  applying post-xfade grading...")
+            if _safe_float(_out_plan.get("beat_pulse")) is not None:
+                cfg = dict(cfg)
+                cfg["ai_beat_pulse"] = _out_plan["beat_pulse"]
             _grade_final_video(
                 video_only, graded, cfg,
                 beat_times=music.get("beats") or [],
@@ -3137,6 +3268,16 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 else str(tmp / f"critic_r{round_idx}.mp4"))
             if audio_file:
                 progress("  mixing BGM + game audio...")
+                _op = shot_plan.get("ai_output_plan") \
+                    if isinstance(
+                        shot_plan.get("ai_output_plan"), dict) else {}
+                if _op:
+                    cfg = dict(cfg)
+                    for _k in ("bgm_volume", "game_volume",
+                               "fade_in_seconds",
+                               "fade_out_seconds"):
+                        if _safe_float(_op.get(_k)) is not None:
+                            cfg[_k] = _op[_k]
                 # ロック時の代替保存先を最終パスとして受け取る
                 final_path = _mix_bgm_with_game_audio(
                     graded, audio_file, round_out, cfg, music,
@@ -3570,11 +3711,11 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
     shots = vplan.get("shots") or []
     out_dir = Path(str(target_path)).parent / ".montage_film_cache"
     filmed = 0
-    for shot in shots:
+    for _i, shot in enumerate(shots):
         if not isinstance(shot, dict):
             continue
-        need = version_name == "replayonly" or bool(
-            shot.get("skillshot") or shot.get("multi_kill") or shot.get("is_finale"))
+        need = version_name == "replayonly" or \
+            _multiangle_use_replay(shots, _i)
         if not need:
             continue
         # fix97: cache key carries the protagonist + filming method
@@ -3645,9 +3786,10 @@ def build_direction_record(plan, master, segment, outputs,
         plan.get("ai_master"), dict) else None
     return {
         "schema": "AI_DIRECTION_V1",
-        "説明": "AIが決めた演出の記録。音楽区間・キル順・"
-                "ショットごとのカメラ/エフェクト/色味/スロー加速/"
-                "スキルショット強調と、critic評価。",
+        "説明": "AIが決めた演出の記録。音楽解析の解釈・音楽区間・"
+                "キル順・音ハメ編集計画（カット長/ビート/遷移）・"
+                "出力構成・ショットごとのカメラ/エフェクト/色味/"
+                "スロー加速/スキルショット強調と、critic評価。",
         "directed_by": ("ai_master" if ai_master else
                         "ai_director" if isinstance(
                             plan.get("ai_director"), dict)
@@ -3660,6 +3802,13 @@ def build_direction_record(plan, master, segment, outputs,
         "music_file": str(audio_file) if audio_file else None,
         "music_segment": segment,
         "ai_master": ai_master,
+        # fix101: AI music interpretation / edit / output plan
+        "music_interpretation": (ai_master or {}).get(
+            "music_interpretation"),
+        "music_analysis_summary": (ai_master or {}).get(
+            "music_analysis_summary"),
+        "edit_plan": (ai_master or {}).get("edit_plan"),
+        "output_plan": (ai_master or {}).get("output_plan"),
         "master_reason": (master or {}).get("reason")
                          if isinstance(master, dict) else None,
         "mood": (master or {}).get("mood")
@@ -3893,6 +4042,24 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"{analysis['duration']:.1f}s "
         f"({analysis.get('engine', '?')}"
         f"{', cache' if analysis.get('cache_hit') else ''})")
+    # fix101: janetto/lolnam reference frames auto-build so the
+    # critic actually compares against them (was: 未構築 forever
+    # unless the user ran --build by hand).
+    try:
+        from . import janetto_refs as _jr
+        _refs = _jr.ensure_library(progress)
+        if _refs.get("ready"):
+            progress(
+                "  [REFS] janetto/lolnam参照: "
+                + ", ".join(f"{k}={v}" for k, v in
+                            (_refs.get("categories") or {}).items()
+                            if v))
+        else:
+            progress("  [REFS] janetto/lolnam参照: 未構築"
+                     "（janetto_refs/ に動画/フレームを置くと"
+                     "自動構築）")
+    except Exception as _exc:
+        progress(f"  [REFS] 参照確認をスキップ: {_exc}")
     t1 = time.monotonic()
     progress("Extracting replay events...")
     replay_diag = {}
@@ -4023,8 +4190,9 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     progress("Planning shots...")
     if master:
         _selected = [kills[i] for i in master["kill_order"]]
-        shot_plan = plan_shots(events, segment, cfg,
-                               selected_kills=_selected)
+        shot_plan = plan_shots(
+            events, segment, cfg, selected_kills=_selected,
+            edit_plan=master.get("edit_plan"))
         try:
             from .ai_director import apply_master_shots
             shot_plan = apply_master_shots(shot_plan, master)

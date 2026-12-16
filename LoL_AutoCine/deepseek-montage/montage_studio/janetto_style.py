@@ -14,10 +14,12 @@ JANETTO_CRITERIA = """\
 Score each axis from 1 (raw gameplay) to 5 (finished montage).
 
 1. VIVIDNESS (1-5)
-   - 5: Skill / skin VFX glow reads clearly. The kill has a smooth
-        highlight bloom, a brief soft flash, stronger colour and a
-        controlled impact zoom/shake. Effects feel layered but never
-        hide the victim or the action.
+   - 5: Measured janetto form: wide shot reads the positioning,
+        only the skill/kill peak pushes in slowly or shifts colour,
+        then pulls back to show the result. Skill / skin VFX glow
+        reads clearly with smooth bloom / one soft flash. Earth is
+        muted brown, river/sky teal and skill light stay saturated
+        (Warm(Fog) family). Never hide the victim or the fight.
    - 3: Some colour or glow is visible, but the kill lacks emphasis.
    - 1: Flat gameplay. No colour, light or impact emphasis.
    - Do NOT reward kill text, SKILLSHOT text, film grain, a dark
@@ -33,9 +35,13 @@ Score each axis from 1 (raw gameplay) to 5 (finished montage).
    - Reward readable colour and light, not simply more contrast.
 
 3. MOTION_ENERGY (1-5)
-   - 5: Camera speed is smooth and <= 2.5 deg/s. The kill uses a
-        readable speed ramp (about 1.35x -> 0.50x -> 1.0x), a soft
-        zoom punch and beat-synced cuts. No jerks or step pulses.
+   - 5: Measured form: subject occupancy wide 4-8%, medium 8-15%,
+        kill peak 10-22% (never a protagonist-only close-up);
+        pitch wide 50-65deg lowering as it pushes in; orbit
+        ~2.1 deg/s one direction, <=2.5 deg/s; push-in +20-35%/s
+        for 1-2.5s then pull back; one fight one cut, cuts/kills
+        on beats without shredding the fight; ending held 2-4s or
+        fog/blur fade, never a hard chop. No jerks or step pulses.
    - 3: Motion is present but not rhythmic, or the camera is static.
    - 1: Jerky, reversed or random camera movement.
 
@@ -93,15 +99,26 @@ them and describe what colour, light, camera or impact emphasis is
 missing.  Do not copy banned effects from a reference frame.
 """
     if compact:
+        ref_line = (f" The last {n_refs} images are janetto/lolnam "
+                    "reference frames: compare against that target "
+                    "aesthetic." if n_refs else "")
         return f"""\
 /no_think
 Judge one League of Legends montage shot from these frames:
-{', '.join(frame_labels)}.
-Score 1-5: vividness (skill/skin VFX colour and light), color_harmony,
-motion_energy (smooth camera <= 2.5 deg/s). 3 or below = raw gameplay.
-Return only JSON with integer scores and a short English reason:
-{{"vividness":4,"color_harmony":4,"motion_energy":3,
-"adjustments":["boost_bloom"],"reason":"needs more VFX glow"}}
+{', '.join(frame_labels)}.{ref_line}
+Score 1-5: vividness (skill/skin VFX colour and light, muted earth +
+teal river Warm(Fog) colour), color_harmony, motion_energy (janetto
+measured: wide occupancy 4-8%, kill peak 10-22%, no protagonist-only
+close-up, orbit <=2.5 deg/s, slow push-in then pull back, one fight
+one cut). 3 or below = raw gameplay.
+Judge THIS shot's frames only; scores differ per shot, do not
+default to the same numbers. Shot: tier={tier}, skillshot={is_skill},
+finale={is_final}, multi_kill={multi}. The image is a 3-panel strip
+(before / kill / after) so motion between panels counts.
+Return only JSON with integer scores 1-5 (your own judgment, no
+example values to copy) and a short reason naming what you see:
+{{"vividness":<1-5>,"color_harmony":<1-5>,"motion_energy":<1-5>,
+"adjustments":[<allowed names>],"reason":"<what is missing>"}}
 Allowed adjustments: boost_bloom, increase_contrast,
 more_saturation, stronger_shake, stronger_zoom.
 """
@@ -122,9 +139,9 @@ finale={is_final}, multi_kill={multi}.
 Respond with ONLY a JSON object.  Use integers 1-5 for the scores and
 only the adjustment names listed above:
 {{
-  "vividness": 1-5,
-  "color_harmony": 1-5,
-  "motion_energy": 1-5,
+  "vividness": <your 1-5 judgment for this shot>,
+  "color_harmony": <your 1-5 judgment>,
+  "motion_energy": <your 1-5 judgment>,
   "adjustments": ["boost_bloom", "more_saturation"],
   "reason": "日本語で短い理由"
 }}
