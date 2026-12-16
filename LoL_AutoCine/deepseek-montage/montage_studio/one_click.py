@@ -622,6 +622,24 @@ def _events_from_timeline(timeline_json):
         raw = [raw]
     elif not isinstance(raw, (list, tuple)):
         return []
+    # fix95: timebase pre-scan (DeepSeek web骨子).  match-v5 timeline
+    # timestamps are ms; EventTime is seconds.  Old per-event
+    # `ts > 86400` misread ms kills before 86.4s of game time.
+    _all_ts = []
+    for _item in raw:
+        _evs = (_item.get("events")
+                if isinstance(_item, dict) and "events" in _item
+                else [_item])
+        if isinstance(_evs, dict):
+            _evs = [_evs]
+        for _e in _evs if isinstance(_evs, (list, tuple)) else []:
+            if isinstance(_e, dict):
+                _v = _safe_float(_e.get("timestamp")
+                                 if _e.get("timestamp") is not None
+                                 else _e.get("time"))
+                if _v is not None:
+                    _all_ts.append(_v)
+    _divisor = 1000.0 if _all_ts and max(_all_ts) > 3600.0 else 1.0
     kills, skill_times, objectives = [], [], []
     for item in raw:
         evs = (item.get("events")
@@ -647,8 +665,10 @@ def _events_from_timeline(timeline_json):
             ts = _safe_float(ts)
             if ts is None or ts < 0:
                 continue
-            if ts > 86400.0:
-                ts = ts / 1000.0  # ミリ秒表記 (match-v5 timeline 等)
+            # EventTime (seconds) is never divided; timestamp/time use
+            # the pre-scanned divisor.
+            if e.get("EventTime") is None:
+                ts = ts / _divisor
             if ts > 86400.0:
                 continue  # 単位誤認/壊れた時刻は捨てる
             kind = str(e.get("type") or e.get("EventName")
@@ -2575,8 +2595,12 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                 "force_original_aspect_ratio=decrease"
                 ":force_divisible_by=2,"
                 f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
+                # fix95: webm-derived clips carry ms-timebase PTS;
+                # settb alone does not rescale them, so xfade saw
+                # ~0-length inputs and output collapsed to one shot
+                # (real: 5x5.15s -> 4.9s).  Rebase PTS first.
                 f"fps={_nfps:.3f},format=yuv420p,"
-                f"settb=AVTB[vin{i}]")
+                f"setpts=PTS-STARTPTS,settb=AVTB[vin{i}]")
         prev = "[vin0]"
     else:
         prev = "[0:v]"
@@ -2634,6 +2658,52 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                    "-preset", "medium", "-an",
                    "-pix_fmt", "yuv420p", str(out_path)]
         _run(cmd)
+    # fix95: FFmpeg 9.1 (PC PATH) xfade collapses the chain to about
+    # one clip (real: 5x5.15s -> 4.9s, reproduced with mp4 inputs).
+    # Verify the joined duration; if collapsed, redo as concat with
+    # per-clip fades so every kill shot actually appears.
+    _info = _probe_video_info(out_path)
+    _got = _safe_float((_info or {}).get("duration"), 0.0) or 0.0
+    if _got and _got < total_dur * 0.8:
+        cparts = []
+        for i, (_, dur) in enumerate(clips_and_durations):
+            fi = fade_in if i == 0 else fade
+            fo = fade_out if i == n - 1 else fade
+            norm = (f"scale={_nw}:{_nh}:"
+                    "force_original_aspect_ratio=decrease"
+                    ":force_divisible_by=2,"
+                    f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
+                    f"fps={_nfps:.3f},format=yuv420p,"
+                    f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,"
+                    if _nw else
+                    f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,")
+            cparts.append(
+                f"[{i}:v]{norm}fade=t=in:st=0:d={fi:.3f},"
+                f"fade=t=out:st={max(0.0, dur - fo):.3f}:d={fo:.3f}"
+                f"[cv{i}]")
+        v_in = "".join(f"[cv{i}]" for i in range(n))
+        cparts.append(f"{v_in}concat=n={n}:v=1:a=0[vf]")
+        caparts = []
+        if has_audio:
+            for i in range(n):
+                caparts.append(
+                    f"[{i}:a]aresample=48000,"
+                    "aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    f"asetpts=PTS-STARTPTS[ca{i}]")
+            a_in = "".join(f"[ca{i}]" for i in range(n))
+            caparts.append(f"{a_in}concat=n={n}:v=0:a=1[aout]")
+        cfc = ";".join(cparts + caparts)
+        with _fc_args(cfc) as fc_args:
+            cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
+                   *inputs, *fc_args, "-map", "[vf]"]
+            if has_audio:
+                cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
+            else:
+                cmd += ["-an"]
+            cmd += ["-c:v", "libx264", "-crf", "18",
+                    "-preset", "medium", "-pix_fmt", "yuv420p",
+                    str(out_path)]
+            _run(cmd)
 
 
 def _generate_placeholder_shot(shot, cfg, out_path):

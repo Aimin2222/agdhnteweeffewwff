@@ -808,6 +808,91 @@ def _load_dor_match(replay_path, dor_roots=None, game_id=None):
                   f"見つかりません")
 
 
+def enrich_kill_positions(kills, replay_path=None, dor_roots=None,
+                          warnings=None):
+    """fix95: fill missing kill positions from DOR matchDetail timeline.
+
+    Replay-API scan events (Live Client eventdata) carry no position,
+    so 3D filming had no target and filmed wherever the camera was.
+    matchDetail.json timeline CHAMPION_KILL events carry {"x","y"}.
+    A file is used only when >=60% (and >=3) of the kills match a
+    timeline kill within 1.5s, so a different match cannot leak in
+    (gameId spaces differ between .rofl name and matchDetail, verified
+    on the real folder 2026-12-16, so time matching is the guard).
+    Returns number of positions filled.
+    """
+    if not kills or all(isinstance(k.get("position"), dict)
+                         for k in kills if isinstance(k, dict)):
+        return 0
+    roots = dor_roots if dor_roots is not None else _dor_roots(replay_path)
+    best = None  # (matched_count, [(kill, pos), ...])
+    for root in roots:
+        try:
+            if not Path(root).is_dir():
+                continue
+            dirs = [d for d in Path(root).iterdir() if d.is_dir()]
+            dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
+        except OSError:
+            continue
+        for folder in dirs[:200]:
+            md_path = folder / "matchDetail.json"
+            if not md_path.is_file():
+                continue
+            data, _err = _read_json_capped(md_path, 8 * 1024 * 1024)
+            if not isinstance(data, dict):
+                continue
+            timeline = data.get("matchTimeline")
+            frames = timeline.get("frames") if isinstance(
+                timeline, dict) else None
+            if not isinstance(frames, list):
+                continue
+            tl = []
+            for fr in frames:
+                if not isinstance(fr, dict):
+                    continue
+                for ev in fr.get("events") or []:
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("type") != "CHAMPION_KILL":
+                        continue
+                    ts, pos = ev.get("timestamp"), ev.get("position")
+                    if not _is_finite_number(ts) or not isinstance(pos, dict):
+                        continue
+                    x, y = pos.get("x"), pos.get("y")
+                    if _is_finite_number(x) and _is_finite_number(y):
+                        tl.append((float(ts) / 1000.0,
+                                   {"x": float(x), "y": float(y)}))
+            if not tl:
+                continue
+            pairs = []
+            for k in kills:
+                if not isinstance(k, dict) or isinstance(
+                        k.get("position"), dict):
+                    continue
+                t = k.get("time")
+                if not _is_finite_number(t):
+                    continue
+                near = min(tl, key=lambda p: abs(p[0] - float(t)))
+                if abs(near[0] - float(t)) <= 1.5:
+                    pairs.append((k, near[1]))
+            if best is None or len(pairs) > best[0]:
+                best = (len(pairs), pairs)
+    need = max(3, int(len(kills) * 0.6))
+    if not best or best[0] < need:
+        if warnings is not None:
+            warnings.append(
+                "キル位置を補完できる dor.gg matchDetail.json が"
+                "見つかりません（3D撮影の対象位置なし）")
+        return 0
+    for k, pos in best[1]:
+        k["position"] = pos
+    if warnings is not None:
+        warnings.append(
+            f"キル位置を dor.gg matchDetail.json から補完: "
+            f"{best[0]}/{len(kills)}件")
+    return best[0]
+
+
 def _result(source, *, kills, skills, objectives, length, complete,
             warnings, attempts, reason=None):
     return {
@@ -891,6 +976,7 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         if note:
             warnings.append(note)
         if saved is not None:
+            enrich_kill_positions(saved["kills"], path, dor_roots, warnings)
             attempts.append("saved_scan")
             warnings.append(
                 f"保存済みスキャンを再利用しました ({len(saved['kills'])}件)")
@@ -911,6 +997,7 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         if live_parsed is not None and playback_time is not None \
                 and live_length - playback_time <= 2.0 \
                 and isinstance(live_raw, list) and live_raw:
+            enrich_kill_positions(live_parsed["kills"], path, dor_roots, warnings)
             attempts.append("replay_api_end")
             reason = None
             if not live_parsed["kills"]:
@@ -957,6 +1044,7 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
                 elif not parsed_scan["kills"]:
                     reason = ("この試合に ChampionKill イベントは"
                               "ありませんでした (全編スキャン完了)")
+                enrich_kill_positions(parsed_scan["kills"], path, dor_roots, warnings)
                 return _result(
                     source, kills=parsed_scan["kills"],
                     skills=parsed_scan["skills"],
@@ -1013,6 +1101,7 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         if note:
             warnings.append(note)
         if saved is not None:
+            enrich_kill_positions(saved["kills"], path, dor_roots, warnings)
             attempts.append("saved_scan")
             warnings.append(
                 "Replay APIに接続できないため、保存済みスキャンを"

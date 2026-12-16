@@ -43,7 +43,26 @@ def _extract_frame(video, t, out, ffmpeg):
         timeout=60)
     if p.returncode or not Path(out).is_file():
         return None
+    # fix95: a seek past the end can leave a 0-byte JPEG; that is a
+    # failure, not a frame (DeepSeek web骨子, verified no_frames log).
+    try:
+        if Path(out).stat().st_size < 200:
+            Path(out).unlink(missing_ok=True)
+            return None
+    except OSError:
+        return None
     return out
+
+
+def _probe_duration(path, ffmpeg="ffmpeg"):
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "quiet", "-show_entries",
+             "format=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30)
+        return float(p.stdout.strip())
+    except Exception:
+        return None
 
 
 def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
@@ -57,6 +76,12 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
     kill_t = out_start + kill_rel
     kill_t = max(out_start + 0.15,
                  min(out_end - 0.15, kill_t))
+    # fix95: clamp to the actual rendered duration.  When the output
+    # is shorter than the plan (real log: 15s output, shots planned to
+    # 26s), later shots sought past the end -> no_frames for all.
+    video_dur = _probe_duration(video_path, ffmpeg)
+    if video_dur and video_dur > 0.3:
+        kill_t = max(0.15, min(video_dur - 0.15, kill_t))
     # fix94: 1 frame (kill) only, downscaled.  3 full-size frames
     # made qwen3-vl:4b return HTTP 400 on the real machine.
     points = [("kill", kill_t)]

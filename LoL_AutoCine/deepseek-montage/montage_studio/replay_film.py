@@ -52,20 +52,27 @@ def build_recording_request(path, start, end, fps=60):
             "lossless": False, "path": p, "framesPerSecond": int(fps)}
 
 def _target_from_shot(shot, render=None):
+    """Kill position -> 3D target (x, height, z).
+
+    fix95 (real-machine evidence 2026-12-16): kill positions come from
+    the match-v5 timeline in DOR matchDetail.json as {"x":..,"y":..}
+    (map coordinates; y is the map's vertical axis = 3D z).  The old
+    code required {"x","z"}, so it never matched, and silently fell
+    back to wherever the replay camera happened to be (dragon/baron
+    pit) -- filmed shots showed no kill scene at all.  Accept {x,y}
+    and {x,z}; never fall back to the current camera position.
+    """
     for ev in shot.get("events") or []:
-        if isinstance(ev, dict):
-            p = ev.get("position")
-            if isinstance(p, dict) and all(isinstance(p.get(k), (int, float)) for k in ("x", "z")):
-                return (float(p["x"]), float(p.get("y") or 0.0), float(p["z"]))
-            if isinstance(p, (list, tuple)) and len(p) >= 2:
-                return (float(p[0]), float(p[2]) if len(p) > 2 else 0.0, float(p[1]))
-    if isinstance(render, dict):
-        cam, off = render.get("cameraPosition"), render.get("selectionOffset")
-        if isinstance(cam, dict) and isinstance(off, dict):
-            try:
-                return tuple(float(cam[k]) - float(off[k]) for k in ("x", "y", "z"))
-            except Exception:
-                pass
+        if not isinstance(ev, dict):
+            continue
+        p = ev.get("position")
+        if isinstance(p, dict):
+            x = p.get("x")
+            z = p.get("z") if isinstance(p.get("z"), (int, float)) else p.get("y")
+            if isinstance(x, (int, float)) and isinstance(z, (int, float)):
+                return (float(x), 0.0, float(z))
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            return (float(p[0]), 0.0, float(p[1]))
     return None
 
 def build_sequence(shot, target):
@@ -130,7 +137,11 @@ def film_shot(shot, out_path, progress=print, timeout=None):
         render = {}
     target = _target_from_shot(shot, render if isinstance(render, dict) else {})
     if target is None:
-        raise ReplayFilmError(f"{shot.get('shot_id')}: 対象位置が取れません（イベント位置なし）")
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: キル位置が取れないため撮影しません"
+            "（別場所を映すより停止。dor.ggフォルダーのmatchDetail.json"
+            "があれば位置を補完できます）")
+    progress(f"  [FILM] {shot.get('shot_id')} target=({target[0]:.0f},{target[2]:.0f})")
     out = Path(out_path); out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
