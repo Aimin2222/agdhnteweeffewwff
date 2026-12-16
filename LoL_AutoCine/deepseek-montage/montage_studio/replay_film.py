@@ -355,7 +355,38 @@ def _smooth_points(points, radius=2, passes=2):
     return pts
 
 
-def build_sequence(shot, target, focus_track=None):
+# --- fix100: two-shot framing guarantee (Aimin 2026-12-16:
+# "そのキャラしか映ってない").  Root causes: FOV is fixed at
+# 40deg here while the good 2026-12-15 take used FOV 55-60 at
+# dist ~965-1217, so dist 950/FOV40 frames ~1.5x tighter;
+# blend weight peaked at only 0.42 toward the victim and decayed
+# away from the kill; protagonist mode did not even sample the
+# victim.  AI still picks preset/angle/pitch/distance-mult/track
+# emphasis, but the program guarantees BOTH champions fit:
+# focus is a bounded weighted midpoint for the whole shot and
+# distance is raised from the measured killer-victim separation.
+TRACK_VICTIM_WEIGHT = {"protagonist": 0.38, "midpoint": 0.50,
+                       "victim": 0.62}
+
+def two_shot_focus(killer_pos, victim_pos, mode="midpoint"):
+    w = TRACK_VICTIM_WEIGHT.get(mode, 0.50)
+    return tuple((1.0 - w) * a + w * b
+                 for a, b in zip(killer_pos, victim_pos))
+
+def two_shot_distance(separation, preset_dist):
+    """Distance floor so killer+victim both fit at FOV40.
+
+    Matches the good take's framing: dist ~1100 at FOV57 needs
+    ~1100*tan(28.5)/tan(20) ~= 1640 at FOV40 for the same width.
+    Separation term widens further when the fight is spread out
+    (ADC kills are typically 500-700 apart)."""
+    sep = max(0.0, float(separation or 0.0))
+    required = 1250.0 + 0.65 * sep
+    return max(float(preset_dist or 0.0),
+               min(2300.0, max(1400.0, required)))
+
+def build_sequence(shot, target, focus_track=None,
+                   killer_track=None, victim_track=None):
     """Preset keys (t,yaw,pitch,dist) + target -> sequence payload."""
     start, end = float(shot["start"]), float(shot["end"])
     keys = (shot.get("camera") or {}).get("scene_keyframes") or []
@@ -371,18 +402,32 @@ def build_sequence(shot, target, focus_track=None):
     # fix97: focus follows the sampled protagonist/victim track
     # (smoothed, zero-phase); static kill point only as fallback.
     focuses = []
+    dist_floors = []
+    track_mode = shot.get("ai_camera_track_target") or "midpoint"
     for k in picked:
         t = start + float(k.get("t") or 0.0)
-        focuses.append(_interp_track(focus_track, t)
-                       if focus_track else target)
-    if focus_track:
+        if killer_track and victim_track:
+            kp = _interp_track(killer_track, t)
+            vp = _interp_track(victim_track, t)
+            focuses.append(two_shot_focus(kp, vp, track_mode))
+            sep = math.hypot(kp[0] - vp[0], kp[2] - vp[2])
+            dist_floors.append(two_shot_distance(sep, 0.0))
+        else:
+            focuses.append(_interp_track(focus_track, t)
+                           if focus_track else target)
+            dist_floors.append(0.0)
+    if focus_track or (killer_track and victim_track):
         focuses = _smooth_points(focuses)
-    for k, (tx, ty, tz) in zip(picked, focuses):
+    if any(dist_floors):
+        # smooth the distance floor too: no sudden pull-back jumps
+        dist_floors = [p[0] for p in _smooth_points(
+            [(d, 0.0, 0.0) for d in dist_floors])]
+    for k, (tx, ty, tz), dist_floor in zip(picked, focuses, dist_floors):
         t = start + float(k.get("t") or 0.0)
         yaw = math.radians(float(k.get("yaw") or 0.0))
         # pitch floor 40deg (2026-12-15 diagnostics min_elevation_deg)
         pitch = math.radians(max(40.0, min(72.0, float(k.get("pitch") or 40.0))))
-        dist = max(950.0, float(k.get("dist") or 1100.0))
+        dist = max(950.0, dist_floor, float(k.get("dist") or 1100.0))
         horiz = dist * math.cos(pitch)
         # offset south of target, rotated by yaw (preset yaw is small orbit)
         dx = horiz * math.sin(yaw)
@@ -437,6 +482,7 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     # is logged and falls back to the static kill point -- never
     # silent (that silence is what filmed empty ground).
     focus_track = None
+    killer_track = victim_track = None
     kill_ev = next((e for e in (shot.get("events") or [])
                     if isinstance(e, dict) and e.get("killer")), None)
     if kill_ev:
@@ -447,29 +493,34 @@ def film_shot(shot, out_path, progress=print, timeout=None):
         try:
             progress(f"  [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読み取ります")
             killer_track = sample_trajectory(killer, start, end, progress)
-            victim_track = None
             track_mode = shot.get("ai_camera_track_target") or "midpoint"
-            if victim and kill_time is not None \
-                    and track_mode != "protagonist":
+            # fix100: sample the victim in EVERY mode (protagonist
+            # mode previously skipped it, guaranteeing a solo
+            # close-up) and from the shot start so the two-shot
+            # focus/distance covers the whole lead-in.
+            if victim and kill_time is not None:
                 try:
                     victim_track = sample_trajectory(
-                        victim, max(start, kill_time - 2.0),
+                        victim, start,
                         min(end, kill_time + 2.5), progress)
                 except Exception as exc:
                     progress(f"  [FILM] 被害者（{victim}）の軌道を読めませんでした（{exc}）。主人公中心で撮影します")
             focus_track = blend_focus_track(
                 killer_track, victim_track, kill_time, mode=track_mode)
             progress(f"  [FILM] {shot.get('shot_id')} 追従対象={track_mode} 軌道 {len(killer_track)}点"
-                     + (f"＋被害者{len(victim_track)}点（キル前後は2人の中点）"
+                     + (f"＋被害者{len(victim_track)}点（主人公＋被害者の2人が入る構図）"
                         if victim_track else "（主人公中心）"))
         except Exception as exc:
             progress(f"  [WARN] [FILM] {shot.get('shot_id')} 軌道追従に失敗（{exc}）。"
                      "キル地点固定カメラで撮影します")
             focus_track = None
+            killer_track = victim_track = None
     out = Path(out_path); out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
-    seq = build_sequence(shot, target, focus_track=focus_track)
+    seq = build_sequence(shot, target, focus_track=focus_track,
+                         killer_track=killer_track,
+                         victim_track=victim_track)
     try:
         saved_hud = _hide_hud(progress)
     except ReplayFilmError as exc:

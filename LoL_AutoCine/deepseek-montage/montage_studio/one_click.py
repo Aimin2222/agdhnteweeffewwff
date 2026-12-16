@@ -3585,7 +3585,7 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
                         if isinstance(e, dict) and e.get("killer")), "")
         key = (round(float(shot.get("start") or 0), 3), round(float(shot.get("end") or 0), 3),
                str((shot.get("camera") or {}).get("preset") or ""),
-               _killer, "fix98-ai-camera",
+               _killer, "fix100-two-shot",
                shot.get("ai_camera_yaw_offset_deg"),
                shot.get("ai_camera_pitch_deg"),
                shot.get("ai_camera_distance_mult"),
@@ -3605,6 +3605,106 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
         raise RuntimeError("3D撮影できたショットがありません")
     progress(f"  [FILM] {version_name}: {filmed} shots filmed")
     return filmed
+
+
+# --- fix100: AI direction record JSON (Aimin 2026-12-16:
+# "作成したら、した演出の.jsonファイルを作成する").
+# After generation, save what the AI actually directed (music
+# segment, kill order, per-shot camera/effects/colour/ramps/
+# skillshot emphasis, critic scores) next to the outputs so the
+# direction can be inspected/reused instead of only scrolling logs.
+_DIRECTION_SHOT_FIELDS = (
+    "shot_id", "anchor_time", "start", "end", "output_start",
+    "output_end", "is_finale", "skillshot", "multi_kill",
+    "source_kind", "filmed_3d")
+
+def build_direction_record(plan, master, segment, outputs,
+                           version_results, cfg, audio_file=None):
+    plan = plan if isinstance(plan, dict) else {}
+    shots = []
+    for shot in plan.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        row = {k: shot.get(k) for k in _DIRECTION_SHOT_FIELDS
+               if shot.get(k) is not None}
+        # every AI-directed field, verbatim (ai_camera_*, ai_lut,
+        # ai_punch, speed ramps, skillshot emphasis, ...)
+        row["ai_direction"] = {
+            k: v for k, v in shot.items() if k.startswith("ai_")}
+        cam = shot.get("camera")
+        if isinstance(cam, dict) and cam.get("preset"):
+            row["camera_preset"] = cam.get("preset")
+        row["events"] = [
+            {k: e.get(k) for k in
+             ("time", "killer", "victim", "skillshot", "multi_kill")
+             if e.get(k) is not None}
+            for e in (shot.get("events") or [])
+            if isinstance(e, dict)]
+        shots.append(row)
+    ai_master = plan.get("ai_master") if isinstance(
+        plan.get("ai_master"), dict) else None
+    return {
+        "schema": "AI_DIRECTION_V1",
+        "説明": "AIが決めた演出の記録。音楽区間・キル順・"
+                "ショットごとのカメラ/エフェクト/色味/スロー加速/"
+                "スキルショット強調と、critic評価。",
+        "directed_by": ("ai_master" if ai_master else
+                        "ai_director" if isinstance(
+                            plan.get("ai_director"), dict)
+                        and plan["ai_director"].get("enabled")
+                        else "rule_fallback"),
+        "ai_model": (plan.get("ai_director") or {}).get("model")
+                    if isinstance(plan.get("ai_director"), dict)
+                    else None,
+        "protagonist": (cfg or {}).get("target_player"),
+        "music_file": str(audio_file) if audio_file else None,
+        "music_segment": segment,
+        "ai_master": ai_master,
+        "master_reason": (master or {}).get("reason")
+                         if isinstance(master, dict) else None,
+        "mood": (master or {}).get("mood")
+                if isinstance(master, dict) else None,
+        "shots": shots,
+        "outputs": {k: str(v) for k, v in (outputs or {}).items()},
+        "versions": {
+            k: {"output": str(v.get("output")),
+                "critic": v.get("critic"),
+                "ai_director": v.get("ai_director")}
+            for k, v in (version_results or {}).items()
+            if isinstance(v, dict)},
+    }
+
+def direction_json_path(outputs):
+    """<output stem>_direction.json in the output folder.
+
+    montage_5_replayonly.mp4 + montage_5_multiangle.mp4 share
+    montage_5_direction.json; single output keeps its stem."""
+    first = next(iter((outputs or {}).values()), None)
+    if not first:
+        return None
+    p = Path(str(first))
+    stem = p.stem
+    for suffix in ("_replayonly", "_multiangle"):
+        if stem.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            break
+    return p.parent / f"{stem}_direction.json"
+
+def write_direction_json(record, outputs, progress=print):
+    path = direction_json_path(outputs)
+    if path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(record, ensure_ascii=False, indent=2,
+                       default=str),
+            encoding="utf-8")
+    except Exception as exc:
+        progress(f"  [WARN] 演出JSONを保存できませんでした: {exc}")
+        return None
+    progress(f"  [DIRECTION] AI演出JSONを保存: {path}")
+    return str(path)
 
 
 def one_click_pipeline(replay_path=None, recording_path=None,
@@ -4177,7 +4277,14 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     timings["total"] = round(
         time.monotonic() - t0, 2)
     progress(f"  Timings: {timings}")
+    # fix100: save the AI direction record next to the outputs
+    _direction_json = write_direction_json(
+        build_direction_record(
+            _chosen_plan, master, segment, outputs,
+            version_results, cfg, audio_file),
+        outputs, progress)
     return {
+        "direction_json": _direction_json,
         "output": _main_output,
         "outputs": outputs,
         "versions": version_results,

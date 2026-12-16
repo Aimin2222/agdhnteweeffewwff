@@ -334,11 +334,13 @@ def _build_prompt(shot_plan):
         "camera_yaw_offset_deg（被写体まわりの角度 -30〜30、"
         "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角40〜60、"
         "低い迫力=40、俯瞰=55前後）、camera_distance_mult、"
-        "camera_track_target（追従対象: protagonist=主人公中心、"
-        "victim=被害者中心、midpoint=キル前後は2人の中点）",
+        "camera_track_target（追従対象: protagonist=主人公寄り、"
+        "victim=被害者寄り、midpoint=2人の中点。どの場合も主人公と"
+        "被害者の2人が画に入る構図をプログラムが保証する）",
         "- 追従対象の目安: 通常キル=midpoint、スキルショットで"
         "主人公の動きが主役=protagonist、被害者の倒れる瞬間を"
-        "見せたい=victim、マルチキル=midpoint",
+        "見せたい=victim、マルチキル=midpoint。主人公だけの"
+        "アップにはしない（戦闘全体が見える2人構図が基本）",
         "- HUDはプログラム側で必ず消すので考慮不要。安全範囲外の"
         "カメラ値はプログラム側でクランプされる",
         "- bloom_opacity: 0.10-0.34（スキル/スキンVFXが光るショットは0.24以上）",
@@ -767,8 +769,9 @@ def build_master_prompt(analysis, kills, cfg):
         "saturation/bloomでスキル・スキンVFXを強調",
         "- camera_yaw_offset_deg -30〜30、camera_pitch_deg "
         "40〜60、camera_distance_mult 0.75〜1.35（寄り=小さい）。"
-        "カメラ速度2.5度/秒以下・距離フロア950・HUD非表示は"
-        "プログラム側で必ず守る",
+        "カメラ速度2.5度/秒以下・HUD非表示はプログラム側で"
+        "必ず守る。主人公と被害者の2人が画に入るよう焦点と"
+        "距離もプログラムが保証する（主人公だけのアップ禁止）",
         "- speed_ramp_fast 1.00〜1.40（キル前加速）、"
         "speed_ramp_slow 0.50〜0.85（キル瞬間スロー）",
         "- 文字・フィルムグレイン・色収差・ビネットは禁止",
