@@ -926,7 +926,16 @@ def resolve_recording_input(source_path, probe_fn=None):
             except (OSError, ValueError):
                 pass
         best, best_size = None, -1
-        for v in _video_files(p):
+        # fix105: mp4 may sit in a subfolder of the chosen folder.
+        _vids = _video_files(p)
+        if not _vids:
+            try:
+                for sub in sorted(p.iterdir()):
+                    if sub.is_dir():
+                        _vids.extend(_video_files(sub))
+            except OSError:
+                pass
+        for v in _vids:
             try:
                 size = v.stat().st_size
             except OSError:

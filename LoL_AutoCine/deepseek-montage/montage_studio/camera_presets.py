@@ -12,43 +12,43 @@ DIST_FLOOR = 950.0
 CAMERA_PRESETS = {
     "orbit_left": {
         "description": "左回り込み（被写体を斜め左から）",
-        "offset_start": (-6.0, 32.0, 1000.0),
-        "offset_end": (-14.0, 36.0, 950.0),
+        "offset_start": (-6.0, 44.0, 1950.0),
+        "offset_end": (-14.0, 40.0, 1550.0),
     },
     "orbit_right": {
         "description": "右回り込み（被写体を斜め右から）",
-        "offset_start": (6.0, 32.0, 1000.0),
-        "offset_end": (14.0, 36.0, 950.0),
+        "offset_start": (6.0, 44.0, 1950.0),
+        "offset_end": (14.0, 40.0, 1550.0),
     },
     "push_in": {
         "description": "前進（被写体に寄る）",
-        "offset_start": (0.0, 32.0, 1250.0),
-        "offset_end": (0.0, 30.0, 950.0),
+        "offset_start": (0.0, 46.0, 2200.0),
+        "offset_end": (0.0, 40.0, 1350.0),
     },
     "pull_back": {
         "description": "後退（余韻を残して引く）",
-        "offset_start": (0.0, 30.0, 950.0),
-        "offset_end": (0.0, 40.0, 1300.0),
+        "offset_start": (0.0, 40.0, 1450.0),
+        "offset_end": (0.0, 48.0, 2150.0),
     },
     "low_hero": {
         "description": "ローアングル（低い位置から見上げる）",
-        "offset_start": (5.0, 26.0, 1050.0),
-        "offset_end": (8.0, 28.0, 950.0),
+        "offset_start": (5.0, 40.0, 1750.0),
+        "offset_end": (8.0, 40.0, 1350.0),
     },
     "high_crane": {
         "description": "俯瞰（高い位置から見下ろす）",
-        "offset_start": (0.0, 45.0, 1100.0),
-        "offset_end": (0.0, 55.0, 1200.0),
+        "offset_start": (0.0, 48.0, 2050.0),
+        "offset_end": (0.0, 54.0, 1850.0),
     },
     "close_quarter": {
         "description": "寄り（正面斜め45度、密着）",
-        "offset_start": (20.0, 30.0, 1100.0),
-        "offset_end": (28.0, 33.0, 950.0),
+        "offset_start": (20.0, 42.0, 1650.0),
+        "offset_end": (28.0, 40.0, 1200.0),
     },
     "wide_establish": {
         "description": "引き（広い画角で状況を見せる）",
-        "offset_start": (8.0, 35.0, 1250.0),
-        "offset_end": (12.0, 40.0, 1400.0),
+        "offset_start": (8.0, 46.0, 2350.0),
+        "offset_end": (12.0, 44.0, 2050.0),
     },
 }
 DEFAULT_PRESET = "orbit_right"

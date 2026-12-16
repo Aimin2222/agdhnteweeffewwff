@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 import urllib.error
 import urllib.request
@@ -165,7 +166,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 5  # fix101: +music interpretation/edit/output plan, janetto measured criteria
+CACHE_VERSION = 6  # fix105: colour/camera ranges, no rule fallback  # fix101: +music interpretation/edit/output plan, janetto measured criteria
 
 
 def _cache_key(shot_plan):
@@ -329,20 +330,20 @@ def _build_prompt(shot_plan):
         '      "tier": "quiet|medium|hot",',
         '      "lut": "warm|greencut|sun",',
         f'      "camera_preset": "{preset_names}",',
-        '      "camera_distance_mult": 1.0,',
+        '      "camera_distance_mult": 1.25,',
         '      "camera_yaw_offset_deg": 0,',
-        '      "camera_pitch_deg": 45,',
+        '      "camera_pitch_deg": 42,',
         '      "camera_track_target": "protagonist|victim|midpoint",',
         '      "punch_strength": 0.10,',
         '      "transition_in": "fade|fadeblack|wipeleft",',
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
-        '      "bloom_opacity": 0.24,',
+        '      "bloom_opacity": 0.16,',
         '      "shake": 0.8,',
-        '      "flash_brightness": 0.45,',
-        '      "saturation": 1.25,',
+        '      "flash_brightness": 0.15,',
+        '      "saturation": 1.08,',
         '      "contrast": 1.08,',
-        '      "speed_ramp_fast": 1.20,',
+        '      "speed_ramp_fast": 1.08,',
         '      "skillshot_emphasis": 0.7,',
         '      "reason": "日本語で理由"',
         '    }',
@@ -365,12 +366,15 @@ def _build_prompt(shot_plan):
         "- クライマックス付近はspeed_ramp_slow=0.55-0.65",
         "- transition_in: finale前はfadeblack、通常はfade",
         "- punch_strengthは0.06-0.22の範囲",
-        "- camera_distance_mult: 0.85=寄り、1.0=標準、1.15=引き"
+        "- camera_distance_mult: 0.85=寄り、1.0=標準、1.25=引き、"
+        "1.35=ワイド。基本は広く見せて（1.15-1.35）決めどころだけ"
+        "寄る。ずっと近い画にしない"
         "（カメラ速度2.5度/秒以下・距離フロア950はルール側で必ず守る）",
         "- 撮影カメラはあなたがショットごとに決める: camera_preset、"
         "camera_yaw_offset_deg（被写体まわりの角度 -30〜30、"
-        "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角40〜60、"
-        "低い迫力=40、俯瞰=55前後）、camera_distance_mult、"
+        "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角40〜60。"
+        "通常40-45、ワイド/フィナーレだけ50-55。全ショット俯瞰に"
+        "しない）、camera_distance_mult、"
         "camera_track_target（追従対象: protagonist=主人公寄り、"
         "victim=被害者寄り、midpoint=2人の中点。どの場合も主人公と"
         "被害者の2人が画に入る構図をプログラムが保証する）",
@@ -380,14 +384,70 @@ def _build_prompt(shot_plan):
         "アップにはしない（戦闘全体が見える2人構図が基本）",
         "- HUDはプログラム側で必ず消すので考慮不要。安全範囲外の"
         "カメラ値はプログラム側でクランプされる",
-        "- bloom_opacity: 0.10-0.34（スキル/スキンVFXが光るショットは0.24以上）",
+        "- bloom_opacity: 0.05-0.22（スキル/スキンVFXが光るショットは0.16前後。"
+        "盛りすぎると画面が紫/白に転ぶ）",
         "- shake: 0.0-1.5（キル時の滑らかな減衰振動。過剰にしない）",
-        "- flash_brightness: 0.30-0.55",
+        "- flash_brightness: 0.05-0.20（白飛び禁止）",
+        "- saturation: 0.95-1.15、contrast: 0.98-1.12。"
+        "色味はあなたが決める。紫一色に染めない（山場の1色転びだけ）",
+        "- speed_ramp_fast: 1.00-1.12（早送りにしない）",
         "- skillshot_color: 物理=gold/orange、魔法=violet/cyan、炎=red",
         "- 文字(text)、色収差(rgbashift)、ビネット(vignette)、"
         "フィルムグレイン(grain)は禁止。出力JSONに含めない",
     ]
     return "\n".join(l for l in lines if l)
+
+
+def _loads_ai_json(text):
+    """Parse AI JSON, repairing the measured failure shapes.
+
+    montage_7: AI-MASTER died with JSONDecodeError at char 4489
+    (malformed/truncated long plan) and the whole montage fell
+    back to rules.  Repair: strip fences, take the outermost
+    {...}, drop trailing commas, and close truncated
+    strings/brackets.  Raises ValueError if still unusable.
+    """
+    t = str(text or "").strip()
+    if t.startswith("```"):
+        t = t.strip("`")
+        if t.lower().startswith("json"):
+            t = t[4:].strip()
+    start = t.find("{")
+    if start < 0:
+        raise ValueError("AI response has no JSON object")
+    t = t[start:]
+    for cand in (t, re.sub(r",\s*([}\]])", r"\1", t)):
+        try:
+            return json.loads(cand)
+        except ValueError:
+            pass
+    # Truncated: walk once, tracking string/escape, then close.
+    stack, in_str, esc = [], False, False
+    for ch in t:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            stack.append(ch)
+        elif ch in "}]":
+            if stack:
+                stack.pop()
+    cand = t.rstrip()
+    if in_str:
+        cand += '"'
+    cand = re.sub(r",\s*$", "", cand)
+    cand = re.sub(r':\s*$', ': null', cand)
+    cand += "".join("}" if c == "{" else "]"
+                    for c in reversed(stack))
+    cand = re.sub(r",\s*([}\]])", r"\1", cand)
+    return json.loads(cand)
 
 
 def _post_ollama(payload, url, timeout):
@@ -454,7 +514,7 @@ def _post_ollama(payload, url, timeout):
     response = "".join(chunks).strip()
     if not response:
         raise ValueError("ollama response is empty/not text")
-    return json.loads(response)
+    return _loads_ai_json(response)
 
 
 def _ollama_payload(prompt, model):
@@ -488,10 +548,13 @@ def _ollama_payload(prompt, model):
     return payload
 
 
-def _ask_ollama(prompt, model, url, timeout):
+def _ask_ollama(prompt, model, url, timeout, num_predict=None):
     model = str(model or AI_MODEL)
     url = str(url or OLLAMA_URL).rstrip("/")
     payload = _ollama_payload(prompt, model)
+    if num_predict:
+        payload["options"] = dict(payload.get("options") or {},
+                                  num_predict=int(num_predict))
     # All local model calls share one lock.  The pipeline is sequential
     # already, but this also protects direct/parallel callers from asking
     # Ollama to load qwen3:4b and qwen3-vl:4b at the same time.
@@ -615,7 +678,7 @@ def _validate_and_apply(shot_plan, ai_result):
         bo = ai.get("bloom_opacity")
         if _is_number(bo):
             shot["ai_bloom_opacity"] = round(
-                max(0.05, min(0.40, bo)), 3)
+                max(0.0, min(0.25, bo)), 3)
             applied += 1
         sh = ai.get("shake")
         if _is_number(sh):
@@ -624,7 +687,7 @@ def _validate_and_apply(shot_plan, ai_result):
         fb = ai.get("flash_brightness")
         if _is_number(fb):
             shot["ai_flash_brightness"] = round(
-                max(0.30, min(0.55, fb)), 3)
+                max(0.0, min(0.25, fb)), 3)
             applied += 1
         # fix99: colour / speed / skillshot emphasis are AI calls too.
         sat = ai.get("saturation")
@@ -655,7 +718,7 @@ def _validate_and_apply(shot_plan, ai_result):
             shot.setdefault("ai_saturation",
                             round(1.05 + 0.30 * emph, 3))
             shot.setdefault("ai_bloom_opacity",
-                            round(0.14 + 0.20 * emph, 3))
+                            round(0.06 + 0.14 * emph, 3))
             applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
@@ -1000,21 +1063,21 @@ def build_master_prompt(analysis, kills, cfg):
         '      "tier": "quiet|medium|hot",',
         '      "lut": "warm|greencut|sun",',
         f'      "camera_preset": "{preset_names}",',
-        '      "camera_distance_mult": 1.0,',
+        '      "camera_distance_mult": 1.25,',
         '      "camera_yaw_offset_deg": 0,',
-        '      "camera_pitch_deg": 45,',
+        '      "camera_pitch_deg": 42,',
         '      "camera_track_target": "protagonist|victim|midpoint",',
         '      "punch_strength": 0.10,',
         '      "transition_in": "fade|fadeblack|wipeleft",',
-        '      "speed_ramp_fast": 1.20,',
+        '      "speed_ramp_fast": 1.08,',
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
         '      "skillshot_emphasis": 0.7,',
-        '      "saturation": 1.25,',
+        '      "saturation": 1.08,',
         '      "contrast": 1.08,',
-        '      "bloom_opacity": 0.24,',
+        '      "bloom_opacity": 0.16,',
         '      "shake": 0.8,',
-        '      "flash_brightness": 0.45',
+        '      "flash_brightness": 0.15',
         '    }',
         '  ],',
         '  "reason": "全体の構成理由を日本語で"',
@@ -1042,10 +1105,16 @@ def build_master_prompt(analysis, kills, cfg):
         "camera_preset=close_quarterまたはpush_in、"
         "saturation/bloomでスキル・スキンVFXを強調",
         "- camera_yaw_offset_deg -30〜30、camera_pitch_deg "
-        "40〜60、camera_distance_mult 0.75〜1.35（寄り=小さい）。"
-        "カメラ速度2.5度/秒以下・HUD非表示はプログラム側で"
-        "必ず守る。主人公と被害者の2人が画に入るよう焦点と"
-        "距離もプログラムが保証する（主人公だけのアップ禁止）",
+        "40〜60（通常40-45、ワイド/フィナーレだけ50-55。"
+        "全ショット俯瞰にしない）、camera_distance_mult "
+        "0.75〜1.35（基本は広く1.15-1.35、決めどころだけ寄る。"
+        "ずっと近い画禁止）。カメラ速度2.5度/秒以下・HUD非表示は"
+        "プログラム側で必ず守る。主人公と被害者の2人が画に入る"
+        "よう焦点と距離もプログラムが保証する（主人公だけの"
+        "アップ禁止）",
+        "- 色味はあなたが決める: saturation 0.95-1.15、"
+        "contrast 0.98-1.12、bloom_opacity 0.05-0.22、"
+        "flash_brightness 0.05-0.20。紫一色・白飛び禁止",
         "- speed_ramp_fast 1.00〜1.12（キル前加速、早送りにしない）、"
         "speed_ramp_slow 0.50〜0.85（キル瞬間スロー）",
         "- 文字・フィルムグレイン・色収差・ビネットは禁止",
@@ -1188,8 +1257,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         prompt = build_master_prompt(analysis, kills, cfg)
         progress(f"  [AI-MASTER] asking {AI_MODEL} to direct "
                  f"music/kills/camera/effects...")
-        result = _ask_ollama(prompt, AI_MODEL, OLLAMA_URL,
-                             AI_TIMEOUT)
+        try:
+            result = _ask_ollama(prompt, AI_MODEL, OLLAMA_URL,
+                                 AI_TIMEOUT, num_predict=2400)
+        except Exception as exc:
+            # fix105: one compact retry (short reasons, no prose)
+            # before giving up -- AI failure must not silently
+            # become a rule montage (montage_7 JSONDecodeError).
+            progress(f"  [AI-MASTER] 失敗 ({type(exc).__name__}: "
+                     f"{exc})、短縮プロンプトで1回リトライ")
+            compact = prompt + (
+                "\n\n# 重要: JSONのみ。reasonは各40字以内、"
+                "music_interpretationの文章は各30字以内。"
+                "途中で切れないよう短く返すこと。")
+            result = _ask_ollama(compact, AI_MODEL, OLLAMA_URL,
+                                 AI_TIMEOUT, num_predict=2400)
         plan = validate_master_plan(result, analysis, kills, cfg)
         # Quality gate (measured 2026-12-16): the model copied
         # example numbers, leaving 1 valid kill of 5.  Retry once

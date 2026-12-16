@@ -309,9 +309,10 @@ def _sanitize_cfg(cfg):
         out["vignette"] = d["vignette"]
     elif isinstance(_vig, str):
         out["vignette"] = _vig.strip() or None
-    for key in ("ai_director", "replayonly_mode", "bloom_enabled",
-                "zoom_breath_enabled", "critic_enabled",
-                "use_janetto_refs", "critic_abort_on_timeout"):
+    for key in ("ai_director", "ai_required", "replayonly_mode",
+                "bloom_enabled", "zoom_breath_enabled",
+                "critic_enabled", "use_janetto_refs",
+                "critic_abort_on_timeout"):
         out[key] = _safe_bool(out.get(key), d[key])
     for key in ("vlm_model", "vlm_url"):
         _v = out.get(key)
@@ -425,6 +426,9 @@ DEFAULT_CONFIG = {
     "game_volume": 0.90,
     "bgm_volume": 0.55,
     "ai_director": True,
+    # fix105: production entry points (UI/CLI) set True; AI failure
+    # then stops with an error instead of rule-fallback completion.
+    "ai_required": False,
     "replayonly_mode": False,
     "skillshot_colors": {
         "gold": "0xFFD700",
@@ -2386,11 +2390,15 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     if cfg.get("bloom_enabled", True):
         sigma = cfg.get("bloom_sigma", 18)
         opacity = cfg.get("bloom_opacity", 0.26)
-        filters.append(f"{cur}split[base][bl_src]")
+        # fix105: blend screen must run in RGB (gbrp).  In yuv420p
+        # it screens the U/V chroma planes too and the whole frame
+        # goes purple (measured montage_7: mean B-G=+80; source
+        # frame B-G=+23, gbrp bloom B-G=+26).
+        filters.append(f"{cur}format=gbrp,split[base][bl_src]")
         filters.append(f"[bl_src]gblur=sigma={sigma}[bl_blur]")
         filters.append(
             f"[base][bl_blur]blend=all_mode=screen:"
-            f"all_opacity={opacity}[p1]")
+            f"all_opacity={opacity},format=yuv420p[p1]")
         cur = "[p1]"
     if bp["brightness_expr"]:
         filters.append(
@@ -2492,30 +2500,27 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                 else ("sun" if shot.get("skillshot") else
                       "warm" if shot.get("is_finale") else
                       "greencut"))
-    lut = _select_lut(shot, cfg)
+    # fix105 (Aimin): colour is the AI's call.  No program-side
+    # tint curves / colorbalance: only an AI-chosen valid cube LUT
+    # (bundled cubes are corrupt and stay skipped) plus the AI
+    # saturation/contrast below.  The purple was the YUV bloom.
+    lut = _select_lut(shot, cfg) if shot.get("ai_lut") else None
     if lut:
         filters.append(
             f"lut3d=file={_escape_filter_path(lut)}"
             f":interp=tetrahedral")
-    else:
-        # Corrupt/lifted cube LUTs are skipped in _select_lut; the
-        # neutral-safe curves keep warm/greencut/sun emphasis.
-        # fix101: curves only when no cube LUT (was double grade).
-        curves = _build_lut_curves(lut_name)
-        if curves:
-            filters.append(curves)
-    # fix101 anti-purple: LoL terrain + high saturation read
-    # purple (Aimin montage_5).  Pull blue/red midtones down,
-    # lift green slightly: Warm(Fog) earth/teal balance.
+    # Anti-purple guard only (blue midtones down); no tint curves.
     filters.append(
         "colorbalance=rs=0.02:gs=0.0:bs=-0.04:"
         "rm=0.01:gm=0.015:bm=-0.05:rh=0.0:gh=0.0:bh=-0.02")
     filters.append(f"fps={fps}")
     is_skill = bool(shot.get("skillshot"))
     source_kind = str(shot.get("source_kind") or "3d")
+    # fix105: AI flash values were forced >=0.30 in validation and
+    # reached 0.52 (white-out).  Execution cap 0.20.
     kfb = _clamp(
-        shot.get("ai_flash_brightness"), -1.0, 1.0,
-        cfg.get("kill_flash_brightness", 0.45))
+        shot.get("ai_flash_brightness"), 0.0, 0.20,
+        cfg.get("kill_flash_brightness", 0.18))
     shake_scale = _clamp(shot.get("ai_shake"), 0.0, 1.5, 1.0)
     shake_amp = min(24.0, cfg.get("shake_amplitude", 10.0)
                     * shake_scale)
@@ -2619,7 +2624,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
         pre = ",".join(filters)
         vf = (
-            f"{pre},format=yuv420p,split[bsrc][bbase];"
+            f"{pre},format=gbrp,split[bsrc][bbase];"
             f"[bsrc]gblur=sigma={sigma:.2f}[bblur];"
             f"[bbase][bblur]blend=all_mode=screen:"
             f"all_opacity={opacity:.3f},format=yuv420p")
@@ -2683,7 +2688,9 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
             end = _safe_float(seg.get("end"))
             if end is not None:
                 end = min(end, start + 600.0)
-            speed = _clamp(seg.get("speed"), 0.05, 16.0, 1.0)
+            # fix105: execution cap on fast segments (AI chose up
+            # to 1.30 = fast-forward feel, montage_7).
+            speed = min(1.12, _clamp(seg.get("speed"), 0.05, 16.0, 1.0))
             if end is None or end - start < 0.01:
                 continue
             segs.append({"start": start, "end": end,
@@ -3386,6 +3393,16 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     "evaluations": {},
                 }
                 new_shots, changed = shots, 0
+            # fix105: critic (AI評価) が評価できなければ完成扱いに
+            # しない。出力ファイルへはまだ置いていない段階で止める。
+            if cfg.get("ai_required"):
+                _crit = shot_plan.get("critic") or {}
+                if int(_crit.get("evaluated") or 0) <= 0:
+                    raise RuntimeError(
+                        "AI評価 (critic) が評価できなかったため、"
+                        "クリップを完成扱いにせず中止しました: "
+                        f"{_crit.get('error') or 'evaluated=0'}。"
+                        "Ollama/qwen3-vl:4bを確認してください。")
             shots = new_shots
             if changed == 0:
                 if isinstance(shot_plan.get("critic"), dict):
@@ -3791,14 +3808,14 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
                         if isinstance(e, dict) and e.get("killer")), "")
         key = (round(float(shot.get("start") or 0), 3), round(float(shot.get("end") or 0), 3),
                str((shot.get("camera") or {}).get("preset") or ""),
-               _killer, "fix100-two-shot",
+               _killer, "fix105-wide",
                shot.get("ai_camera_yaw_offset_deg"),
                shot.get("ai_camera_pitch_deg"),
                shot.get("ai_camera_distance_mult"),
                shot.get("ai_camera_track_target"))
         clip = _FILM_CACHE.get(key)
         if not clip or not Path(clip).is_file():
-            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix98.webm", progress)
+            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm", progress)
             _FILM_CACHE[key] = clip
         else:
             progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
@@ -3984,9 +4001,20 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                     f"clips={len(_ctx.get('clips') or {})}, "
                     f"events={len(_ctx.get('events') or [])})")
             else:
+                # fix105: say what IS in the folder (montage_7 folder
+                # held only ClipEvents.json/TotalEvents.json/cover.png
+                # -- dor.gg had not recorded any mp4 there).
+                try:
+                    _names = sorted(
+                        q.name for q in Path(
+                            str(recording_path)).iterdir())[:8]
+                except OSError:
+                    _names = []
                 rec_resolve_reason = (
-                    "録画フォルダーに描画可能な動画がありません: "
-                    f"{recording_path}")
+                    "録画フォルダーにmp4等の動画がありません: "
+                    f"{recording_path} (中身: "
+                    f"{', '.join(_names) if _names else '空'})。"
+                    "mp4が入っているDORフォルダーを選んでください")
                 progress(f"  [WARN] {rec_resolve_reason}")
         elif _is_file(recording_path) and _looks_like_video(recording_path):
             rec_ok = True
@@ -4232,6 +4260,15 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             progress(f"  [AI-MASTER] skipped: "
                      f"{type(exc).__name__}: {exc}")
             master = None
+    # fix105 (Aimin): AIで作成できないときはクリップを作成しない。
+    # ルールfallbackで完成扱い禁止。production (UI/CLI) は
+    # ai_required=True でここでエラー停止する (撮影/描画前)。
+    if cfg.get("ai_required") and not master:
+        raise RuntimeError(
+            "AI演出 (AI-MASTER) を取得できなかったため、"
+            "クリップを作成せず中止しました。Ollamaが起動して"
+            "qwen3:4bが使えるか確認して、もう一度生成してください。"
+            "（ルールfallbackでは作りません）")
     t1 = time.monotonic()
     if master:
         progress("Music segment + kill order: AI master plan")
@@ -4394,6 +4431,14 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             ai_info = vplan.get("ai_director")
             if not isinstance(ai_info, dict):
                 ai_info = {}
+            if vcfg.get("ai_required") and not (
+                    isinstance(vplan.get("ai_master"), dict)
+                    or ai_info.get("enabled")):
+                raise RuntimeError(
+                    "AI演出 (AI director) を取得できなかったため、"
+                    "クリップを作成せず中止しました。Ollama/"
+                    "qwen3:4bを確認してください。"
+                    "（ルールfallbackでは作りません）")
             ai_model = ai_info.get("model") or _default_ai_model
             progress(
                 f"  {tag}[AI] final: enabled={ai_info.get('enabled')}, "
@@ -4564,7 +4609,8 @@ def main(argv=None):
             recording_dir=args.recording_dir,
             audio_file=args.music,
             out_mp4=args.output,
-            config={"target_player": args.player})
+            config={"target_player": args.player,
+                    "ai_required": True})
     except KeyboardInterrupt:
         _safe_print("[montage] 中断されました")
         return 130

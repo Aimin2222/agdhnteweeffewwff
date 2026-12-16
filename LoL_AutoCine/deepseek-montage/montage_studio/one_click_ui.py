@@ -1051,6 +1051,30 @@ class SimpleWindow(QMainWindow):
                 "次のファイルが見つかりません。"
                 "選び直してください:\n" + "\n".join(missing))
             return
+        # fix105: 録画フォルダーにmp4が無いまま生成して
+        # multiangle未生成で終わるのを防ぐ (montage_7: 中身は
+        # JSON+cover.pngだけだった)。
+        if recording and _is_dir(recording):
+            try:
+                _vids = [q for q in Path(recording).rglob("*")
+                         if q.is_file() and q.suffix.lower() in
+                         (".mp4", ".mov", ".mkv", ".webm",
+                          ".avi", ".m4v")]
+                _names = sorted(
+                    q.name for q in Path(recording).iterdir())[:8]
+            except OSError:
+                _vids, _names = [], []
+            if not _vids:
+                if not _ask_yes_no(
+                        self, "録画フォルダーに動画がありません",
+                        f"{recording}\n中身: "
+                        f"{', '.join(_names) if _names else '空'}\n\n"
+                        "mp4が入っていないため、録画＆リプレイ版"
+                        "(multiangle)は作れません。リプレイだけ版"
+                        "のみで生成しますか？\n"
+                        "（mp4入りのDORフォルダーを選び直す場合は"
+                        "「いいえ」）"):
+                    return
         save_value = self.save_slot.path()
         if save_value and not _is_dir(save_value):
             _show_message(
@@ -1087,6 +1111,8 @@ class SimpleWindow(QMainWindow):
                 self.replayonly_check.isChecked(),
             # fix96: 主人公キャラ (None=全員)
             "target_player": self._selected_player(),
+            # fix105: AIで作れないときは作らない (ルールfallback禁止)
+            "ai_required": True,
         }
         self._set_inputs_enabled(False)
         self.generate_btn.setEnabled(False)
