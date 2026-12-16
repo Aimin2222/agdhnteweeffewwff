@@ -1,4 +1,18 @@
-"""Replay API 3D filming (fix92, minimal port of main-app method).
+"""Replay API 3D filming (fix92; fix97 tracking+HUD port).
+
+fix97 (2026-12-16, Aimin: camera pointing nowhere / HUD visible):
+the deepseek-montage port had dropped two main-app pieces that the
+2026-12-15 19:50 Kalista diagnostics prove were in the good take --
+(1) 2-pass trajectory sampling (fps-attach to protagonist and
+victim, 143-166 samples/shot, focus = killer/victim blend near the
+kill, analytic look-at every key, pitch floor 40deg), and
+(2) HUD hide via interface*/healthBar* render flags with read-back
+verification and restoration (main montage_studio/hud.py).
+Without (1) the camera orbited the static kill point while the
+champions moved; without (2) the full HUD stayed in frame.
+Local AI never drove this: that diagnostics file records
+ollama_presentation=False.  AI picks preset/presentation only;
+tracking and HUD are rule-based, as in the main app.
 
 Main-app proven route only: quasi-dense linear sequence keys POSTed
 once to /replay/sequence, then game-side /replay/recording with
@@ -75,7 +89,248 @@ def _target_from_shot(shot, render=None):
             return (float(p[0]), 0.0, float(p[1]))
     return None
 
-def build_sequence(shot, target):
+# --- fix97: HUD hide (main-app hud.py flag set, hp bars OFF default) ---
+HUD_FLAGS = [
+    "interfaceAll", "interfaceReplay", "interfaceScore",
+    "interfaceScoreboard", "interfaceFrames", "interfaceMinimap",
+    "interfaceTimeline", "interfaceChat", "interfaceTarget",
+    "interfaceQuests", "interfaceAnnounce", "interfaceKillCallouts",
+    "interfaceNeutralTimers",
+    "healthBarChampions", "healthBarStructures", "healthBarWards",
+    "healthBarPets", "healthBarMinions",
+    "floatingText", "outlineSelect", "outlineHover",
+]
+
+def hud_hide_values():
+    return {k: False for k in HUD_FLAGS}
+
+def _hide_hud(progress=print):
+    """Hide HUD, verify by read-back; return saved values or None.
+
+    Saved covers every flag (unknown -> visible) so restoration is
+    complete even from a partial render() dict (main fix26/48/53b).
+    """
+    try:
+        before = _http("GET", "/replay/render", timeout=2.0)
+    except Exception:
+        before = {}
+    if not isinstance(before, dict):
+        before = {}
+    saved = {k: before[k] if isinstance(before.get(k), bool) else True
+             for k in HUD_FLAGS}
+    want = hud_hide_values()
+    for _attempt in range(2):
+        try:
+            _http("POST", "/replay/render", want, timeout=3.0)
+            state = _http("GET", "/replay/render", timeout=2.0)
+        except Exception as exc:
+            progress(f"  [HUD] 非表示にできませんでした（{exc}）。そのまま撮影します")
+            return saved  # write may have applied; still restore later
+        wrong = [k for k in HUD_FLAGS
+                 if isinstance(state, dict)
+                 and isinstance(state.get(k), bool)
+                 and state[k] is not want[k]]
+        if not wrong:
+            progress("  [HUD] HUD・体力バーを全部隠しました（読み戻し確認済み）")
+            return saved
+    progress(f"  [HUD] 非表示の読み戻しが不一致です: {wrong}")
+    return saved
+
+def _restore_hud(saved, progress=print):
+    if not saved:
+        return
+    try:
+        _http("POST", "/replay/render",
+              {k: saved[k] if isinstance(saved.get(k), bool) else True
+               for k in HUD_FLAGS}, timeout=3.0)
+        progress("  [HUD] HUDを元に戻しました")
+    except Exception as exc:
+        progress(f"  [HUD] HUD復元に失敗しました（{exc}）")
+
+# --- fix97: trajectory sampling (main live_capture/sequence_capture) ---
+def _norm_name(name):
+    return "".join(str(name or "").split("#")[0].split()).casefold()
+
+_ROSTER_CACHE = None
+
+def _live_roster():
+    """norm(name) -> championName from the open replay, cached."""
+    global _ROSTER_CACHE
+    if _ROSTER_CACHE is not None:
+        return _ROSTER_CACHE
+    roster = {}
+    try:
+        rows = _http("GET", "/liveclientdata/playerlist", timeout=2.0)
+    except Exception:
+        rows = []
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        champ = str(r.get("championName") or "")
+        if not champ:
+            continue
+        for key in ("riotIdGameName", "summonerName", "riotId",
+                    "championName"):
+            if r.get(key):
+                roster[_norm_name(r[key])] = champ
+    _ROSTER_CACHE = roster
+    return roster
+
+def _selection_candidates(name):
+    """selectionName candidates: champion first (main-app rule), then name."""
+    out = []
+    champ = _live_roster().get(_norm_name(name))
+    for cand in (champ, str(name or "").split("#")[0].strip()):
+        if cand and cand not in out:
+            out.append(cand)
+    return out
+
+def _vec3(value):
+    if not isinstance(value, dict):
+        return None
+    try:
+        xyz = tuple(float(value[k]) for k in ("x", "y", "z"))
+    except Exception:
+        return None
+    return xyz if all(math.isfinite(v) for v in xyz) else None
+
+def sample_trajectory(name, start, end, progress=print):
+    """2-pass sampling: fps-attach to `name`, play start..end at 1x,
+    record target = cameraPosition - selectionOffset (main-app
+    sample_target_trajectory). Returns [(t, (x,y,z)), ...]."""
+    start, end = float(start), float(end)
+    if end <= start:
+        raise ReplayFilmError(f"軌道サンプリング区間が不正です: {start}..{end}")
+    candidates = _selection_candidates(name)
+    if not candidates:
+        raise ReplayFilmError(f"追従対象名がありません: {name!r}")
+    last_err = None
+    for selection in candidates:
+        try:
+            return _sample_with_selection(selection, name, start, end)
+        except Exception as exc:
+            last_err = exc
+    raise ReplayFilmError(
+        f"{name} の軌道を読めませんでした（{last_err}）")
+
+def _sample_with_selection(selection, name, start, end):
+    attached = False
+    for _attempt in range(3):
+        _http("POST", "/replay/render",
+              {"selectionName": selection, "cameraMode": "fps",
+               "cameraAttached": True,
+               "selectionOffset": {"x": 0.0, "y": 0.0, "z": 0.0}},
+              timeout=3.0)
+        time.sleep(0.25)
+        state = _http("GET", "/replay/render", timeout=2.0)
+        offset = _vec3(state.get("selectionOffset")) \
+            if isinstance(state, dict) else None
+        if (isinstance(state, dict)
+                and state.get("cameraMode") == "fps"
+                and state.get("cameraAttached") is True
+                and _norm_name(state.get("selectionName")) in
+                    {_norm_name(selection), _norm_name(name)}
+                and offset is not None
+                and math.sqrt(sum(v * v for v in offset)) <= 1.0
+                and _vec3(state.get("cameraPosition")) is not None):
+            attached = True
+            break
+    if not attached:
+        raise ReplayFilmError(
+            f"カメラ追従を確認できませんでした（selectionName={selection}）")
+    # Seek, wait out seeking, then play 1x and poll (main api.seek).
+    _http("POST", "/replay/playback", {"time": start}, timeout=3.0)
+    seek_deadline = time.monotonic() + 6.0
+    while time.monotonic() < seek_deadline:
+        pb = _http("GET", "/replay/playback", timeout=2.0)
+        if not (isinstance(pb, dict) and pb.get("seeking")):
+            break
+        time.sleep(0.05)
+    _http("POST", "/replay/playback",
+          {"paused": False, "speed": 1.0}, timeout=3.0)
+    samples = []
+    deadline = time.monotonic() + (end - start) + 15.0
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                raise ReplayFilmError(
+                    f"軌道サンプリングがタイムアウトしました（{start:.1f}..{end:.1f}s）")
+            pb = _http("GET", "/replay/playback", timeout=2.0)
+            t = pb.get("time") if isinstance(pb, dict) else None
+            if not isinstance(t, (int, float)):
+                raise ReplayFilmError("playback 応答に time がありません")
+            state = _http("GET", "/replay/render", timeout=2.0)
+            cam = _vec3(state.get("cameraPosition")) \
+                if isinstance(state, dict) else None
+            off = _vec3(state.get("selectionOffset")) \
+                if isinstance(state, dict) else None
+            if cam is None or off is None:
+                raise ReplayFilmError("render 応答にカメラ位置がありません")
+            if not samples or t > samples[-1][0]:
+                samples.append(
+                    (float(t), tuple(c - o for c, o in zip(cam, off))))
+            if t >= end:
+                break
+            time.sleep(0.02)
+    finally:
+        try:
+            _http("POST", "/replay/playback",
+                  {"paused": True, "speed": 1.0}, timeout=2.0)
+        except Exception:
+            pass
+    if len(samples) < 2:
+        raise ReplayFilmError(f"軌道サンプルが不足しています（{len(samples)}点）")
+    return samples
+
+def _interp_track(track, t):
+    if t <= track[0][0]:
+        return track[0][1]
+    if t >= track[-1][0]:
+        return track[-1][1]
+    lo, hi = 0, len(track) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if track[mid][0] <= t:
+            lo = mid
+        else:
+            hi = mid
+    t0, p0 = track[lo]
+    t1, p1 = track[hi]
+    u = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
+    return tuple(a + (b - a) * u for a, b in zip(p0, p1))
+
+def blend_focus_track(killer_track, victim_track, kill_time):
+    """Focus = protagonist, blended toward victim near the kill.
+
+    Diagnostics 2026-12-15: victim focus_weight 0.35-0.46 at the
+    kill, 1 victim track/shot.  Gaussian weight peaking at 0.42.
+    """
+    out = []
+    for t, pos in killer_track:
+        if victim_track and kill_time is not None:
+            w = 0.42 * math.exp(-(((t - kill_time) / 1.0) ** 2))
+            v = _interp_track(victim_track, t)
+            pos = tuple((1.0 - w) * a + w * b
+                        for a, b in zip(pos, v))
+        out.append((t, pos))
+    return out
+
+def _smooth_points(points, radius=2, passes=2):
+    """Zero-phase moving average (no lag; main focus smoothing idea)."""
+    pts = list(points)
+    for _ in range(passes):
+        out = []
+        for i in range(len(pts)):
+            lo = max(0, i - radius)
+            hi = min(len(pts), i + radius + 1)
+            out.append(tuple(
+                sum(p[a] for p in pts[lo:hi]) / (hi - lo)
+                for a in range(3)))
+        pts = out
+    return pts
+
+
+def build_sequence(shot, target, focus_track=None):
     """Preset keys (t,yaw,pitch,dist) + target -> sequence payload."""
     start, end = float(shot["start"]), float(shot["end"])
     keys = (shot.get("camera") or {}).get("scene_keyframes") or []
@@ -88,11 +343,20 @@ def build_sequence(shot, target):
     if picked[-1] is not keys[-1]:
         picked.append(keys[-1])
     pos, rot, fov = [], [], []
-    tx, ty, tz = target
+    # fix97: focus follows the sampled protagonist/victim track
+    # (smoothed, zero-phase); static kill point only as fallback.
+    focuses = []
     for k in picked:
         t = start + float(k.get("t") or 0.0)
+        focuses.append(_interp_track(focus_track, t)
+                       if focus_track else target)
+    if focus_track:
+        focuses = _smooth_points(focuses)
+    for k, (tx, ty, tz) in zip(picked, focuses):
+        t = start + float(k.get("t") or 0.0)
         yaw = math.radians(float(k.get("yaw") or 0.0))
-        pitch = math.radians(max(20.0, min(72.0, float(k.get("pitch") or 35.0))))
+        # pitch floor 40deg (2026-12-15 diagnostics min_elevation_deg)
+        pitch = math.radians(max(40.0, min(72.0, float(k.get("pitch") or 40.0))))
         dist = max(950.0, float(k.get("dist") or 1100.0))
         horiz = dist * math.cos(pitch)
         # offset south of target, rotated by yaw (preset yaw is small orbit)
@@ -103,7 +367,7 @@ def build_sequence(shot, target):
                     "value": {"x": tx + dx, "y": ty + dy, "z": tz + dz}})
         rot.append({"time": round(t, 6), "blend": "linear", "value": {
             "x": math.degrees(math.atan2(-dx, -dz)),
-            "y": max(20.0, min(72.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
+            "y": max(40.0, min(72.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
             "z": 0.0}})
         fov.append({"time": round(t, 6), "blend": "linear", "value": 40.0})
     return {"cameraPosition": pos, "cameraRotation": rot, "fieldOfView": fov,
@@ -142,10 +406,50 @@ def film_shot(shot, out_path, progress=print, timeout=None):
             "（別場所を映すより停止。dor.ggフォルダーのmatchDetail.json"
             "があれば位置を補完できます）")
     progress(f"  [FILM] {shot.get('shot_id')} target=({target[0]:.0f},{target[2]:.0f})")
+    # fix97: 2-pass trajectory tracking (main-app method).  Sample
+    # the protagonist over the whole shot and the victim around
+    # the kill, then aim every key at the blended focus.  Failure
+    # is logged and falls back to the static kill point -- never
+    # silent (that silence is what filmed empty ground).
+    focus_track = None
+    kill_ev = next((e for e in (shot.get("events") or [])
+                    if isinstance(e, dict) and e.get("killer")), None)
+    if kill_ev:
+        killer, victim = kill_ev.get("killer"), kill_ev.get("victim")
+        kill_time = kill_ev.get("time")
+        kill_time = float(kill_time) if isinstance(
+            kill_time, (int, float)) else shot.get("anchor_time")
+        try:
+            progress(f"  [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読み取ります")
+            killer_track = sample_trajectory(killer, start, end, progress)
+            victim_track = None
+            if victim and kill_time is not None:
+                try:
+                    victim_track = sample_trajectory(
+                        victim, max(start, kill_time - 2.0),
+                        min(end, kill_time + 2.5), progress)
+                except Exception as exc:
+                    progress(f"  [FILM] 被害者（{victim}）の軌道を読めませんでした（{exc}）。主人公中心で撮影します")
+            focus_track = blend_focus_track(
+                killer_track, victim_track, kill_time)
+            progress(f"  [FILM] {shot.get('shot_id')} 追従軌道 {len(killer_track)}点"
+                     + (f"＋被害者{len(victim_track)}点（キル前後は2人の中点）"
+                        if victim_track else "（主人公中心）"))
+        except Exception as exc:
+            progress(f"  [WARN] [FILM] {shot.get('shot_id')} 軌道追従に失敗（{exc}）。"
+                     "キル地点固定カメラで撮影します")
+            focus_track = None
     out = Path(out_path); out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()
-    seq = build_sequence(shot, target)
+    seq = build_sequence(shot, target, focus_track=focus_track)
+    saved_hud = _hide_hud(progress)
+    try:
+        return _record_sequence(shot, out, seq, start, end, timeout, progress)
+    finally:
+        _restore_hud(saved_hud, progress)
+
+def _record_sequence(shot, out, seq, start, end, timeout, progress):
     # Detach follow camera so it cannot fight the sequence (fix63).
     try:
         _http("POST", "/replay/render",

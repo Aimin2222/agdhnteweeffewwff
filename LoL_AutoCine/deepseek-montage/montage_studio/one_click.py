@@ -3499,11 +3499,18 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
             shot.get("skillshot") or shot.get("multi_kill") or shot.get("is_finale"))
         if not need:
             continue
+        # fix97: cache key carries the protagonist + filming method
+        # version, so a protagonist change (or the pre-tracking
+        # static-camera takes) can never be silently reused.
+        _killer = next((str(e.get("killer") or "")
+                        for e in (shot.get("events") or [])
+                        if isinstance(e, dict) and e.get("killer")), "")
         key = (round(float(shot.get("start") or 0), 3), round(float(shot.get("end") or 0), 3),
-               str((shot.get("camera") or {}).get("preset") or ""))
+               str((shot.get("camera") or {}).get("preset") or ""),
+               _killer, "fix97-track-hud")
         clip = _FILM_CACHE.get(key)
         if not clip or not Path(clip).is_file():
-            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}.webm", progress)
+            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix97.webm", progress)
             _FILM_CACHE[key] = clip
         else:
             progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
