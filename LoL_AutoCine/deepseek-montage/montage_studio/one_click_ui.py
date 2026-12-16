@@ -75,6 +75,7 @@ QPlainTextEdit = _QtWidgets.QPlainTextEdit
 QMessageBox = _QtWidgets.QMessageBox
 QFileDialog = _QtWidgets.QFileDialog
 QCheckBox = _QtWidgets.QCheckBox
+QComboBox = _QtWidgets.QComboBox
 
 
 def _import_sibling(name):
@@ -163,6 +164,12 @@ QPlainTextEdit {
 }
 QCheckBox { color: #000000; font-size: 11px; }
 QCheckBox:disabled { color: #a0a0a0; }
+QComboBox {
+    background-color: #ffffff; color: #000000;
+    border: 1px solid #c0c0c0; border-radius: 6px;
+    padding: 10px; font-size: 14px;
+}
+QComboBox:disabled { color: #a0a0a0; background-color: #f0f0f0; }
 """
 
 
@@ -569,6 +576,32 @@ class ReplayDetectWorker(QObject):
             traceback.print_exc()
 
 
+class RosterWorker(QObject):
+    """fix96: 10人の選手一覧を裏で読む (DOR JSON / 再生中リプレイ)。"""
+    loaded = Signal(dict)
+
+    def __init__(self, recording, replay):
+        super().__init__()
+        self.recording = recording
+        self.replay = replay
+
+    def run(self):
+        result = {"players": [], "source": None, "default": None}
+        try:
+            load_roster = _import_sibling(
+                "player_select").load_roster
+            players, source, default = load_roster(
+                self.recording, self.replay)
+            result = {"players": players or [],
+                      "source": source, "default": default}
+        except Exception:
+            pass
+        try:
+            self.loaded.emit(result)
+        except Exception:
+            traceback.print_exc()
+
+
 class SimpleWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -586,6 +619,9 @@ class SimpleWindow(QMainWindow):
         self._closing = False
         self._close_prompt_open = False
         self._is_generating = False
+        self._roster_worker = None
+        self._roster_seq = 0
+        self._roster_loading = False
         self._initial_log = ""
         self._build()
         self._refresh_ai()
@@ -621,10 +657,23 @@ class SimpleWindow(QMainWindow):
             "🎮 再生中のリプレイを自動検出中…（.rofl／フォルダードロップも可）",
             allow_dir=True)
         self.replay_slot.fileChanged.connect(self._update_state)
+        self.replay_slot.fileChanged.connect(self._refresh_roster)
         v.addWidget(self.replay_slot)
         self.recording_slot = RecordingDirSlot()
         self.recording_slot.fileChanged.connect(self._update_state)
+        self.recording_slot.fileChanged.connect(self._refresh_roster)
         v.addWidget(self.recording_slot)
+        # fix96: 主人公キャラ指定。生成前に10人から1人を選ぶ。
+        player_row = QHBoxLayout()
+        player_label = QLabel("👤 主人公キャラ")
+        player_label.setTextFormat(Qt.PlainText)
+        player_row.addWidget(player_label)
+        self.player_combo = QComboBox()
+        self.player_combo.addItem(
+            "（録画フォルダー／リプレイを選ぶと10人が出ます）", None)
+        self.player_combo.setEnabled(False)
+        player_row.addWidget(self.player_combo, 1)
+        v.addLayout(player_row)
         # fix94: 音楽 -> 保存場所 の順（保存場所が一番下）。
         self.music_slot = FileSlot(
             "音楽",
@@ -681,6 +730,8 @@ class SimpleWindow(QMainWindow):
                        self.save_slot, self.music_slot,
                        self.replayonly_check):
             widget.setEnabled(enabled)
+        self.player_combo.setEnabled(
+            bool(enabled) and self.player_combo.count() > 1)
 
     def _append_log(self, msg):
         # append() は HTML として解釈するので、パスに < > & が
@@ -853,6 +904,83 @@ class SimpleWindow(QMainWindow):
         w.style().unpolish(w)
         w.style().polish(w)
 
+    # --- 主人公キャラ選択 (fix96) ------------------------------------
+    def _selected_player(self):
+        try:
+            data = self.player_combo.currentData()
+            return data if isinstance(data, str) and data else None
+        except Exception:
+            return None
+
+    def _refresh_roster(self, *_args):
+        try:
+            if self._closing or self._generating():
+                return
+            recording = self.recording_slot.path() or None
+            replay = self.replay_slot.path() or None
+            if not recording and not replay:
+                return
+            self._roster_seq += 1
+            worker = RosterWorker(recording, replay)
+            worker._seq = self._roster_seq
+            worker.loaded.connect(self._on_roster_loaded_signal)
+            self._roster_worker = worker
+            self._roster_loading = True
+            threading.Thread(target=worker.run, daemon=True).start()
+        except Exception:
+            self._roster_loading = False
+            traceback.print_exc()
+
+    def _on_roster_loaded_signal(self, result):
+        seq = getattr(self.sender(), "_seq", None)
+        self._on_roster_loaded(result, seq)
+
+    def _on_roster_loaded(self, result, seq=None):
+        try:
+            if seq is not None and seq != self._roster_seq:
+                return
+            self._roster_loading = False
+            if self._closing or not isinstance(result, dict):
+                return
+            players = result.get("players") or []
+            if not players:
+                return
+            try:
+                player_label = _import_sibling(
+                    "player_select").player_label
+                normalize = _import_sibling(
+                    "player_select").normalize_name
+            except Exception:
+                player_label = lambda p: str(p.get("name", "?"))
+                normalize = lambda n: str(n or "").split("#")[0].casefold()
+            previous = self._selected_player()
+            combo = self.player_combo
+            combo.blockSignals(True)
+            try:
+                combo.clear()
+                combo.addItem("全員（指定なし）", None)
+                for p in players:
+                    if isinstance(p, dict) and p.get("name"):
+                        combo.addItem(player_label(p), p["name"])
+                # 既定は録画者本人 (DOR basicGameData)。前回選択が
+                # あればそれを優先して保持する。
+                wanted = previous or result.get("default")
+                index = 0
+                if wanted:
+                    key = normalize(wanted)
+                    for i in range(combo.count()):
+                        data = combo.itemData(i)
+                        if data and normalize(data) == key:
+                            index = i
+                            break
+                combo.setCurrentIndex(index)
+            finally:
+                combo.blockSignals(False)
+            combo.setEnabled(not self._generating())
+        except Exception:
+            self._roster_loading = False
+            traceback.print_exc()
+
     def _on_music(self, path):
         self._update_state()
 
@@ -957,6 +1085,8 @@ class SimpleWindow(QMainWindow):
         config = {
             "replayonly_mode":
                 self.replayonly_check.isChecked(),
+            # fix96: 主人公キャラ (None=全員)
+            "target_player": self._selected_player(),
         }
         self._set_inputs_enabled(False)
         self.generate_btn.setEnabled(False)

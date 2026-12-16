@@ -16,8 +16,9 @@ VLM_MODEL = os.environ.get(
     "MONTAGE_VLM_MODEL", "qwen3-vl:4b")
 VLM_URL = os.environ.get(
     "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434")
-# fix92: 30秒に短縮（旧120秒）
-VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "30"))
+# fix96: 30秒ではコールドロード+推論に足りず実機で毎回 timeout。
+# 初回を120秒まで待ち、timeout 時は即中止して完成扱い (fix91)。
+VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "120"))
 
 BOOST_BLOOM = 0.08
 BOOST_CONTRAST = 0.12
@@ -96,17 +97,21 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
 
 
 def _ask_vlm(prompt, image_paths, model, url, timeout,
-             progress=print):
+             progress=print, keep_alive=0):
     """fix94: HTTP400 multi-attempt fallback (DeepSeek web) + error
     body logging.  Attempts: format+think, format, think, plain.
-    keep_alive=0 so the VLM never stays resident (8GB VRAM)."""
+
+    fix96: keep_alive は呼び出し側指定。既定0 (即アンロード)。
+    critic ラウンド内では常駐させ、毎ショットのコールドロード
+    (実機 timeout の主因) を避け、ラウンド終了時にアンロードする。
+    """
     images = [_encode_image(p) for p in image_paths]
-    base = {"model": model, "stream": False, "keep_alive": 0,
+    base = {"model": model, "stream": False, "keep_alive": keep_alive,
             "messages": [{"role": "user",
                           "content": "/no_think\n" + str(prompt),
                           "images": images}],
-            "options": {"temperature": 0.2, "num_ctx": 8192,
-                        "num_predict": 600}}
+            "options": {"temperature": 0.2, "num_ctx": 4096,
+                        "num_predict": 320}}
     low = str(model).lower()
     think_ok = "qwen3" in low or "qwen2.5-vl" in low
     attempts = []
@@ -187,7 +192,8 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             prompt, all_paths,
             cfg.get("vlm_model", VLM_MODEL),
             cfg.get("vlm_url", VLM_URL),
-            timeout, progress=progress)
+            timeout, progress=progress,
+            keep_alive=cfg.get("vlm_keep_alive", "180s"))
         if not isinstance(result, dict):
             return None
         return result
@@ -490,8 +496,41 @@ def apply_critic_feedback(shot_plan, evaluations, cfg, progress=print):
                 shot["ai_tier"] = saved[shot["shot_id"]]
 
 
+def _unload_vlm(cfg):
+    """critic ラウンド終了時に VLM をアンロード (8GB VRAM rule)。
+
+    ラウンド内は keep_alive で常駐させる代わりに、次工程
+    (AI director qwen3:4b 等) と同時ロードにならないよう
+    ここで必ず落とす。失敗しても生成は止めない。
+    """
+    try:
+        req = urllib.request.Request(
+            f"{cfg.get('vlm_url', VLM_URL)}/api/generate",
+            data=json.dumps({
+                "model": cfg.get("vlm_model", VLM_MODEL),
+                "keep_alive": 0}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            r.read()
+    except Exception:
+        pass
+
+
 def critic_round(shot_plan, video_path, cfg, tmp_dir,
                  progress=print, diagnostics=None):
+    cfg = cfg if isinstance(cfg, dict) else {}
+    try:
+        return _critic_round_impl(
+            shot_plan, video_path, cfg, tmp_dir,
+            progress=progress, diagnostics=diagnostics)
+    finally:
+        if cfg.get("critic_enabled", True):
+            _unload_vlm(cfg)
+
+
+def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
+                       progress=print, diagnostics=None):
     cfg = cfg if isinstance(cfg, dict) else {}
     shots = shot_plan.get("shots") or [] if isinstance(shot_plan, dict) else []
     diag = {"enabled": bool(cfg.get("critic_enabled", True)),

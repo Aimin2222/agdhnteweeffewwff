@@ -313,6 +313,11 @@ def _sanitize_cfg(cfg):
         if not isinstance(_v, str) or not _v.strip() \
                 or "\x00" in _v:
             out[key] = d[key]
+    _tp = out.get("target_player")
+    out["target_player"] = (
+        _tp.strip()[:128]
+        if isinstance(_tp, str) and _tp.strip()
+        and "\x00" not in _tp else None)
     return out
 
 
@@ -433,6 +438,8 @@ DEFAULT_CONFIG = {
     "skillshot_overlay_alpha": 0.22,
     "critic_enabled": True,
     "critic_abort_on_timeout": True,
+    # fix96: 主人公キャラ指定 (10人から選択)。None=全員のキル。
+    "target_player": None,
     "recording_dir": None,
     "replay_film": True,
     "critic_max_rounds": 1,
@@ -440,7 +447,10 @@ DEFAULT_CONFIG = {
         "MONTAGE_VLM_MODEL", "qwen3-vl:4b"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
-    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 30),
+    # fix96: 30秒では qwen3-vl:4b のコールドロード+推論に足りず
+    # 実機で毎回 timeout していた (暖機時実測21秒)。初回だけ長く
+    # 待ち、timeout 時は従来どおり即中止して完成扱いにする。
+    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 120),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 3,
 }
@@ -1484,14 +1494,27 @@ def assign_render_sources(shot_plan, source_video, cfg,
                 shot["source_kind"] = "recording"
                 shot["render_source"] = str(
                     shot.get("mapped_source") or recording)
+        _kinds = [("3d" if isinstance(sh, dict)
+                   and sh.get("filmed_3d") else "recording")
+                  for sh in shots]
         diag = {
             "mode": mode, "recording_used": True,
-            "replay_used": False, "recording_original_size": True,
-            "replay_resized": False,
-            "shot_sources": [("3d" if isinstance(sh, dict) and sh.get("filmed_3d") else "recording") for sh in shots],
+            # fix96: Replay API撮影済みショットがあるのに
+            # replay_used=False /「3Dなし」と表示されていた。
+            "replay_used": "3d" in _kinds,
+            "recording_original_size": True,
+            "replay_resized": "3d" in _kinds,
+            "shot_sources": _kinds,
+            "filmed_3d": _kinds.count("3d"),
         }
-        progress("  [MULTIANGLE] 3Dリプレイ動画なし: "
-                 "録画のみ（原寸維持）")
+        if "3d" in _kinds:
+            progress(
+                f"  [MULTIANGLE] recording={_kinds.count('recording')} "
+                f"shots, 3D replay={_kinds.count('3d')} shots "
+                "(recording original size, replay resize only)")
+        else:
+            progress("  [MULTIANGLE] 3Dリプレイ動画なし: "
+                     "録画のみ（原寸維持）")
     else:
         # Backward-compatible fallback for synthetic/legacy callers: the
         # path is passed through and ffprobe will report a real error.
@@ -3748,6 +3771,23 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     _ev_reason = replay_diag.get("reason")
     if _ev_reason:
         progress(f"  [WARN] {_ev_reason}")
+    # fix96: 主人公キャラ指定。選択プレイヤーのキルだけを使う。
+    # 0件なら別人のキルで誤魔化さず、理由を出して止める。
+    _target_player = cfg.get("target_player")
+    if _target_player:
+        try:
+            from .player_select import filter_events_for_player
+        except ImportError:
+            from player_select import filter_events_for_player
+        events, _kb, _ka = filter_events_for_player(
+            events, _target_player)
+        progress(
+            f"  [PLAYER] 主人公: {_target_player} "
+            f"(キル {_kb}件 -> {_ka}件)")
+        if _ka == 0:
+            raise ValueError(
+                f"選択したプレイヤー「{_target_player}」のキルが"
+                "0件です。主人公キャラを選び直してください。")
     kills = [e for e in events if e.get("type") == "kill"]
     skills = [e for e in kills if e.get("skillshot")]
     progress(f"  {len(kills)} kills, "
@@ -4025,6 +4065,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         "kill_mapping": _chosen_plan.get("kill_mapping"),
         "lut_audit": _chosen_plan.get("lut_audit"),
         "adaptation": adapt_info,
+        "target_player": cfg.get("target_player"),
         "timings": timings,
     }
 
@@ -4038,6 +4079,8 @@ def main(argv=None):
     ap.add_argument("--recording-dir")  # fix91: folder selection
     ap.add_argument("--music", required=True)
     ap.add_argument("--output", required=True)
+    ap.add_argument("--player",
+                    help="主人公プレイヤー名 (その人のキルだけ使う)")
     args = ap.parse_args(argv)
     try:
         result = one_click_pipeline(
@@ -4045,7 +4088,8 @@ def main(argv=None):
             recording_path=args.recording,
             recording_dir=args.recording_dir,
             audio_file=args.music,
-            out_mp4=args.output)
+            out_mp4=args.output,
+            config={"target_player": args.player})
     except KeyboardInterrupt:
         _safe_print("[montage] 中断されました")
         return 130
