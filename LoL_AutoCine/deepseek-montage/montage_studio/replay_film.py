@@ -104,7 +104,21 @@ def build_sequence(shot, target):
                               {"time": round(end, 6), "value": 1.0, "blend": "linear"}]}
 
 def film_shot(shot, out_path, progress=print, timeout=None):
-    """Film one shot from the currently-open replay. Returns path or raises."""
+    """Film one shot from the currently-open replay. Returns path or raises.
+
+    fix94 (real-machine evidence 2026-12-16): the old flow seeked to
+    start with paused=True, unpaused, then POSTed recording.  The
+    client then recorded 80s of realtime frames while match time
+    stayed at startTime (file duration 80.2s for a 5.2s shot) and
+    never reached endTime -> 81s timeout.  Main-app proven flow
+    (live_capture._record_game_side_once + GameRecordingSession):
+    clear the follow-camera selection (cameraMode="fps"), POST the
+    sequence once, keep playback PLAYING (no seek-pause; the
+    recording request's startTime/endTime drive the window), then
+    POST /replay/recording.  While waiting, if playback is paused or
+    recording currentTime does not advance, re-send play; abort
+    early with diagnostics instead of burning the full timeout.
+    """
     if not is_api_alive():
         raise ReplayFilmError("Replay API が起動していません。LoLでリプレイを開いてください")
     start, end = float(shot["start"]), float(shot["end"])
@@ -121,10 +135,16 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     if out.exists():
         out.unlink()
     seq = build_sequence(shot, target)
-    _http("POST", "/replay/playback", {"time": start, "paused": True, "speed": 1.0}, timeout=5.0)
-    time.sleep(0.3)
+    # Detach follow camera so it cannot fight the sequence (fix63).
+    try:
+        _http("POST", "/replay/render",
+              {"selectionName": "", "cameraAttached": False,
+               "cameraMode": "fps"}, timeout=3.0)
+    except Exception:
+        pass
     _http("POST", "/replay/sequence", seq, timeout=5.0)
-    _http("POST", "/replay/playback", {"paused": False}, timeout=5.0)
+    # Playing, speed 1, NO seek: recording startTime drives window.
+    _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
     req = build_recording_request(str(out), start, end)
     try:
         _http("POST", "/replay/recording", req, timeout=5.0)
@@ -134,24 +154,54 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     progress(f"  [FILM] {shot.get('shot_id')} {start:.1f}..{end:.1f}s 撮影中...")
     deadline = time.monotonic() + timeout
     seen, last_size, stable = False, -1, 0
+    last_cur, last_progress_at, nudges = None, time.monotonic(), 0
     while time.monotonic() < deadline:
-        recording = None
+        recording, cur = None, None
         try:
             st = _http("GET", "/replay/recording", timeout=2.0)
-            if isinstance(st, dict) and isinstance(st.get("recording"), bool):
-                recording = st["recording"]
+            if isinstance(st, dict):
+                if isinstance(st.get("recording"), bool):
+                    recording = st["recording"]
+                if isinstance(st.get("currentTime"), (int, float)):
+                    cur = float(st["currentTime"])
         except Exception:
             pass
         if recording:
             seen = True
+        if cur is not None and (last_cur is None or cur > last_cur + 0.05):
+            last_cur, last_progress_at = cur, time.monotonic()
         size = out.stat().st_size if out.exists() else -1
         stable = stable + 1 if size > 0 and size == last_size else 0
         last_size = size
         if size > 0 and ((recording is False and seen) or stable >= 4):
             break
+        # Stuck (paused / currentTime frozen): re-send play a few
+        # times, then fail fast with evidence instead of 81s.
+        if seen and time.monotonic() - last_progress_at > 4.0:
+            if nudges < 3:
+                nudges += 1
+                last_progress_at = time.monotonic()
+                progress(f"  [FILM] {shot.get('shot_id')} 進行停止を検出"
+                         f"（currentTime={cur}）再生を再送 {nudges}/3")
+                try:
+                    _http("POST", "/replay/playback",
+                          {"paused": False, "speed": 1.0}, timeout=3.0)
+                except Exception:
+                    pass
+            else:
+                try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
+                except Exception: pass
+                try: out.unlink()
+                except Exception: pass
+                raise ReplayFilmError(
+                    f"{shot.get('shot_id')}: 撮影が進行しません"
+                    f"（currentTime={cur} start={start:.1f} end={end:.1f}）。"
+                    "リプレイが再生中か確認してください")
         time.sleep(0.5)
     else:
         try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
+        except Exception: pass
+        try: out.unlink()
         except Exception: pass
         raise ReplayFilmError(f"{shot.get('shot_id')}: 撮影タイムアウト（{timeout:.0f}s）")
     try: _http("POST", "/replay/sequence", {}, timeout=2.0)

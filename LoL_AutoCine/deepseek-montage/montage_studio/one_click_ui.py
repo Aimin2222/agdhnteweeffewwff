@@ -625,16 +625,16 @@ class SimpleWindow(QMainWindow):
         self.recording_slot = RecordingDirSlot()
         self.recording_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.recording_slot)
-        self.save_slot = DirSlot()
-        self.save_slot.fileChanged.connect(self._update_state)
-        v.addWidget(self.save_slot)
-        # 音楽欄は一番下（保存場所の下）に置く。
+        # fix94: 音楽 -> 保存場所 の順（保存場所が一番下）。
         self.music_slot = FileSlot(
             "音楽",
             "Audio (*.mp3 *.wav *.flac *.m4a *.ogg);;All Files (*)",
             "🎵 音楽をドロップ")
         self.music_slot.fileChanged.connect(self._on_music)
         v.addWidget(self.music_slot)
+        self.save_slot = DirSlot()
+        self.save_slot.fileChanged.connect(self._update_state)
+        v.addWidget(self.save_slot)
         self.generate_btn = QPushButton("▶ 生成する")
         self.generate_btn.setObjectName("generateButton")
         self.generate_btn.setEnabled(False)

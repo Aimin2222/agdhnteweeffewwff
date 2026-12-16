@@ -35,7 +35,8 @@ def _extract_frame(video, t, out, ffmpeg):
     cmd = [
         str(ffmpeg), "-y", "-hide_banner", "-nostats",
         "-ss", f"{t:.3f}", "-i", str(video),
-        "-frames:v", "1", "-q:v", "3", str(out),
+        "-frames:v", "1", "-vf", "scale=960:-2",
+        "-q:v", "3", str(out),
     ]
     p = subprocess.run(
         cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
@@ -56,9 +57,9 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
     kill_t = out_start + kill_rel
     kill_t = max(out_start + 0.15,
                  min(out_end - 0.15, kill_t))
-    points = [("start", out_start + 0.05),
-              ("kill", kill_t),
-              ("end", out_end - 0.15)]
+    # fix94: 1 frame (kill) only, downscaled.  3 full-size frames
+    # made qwen3-vl:4b return HTTP 400 on the real machine.
+    points = [("kill", kill_t)]
     frames = []
     for lbl, t in points:
         fp = Path(tmp_dir) / (
@@ -69,25 +70,27 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
     return frames
 
 
-def _ask_vlm(prompt, image_paths, model, url, timeout):
-    """fix92: think:false を必ず送る。timeout は TimeoutError で。"""
+def _ask_vlm(prompt, image_paths, model, url, timeout,
+             progress=print):
+    """fix94: HTTP400 multi-attempt fallback (DeepSeek web) + error
+    body logging.  Attempts: format+think, format, think, plain.
+    keep_alive=0 so the VLM never stays resident (8GB VRAM)."""
     images = [_encode_image(p) for p in image_paths]
-    payload = {
-        "model": model,
-        "messages": [{
-            "role": "user",
-            "content": prompt,
-            "images": images,
-        }],
-        "stream": False,
-        "format": "json",
-        "options": {"temperature": 0.2, "num_predict": 1200},
-    }
-    # qwen3系はデフォルトで思考モードON。format=jsonと
-    # 併用すると思考トークンが先に消費され遅延する。
-    low = model.lower()
-    if "qwen3" in low or "qwen2.5-vl" in low:
-        payload["think"] = False
+    base = {"model": model, "stream": False, "keep_alive": 0,
+            "messages": [{"role": "user",
+                          "content": "/no_think\n" + str(prompt),
+                          "images": images}],
+            "options": {"temperature": 0.2, "num_ctx": 8192,
+                        "num_predict": 600}}
+    low = str(model).lower()
+    think_ok = "qwen3" in low or "qwen2.5-vl" in low
+    attempts = []
+    if think_ok:
+        attempts.append({**base, "format": "json", "think": False})
+    attempts.append({**base, "format": "json"})
+    if think_ok:
+        attempts.append({**base, "think": False})
+    attempts.append(dict(base))
 
     def _post(pl):
         req = urllib.request.Request(
@@ -95,21 +98,42 @@ def _ask_vlm(prompt, image_paths, model, url, timeout):
             data=json.dumps(pl).encode(),
             headers={"Content-Type": "application/json"},
             method="POST")
-        with urllib.request.urlopen(
-                req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read())
 
-    try:
-        body = _post(payload)
-    except urllib.error.HTTPError as e:
-        if e.code == 400 and "think" in payload:
-            payload.pop("think", None)
-            body = _post(payload)
-        else:
-            raise
-    content = (body.get("message") or {}).get(
-        "content", "{}")
-    return json.loads(content)
+    last_err = None
+    for i, pl in enumerate(attempts):
+        try:
+            body = _post(pl)
+        except urllib.error.HTTPError as e:
+            try:
+                detail = e.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                detail = ""
+            last_err = f"HTTP {e.code}: {detail}"
+            progress(f"  [CRITIC] VLM attempt {i + 1}/{len(attempts)} "
+                     f"failed ({last_err})")
+            continue
+        except (TimeoutError, socket.timeout) as exc:
+            raise TimeoutError(f"VLM timeout after {timeout}s: {exc}") from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, (TimeoutError, socket.timeout)):
+                raise TimeoutError(
+                    f"VLM timeout after {timeout}s: {exc}") from exc
+            last_err = f"URLError: {exc}"
+            continue
+        content = (body.get("message") or {}).get("content", "") or "{}"
+        try:
+            return json.loads(content)
+        except ValueError:
+            found = _json_from_text(content) \
+                if "_json_from_text" in globals() else None
+            if isinstance(found, dict):
+                return found
+            last_err = f"non-JSON response: {content[:80]}"
+            continue
+    raise RuntimeError(f"VLM failed all payload variants: {last_err}")
 
 
 def evaluate_shot(shot, frames, cfg, progress=print):
@@ -138,7 +162,7 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             prompt, all_paths,
             cfg.get("vlm_model", VLM_MODEL),
             cfg.get("vlm_url", VLM_URL),
-            timeout)
+            timeout, progress=progress)
         if not isinstance(result, dict):
             return None
         return result

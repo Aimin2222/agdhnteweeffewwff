@@ -896,6 +896,27 @@ def resolve_recording_input(source_path, probe_fn=None):
     except (OSError, ValueError, TypeError):
         return None, None
     if p.is_dir():
+        # fix94: selecting the parent (e.g. E:\\lol\\DOR) works too:
+        # if this folder itself has no video/JSON, descend into the
+        # newest subfolder that looks like a DOR match folder.
+        try:
+            has_own = bool(_video_files(p)) or any(p.glob("*.json"))
+        except Exception:
+            has_own = True
+        if not has_own:
+            subs = []
+            try:
+                for sub in p.iterdir():
+                    if sub.is_dir() and (any(sub.glob("*.json"))
+                                         or _video_files(sub)):
+                        subs.append(sub)
+            except Exception:
+                subs = []
+            if subs:
+                subs.sort(key=lambda x: x.stat().st_mtime,
+                          reverse=True)
+                return resolve_recording_input(
+                    str(subs[0]), probe_fn=probe_fn)
         ctx = load_dor_context(p, probe_fn=probe_fn)
         full = (ctx.get("full") or {}) if isinstance(ctx, dict) else {}
         if full.get("path"):
