@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import socket
 import subprocess
 import urllib.error
@@ -233,9 +234,11 @@ def evaluate_shot(shot, frames, cfg, progress=print):
         try:
             from . import janetto_refs
             cat = janetto_refs.shot_category(shot)
+            _m = re.search(r"(\d+)", str(shot.get("shot_id", "")))
+            _off = (int(_m.group(1)) * 3) if _m else 0
             ref_paths = janetto_refs.load_reference_paths(
                 cat, limit=cfg.get(
-                    "ref_frames_per_shot", 2))
+                    "ref_frames_per_shot", 2), offset=_off)
         except Exception as exc:
             progress(f"  [CRITIC] refs load failed: {exc}")
     from .janetto_style import build_critic_prompt
@@ -402,6 +405,18 @@ def _critic_round_inner(shot_plan, video_path, cfg, tmp_dir,
     if not evaluations:
         progress("  [CRITIC] no evaluations")
         return shot_plan, 0
+    if diag["identical_scores"]:
+        # fix102: identical scores are not evidence; do not boost
+        diag["changed"] = 0
+        diag["rerender"] = False
+        diag["boosted_shots"] = []
+        diag["error"] = "identical_scores"
+        shot_plan["critic"] = diag
+        if isinstance(diagnostics, dict):
+            diagnostics.update(diag)
+        progress(f"  [CRITIC] {len(evaluations)} evaluated, "
+                 "0 boosted (identical scores, not trusted)")
+        return shot_plan, 0
     shot_plan, changed = apply_critic_feedback(
         shot_plan, evaluations, cfg, progress)
     progress(
@@ -497,13 +512,22 @@ def _normalise_evaluation(result):
     if not isinstance(result, dict):
         result = {}
     def _score(key):
+        # fix102: missing/invalid score is unrated, not fake 3/3/3
+        if key not in result or result.get(key) is None:
+            return None
         try:
-            return max(1, min(5, int(round(float(result.get(key, 3))))))
+            return max(1, min(5, int(round(float(result[key])))))
         except Exception:
-            return 3
+            return None
     vivid = _score("vividness")
     color = _score("color_harmony")
     motion = _score("motion_energy")
+    if vivid is None or color is None or motion is None:
+        return {"vividness": vivid, "color_harmony": color,
+                "motion_energy": motion, "score_average": None,
+                "low_score": False, "adjustments": [],
+                "unrated": True,
+                "reason": str(result.get("reason", ""))[:200]}
     avg = round((vivid + color + motion) / 3.0, 3)
     adj = [a for a in (result.get("adjustments") or [])
            if a in _VALID_ADJUSTMENTS]
@@ -647,7 +671,11 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
                     return shot_plan, 0
                 reasons.append(f"{sid}: timeout_retry")
         if ev:
-            evaluations[sid] = _normalise_evaluation(ev)
+            _norm = _normalise_evaluation(ev)
+            if _norm.get("unrated"):
+                reasons.append(f"{sid}: unrated_missing_scores")
+            else:
+                evaluations[sid] = _norm
         else:
             reasons.append(f"{sid}: no_evaluation")
     diag["reasons"] = reasons

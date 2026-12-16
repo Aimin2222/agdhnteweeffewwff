@@ -27,7 +27,8 @@ VIDEO_SUFFIXES = (".mp4", ".mov", ".mkv")
 IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".webp")
 CATEGORIES = ("opening", "skillshot", "multi_kill", "finale",
               "normal")
-FRAMES_PER_CATEGORY = 6
+FRAMES_PER_CATEGORY = 24  # fix102: 6 was too few (Aimin)
+LIBRARY_VERSION = 2
 SAMPLE_FRACTIONS = {
     "opening":   [0.15, 0.45, 0.75, 0.90],
     "skillshot": [0.55, 0.68, 0.78, 0.88],
@@ -164,7 +165,15 @@ def ensure_library(progress=None):
                 pass
         built_at = manifest.stat().st_mtime \
             if manifest.is_file() else 0.0
-        if st.get("ready") and built_at >= newest:
+        _ver_ok = False
+        try:
+            _m = json.loads(manifest.read_text(encoding="utf-8"))
+            _ver_ok = (_m.get("library_version") == LIBRARY_VERSION
+                       and _m.get("frames_per_category")
+                       == FRAMES_PER_CATEGORY)
+        except Exception:
+            _ver_ok = False
+        if st.get("ready") and built_at >= newest and _ver_ok:
             return st
         if progress:
             progress("  [REFS] janetto/lolnam参照ライブラリを"
@@ -194,7 +203,9 @@ def build_library(force_rebuild=False):
     except OSError as exc:
         print(f"Cannot create {LIB_DIR}: {exc}")
         return
-    manifest = {"categories": {}, "videos": []}
+    manifest = {"categories": {}, "videos": [],
+                "library_version": LIBRARY_VERSION,
+                "frames_per_category": FRAMES_PER_CATEGORY}
     used_names = set()
     for idx, video in enumerate(videos):
         duration = _probe_duration(video)
@@ -293,7 +304,7 @@ def build_library(force_rebuild=False):
         print(f"  {cat}: {len(rows)} frames")
 
 
-def load_reference_paths(category, limit=3):
+def load_reference_paths(category, limit=3, offset=0):
     if not isinstance(category, str):
         return []
     manifest_path = LIB_DIR / "manifest.json"
@@ -341,7 +352,16 @@ def load_reference_paths(category, limit=3):
                     break
             except OSError:
                 continue
-    return paths[:limit]
+    if not paths or limit <= 0:
+        return []
+    # fix102: rotate by shot so every shot is not compared
+    # against the identical first 3 frames.
+    try:
+        start = int(offset) % len(paths)
+    except (TypeError, ValueError, OverflowError):
+        start = 0
+    rotated = paths[start:] + paths[:start]
+    return rotated[:limit]
 
 
 def shot_category(shot):

@@ -257,8 +257,8 @@ def _sanitize_cfg(cfg):
         out[key] = _clamp(out.get(key), lo_v, hi_v, d[key])
     out["punch_half_frames"] = int(_clamp(
         out.get("punch_half_frames"), 1, 600, d["punch_half_frames"]))
-    out["kill_ca_shift"] = int(_clamp(
-        out.get("kill_ca_shift"), 0, 64, d["kill_ca_shift"]))
+    # fix102: CA fringe abolished (purple cast); force 0 like grain
+    out["kill_ca_shift"] = 0
     # Film grain is abolished.  Keep the key for old settings files but
     # force it to zero so it can never resurrect.
     out["film_grain"] = 0
@@ -1622,9 +1622,11 @@ def assign_render_sources(shot_plan, source_video, cfg,
                 (shot.get("mapped_source") or recording))
             kinds.append(kind)
         diag = {
-            "mode": mode, "recording_used": True,
-            "replay_used": True, "recording_original_size": True,
-            "replay_resized": True, "shot_sources": kinds,
+            "mode": mode,
+            "recording_used": "recording" in kinds,
+            "replay_used": "3d" in kinds,
+            "recording_original_size": True,
+            "replay_resized": "3d" in kinds, "shot_sources": kinds,
         }
         progress(
             f"  [MULTIANGLE] recording={kinds.count('recording')} "
@@ -1654,7 +1656,7 @@ def assign_render_sources(shot_plan, source_video, cfg,
                    and sh.get("filmed_3d") else "recording")
                   for sh in shots]
         diag = {
-            "mode": mode, "recording_used": True,
+            "mode": mode, "recording_used": "recording" in _kinds,
             # fix96: Replay API撮影済みショットがあるのに
             # replay_used=False /「3Dなし」と表示されていた。
             "replay_used": "3d" in _kinds,
