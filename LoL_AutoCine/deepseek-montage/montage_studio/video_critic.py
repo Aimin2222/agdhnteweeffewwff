@@ -131,18 +131,23 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
     (実機 timeout の主因) を避け、ラウンド終了時にアンロードする。
     """
     images = [_encode_image(p) for p in image_paths]
-    base = {"model": model, "stream": False, "keep_alive": keep_alive,
-            "messages": [{"role": "user",
-                          "content": "/no_think\n" + str(prompt),
-                          "images": images}],
-            # fix96実測 (PC qwen3-vl:4b): think:false でも thinking
-            # を生成し、num_predict 600 では思考で食い切って content
-            # 空になる。JSON schema 指定だと思考が短くなり暖機
-            # 15-21秒で正常JSONが返った。ctx4096/predict1600。
-            "options": {"temperature": 0.2, "num_ctx": 8192,
-                        "num_predict": 2400}}
     low = str(model).lower()
     think_ok = "qwen3" in low or "qwen2.5-vl" in low
+    # fix103実測 (PC qwen3-vl:4b thinking variant): think:false /
+    # /no_think は無視され thinking が約2000tok (90-110秒) 続いて
+    # num_predict を食い切り content 空 -> timeout 評価0だった。
+    # assistant に空の <think></think> を prefill すると thinking
+    # 0tok・暖機4.8秒で正常JSONが返る。predict は回答分だけでよい。
+    _msgs = [{"role": "user",
+              "content": "/no_think\n" + str(prompt),
+              "images": images}]
+    if think_ok:
+        _msgs = _msgs + [{"role": "assistant",
+                          "content": "<think>\n\n</think>\n\n"}]
+    base = {"model": model, "stream": False, "keep_alive": keep_alive,
+            "messages": _msgs,
+            "options": {"temperature": 0.2, "num_ctx": 4096,
+                        "num_predict": 600}}
     schema = {
         "type": "object",
         "properties": {
@@ -158,9 +163,14 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
     if think_ok:
         attempts.append({**base, "format": schema, "think": False})
         attempts.append({**base, "format": "json", "think": False})
+        # prefill を受け付けない環境向け最終fallback: thinking
+        # 分の predict を確保する (遅いが空応答にはならない)。
+        _slow = {**base, "messages": _msgs[:1],
+                 "options": {"temperature": 0.2, "num_ctx": 8192,
+                             "num_predict": 3200}}
+        attempts.append({**_slow, "format": schema,
+                         "think": False})
     attempts.append({**base, "format": "json"})
-    if think_ok:
-        attempts.append({**base, "think": False})
     attempts.append(dict(base))
 
     def _post(pl):

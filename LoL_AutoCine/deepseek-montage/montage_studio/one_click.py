@@ -1573,6 +1573,12 @@ def assign_render_sources(shot_plan, source_video, cfg,
     mode = "replayonly" if cfg.get("replayonly_mode") else "multiangle"
     filmed = [sh for sh in shots if isinstance(sh, dict) and sh.get("filmed_3d")]
     if mode == "replayonly" and filmed and len(filmed) == len([sh for sh in shots if isinstance(sh, dict)]):
+        # fix103: filmed shots must not keep skip_render from the
+        # camera solver fallback (placeholder while diag says 3d).
+        for sh in filmed:
+            sh.pop("skip_render", None)
+            sh.pop("skip_reason", None)
+            sh["source_kind"] = "3d"
         diag = {"mode": mode, "recording_used": False, "replay_used": True,
                 "recording_original_size": True, "replay_resized": True,
                 "shot_sources": ["3d"] * len(shots), "filmed_3d": len(filmed)}
@@ -1627,6 +1633,8 @@ def assign_render_sources(shot_plan, source_video, cfg,
             "replay_used": "3d" in kinds,
             "recording_original_size": True,
             "replay_resized": "3d" in kinds, "shot_sources": kinds,
+            "contrast_ok": ("recording" in kinds
+                            and "3d" in kinds),
         }
         progress(
             f"  [MULTIANGLE] recording={kinds.count('recording')} "
@@ -1645,8 +1653,25 @@ def assign_render_sources(shot_plan, source_video, cfg,
         }
         progress("  [MULTIANGLE] 録画なし: 3Dリプレイのみ")
     elif recording:
+        # fix103: contrast guarantee lives in assign, not only in
+        # the filming filter.  Replay-API filming path lands here
+        # (.rofl is not a video); if every shot was filmed (plan
+        # reuse / cache), opening shot returns to the recording
+        # so multiangle never becomes recording=0 again.
+        _dict_shots = [sh for sh in shots if isinstance(sh, dict)]
+        if len(_dict_shots) >= 2 and all(
+                sh.get("filmed_3d") for sh in _dict_shots):
+            _open = _dict_shots[0]
+            _open["filmed_3d"] = False
+            _map = _open.get("source_mapping") or {}
+            _open["source_offset"] = _safe_float(
+                _map.get("offset"), 0.0) or 0.0
+            progress("  [MULTIANGLE] 全ショット撮影済みのため"
+                     "冒頭を録画に戻し対比を保証")
         for shot in shots:
             if isinstance(shot, dict) and shot.get("filmed_3d"):
+                shot.pop("skip_render", None)
+                shot.pop("skip_reason", None)
                 continue
             if isinstance(shot, dict):
                 shot["source_kind"] = "recording"
@@ -1655,6 +1680,8 @@ def assign_render_sources(shot_plan, source_video, cfg,
         _kinds = [("3d" if isinstance(sh, dict)
                    and sh.get("filmed_3d") else "recording")
                   for sh in shots]
+        _contrast_ok = ("recording" in _kinds
+                        and "3d" in _kinds)
         diag = {
             "mode": mode, "recording_used": "recording" in _kinds,
             # fix96: Replay API撮影済みショットがあるのに
@@ -1664,6 +1691,7 @@ def assign_render_sources(shot_plan, source_video, cfg,
             "replay_resized": "3d" in _kinds,
             "shot_sources": _kinds,
             "filmed_3d": _kinds.count("3d"),
+            "contrast_ok": _contrast_ok,
         }
         if "3d" in _kinds:
             progress(
@@ -1671,8 +1699,10 @@ def assign_render_sources(shot_plan, source_video, cfg,
                 f"shots, 3D replay={_kinds.count('3d')} shots "
                 "(recording original size, replay resize only)")
         else:
-            progress("  [MULTIANGLE] 3Dリプレイ動画なし: "
-                     "録画のみ（原寸維持）")
+            # filming failed / replay not open: honest diag, the
+            # version still completes on recording only.
+            progress("  [WARN] [MULTIANGLE] 3D撮影ショットなし: "
+                     "録画のみ（原寸維持、対比なし contrast_ok=False）")
     else:
         # Backward-compatible fallback for synthetic/legacy callers: the
         # path is passed through and ffprobe will report a real error.
@@ -4276,7 +4306,11 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 progress(f"  {tag}[MAPPING] 録画素材のキル位置を対応付け...")
                 vplan, _mapping_diag = apply_kill_mapping(
                     vplan, v_source, vcfg, events=events,
-                    progress=progress, replay_present=rep_ok)
+                    # fix103: Replay API filming path also counts
+                    # as replay present; otherwise 3D-decision
+                    # shots get recording-mapped / replaced.
+                    progress=progress,
+                    replay_present=rep_ok or rep_film_ok)
             else:
                 if isinstance(vplan, dict):
                     vplan["kill_mapping"] = {
