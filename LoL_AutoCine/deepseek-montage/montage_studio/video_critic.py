@@ -110,12 +110,28 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
             "messages": [{"role": "user",
                           "content": "/no_think\n" + str(prompt),
                           "images": images}],
+            # fix96実測 (PC qwen3-vl:4b): think:false でも thinking
+            # を生成し、num_predict 600 では思考で食い切って content
+            # 空になる。JSON schema 指定だと思考が短くなり暖機
+            # 15-21秒で正常JSONが返った。ctx4096/predict1600。
             "options": {"temperature": 0.2, "num_ctx": 4096,
-                        "num_predict": 320}}
+                        "num_predict": 1600}}
     low = str(model).lower()
     think_ok = "qwen3" in low or "qwen2.5-vl" in low
+    schema = {
+        "type": "object",
+        "properties": {
+            "vividness": {"type": "integer"},
+            "color_harmony": {"type": "integer"},
+            "motion_energy": {"type": "integer"},
+            "adjustments": {"type": "array",
+                            "items": {"type": "string"}},
+            "reason": {"type": "string"}},
+        "required": ["vividness", "color_harmony",
+                     "motion_energy", "adjustments", "reason"]}
     attempts = []
     if think_ok:
+        attempts.append({**base, "format": schema, "think": False})
         attempts.append({**base, "format": "json", "think": False})
     attempts.append({**base, "format": "json"})
     if think_ok:
@@ -153,16 +169,32 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
                     f"VLM timeout after {timeout}s: {exc}") from exc
             last_err = f"URLError: {exc}"
             continue
-        content = (body.get("message") or {}).get("content", "") or "{}"
-        try:
-            return json.loads(content)
-        except ValueError:
+        message = body.get("message") or {}
+        content = message.get("content", "") or ""
+        if content.strip():
+            try:
+                parsed = json.loads(content)
+                if isinstance(parsed, dict) and parsed:
+                    return parsed
+            except ValueError:
+                pass
             found = _json_from_text(content) \
                 if "_json_from_text" in globals() else None
-            if isinstance(found, dict):
+            if isinstance(found, dict) and found:
                 return found
-            last_err = f"non-JSON response: {content[:80]}"
-            continue
+        # fix96: content 空/{} は成功扱いにしない。thinking 側に
+        # JSON があれば回収し、無ければ次のペイロード variant へ。
+        thinking = message.get("thinking", "") or ""
+        found = _json_from_text(thinking) \
+            if thinking and "_json_from_text" in globals() else None
+        if isinstance(found, dict) and found:
+            return found
+        last_err = (
+            f"empty content (done_reason={body.get('done_reason')}, "
+            f"thinking_len={len(thinking)})")
+        progress(f"  [CRITIC] VLM attempt {i + 1}/{len(attempts)} "
+                 f"empty response, retrying")
+        continue
     raise RuntimeError(f"VLM failed all payload variants: {last_err}")
 
 
@@ -183,8 +215,11 @@ def evaluate_shot(shot, frames, cfg, progress=print):
         except Exception as exc:
             progress(f"  [CRITIC] refs load failed: {exc}")
     from .janetto_style import build_critic_prompt
+    # fix96: 長い janetto プロンプトは thinking が伸びて timeout/
+    # 空応答の原因。参照フレームが無い通常時は compact を使う。
     prompt = build_critic_prompt(
-        shot, labels, n_refs=len(ref_paths))
+        shot, labels, n_refs=len(ref_paths),
+        compact=not ref_paths)
     all_paths = paths + ref_paths
     timeout = cfg.get("vlm_timeout", VLM_TIMEOUT)
     try:
