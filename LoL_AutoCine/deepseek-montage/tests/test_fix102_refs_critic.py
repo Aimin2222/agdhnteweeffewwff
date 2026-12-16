@@ -30,3 +30,10 @@ class Fix102(unittest.TestCase):
             finally:
                 janetto_refs.LIB_DIR = orig_lib
 if __name__=="__main__": unittest.main()
+
+class Fix102CriticPrompt(unittest.TestCase):
+    def test_compact_prompt_with_refs(self):
+        from montage_studio.janetto_style import build_critic_prompt
+        p = build_critic_prompt({"shot_id":"shot-001"}, ["strip"], n_refs=3, compact=True)
+        self.assertIn("reference", p.lower())
+        self.assertLess(len(p), 1500)

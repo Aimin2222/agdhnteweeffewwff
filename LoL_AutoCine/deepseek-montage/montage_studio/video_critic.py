@@ -244,9 +244,12 @@ def evaluate_shot(shot, frames, cfg, progress=print):
     from .janetto_style import build_critic_prompt
     # fix96: 長い janetto プロンプトは thinking が伸びて timeout/
     # 空応答の原因。参照フレームが無い通常時は compact を使う。
+    # fix102 verify: long prompt + refs made qwen3-vl think
+    # until length limit (empty content, thinking_len=6676).
+    # Compact prompt already carries refs + measured criteria.
     prompt = build_critic_prompt(
         shot, labels, n_refs=len(ref_paths),
-        compact=not ref_paths)
+        compact=True)
     all_paths = paths + ref_paths
     timeout = cfg.get("vlm_timeout", VLM_TIMEOUT)
     try:
