@@ -179,6 +179,7 @@ PHASE_MAP = [
     ("xfade transitions", "✨ トランジション処理中"),
     ("applying post-xfade", "✨ グレーディング中"),
     ("mixing BGM", "🎧 音声をミックス中"),
+    ("[CRITIC] TIMEOUT", "⚠️ VLM評価タイムアウト（現在の出力で完了）"),
     ("[CRITIC]", "🔍 VLM評価中"),
     ("Timings:", "✅ 完了"),
 ]
@@ -422,6 +423,46 @@ class DirSlot(FileSlot):
         self.fileChanged.emit(path)
 
 
+class RecordingDirSlot(FileSlot):
+    """fix91: 録画はフォルダー選択（DORフォルダー全体を読み込む）。"""
+
+    def __init__(self):
+        super().__init__(
+            "録画フォルダー", "",
+            "📁 録画フォルダーをドロップ（またはクリックで選択・任意）",
+            allow_dir=True)
+
+    def _open(self):
+        start = self._path if _is_dir(self._path) else ""
+        if not start and self._path:
+            parent = Path(self._path).parent
+            start = str(parent) if _is_dir(str(parent)) else ""
+        path = QFileDialog.getExistingDirectory(
+            self, "録画フォルダーを選択", start)
+        if path:
+            self._set(path)
+
+    def dropEvent(self, event):
+        try:
+            if not self.isEnabled():
+                event.ignore()
+                return
+            for path in _local_paths(event):
+                if _is_dir(path):
+                    self._set(path)
+                    event.acceptProposedAction()
+                    return
+                if _is_file(path):
+                    # mp4が落とされたら親フォルダー全体を読む。
+                    self._set(str(Path(path).parent))
+                    event.acceptProposedAction()
+                    return
+            event.ignore()
+        except Exception:
+            traceback.print_exc()
+            event.ignore()
+
+
 class PipelineWorker(QObject):
     progress = Signal(str)
     phase = Signal(str)
@@ -580,11 +621,7 @@ class SimpleWindow(QMainWindow):
             "🎮 再生中のリプレイを自動検出中…（ドロップも可）")
         self.replay_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.replay_slot)
-        self.recording_slot = FileSlot(
-            "録画",
-            "Video (*.mp4 *.mov *.mkv);;All Files (*)",
-            "🎬 録画 (.mp4) または DOR フォルダーをドロップ（任意）",
-            allow_dir=True)
+        self.recording_slot = RecordingDirSlot()
         self.recording_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.recording_slot)
         self.save_slot = DirSlot()

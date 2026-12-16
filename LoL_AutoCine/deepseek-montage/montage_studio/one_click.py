@@ -306,7 +306,7 @@ def _sanitize_cfg(cfg):
         out["vignette"] = _vig.strip() or None
     for key in ("ai_director", "replayonly_mode", "bloom_enabled",
                 "zoom_breath_enabled", "critic_enabled",
-                "use_janetto_refs"):
+                "use_janetto_refs", "critic_abort_on_timeout"):
         out[key] = _safe_bool(out.get(key), d[key])
     for key in ("vlm_model", "vlm_url"):
         _v = out.get(key)
@@ -432,6 +432,8 @@ DEFAULT_CONFIG = {
     "kill_flash_brightness": 0.45,
     "skillshot_overlay_alpha": 0.22,
     "critic_enabled": True,
+    "critic_abort_on_timeout": True,
+    "recording_dir": None,
     "critic_max_rounds": 1,
     "vlm_model": os.environ.get(
         "MONTAGE_VLM_MODEL", "qwen3-vl:4b"),
@@ -3302,7 +3304,8 @@ def _critic_is_unrated(critic):
     except (TypeError, ValueError, OverflowError):
         evaluated = 0
     err = str(critic.get("error", "") or "")
-    return evaluated <= 0 and err not in ("", "disabled")
+    # fix91: timeout abort keeps current output and completes.
+    return evaluated <= 0 and err not in ("", "disabled", "timeout")
 
 
 def _version_output_paths(out_mp4, versions):
@@ -3375,11 +3378,17 @@ def _log_critic_summary(version_tag, critic, cfg, progress):
 
 
 def one_click_pipeline(replay_path=None, recording_path=None,
+                       recording_dir=None,
                        audio_file=None, out_mp4=None,
                        config=None, progress=None,
                        on_plan=None):
     cfg = _sanitize_cfg(config)
     progress = _wrap_progress(progress)
+    # fix91: recording is chosen as a folder. recording_dir (or
+    # config["recording_dir"]) is the folder; the existing folder
+    # handling below reads the whole DOR folder (JSON+clips+full).
+    if not recording_path:
+        recording_path = recording_dir or cfg.get("recording_dir")
 
     def _is_file(p):
         if not p or not isinstance(p, (str, os.PathLike)):
@@ -3879,6 +3888,7 @@ def main(argv=None):
         description="One-click montage: replay/recording + music -> MP4")
     ap.add_argument("--replay")
     ap.add_argument("--recording")
+    ap.add_argument("--recording-dir")  # fix91: folder selection
     ap.add_argument("--music", required=True)
     ap.add_argument("--output", required=True)
     args = ap.parse_args(argv)
@@ -3886,6 +3896,7 @@ def main(argv=None):
         result = one_click_pipeline(
             replay_path=args.replay,
             recording_path=args.recording,
+            recording_dir=args.recording_dir,
             audio_file=args.music,
             out_mp4=args.output)
     except KeyboardInterrupt:

@@ -51,6 +51,17 @@ VLM_NUM_PREDICT = _env_int(
 VLM_MAX_FRAMES = _env_int("MONTAGE_VLM_MAX_FRAMES", 1, 1, 8)
 
 
+def _is_timeout(exc):
+    """True for socket/urllib timeouts (incl. URLError wrapping one)."""
+    if isinstance(exc, TimeoutError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, TimeoutError):
+        return True
+    return "timed out" in str(exc).lower() or "timeout" in str(
+        reason or "").lower()
+
+
 def _finite(value, default):
     if isinstance(value, bool):
         return default
@@ -417,6 +428,11 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             raise ValueError(f"VLM result not a dict: {type(result)}")
         return _normalise_evaluation(result)
     except Exception as exc:
+        if _is_timeout(exc) and cfg.get(
+                "critic_abort_on_timeout", True):
+            # fix91: do not burn a second full timeout on the compact
+            # retry; the caller aborts the round and keeps the output.
+            raise TimeoutError(str(exc) or "timed out") from exc
         progress(
             f"  [CRITIC] VLM failed for "
             f"{shot.get('shot_id', '?')}: "
@@ -438,6 +454,9 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             return ev
         raise ValueError("compact retry returned no evaluation")
     except Exception as exc:
+        if _is_timeout(exc) and cfg.get(
+                "critic_abort_on_timeout", True):
+            raise TimeoutError(str(exc) or "timed out") from exc
         progress(
             f"  [CRITIC] compact retry failed for "
             f"{shot.get('shot_id', '?')}: "
@@ -598,7 +617,27 @@ def critic_round(shot_plan, video_path, cfg, tmp_dir,
         progress(f"  [CRITIC] model={model} judging "
                  f"{shot['shot_id']}...")
         _t0 = time.monotonic()
-        ev = evaluate_shot(shot, frames, cfg, progress)
+        try:
+            ev = evaluate_shot(shot, frames, cfg, progress)
+        except TimeoutError:
+            # fix91 (Aimin): on timeout, finish generation with the
+            # current rendered output as-is. No more shots, no retry,
+            # no re-render.
+            progress(
+                f"  [CRITIC] TIMEOUT at {shot['shot_id']} - "
+                "aborting critic round, keeping current output")
+            diag["evaluated"] = eval_count
+            diag["quiet_shots"] = 0
+            diag["quiet_in_plan"] = quiet_count
+            diag["no_frame_shots"] = no_frame_count
+            diag["failures"] = failures + [
+                f"{shot['shot_id']}: timeout"]
+            diag["evaluations"] = evaluations
+            diag["error"] = "timeout"
+            diag["reason"] = f"{shot['shot_id']}: timeout"
+            diag["aborted_on_timeout"] = True
+            shot_plan["critic"] = diag
+            return shot_plan, 0
         _elapsed = time.monotonic() - _t0
         if ev:
             evaluations[shot["shot_id"]] = ev
