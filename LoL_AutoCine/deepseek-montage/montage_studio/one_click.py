@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import bisect
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -15,6 +16,11 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+try:
+    from . import killscene as _killscene
+except ImportError:  # direct script execution / partial vendoring
+    import killscene as _killscene
 
 
 def _ensure_utf8_stdio():
@@ -219,7 +225,8 @@ def _sanitize_cfg(cfg):
     c0, c1 = _clamp(c0, 0.0, 1.0, 0.7), _clamp(c1, 0.0, 1.0, 0.95)
     out["climax_position"] = (min(c0, c1), max(c0, c1))
     for key, lo_v, hi_v in (
-            ("pre_kill_seconds", 0.0, 60.0),
+            # Aimin rule: always show the 4s before the kill.
+            ("pre_kill_seconds", 4.0, 60.0),
             ("post_kill_seconds", 0.0, 30.0),
             ("min_shot_seconds", 0.1, 60.0),
             ("pre_roll_freeze_max", 0.0, 60.0),
@@ -247,8 +254,9 @@ def _sanitize_cfg(cfg):
         out.get("punch_half_frames"), 1, 600, d["punch_half_frames"]))
     out["kill_ca_shift"] = int(_clamp(
         out.get("kill_ca_shift"), 0, 64, d["kill_ca_shift"]))
-    out["film_grain"] = int(_clamp(
-        out.get("film_grain"), 0, 100, d["film_grain"]))
+    # Film grain is abolished.  Keep the key for old settings files but
+    # force it to zero so it can never resurrect.
+    out["film_grain"] = 0
     # zoompan の z は 1..10。範囲外/負値は演出が壊れるのでクランプ
     for _zk in ("zoom_into_kill", "zoom_finale"):
         _za, _zb = _pair(out.get(_zk), d[_zk])
@@ -365,8 +373,8 @@ FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
 FPS = 60
 
-XFADE_DURATION = 0.30
-KILL_FLASH_SECONDS = 0.08
+XFADE_DURATION = 0.15
+KILL_FLASH_SECONDS = 0.16
 SKILLSHOT_ZOOM_BOOST = 1.40
 PARALLEL_WORKERS = 4
 
@@ -375,21 +383,21 @@ DEFAULT_CONFIG = {
     "fps": FPS,
     "target_duration_seconds": (20.0, 40.0),
     "climax_position": (0.70, 0.95),
-    "pre_kill_seconds": 5.0,
+    "pre_kill_seconds": 4.0,
     "post_kill_seconds": 1.2,
     "min_shot_seconds": 1.6,
     "pre_roll_freeze_max": 5.0,
     "cinema_bar_fraction": 0.125,
-    "vignette": "PI/5",
-    "film_grain": 3,
+    "vignette": None,
+    "film_grain": 0,
     "zoom_into_kill": (1.00, 1.07),
     "zoom_finale": (1.00, 1.10),
     "punch_normal": 0.10,
     "punch_finale": 0.14,
     "punch_half_frames": 12,
     "kill_ca_shift": 8,
-    "skillshot_saturation": 1.35,
-    "skillshot_contrast": 1.08,
+    "skillshot_saturation": 1.45,
+    "skillshot_contrast": 1.12,
     "skillshot_ca_window": (0.15, 0.20),
     "fade_in_seconds": 0.5,
     "fade_out_seconds": 1.0,
@@ -417,19 +425,19 @@ DEFAULT_CONFIG = {
     },
     "bloom_enabled": True,
     "bloom_sigma": 18,
-    "bloom_opacity": 0.22,
+    "bloom_opacity": 0.26,
     "zoom_breath_enabled": True,
     "shake_amplitude": 10.0,
-    "shake_frequency": 100.0,
+    "shake_frequency": 55.0,
     "kill_flash_brightness": 0.45,
     "skillshot_overlay_alpha": 0.22,
     "critic_enabled": True,
     "critic_max_rounds": 1,
     "vlm_model": os.environ.get(
-        "MONTAGE_VLM_MODEL", "ornith-1.5:9b"),
+        "MONTAGE_VLM_MODEL", "qwen3-vl:4b"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
-    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 120),
+    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 300),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 3,
 }
@@ -552,9 +560,58 @@ def select_music_segment(analysis, duration_range, climax_position):
     }
 
 
-def extract_replay_events(replay_path=None, timeline_json=None):
-    if timeline_json is None and replay_path:
-        timeline_json = _parse_replay(replay_path)
+def _finalize_extraction_events(kills, skill_times, objectives):
+    """正規化済みキル/スキル時刻/目的物から抽出イベント列を作る。"""
+    events = []
+    kill_times = []
+    for k in kills or []:
+        if not isinstance(k, dict):
+            continue
+        ts = _safe_float(k.get("time"))
+        if ts is None or ts < 0 or ts > 86400.0:
+            continue
+        assists = k.get("assists")
+        if not isinstance(assists, (list, tuple)):
+            assists = k.get("assisters")
+        if not isinstance(assists, (list, tuple)):
+            assists = []
+        killer = k.get("killer")
+        victim = k.get("victim")
+        events.append({
+            "time": round(ts, 3), "type": "kill",
+            "killer": killer,
+            "victim": victim,
+            "assists": list(assists),
+            "position": k.get("position"),
+            "event_id": k.get("event_id"),
+            "multi_kill_count": 1, "skillshot": False})
+        kill_times.append(ts)
+    skill_times = sorted(
+        t for t in (_safe_float(x) for x in (skill_times or []))
+        if t is not None and 0 <= t <= 86400.0)
+    for obj in objectives or []:
+        if not isinstance(obj, dict):
+            continue
+        ts = _safe_float(obj.get("time"))
+        if ts is None or ts < 0 or ts > 86400.0:
+            continue
+        events.append({"time": round(ts, 3), "type": "objective",
+                       "position": obj.get("position")})
+    by_time = sorted(kill_times)
+    for e in events:
+        if e["type"] != "kill":
+            continue
+        lo = bisect.bisect_left(by_time, e["time"] - 10.0)
+        hi = bisect.bisect_right(by_time, e["time"] + 10.0)
+        e["multi_kill_count"] = max(1, hi - lo)
+        slo = bisect.bisect_left(skill_times, e["time"] - 2.5)
+        shi = bisect.bisect_right(skill_times, e["time"])
+        e["skillshot"] = shi > slo
+    events.sort(key=lambda e: e["time"])
+    return events
+
+
+def _events_from_timeline(timeline_json):
     if not isinstance(timeline_json, dict) or not timeline_json:
         return []
     raw = timeline_json.get("frames") or timeline_json.get("events") or []
@@ -562,7 +619,7 @@ def extract_replay_events(replay_path=None, timeline_json=None):
         raw = [raw]
     elif not isinstance(raw, (list, tuple)):
         return []
-    events, kill_times = [], []
+    kills, skill_times, objectives = [], [], []
     for item in raw:
         evs = (item.get("events")
                if isinstance(item, dict) and "events" in item
@@ -581,81 +638,151 @@ def extract_replay_events(replay_path=None, timeline_json=None):
             if ts is None:
                 ts = e.get("time")
             if ts is None:
+                ts = e.get("EventTime")
+            if ts is None:
                 ts = payload.get("gameTime")
             ts = _safe_float(ts)
             if ts is None or ts < 0:
                 continue
-            if ts > 1e6:
-                ts = ts / 1000.0
+            if ts > 86400.0:
+                ts = ts / 1000.0  # ミリ秒表記 (match-v5 timeline 等)
             if ts > 86400.0:
                 continue  # 単位誤認/壊れた時刻は捨てる
             kind = str(e.get("type") or e.get("EventName")
                        or "").upper()
-            if "KILL" in kind:
-                events.append({
-                    "time": round(ts, 3), "type": "kill",
-                    "killer": payload.get("killerId")
-                    or payload.get("killer"),
-                    "victim": payload.get("victimId")
-                    or payload.get("victim"),
-                    "assists": (payload.get(
-                        "assistingParticipantIds")
-                        if isinstance(payload.get(
-                            "assistingParticipantIds"),
-                            (list, tuple)) else []),
+            if kind in ("CHAMPIONKILL", "CHAMPION_KILL"):
+                assists = payload.get("assistingParticipantIds")
+                if not isinstance(assists, (list, tuple)):
+                    assists = payload.get("assists")
+                if not isinstance(assists, (list, tuple)):
+                    assists = payload.get("Assisters")
+                if not isinstance(assists, (list, tuple)):
+                    assists = []
+                kills.append({
+                    "time": ts,
+                    "killer": (payload.get("killerId")
+                               or payload.get("killer")
+                               or payload.get("KillerName")),
+                    "victim": (payload.get("victimId")
+                               or payload.get("victim")
+                               or payload.get("VictimName")),
+                    "assists": assists,
                     "position": payload.get("position"),
-                    "multi_kill_count": 1, "skillshot": False})
-                kill_times.append(ts)
+                })
             elif "SKILL_LEVEL_UP" in kind or "ABILITY" in kind:
-                events.append({"time": round(ts, 3),
-                               "type": "skill", "payload": payload})
+                skill_times.append(ts)
             elif "ELITE_MONSTER" in kind or kind in (
                     "DRAGON", "BARON", "OBJECTIVE"):
-                events.append({"time": round(ts, 3),
-                               "type": "objective",
-                               "position": payload.get("position")})
-    by_time = sorted(kill_times)
-    skill_times = sorted(
-        e["time"] for e in events if e["type"] == "skill")
-    for e in events:
-        if e["type"] != "kill":
-            continue
-        lo = bisect.bisect_left(by_time, e["time"] - 10.0)
-        hi = bisect.bisect_right(by_time, e["time"] + 10.0)
-        e["multi_kill_count"] = max(1, hi - lo)
-        slo = bisect.bisect_left(skill_times, e["time"] - 2.5)
-        shi = bisect.bisect_right(skill_times, e["time"])
-        e["skillshot"] = shi > slo
-    events.sort(key=lambda e: e["time"])
-    return events
+                objectives.append({"time": ts,
+                                   "position": payload.get("position")})
+    return _finalize_extraction_events(kills, skill_times, objectives)
+
+
+def extract_replay_events(replay_path=None, timeline_json=None,
+                          diagnostics=None, progress=None, log=None):
+    """リプレイからキル等の抽出イベント列を返す。
+
+    取得経路は montage_studio.replay_events を参照。取れなかった場合は
+    diagnostics に source/reason/warnings/attempts を入れる。
+    """
+    if timeline_json is not None:
+        return _events_from_timeline(timeline_json)
+    if not replay_path:
+        if isinstance(diagnostics, dict):
+            diagnostics.clear()
+            diagnostics.update({
+                "source": None,
+                "reason": "リプレイファイルが指定されていません",
+                "warnings": [], "attempts": [], "length": None,
+                "complete": False})
+        return []
+    try:
+        try:
+            from . import replay_events as _re
+        except Exception:
+            from montage_studio import replay_events as _re
+    except Exception as exc:
+        if isinstance(diagnostics, dict):
+            diagnostics.clear()
+            diagnostics.update({
+                "source": None,
+                "reason": f"リプレイ取得モジュールを読み込めません: {exc}",
+                "warnings": [], "attempts": [], "length": None,
+                "complete": False})
+        return []
+    try:
+        res = _re.collect_replay_events(
+            replay_path, progress=progress, log=log)
+    except Exception as exc:
+        if isinstance(diagnostics, dict):
+            diagnostics.clear()
+            diagnostics.update({
+                "source": None,
+                "reason": ("リプレイイベント取得中に例外が発生しました: "
+                           f"{type(exc).__name__}: {exc}"),
+                "warnings": [], "attempts": [], "length": None,
+                "complete": False})
+        return []
+    if not isinstance(res, dict):
+        if isinstance(diagnostics, dict):
+            diagnostics.clear()
+            diagnostics.update({
+                "source": None,
+                "reason": "リプレイイベント取得結果の形式が不正です",
+                "warnings": [], "attempts": [], "length": None,
+                "complete": False})
+        return []
+    kills = res.get("kills")
+    if not isinstance(kills, list):
+        kills = []
+    skills = res.get("skills")
+    if not isinstance(skills, list):
+        skills = []
+    objectives = res.get("objectives")
+    if not isinstance(objectives, list):
+        objectives = []
+    if isinstance(diagnostics, dict):
+        diagnostics.clear()
+        diagnostics.update({
+            "source": res.get("source"),
+            "reason": res.get("reason"),
+            "warnings": list(res.get("warnings") or []),
+            "attempts": list(res.get("attempts") or []),
+            "length": res.get("length"),
+            "complete": bool(res.get("complete")),
+            "kills": len(kills),
+        })
+    return _finalize_extraction_events(kills, skills, objectives)
 
 
 def _parse_replay(replay_path):
+    """互換用: 取得結果を timeline 風の dict にする (失敗時は {})。"""
     try:
-        import urllib.parse
-        import urllib.request
-        mid = urllib.parse.quote(Path(str(replay_path)).stem)
-        with urllib.request.urlopen(
-                f"http://127.0.0.1:8765/match/{mid}/timeline",
-                timeout=5) as r:
-            data = json.loads(r.read())
-            if isinstance(data, dict):
-                return data
+        try:
+            from . import replay_events as _re
+        except Exception:
+            from montage_studio import replay_events as _re
+        res = _re.collect_replay_events(replay_path)
     except Exception:
-        pass
-    try:
-        proc = subprocess.run(
-            ["node", "rofl-parser/dist/cli.js",
-             str(replay_path), "--json"],
-            capture_output=True, text=True, timeout=60,
-            encoding="utf-8", errors="replace")
-        if proc.returncode == 0 and (proc.stdout or "").strip():
-            data = json.loads(proc.stdout)
-            if isinstance(data, dict):
-                return data
-    except Exception:
-        pass
-    return {}
+        return {}
+    if not isinstance(res, dict):
+        return {}
+    out = []
+    for k in res.get("kills") or []:
+        if not isinstance(k, dict):
+            continue
+        out.append({"EventName": "ChampionKill",
+                    "EventID": k.get("event_id"),
+                    "EventTime": k.get("time"),
+                    "KillerName": k.get("killer"),
+                    "VictimName": k.get("victim"),
+                    "Assisters": k.get("assisters") or [],
+                    "position": k.get("position")})
+    for t in res.get("skills") or []:
+        out.append({"EventName": "SKILL_LEVEL_UP", "EventTime": t})
+    if not out:
+        return {}
+    return {"events": out, "source": res.get("source")}
 
 
 def _snap(t, grid, tol):
@@ -698,9 +825,11 @@ def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
         idx = max(0, min(len(energy_curve) - 1, idx))
         energy = _clamp(energy_curve[idx], 0.0, 1.0, 0.5)
         climax_slow = 0.80 - 0.30 * energy
+    # Janetto-scale ramp: never go below 0.50x (0.42x read as a freeze).
+    climax_slow = max(0.50, min(0.85, climax_slow))
     if skillshot:
-        climax_slow = min(climax_slow, 0.42)
-    slow_half = 0.4 if not skillshot else 0.55
+        climax_slow = max(0.50, min(climax_slow, 0.55))
+    slow_half = 0.45 if not skillshot else 0.55
     slow_start = kill_rel - slow_half
     slow_end = kill_rel + slow_half
     if slow_start < 0.3:
@@ -779,17 +908,56 @@ def plan_shots(events, music, cfg):
             score += 2.0 + 0.3 * (mk - 2)
         score += 0.5 * (k["time"] / max(duration, 1.0))
         k["_score"] = score
-    ranked = sorted(kills, key=lambda k: (-k["_score"], k["time"]))
+    # Spread the selected kills across the match timeline.  A pure score
+    # sort picked 5 late kills (clamped to the same source tail in the
+    # 2026-12-16 failure).  Split the kill timeline into ``max_shots``
+    # buckets and take the best-scoring kill in each bucket, then fill any
+    # gaps by score with a distance requirement.  This guarantees temporal
+    # coverage (early/mid/late) while keeping skill/multi-kill priority.
+    t_min = kills[0]["time"]
+    t_max = kills[-1]["time"]
+    span = max(1e-6, t_max - t_min)
+    n_buckets = max(1, max_shots)
+    buckets = {}
+    if len(kills) > 1:
+        for k in kills:
+            idx = int((k["time"] - t_min) / span * n_buckets)
+            idx = max(0, min(n_buckets - 1, idx))
+            buckets.setdefault(idx, []).append(k)
+    else:
+        buckets[0] = list(kills)
     selected_kills = []
-    for k in ranked:
-        # スコア順に選ぶため、直前選択との差だけでは
-        # 時刻が逆行した候補を全部落としてしまう (1件しか残らない)
-        if any(abs(k["time"] - sel["time"]) < shot_dur * 0.8
-               for sel in selected_kills):
-            continue
-        selected_kills.append(k)
-        if len(selected_kills) >= max_shots:
+    for idx in sorted(buckets):
+        cands = sorted(
+            buckets[idx],
+            key=lambda k: (-k.get("_score", 0.0), k["time"]))
+        if cands:
+            selected_kills.append(cands[0])
+            if len(selected_kills) >= max_shots:
+                break
+    spacing_target = max(shot_dur, span / max(1, max_shots - 1))
+    remaining = [k for k in kills if k not in selected_kills]
+    while remaining and len(selected_kills) < max_shots:
+        best, best_total = None, None
+        for k in remaining:
+            if any(abs(k["time"] - sel["time"]) < shot_dur * 0.8
+                   for sel in selected_kills):
+                continue
+            if selected_kills:
+                nearest = min(abs(k["time"] - sel["time"])
+                              for sel in selected_kills)
+                diversity = min(1.5, nearest / spacing_target)
+            else:
+                diversity = 0.0
+            total = k.get("_score", 0.0) + 3.0 * diversity
+            if (best is None or total > best_total + 1e-9
+                    or (abs(total - best_total) <= 1e-9
+                        and k["time"] < best["time"])):
+                best, best_total = k, total
+        if best is None:
             break
+        selected_kills.append(best)
+        remaining.remove(best)
     if not selected_kills:
         selected_kills = kills[:max_shots]
     selected_kills.sort(key=lambda k: k["time"])
@@ -834,7 +1002,8 @@ def plan_shots(events, music, cfg):
                           + duration),
                       "duration": duration, "bpm": music.get("bpm"),
                       "beats": beats, "downbeats": downbeats,
-                      "climax_t": climax},
+                      "climax_t": climax,
+                      "energy_curve": music.get("energy_curve")},
             "config": cfg}
 
 
@@ -869,43 +1038,147 @@ def solve_camera_for_shots(shot_plan, cfg):
     try:
         from .camera_presets import (
             generate_preset_keys, apply_rate_limits,
-            compute_velocity_profile)
+            compute_velocity_profile, CAMERA_PRESETS)
         has_presets = True
     except Exception:
+        CAMERA_PRESETS = {}
         has_presets = False
+
+    def _yaw_sign(preset_name):
+        spec = (CAMERA_PRESETS.get(preset_name)
+                if isinstance(CAMERA_PRESETS, dict) else None)
+        if not isinstance(spec, dict):
+            return 0
+        try:
+            delta = (float(spec["offset_end"][0])
+                     - float(spec["offset_start"][0]))
+        except (KeyError, TypeError, ValueError, IndexError):
+            return 0
+        if delta > 1e-6:
+            return 1
+        if delta < -1e-6:
+            return -1
+        return 0
+
+    def _consistent_preset(preset_name, direction_sign):
+        """Never flip the orbit direction between consecutive shots."""
+        ds = _yaw_sign(preset_name)
+        if direction_sign and ds and ds != direction_sign:
+            return "orbit_right" if direction_sign > 0 else "orbit_left"
+        return preset_name
+
+    def _pick_rule_preset(shot, idx, direction_sign, last_preset, usage):
+        """Deterministic but per-shot varied 3D replay camera preset."""
+        if not has_presets or not isinstance(CAMERA_PRESETS, dict) \
+                or not CAMERA_PRESETS:
+            return None
+        if shot.get("is_finale"):
+            pool = ["high_crane", "pull_back", "wide_establish"]
+        elif shot.get("skillshot"):
+            pool = ["close_quarter", "push_in", "low_hero"]
+        elif shot.get("multi_kill") or _safe_int(
+                shot.get("multi_kill_count"), 1) >= 2:
+            pool = ["orbit_right", "low_hero", "close_quarter",
+                    "high_crane"]
+        elif idx == 0:
+            pool = ["wide_establish", "high_crane", "orbit_right"]
+        else:
+            pool = ["push_in", "close_quarter", "high_crane",
+                    "wide_establish", "low_hero", "pull_back",
+                    "orbit_right"]
+        pool = [p for p in pool if p in CAMERA_PRESETS] \
+            or list(CAMERA_PRESETS.keys())
+        pool = [_consistent_preset(p, direction_sign) for p in pool]
+        pool = [p for p in pool if p in CAMERA_PRESETS]
+        if not pool:
+            return None
+        filtered = [p for p in pool if p != last_preset] or pool
+        best = min(
+            range(len(filtered)),
+            key=lambda j: (usage.get(filtered[j], 0),
+                           (j - idx) % len(filtered)))
+        return filtered[best]
+
+    def _build_preset_keys(preset_name, shot, is_first_shot):
+        kill_rel = max(0.1, shot["anchor_time"] - shot["start"])
+        total_dur = max(0.3, shot["end"] - shot["start"])
+        keys = generate_preset_keys(
+            preset_name,
+            kill_rel=kill_rel,
+            total_dur=total_dur,
+            fps=cfg["fps"],
+            dist_mult=_clamp(
+                shot.get("ai_camera_distance_mult"),
+                0.1, 10.0, 1.0),
+            is_first_shot=is_first_shot)
+        keys = apply_rate_limits(keys)
+        if not isinstance(keys, (list, tuple)) or not keys:
+            raise ValueError("preset keys empty")
+        return list(keys)
+
     preset_count = fallback_count = hermite_count = 0
+    preset_sequence = []
+    direction_sign = 0
+    last_preset = None
+    usage = {}
     for idx, shot in enumerate(shot_plan["shots"]):
         is_first_shot = (idx == 0)
         ai_preset = shot.get("ai_camera_preset")
-        if isinstance(ai_preset, str) and ai_preset and has_presets:
+        chosen = None
+        chosen_source = "rules"
+        if (isinstance(ai_preset, str) and ai_preset
+                and has_presets and ai_preset in CAMERA_PRESETS):
+            chosen = _consistent_preset(ai_preset, direction_sign)
+            chosen_source = "ai"
+            if chosen != ai_preset:
+                shot["camera"]["direction_adjusted_from"] = ai_preset
+            if chosen == last_preset:
+                # Keep per-shot variety even when the AI repeats a preset.
+                _alt = _pick_rule_preset(
+                    shot, idx, direction_sign, last_preset, usage)
+                if _alt and _alt != chosen:
+                    shot["camera"]["variety_adjusted_from"] = chosen
+                    chosen = _alt
+                    chosen_source = "rules"
+        if chosen is None:
+            chosen = _pick_rule_preset(
+                shot, idx, direction_sign, last_preset, usage)
+            chosen_source = "rules"
+        applied = False
+        for _attempt in range(2):
+            if not chosen:
+                break
             try:
-                kill_rel = max(0.1, shot["anchor_time"]
-                               - shot["start"])
-                total_dur = max(0.3, shot["end"] - shot["start"])
-                keys = generate_preset_keys(
-                    ai_preset,
-                    kill_rel=kill_rel,
-                    total_dur=total_dur,
-                    fps=cfg["fps"],
-                    dist_mult=_clamp(
-                        shot.get("ai_camera_distance_mult"),
-                        0.1, 10.0, 1.0),
-                    is_first_shot=is_first_shot)
-                keys = apply_rate_limits(keys)
-                if not isinstance(keys, (list, tuple)) or not keys:
-                    raise ValueError("preset keys empty")
-                keys = list(keys)
+                keys = _build_preset_keys(chosen, shot, is_first_shot)
                 shot["camera"]["scene_keyframes"] = keys
                 shot["camera"]["key_count"] = len(keys)
-                shot["camera"]["solver"] = f"ai_preset:{ai_preset}"
+                shot["camera"]["preset"] = chosen
+                shot["camera"]["preset_source"] = chosen_source
+                shot["camera"]["solver"] = f"ai_preset:{chosen}"
                 shot["camera"]["velocity_profile"] = \
                     compute_velocity_profile(keys)
+                ds = _yaw_sign(chosen)
+                if ds:
+                    direction_sign = ds
+                last_preset = chosen
+                usage[chosen] = usage.get(chosen, 0) + 1
+                preset_sequence.append(chosen)
                 preset_count += 1
-                continue
+                applied = True
+                break
             except Exception as exc:
-                _safe_print(f"[WARN] preset {ai_preset} failed "
+                _safe_print(f"[WARN] preset {chosen} failed "
                             f"({shot.get('shot_id')}): "
                             f"{type(exc).__name__}: {exc}")
+                if chosen_source == "ai":
+                    chosen = _pick_rule_preset(
+                        shot, idx, direction_sign,
+                        last_preset, usage)
+                    chosen_source = "rules"
+                else:
+                    chosen = None
+        if applied:
+            continue
         pos = None
         for ev in shot["events"]:
             if not isinstance(ev, dict):
@@ -968,7 +1241,8 @@ def solve_camera_for_shots(shot_plan, cfg):
     total = len(shot_plan["shots"])
     _safe_print(f"[INFO] camera: ai_preset={preset_count}, "
                 f"hermite={hermite_count}, "
-                f"fallback={fallback_count} (total={total})")
+                f"fallback={fallback_count} (total={total}, "
+                f"presets={','.join(preset_sequence) or 'none'})")
     for shot in shot_plan["shots"]:
         vp = (shot.get("camera") or {}).get("velocity_profile")
         if isinstance(vp, dict) and vp:
@@ -1070,6 +1344,576 @@ def _parse_fps(rate_str):
     return out if out is not None and out > 0 else float(FPS)
 
 
+def _looks_like_video(path):
+    """True for a renderable video path (a .rofl is events only)."""
+    if not path or not isinstance(path, (str, os.PathLike)):
+        return False
+    ext = Path(str(path)).suffix.lower()
+    return ext in (".mp4", ".mov", ".mkv", ".webm", ".avi",
+                   ".m4v", ".mpg", ".mpeg", ".wmv")
+
+
+def assign_render_sources(shot_plan, source_video, cfg,
+                          progress=print):
+    """Decide which visual source each shot uses.
+
+    replayonly: only a replay *video* is allowed.  A recording is never
+    used, even when it was passed to the pipeline.
+    multiangle: when both a recording and a replay video exist, opening /
+    transition shots stay on the recording and kill / skill / finale shots
+    use the replay source.  Only replay shots are allowed to be resized by
+    zoom/pan effects; recording shots keep their original framing.
+    """
+    progress = _wrap_progress(progress)
+    if not isinstance(shot_plan, dict):
+        shot_plan = {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    shots = shot_plan.get("shots")
+    if not isinstance(shots, list):
+        shots = []
+    sources = shot_plan.get("sources")
+    if not isinstance(sources, dict):
+        sources = {}
+    recording = sources.get("recording")
+    replay = sources.get("replay")
+    if not _looks_like_video(recording):
+        recording = None
+    if not _looks_like_video(replay):
+        replay = None
+    if not sources and _looks_like_video(source_video):
+        if cfg.get("replayonly_mode"):
+            replay = source_video
+        else:
+            recording = source_video
+    mode = "replayonly" if cfg.get("replayonly_mode") else "multiangle"
+    if mode == "replayonly":
+        if not replay:
+            raise ValueError(
+                "replayonly は純粋な3Dリプレイ映像のみ使用できます。"
+                "録画は使用しません。3Dリプレイの動画を指定してください"
+                "（.rofl はイベント抽出専用です）。")
+        for shot in shots:
+            if isinstance(shot, dict):
+                shot["source_kind"] = "3d"
+                shot["render_source"] = str(replay)
+                shot.pop("skip_render", None)
+                shot.pop("skip_reason", None)
+        diag = {
+            "mode": mode, "recording_used": False,
+            "replay_used": True, "recording_original_size": True,
+            "replay_resized": True,
+            "shot_sources": ["3d"] * len(shots),
+        }
+        progress("  [REPLAYONLY] 3Dリプレイのみ使用 "
+                 "(録画は不使用)")
+    elif recording and replay:
+        kinds = []
+        for shot in shots:
+            if not isinstance(shot, dict):
+                kinds.append("recording")
+                continue
+            use_replay = bool(
+                shot.get("skillshot") or shot.get("multi_kill")
+                or shot.get("is_finale"))
+            kind = "3d" if use_replay else "recording"
+            shot["source_kind"] = kind
+            shot["render_source"] = str(
+                replay if use_replay else
+                (shot.get("mapped_source") or recording))
+            kinds.append(kind)
+        diag = {
+            "mode": mode, "recording_used": True,
+            "replay_used": True, "recording_original_size": True,
+            "replay_resized": True, "shot_sources": kinds,
+        }
+        progress(
+            f"  [MULTIANGLE] recording={kinds.count('recording')} "
+            f"shots, 3D replay={kinds.count('3d')} shots "
+            "(recording original size, replay resize only)")
+    elif replay:
+        for shot in shots:
+            if isinstance(shot, dict):
+                shot["source_kind"] = "3d"
+                shot["render_source"] = str(replay)
+        diag = {
+            "mode": mode, "recording_used": False,
+            "replay_used": True, "recording_original_size": True,
+            "replay_resized": True,
+            "shot_sources": ["3d"] * len(shots),
+        }
+        progress("  [MULTIANGLE] 録画なし: 3Dリプレイのみ")
+    elif recording:
+        for shot in shots:
+            if isinstance(shot, dict):
+                shot["source_kind"] = "recording"
+                shot["render_source"] = str(
+                    shot.get("mapped_source") or recording)
+        diag = {
+            "mode": mode, "recording_used": True,
+            "replay_used": False, "recording_original_size": True,
+            "replay_resized": False,
+            "shot_sources": ["recording"] * len(shots),
+        }
+        progress("  [MULTIANGLE] 3Dリプレイ動画なし: "
+                 "録画のみ（原寸維持）")
+    else:
+        # Backward-compatible fallback for synthetic/legacy callers: the
+        # path is passed through and ffprobe will report a real error.
+        kind = "3d" if cfg.get("replayonly_mode") else "recording"
+        for shot in shots:
+            if isinstance(shot, dict):
+                shot["source_kind"] = kind
+                shot["render_source"] = (
+                    str(source_video) if source_video else None)
+        diag = {
+            "mode": mode, "recording_used": False,
+            "replay_used": False, "recording_original_size": True,
+            "replay_resized": False,
+            "shot_sources": [kind] * len(shots),
+        }
+        progress("  [MULTIANGLE] 映像ソース未指定: "
+                 "従来パスで継続")
+    shot_plan["render_sources"] = diag
+    return shot_plan, diag
+
+
+def apply_kill_mapping(shot_plan, source_video, cfg, events=None,
+                       progress=print, replay_present=False):
+    """Map each recording shot's match-time kill to a real source position.
+
+    * DOR folder metadata (ClipEvents/ReplayOffsets/TotalEvents/meta) is
+      read automatically.  A selected highlight/clip inside a DOR folder
+      falls back to the folder's full recording (or a containing clip).
+    * Plain recordings use offset 0 (source time == match time).
+    * Out-of-range kills raise KillMappingError instead of clamping to the
+      source tail; duplicate/overlapping intervals are replaced with another
+      kill or rejected with an explicit error.
+    """
+    progress = _wrap_progress(progress)
+    cfg = _sanitize_cfg(cfg)
+    if not isinstance(shot_plan, dict):
+        shot_plan = {"shots": []}
+    shots = shot_plan.get("shots")
+    if not isinstance(shots, list):
+        shots = []
+    diag = {
+        "mode": "skipped", "source": str(source_video) if source_video else None,
+        "folder": None, "mapped": [], "replacements": [], "warnings": [],
+    }
+    if cfg.get("replayonly_mode"):
+        diag["mode"] = "replayonly"
+        shot_plan["kill_mapping"] = diag
+        return shot_plan, diag
+    if source_video:
+        try:
+            _is_dir_input = Path(str(source_video)).is_dir()
+        except (OSError, ValueError, TypeError):
+            _is_dir_input = False
+        if _is_dir_input:
+            _resolved, _dir_ctx = _killscene.resolve_recording_input(
+                str(source_video))
+            diag["folder"] = (_dir_ctx or {}).get("folder") or str(source_video)
+            if _resolved:
+                source_video = _resolved
+            else:
+                diag["reason"] = (
+                    "recording folder has no renderable video: "
+                    f"{source_video}")
+                shot_plan["kill_mapping"] = diag
+                return shot_plan, diag
+    if not _looks_like_video(source_video):
+        diag["reason"] = "recording video not provided"
+        shot_plan["kill_mapping"] = diag
+        return shot_plan, diag
+    try:
+        if not Path(str(source_video)).is_file():
+            diag["reason"] = "recording file not found"
+            shot_plan["kill_mapping"] = diag
+            return shot_plan, diag
+    except (OSError, ValueError):
+        diag["reason"] = "recording path invalid"
+        shot_plan["kill_mapping"] = diag
+        return shot_plan, diag
+
+    source_s = str(source_video)
+    # probe_fn enables the main-app ``clip_end_minus_duration`` rule for DOR
+    # clips whose real duration is longer than the declared window.
+    context = _killscene.load_dor_context(
+        source_s, probe_fn=_probe_video_info)
+    diag["source"] = source_s
+    diag["folder"] = context.get("folder")
+    diag["json_status"] = context.get("json_status")
+    diag["mode"] = (
+        "dor_folder" if context.get("kind") == "dor"
+        else "recording(offset=0)")
+    for _warn in context.get("warnings") or []:
+        if _warn and _warn not in diag["warnings"]:
+            diag["warnings"].append(_warn)
+        if _warn:
+            progress(f"  [DOR] {_warn}")
+    if context.get("kind") == "dor":
+        src_norm = os.path.normcase(os.path.normpath(os.path.abspath(source_s)))
+        known = False
+        full = context.get("full") or {}
+        if full.get("path") and os.path.normcase(os.path.normpath(
+                os.path.abspath(full["path"]))) == src_norm:
+            known = True
+        for info in (context.get("clips") or {}).values():
+            if isinstance(info, dict) and info.get("path") and \
+                    os.path.normcase(os.path.normpath(
+                        os.path.abspath(info["path"]))) == src_norm:
+                known = True
+                break
+        if not known:
+            warn = (f"選択素材 {Path(source_s).name} は DOR 対応表"
+                    f"（ClipEvents/ReplayOffsets）に無いため、同じフォルダーの"
+                    f"対応素材を自動使用します")
+            diag["warnings"].append(warn)
+            progress(f"  [MAPPING] {warn}")
+            if full.get("path"):
+                progress(f"  [MAPPING] フル録画を自動選択: "
+                         f"{Path(full['path']).name}")
+        progress(f"  [MAPPING] DORフォルダ: {context.get('folder')} "
+                 f"(clips={len(context.get('clips') or {})}, "
+                 f"full={'yes' if full.get('path') else 'no'}, "
+                 f"events={len(context.get('events') or [])})")
+    else:
+        progress("  [MAPPING] DORメタデータなし: "
+                 "素材時刻=試合時刻(offset 0)として範囲を検証")
+        _ctx_reason = context.get("reason")
+        if _ctx_reason:
+            progress(f"  [MAPPING] 従来経路へフォールバック理由: "
+                     f"{_ctx_reason}")
+
+    duration_cache = {}
+
+    def _duration(path):
+        key = str(path)
+        if key not in duration_cache:
+            info = _probe_video_info(key)
+            duration_cache[key] = (
+                _safe_float(info.get("duration")) if info else None)
+        return duration_cache[key]
+
+    music = shot_plan.get("music") if isinstance(
+        shot_plan.get("music"), dict) else {}
+    energy_curve = music.get("energy_curve")
+    mapped_records = []
+
+    def _candidate_for_shot(shot, cands):
+        """Return (candidate, mapping_result) or (None, reasons)."""
+        reasons = []
+        s = _safe_float(shot.get("start"), 0.0)
+        e = _safe_float(shot.get("end"), s)
+        a = _safe_float(shot.get("anchor_time"),
+                        _safe_float(shot.get("kill_time"), s))
+        for cand in cands:
+            path = cand.get("path")
+            if not path or not Path(path).is_file():
+                reasons.append(f"{cand.get('name', '?')}: ファイルなし")
+                continue
+            dur = _duration(path)
+            if dur is None or dur <= 0:
+                reasons.append(
+                    f"{cand.get('name', '?')}: 素材の尺を取得できません")
+                continue
+            offset = _safe_float(cand.get("offset"), 0.0) or 0.0
+            try:
+                res = _killscene.map_window_to_source(
+                    s, e, a, offset, dur,
+                    allow_start_pad=bool(cand.get("allow_start_pad")),
+                    start_pad_limit=cfg.get("pre_roll_freeze_max", 5.0))
+            except _killscene.KillMappingError as exc:
+                reasons.append(f"{Path(str(path)).name}: {exc}")
+                continue
+            trial = dict(shot)
+            trial["render_source"] = str(path)
+            trial["source_offset"] = round(offset, 3)
+            dups = _killscene.detect_duplicate_intervals(
+                mapped_records + [trial], across_sources=True)
+            if dups:
+                d0 = dups[0]
+                reasons.append(
+                    f"{Path(str(path)).name}: 同一区間の重複 "
+                    f"({d0.get('a')} と {d0.get('b')} overlap="
+                    f"{d0.get('overlap')}s)")
+                continue
+            return cand, res, reasons
+        return None, None, reasons
+
+    def _make_replacement(shot, kill_ev, candidates_now):
+        pre = max(cfg["pre_kill_seconds"],
+                  _safe_float(shot.get("anchor_time"), 0.0)
+                  - _safe_float(shot.get("start"), 0.0))
+        shot_dur = max(0.1, _safe_float(shot.get("end"), 0.0)
+                       - _safe_float(shot.get("start"), 0.0))
+        t = _safe_float(kill_ev.get("time"))
+        if t is None:
+            return None
+        out = dict(shot)
+        out["events"] = [kill_ev]
+        out["kill_time"] = t
+        out["anchor_time"] = t
+        out["start"] = max(0.0, t - pre)
+        out["end"] = out["start"] + shot_dur
+        out["skillshot"] = bool(kill_ev.get("skillshot"))
+        mk = max(1, _safe_int(kill_ev.get("multi_kill_count"), 1))
+        out["multi_kill_count"] = mk
+        out["multi_kill"] = mk >= 2
+        out["speed_ramp"] = _speed_ramp(
+            shot_dur, pre, bool(out.get("is_finale")),
+            energy_curve=energy_curve,
+            shot_music_start=_safe_float(out.get("output_start"), 0.0),
+            skillshot=out["skillshot"])
+        out.pop("render_source", None)
+        out.pop("mapped_source", None)
+        out.pop("source_offset", None)
+        out.pop("source_mapping", None)
+        return out
+
+    kill_candidates = [ev for ev in (events or [])
+                       if isinstance(ev, dict) and ev.get("type") == "kill"
+                       and _safe_float(ev.get("time")) is not None]
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        # In multiangle mode, skillshot/multi-kill/finale shots will render
+        # from the 3D replay video, not the recording: leave them untouched.
+        if replay_present and bool(
+                shot.get("skillshot") or shot.get("multi_kill")
+                or shot.get("is_finale")):
+            shot["source_offset"] = 0.0
+            continue
+        sid = str(shot.get("shot_id", "?"))
+        anchor = _safe_float(shot.get("anchor_time"),
+                             _safe_float(shot.get("kill_time"), 0.0))
+        _event_id = None
+        for _ev in (shot.get("events") or []):
+            if isinstance(_ev, dict) and _ev.get("event_id") is not None:
+                _event_id = _ev.get("event_id")
+                break
+        cands = _killscene.candidate_sources(
+            context, source_s, anchor_time=anchor, event_id=_event_id)
+        cand, res, reasons = _candidate_for_shot(shot, cands)
+        if cand is None and kill_candidates:
+            existing_times = [
+                _safe_float(other.get("anchor_time"), 0.0)
+                for other in shots
+                if isinstance(other, dict) and other is not shot]
+            pre = max(cfg["pre_kill_seconds"],
+                      _safe_float(shot.get("anchor_time"), 0.0)
+                      - _safe_float(shot.get("start"), 0.0))
+            shot_dur = max(0.1, _safe_float(shot.get("end"), 0.0)
+                           - _safe_float(shot.get("start"), 0.0))
+            best_opt = None
+            tried_kills = set()
+            for ev in kill_candidates:
+                t = _safe_float(ev.get("time"))
+                if t is None:
+                    continue
+                if abs(t - anchor) < 1e-6 or round(t, 3) in tried_kills:
+                    continue
+                if any(abs(t - et) < shot_dur * 0.8
+                       for et in existing_times):
+                    continue
+                tried_kills.add(round(t, 3))
+                repl = _make_replacement(shot, ev, cands)
+                if repl is None:
+                    continue
+                _repl_event_id = None
+                for _rev in (repl.get("events") or []):
+                    if isinstance(_rev, dict) \
+                            and _rev.get("event_id") is not None:
+                        _repl_event_id = _rev.get("event_id")
+                        break
+                rcands = _killscene.candidate_sources(
+                    context, source_s, anchor_time=t,
+                    event_id=_repl_event_id)
+                r_cand, r_res, _rr = _candidate_for_shot(repl, rcands)
+                if r_cand is None:
+                    continue
+                min_dist = min(
+                    [abs(t - et) for et in existing_times] or [9999.0])
+                bonus = (1.0 if repl.get("skillshot") else 0.0) \
+                    + (0.5 if repl.get("multi_kill") else 0.0)
+                key = (min_dist + bonus, -t)
+                if best_opt is None or key > best_opt[0]:
+                    best_opt = (key, repl, ev, r_cand, r_res)
+            if best_opt is not None:
+                _k, repl, ev, cand, res = best_opt
+                old_t = anchor
+                new_t = _safe_float(ev.get("time"), anchor)
+                message = (
+                    f"{sid}: kill={old_t:.3f}s を素材へ対応付けできません"
+                    f"（{' / '.join(reasons)}）。"
+                    f"別キル kill={new_t:.3f}s へ差し替えます")
+                diag["warnings"].append(message)
+                diag["replacements"].append({
+                    "shot_id": sid, "from": old_t, "to": new_t,
+                    "reason": " / ".join(reasons),
+                })
+                progress(f"  [MAPPING] {message}")
+                shot.clear()
+                shot.update(repl)
+                anchor = new_t
+                shot_plan["shots"] = shots
+        if cand is None:
+            msg = (
+                f"{sid} (kill={anchor:.3f}s) を素材位置へ対応付け"
+                f"できません: {' / '.join(reasons) or '候補なし'}")
+            progress(f"  [ERROR] [MAPPING] {msg}")
+            raise _killscene.KillMappingError(msg)
+        path = str(cand["path"])
+        offset = round(_safe_float(cand.get("offset"), 0.0) or 0.0, 3)
+        shot["render_source"] = path
+        shot["mapped_source"] = path
+        shot["source_offset"] = offset
+        mapping_info = {
+            "shot_id": sid,
+            "kill_time": round(anchor, 3),
+            "source": path,
+            "source_name": Path(path).name,
+            "source_offset": offset,
+            "offset_basis": cand.get("offset_basis", ""),
+            "candidate_kind": cand.get("kind", ""),
+            "source_start": res["source_start"],
+            "source_end": res["source_end"],
+            "source_anchor": res["source_anchor"],
+        }
+        shot["source_mapping"] = mapping_info
+        mapped_records.append(shot)
+        diag["mapped"].append(mapping_info)
+        progress(
+            f"  [MAPPING] {sid}: kill={anchor:.3f}s -> "
+            f"{Path(path).name} local={res['source_anchor']:.3f}s "
+            f"(offset={offset:.3f}s, {cand.get('offset_basis', '')}) "
+            f"window={res['source_start']:.3f}..{res['source_end']:.3f}s")
+    shot_plan["kill_mapping"] = diag
+    return shot_plan, diag
+
+
+_LUT_VALIDATION_CACHE = {}
+
+
+def _inspect_lut_cube(path):
+    """Validate a 3D .cube LUT's black point and neutral cast.
+
+    The three bundled cube LUTs (luts/warm.cube, greencut.cube, sun.cube)
+    have lifted blacks and/or a magenta cast (warm black ->
+    (0.070, 0.020, 0.070), which made every shot purple).  They are data
+    files outside this app's editable scope, so corrupt cubes are skipped
+    in code and the neutral-safe curves are used instead.
+    """
+    try:
+        st = Path(str(path)).stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+    except (OSError, ValueError):
+        return {"valid": False, "reason": "file not found"}
+    cached = _LUT_VALIDATION_CACHE.get(key)
+    if cached is not None:
+        return cached
+    size = None
+    values = []
+    try:
+        with open(str(path), "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split()
+                if parts[0].upper() == "LUT_3D_SIZE":
+                    try:
+                        size = int(parts[1])
+                    except (IndexError, ValueError):
+                        size = None
+                    continue
+                if len(parts) >= 3:
+                    nums = [_safe_float(p) for p in parts[:3]]
+                    if all(n is not None for n in nums):
+                        values.append(tuple(float(n) for n in nums))
+                if len(values) > 1_000_000:
+                    break
+    except (OSError, ValueError):
+        return {"valid": False, "reason": "read error"}
+    if size is None or size < 2:
+        result = {"valid": False, "reason": "LUT_3D_SIZE missing/invalid"}
+    elif len(values) != size ** 3:
+        result = {
+            "valid": False,
+            "reason": f"entry count {len(values)} != {size}^3",
+            "size": size,
+        }
+    else:
+        n = size
+        black = values[0]
+        white = values[-1]
+        mid = n // 2
+        mid_idx = mid + mid * n + mid * n * n
+        midv = values[mid_idx]
+        issues = []
+        bmax = max(black)
+        bspread = max(black) - min(black)
+        if bmax > 0.04:
+            issues.append(
+                "黒浮き black=(%.4f,%.4f,%.4f) max=%.3f>0.04"
+                % (black[0], black[1], black[2], bmax))
+        if bspread > 0.035 and bmax > 0.015:
+            issues.append(
+                "黒に色被り black spread=%.3f" % bspread)
+        if min(white) < 0.93:
+            issues.append(
+                "白飛び/白欠け white=(%.3f,%.3f,%.3f)"
+                % (white[0], white[1], white[2]))
+        # Magenta/purple cast: both R and B exceed G at mid grey, or G is
+        # strongly depressed relative to both.
+        if ((midv[0] - midv[1] > 0.04 and midv[2] - midv[1] > 0.04)
+                or midv[1] < min(midv[0], midv[2]) - 0.08):
+            issues.append(
+                "中間グレーにマゼンタ/紫被り mid=(%.4f,%.4f,%.4f)"
+                % (midv[0], midv[1], midv[2]))
+        result = {
+            "valid": not issues,
+            "reason": "; ".join(issues) if issues else "ok",
+            "size": n,
+            "black": [round(v, 4) for v in black],
+            "mid": [round(v, 4) for v in midv],
+            "white": [round(v, 4) for v in white],
+        }
+    _LUT_VALIDATION_CACHE[key] = result
+    return result
+
+
+def audit_luts(cfg, progress=print):
+    progress = _wrap_progress(progress)
+    cfg = _sanitize_cfg(cfg)
+    luts = cfg.get("luts") if isinstance(cfg.get("luts"), dict) else {}
+    lut_dir = cfg.get("lut_dir", "luts")
+    out = {}
+    for name in ("warm", "greencut", "sun"):
+        fname = luts.get(name)
+        if not fname:
+            continue
+        try:
+            p = Path(lut_dir) / str(fname)
+            if not p.is_file():
+                out[name] = {"path": str(p), "valid": False,
+                             "reason": "file not found"}
+                continue
+            info = _inspect_lut_cube(str(p))
+            out[name] = {"path": str(p), **info}
+            if info.get("valid"):
+                progress(f"  [LUT] {name} ({fname}) OK")
+            else:
+                progress(
+                    f"  [LUT] {name} ({fname}) を無効化: "
+                    f"{info.get('reason')} → 安全なカーブのみ適用")
+        except (OSError, ValueError) as exc:
+            out[name] = {"path": str(fname), "valid": False,
+                         "reason": str(exc)}
+    return out
+
+
 def _select_lut(shot, cfg):
     if not isinstance(shot, dict):
         shot = {}
@@ -1091,7 +1935,11 @@ def _select_lut(shot, cfg):
         p = Path(lut_dir) / fname
         if "'" in str(p) or "\x00" in str(p):
             return None
-        return str(p) if p.is_file() else None
+        if not p.is_file():
+            return None
+        if not _inspect_lut_cube(str(p)).get("valid"):
+            return None
+        return str(p)
     except (OSError, ValueError):
         return None
 
@@ -1102,9 +1950,15 @@ def _prepare_shot_timing(shot, source_duration, cfg):
         shot = {}
     source_duration = max(
         0.0, _safe_float(source_duration, 0.0))
-    ss = min(86400.0, _safe_float(shot.get("start"), 0.0))
-    to = _safe_float(shot.get("end"), ss)
-    anchor = _safe_float(shot.get("anchor_time"), ss)
+    # start/end/anchor_time are match-time coordinates; render_source may be
+    # a DOR clip whose frame 0 is at source_offset in the match timeline.
+    source_offset = _safe_float(shot.get("source_offset"), 0.0) or 0.0
+    start_global = min(86400.0, _safe_float(shot.get("start"), 0.0))
+    end_global = _safe_float(shot.get("end"), start_global)
+    anchor_global = _safe_float(shot.get("anchor_time"), start_global)
+    ss = start_global - source_offset
+    to = end_global - source_offset
+    anchor = anchor_global - source_offset
     pad_before = 0.0
     if ss < 0:
         pad_before = min(-ss, cfg["pre_roll_freeze_max"])
@@ -1114,12 +1968,23 @@ def _prepare_shot_timing(shot, source_duration, cfg):
         dur = cfg["min_shot_seconds"]
         if source_duration > 0:
             dur = min(dur, source_duration)
-    if source_duration > 0 and ss >= source_duration:
-        # 開始位置が素材の終端以降: 最後の少し手前から拾う
-        ss = max(0.0, source_duration - max(0.3, dur))
-        pad_before = 0.0
-    if source_duration > 0 and ss + dur > source_duration:
-        dur = max(0.3, source_duration - ss)
+    if source_duration > 0:
+        tol = 0.05
+        # Never silently clamp an out-of-range kill/shot to the source tail
+        # (that hid every kill behind the same last-5s logo/shop segment).
+        if ss > source_duration + tol or (ss >= source_duration
+                                          and ss > 0):
+            raise ValueError(
+                f"切り出し開始 {ss:.3f}s が素材範囲外です "
+                f"(素材尺 {source_duration:.3f}s, "
+                f"source_offset={source_offset:.3f}s)")
+        if ss + dur > source_duration + tol:
+            raise ValueError(
+                f"切り出し区間 {ss:.3f}..{ss + dur:.3f}s が素材尺 "
+                f"{source_duration:.3f}s を超えます "
+                f"(source_offset={source_offset:.3f}s)")
+        if ss + dur > source_duration:
+            dur = max(0.05, source_duration - ss)
     kill_rel = anchor - ss
     if kill_rel < 0 or kill_rel > dur:
         kill_rel = dur * 0.6
@@ -1203,7 +2068,7 @@ def _build_lut_curves(lut_name):
 
 def _beat_params(beat_times):
     empty = {"period": None, "first": None,
-             "brightness_expr": None, "ca_expr": None,
+             "brightness_expr": None,
              "zoom_breath_expr": None}
     bt = [b for b in _float_list(beat_times, sort=True)
           if 0.0 <= b <= 86400.0]
@@ -1217,20 +2082,18 @@ def _beat_params(beat_times):
     if not (0.15 < period < 2.0):
         return empty
     first = bt[0]
-    brightness = (
-        f"if(lt(t,{first:.3f}),0,"
-        f"if(lt(mod(t-{first:.3f},{period:.3f}),0.06),0.03,0))")
-    ca = (
-        f"if(lt(t,{first:.3f}),0,"
-        f"if(lt(mod(t-{first:.3f},{period:.3f}),0.04),1,0))")
-    breath = (
-        f"if(lt(in_time,{first:.3f}),1.0,"
-        f"if(lt(mod(in_time-{first:.3f},{period:.3f}),0.06),"
-        f"1.008,1.0))")
+    # Smooth periodic pulse: cos starts at the beat and decays through
+    # zero at the midpoint of the interval.  No if(lt(mod(...))) step and
+    # no beat-triggered chromatic aberration.
+    def _pulse(time_var):
+        c = f"cos(2*PI*({time_var}-{first:.3f})/{period:.3f})"
+        half = f"(({c}+abs({c}))/2)"
+        return f"pow({half},8)"
+    brightness = f"0.022*{_pulse('t')}"
+    breath = f"1.0+0.008*{_pulse('in_time')}"
     return {
         "period": period, "first": first,
         "brightness_expr": brightness,
-        "ca_expr": ca,
         "zoom_breath_expr": breath,
     }
 
@@ -1246,7 +2109,7 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     cur = "[0:v]"
     if cfg.get("bloom_enabled", True):
         sigma = cfg.get("bloom_sigma", 18)
-        opacity = cfg.get("bloom_opacity", 0.22)
+        opacity = cfg.get("bloom_opacity", 0.26)
         filters.append(f"{cur}split[base][bl_src]")
         filters.append(f"[bl_src]gblur=sigma={sigma}[bl_blur]")
         filters.append(
@@ -1256,9 +2119,7 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     if bp["brightness_expr"]:
         filters.append(
             f"{cur}eq=brightness='{bp['brightness_expr']}':"
-            f"eval=frame,"
-            f"rgbashift=rh=1:bh=-1:"
-            f"enable='{bp['ca_expr']}'[p2]")
+            f"eval=frame[p2]")
         cur = "[p2]"
     if bp["zoom_breath_expr"] and cfg.get(
             "zoom_breath_enabled", True):
@@ -1360,112 +2221,89 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append(
             f"lut3d=file={_escape_filter_path(lut)}"
             f":interp=tetrahedral")
-        curves = _build_lut_curves(lut_name)
-        if curves:
-            filters.append(curves)
+    # Corrupt/lifted cube LUTs are skipped in _select_lut; the neutral-safe
+    # curves keep the warm/greencut/sun emphasis without the purple cast.
+    curves = _build_lut_curves(lut_name)
+    if curves:
+        filters.append(curves)
     filters.append(f"fps={fps}")
-    z_expr = _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg)
-    kf_a = max(0.0, kill_rel - KILL_FLASH_SECONDS / 2)
-    kf_b = kill_rel + KILL_FLASH_SECONDS / 2
-    shake_scale = _clamp(shot.get("ai_shake"), 0.0, 10.0, 1.0)
-    shake_amp = min(80.0, cfg.get("shake_amplitude", 10.0)
-                    * shake_scale)
-    shake_freq = _clamp(
-        cfg.get("shake_frequency"), 0.0, 1000.0, 100.0)
-    if shake_amp > 0.5:
-        shake_x = (
-            f"if(between(in_time,{kf_a:.3f},"
-            f"{kf_b + 0.08:.3f}),"
-            f"{shake_amp}*sin((in_time-{kf_a:.3f})*"
-            f"{shake_freq}),0)")
-        shake_y = (
-            f"if(between(in_time,{kf_a:.3f},"
-            f"{kf_b + 0.08:.3f}),"
-            f"{shake_amp}*sin((in_time-{kf_a:.3f})*"
-            f"{shake_freq * 1.3:.0f}),0)")
-    else:
-        shake_x = "0"
-        shake_y = "0"
-    x_expr = f"iw/2-(iw/zoom/2)+({shake_x})"
-    y_expr = f"ih/2-(ih/zoom/2)+({shake_y})"
-    filters.append(
-        f"zoompan=z='{z_expr}':d=1:"
-        f"x='{x_expr}':y='{y_expr}':"
-        f"s={w}x{h}:fps={fps}")
-    is_skill = shot.get("skillshot")
+    is_skill = bool(shot.get("skillshot"))
+    source_kind = str(shot.get("source_kind") or "3d")
     kfb = _clamp(
         shot.get("ai_flash_brightness"), -1.0, 1.0,
         cfg.get("kill_flash_brightness", 0.45))
-    bright_terms = ["0.5*between(t,0,0.04)"]
+    shake_scale = _clamp(shot.get("ai_shake"), 0.0, 1.5, 1.0)
+    shake_amp = min(24.0, cfg.get("shake_amplitude", 10.0)
+                    * shake_scale)
+    shake_freq = _clamp(
+        cfg.get("shake_frequency"), 0.0, 200.0, 55.0)
+    if source_kind != "recording":
+        # Only the replay/3D side is allowed to resize/zoom.  Recording
+        # shots keep the original framing (normalised to the output canvas
+        # by scale+pad only) as required by Aimin's multiangle rule.
+        z_expr = _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg)
+        if shake_amp > 0.5:
+            env = f"exp(-pow((in_time-{kill_rel:.3f})/0.14,2))"
+            shake_x = (
+                f"{shake_amp:.2f}*{env}*"
+                f"sin((in_time-{kill_rel:.3f})*{shake_freq:.1f}+0.8)")
+            shake_y = (
+                f"{shake_amp * 0.7:.2f}*{env}*"
+                f"sin((in_time-{kill_rel:.3f})*"
+                f"{shake_freq * 1.3:.1f}+0.3)")
+        else:
+            shake_x = "0"
+            shake_y = "0"
+        x_expr = f"iw/2-(iw/zoom/2)+({shake_x})"
+        y_expr = f"ih/2-(ih/zoom/2)+({shake_y})"
+        filters.append(
+            f"zoompan=z='{z_expr}':d=1:"
+            f"x='{x_expr}':y='{y_expr}':"
+            f"s={w}x{h}:fps={fps}")
+    else:
+        # No zoompan / punch / shake: recording framing is untouched.
+        shake_x = shake_y = "0"
+    bright_terms = ["0.12*exp(-pow(t/0.05,2))"]
+    flash_width = 0.11 if is_skill else 0.09
     bright_terms.append(
-        f"{kfb}*between(t,{kf_a:.3f},{kf_b:.3f})")
+        f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
+        f"{flash_width:.2f},2))")
     if is_skill:
-        if kill_rel > 0.5:
-            ant_a = kill_rel - 0.4
-            ant_b = kill_rel - 0.15
+        # Smooth anticipation dip + soft secondary highlight, never a
+        # between() step flash.
+        if kill_rel > 0.45:
             bright_terms.append(
-                f"-0.12*between(t,{ant_a:.3f},{ant_b:.3f})")
-        sec_a = kill_rel + 0.10
-        sec_b = kill_rel + 0.18
+                f"-0.10*exp(-pow((t-{kill_rel - 0.28:.3f})/"
+                f"0.12,2))")
         bright_terms.append(
-            f"0.20*between(t,{sec_a:.3f},{sec_b:.3f})")
+            f"0.16*exp(-pow((t-{kill_rel + 0.16:.3f})/0.09,2))")
     bright_expr = "+".join(bright_terms)
     eq_parts = [f"brightness='{bright_expr}'"]
     if is_skill:
         sat_val = _clamp(
             shot.get("ai_saturation"), 0.0, 3.0,
-            cfg.get("skillshot_saturation", 1.35))
-        sat_expr = (
-            f"if(lt(t,{kill_rel - 0.05:.3f}),0.75,"
-            f"{sat_val:.3f})")
+            cfg.get("skillshot_saturation", 1.45))
+        # Smooth 0.82 -> target saturation through the kill, not a step.
+        u = (f"clip((t-{max(0.0, kill_rel - 0.35):.3f})/"
+             f"0.35,0,1)")
+        smooth = f"({u}*{u}*(3-2*{u}))"
+        sat_expr = f"0.82+({sat_val:.3f}-0.82)*{smooth}"
         eq_parts.append(f"saturation='{sat_expr}'")
         contrast_val = _clamp(
             shot.get("ai_contrast"), 0.0, 3.0,
-            cfg.get("skillshot_contrast", 1.08))
+            cfg.get("skillshot_contrast", 1.12))
         eq_parts.append(f"contrast={contrast_val}")
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
-    ca = cfg["kill_ca_shift"]
-    if is_skill:
-        ss_a = max(0.0, kill_rel
-                   - cfg["skillshot_ca_window"][0] - 0.10)
-        ss_b = kill_rel + cfg["skillshot_ca_window"][1] + 0.10
-        skill_val = ca + 6
-        # rgbashift の rh/bh は int オプションで式を受け付けない
-        # (式を渡すと ffmpeg が即エラー)。enable で時間窓を切り替える。
+    ca = int(_clamp(cfg["kill_ca_shift"], 0, 32,
+                    DEFAULT_CONFIG["kill_ca_shift"]))
+    if ca > 0:
+        # Event CA only (never a constant CA layer outside the impact).
+        # A short gate at the kill; no between() and no full-shot shift.
+        ca_val = min(20, ca + (4 if is_skill else 0))
+        ca_width = 0.18 if is_skill else 0.12
         filters.append(
-            f"rgbashift=rh=2:bh=-2:"
-            f"enable='not(between(t,{ss_a:.3f},{ss_b:.3f}))'")
-        filters.append(
-            f"rgbashift=rh={skill_val}:bh=-{skill_val}:"
-            f"enable='between(t,{ss_a:.3f},{ss_b:.3f})*"
-            f"not(between(t,{kf_a:.3f},{kf_b:.3f}))'")
-        filters.append(
-            f"rgbashift=rh={ca}:bh=-{ca}:"
-            f"enable='between(t,{kf_a:.3f},{kf_b:.3f})'")
-        color_map = cfg.get("skillshot_colors")
-        if not isinstance(color_map, dict):
-            color_map = {}
-        _color_key = shot.get("ai_skillshot_color", "gold")
-        if not isinstance(_color_key, str):
-            _color_key = "gold"
-        color_hex = color_map.get(
-            _color_key, color_map.get("gold", "0xFFD700"))
-        if not isinstance(color_hex, str) or not re.fullmatch(
-                r"(0x[0-9A-Fa-f]{6}|[A-Za-z]+)", color_hex):
-            color_hex = "0xFFD700"
-        overlay_a = _clamp(
-            cfg.get("skillshot_overlay_alpha"), 0.0, 1.0, 0.22)
-        filters.append(
-            f"drawbox=x=0:y=0:w=iw:h=ih:"
-            f"color={color_hex}@{overlay_a}:t=fill:"
-            f"enable='between(t,{kf_a:.3f},{kf_b:.3f})'")
-    else:
-        filters.append(
-            f"rgbashift=rh=2:bh=-2:"
-            f"enable='not(between(t,{kf_a:.3f},{kf_b:.3f}))'")
-        filters.append(
-            f"rgbashift=rh={ca}:bh=-{ca}:"
-            f"enable='between(t,{kf_a:.3f},{kf_b:.3f})'")
+            f"rgbashift=rh={ca_val}:bh=-{ca_val}:"
+            f"enable='lt(abs(t-{kill_rel:.3f}),{ca_width:.2f})'")
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
@@ -1474,36 +2312,28 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         "color=black:t=fill")
     if cfg.get("vignette"):
         filters.append(f"vignette={cfg['vignette']}")
-    if cfg.get("film_grain", 0) > 0:
-        filters.append(
-            f"noise=alls={cfg['film_grain']}:allf=t+u")
-    text = shot.get("ai_text")
-    if text is not None and not isinstance(text, str):
-        text = str(text)
-    mk_count = max(1, _safe_int(shot.get("multi_kill_count"), 1))
-    if not text and shot.get("multi_kill") and mk_count >= 2:
-        text = f"{mk_count} KILL"
-    if text:
-        safe = _escape_drawtext(text)
-        filters.append(
-            f"drawtext=text='{safe}':expansion=none"
-            f"{_drawtext_font_arg()}:"
-            f"fontcolor=white:fontsize=96:"
-            f"x=(w-text_w)/2:y=h*0.14:"
-            f"shadowcolor=black:shadowx=4:shadowy=4:"
-            f"enable='between(t,{kf_a:.3f},"
-            f"{kf_b + 0.8:.3f})'")
-    if is_skill and not shot.get("ai_text"):
-        filters.append(
-            f"drawtext=text='SKILLSHOT':expansion=none"
-            f"{_drawtext_font_arg()}:"
-            f"fontcolor=0xFFD700:fontsize=72:"
-            f"x=(w-text_w)/2:y=h*0.80:"
-            f"shadowcolor=black:shadowx=3:shadowy=3:"
-            f"enable='between(t,{kf_a:.3f},"
-            f"{kf_b + 0.8:.3f})'")
-    filters.append("format=yuv420p")
-    vf = ",".join(filters)
+    # Film grain and all kill/SKILLSHOT text are abolished.  ai_text is
+    # ignored even if an old cache still contains it.
+    per_shot_bloom = bool(
+        cfg.get("bloom_enabled", True)
+        and (is_skill or _safe_float(
+            shot.get("ai_bloom_opacity")) is not None))
+    if per_shot_bloom:
+        opacity = _clamp(
+            shot.get("ai_bloom_opacity"), 0.0, 0.40,
+            cfg.get("bloom_opacity", 0.26))
+        if is_skill:
+            opacity = max(opacity, 0.26)
+        sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
+        pre = ",".join(filters)
+        vf = (
+            f"{pre},format=yuv420p,split[bsrc][bbase];"
+            f"[bsrc]gblur=sigma={sigma:.2f}[bblur];"
+            f"[bbase][bblur]blend=all_mode=screen:"
+            f"all_opacity={opacity:.3f},format=yuv420p")
+    else:
+        filters.append("format=yuv420p")
+        vf = ",".join(filters)
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
            "-accurate_seek",
            "-ss", f"{ss:.3f}", "-t", f"{dur:.3f}",
@@ -1512,6 +2342,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         g_b = cfg["game_audio_buildup_vol"]
         g_k = cfg["game_audio_kill_vol"]
         g_n = cfg["game_audio_normal_vol"]
+        g_base = g_b if pad_before <= 0 else g_n
         # ステレオ48kに統一 (モノラル素材+placeholder混在時の
         # concat 不一致防止)。freeze pad 分は音声も遅らせて
         # kill 位置とゲーム音を合わせる。
@@ -1522,8 +2353,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             "aresample=48000,"
             "aformat=sample_fmts=fltp:channel_layouts=stereo,"
             f"{_delay}"
-            f"volume='if(between(t,{kf_a:.3f},{kf_b:.3f}),"
-            f"{g_k},{g_b if pad_before <= 0 else g_n})'"
+            f"volume='{g_base:.3f}+({g_k:.3f}-{g_base:.3f})*"
+            f"exp(-pow((t-{kill_rel:.3f})/0.18,2))'"
             f":eval=frame,"
             f"atrim=0:{total_dur:.3f},"
             f"asetpts=PTS-STARTPTS,"
@@ -1678,7 +2509,10 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     if not clips:
         raise ValueError("結合するクリップがありません")
     clips_and_durations = clips
-    fade_duration = _clamp(fade_duration, 0.0, 5.0, XFADE_DURATION)
+    # Aimin rule: crossfades never exceed 0.15s (long fades read as a
+    # slow dissolve, not a beat cut).  Anything larger is clamped.
+    fade_duration = _clamp(
+        fade_duration, 0.0, XFADE_DURATION, XFADE_DURATION)
     fade_in = _clamp(fade_in, 0.0, 10.0, 0.5)
     fade_out = _clamp(fade_out, 0.0, 10.0, 1.0)
     if len(clips_and_durations) == 1:
@@ -1996,12 +2830,38 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     info = _probe_video_info(source_video)
     source_dur = info["duration"] if info else 60.0
     has_audio = bool(info and info.get("audio"))
+    # Mixed-source plans (multiangle) give each shot its own render_source.
+    # Probe once per unique file and fall back to the primary source.
+    _src_info = {str(source_video): info}
+
+    def _shot_source(shot):
+        src = shot.get("render_source") if isinstance(shot, dict) else None
+        if not isinstance(src, (str, os.PathLike)) or not str(src):
+            src = source_video
+        src = str(src)
+        if src not in _src_info:
+            _src_info[src] = _probe_video_info(src)
+        inf = _src_info.get(src) or {}
+        dur = _safe_float(inf.get("duration"))
+        if dur is None or dur <= 0:
+            dur = source_dur
+        return src, dur, bool(inf.get("audio"))
     progress(f"  source: {source_dur:.1f}s, "
              f"{len(shots)} shots, audio="
              f"{'yes' if has_audio else 'no'}")
+    try:
+        shot_plan["lut_audit"] = audit_luts(cfg, progress)
+    except Exception as exc:
+        progress(f"  [LUT] audit failed: {exc}")
     # critic 無効/0ラウンドでは批評も再レンダリングもしない
     max_rounds = (int(cfg.get("critic_max_rounds", 1))
                   if cfg.get("critic_enabled") else 0)
+    if max_rounds <= 0:
+        shot_plan["critic"] = {
+            "enabled": False, "model": cfg.get("vlm_model"),
+            "evaluated": 0, "changed": 0, "rerender": False,
+            "error": "disabled", "evaluations": {},
+        }
     try:
         _tmp_ctx = tempfile.TemporaryDirectory(
             prefix="montage-", ignore_cleanup_errors=True)
@@ -2021,12 +2881,13 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 workers = min(workers, len(shots))
             with ThreadPoolExecutor(
                     max_workers=workers) as ex:
-                futures = {
-                    ex.submit(
+                futures = {}
+                for i, shot in enumerate(shots):
+                    src, src_dur, src_audio = _shot_source(shot)
+                    futures[ex.submit(
                         _render_one_shot_worker,
-                        shot, i, source_video, cfg, tmp,
-                        fps, source_dur, has_audio): i
-                    for i, shot in enumerate(shots)}
+                        shot, i, src, cfg, tmp,
+                        fps, src_dur, src_audio)] = i
                 for fut in as_completed(futures):
                     try:
                         idx, path, dur_s, ha, err = fut.result()
@@ -2125,9 +2986,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             except Exception as exc:
                 # Ollama停止/批評失敗でも完成動画はそのまま出す
                 progress(f"  [CRITIC] skipped ({exc})")
+                shot_plan["critic"] = {
+                    "enabled": True,
+                    "model": cfg.get("vlm_model"),
+                    "evaluated": 0, "changed": 0, "rerender": False,
+                    "error": f"{type(exc).__name__}: {exc}"[:200],
+                    "evaluations": {},
+                }
                 new_shots, changed = shots, 0
             shots = new_shots
             if changed == 0:
+                if isinstance(shot_plan.get("critic"), dict):
+                    shot_plan["critic"]["rerender"] = False
                 progress("  [CRITIC] no shots boosted")
                 if not _is_same_path(final_path, out_mp4):
                     try:
@@ -2159,6 +3029,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 break
             progress(f"  [CRITIC] {changed} shots boosted, "
                      f"re-rendering...")
+            if isinstance(shot_plan.get("critic"), dict):
+                shot_plan["critic"]["rerendered"] = True
             shot_plan["shots"] = shots
     return final_path
 
@@ -2419,6 +3291,89 @@ def _adapt_for_short_music(audio_file, cfg, progress):
     return cfg, info
 
 
+def _critic_is_unrated(critic):
+    """True when critic was enabled but produced zero shot evaluations."""
+    if not isinstance(critic, dict):
+        return False
+    if not critic.get("enabled", True):
+        return False
+    try:
+        evaluated = int(critic.get("evaluated", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        evaluated = 0
+    err = str(critic.get("error", "") or "")
+    return evaluated <= 0 and err not in ("", "disabled")
+
+
+def _version_output_paths(out_mp4, versions):
+    """Build ``<stem>_replayonly.mp4`` / ``<stem>_multiangle.mp4`` names.
+
+    Existing files are never overwritten: on collision the base stem is
+    auto-numbered (montage -> montage_2) like the UI did for montage.mp4.
+    """
+    p = Path(str(out_mp4))
+    suffix = p.suffix or ".mp4"
+    stem = p.stem or "montage"
+    low = stem.lower()
+    for tail in ("_replayonly", "_multiangle"):
+        if low.endswith(tail):
+            stem = stem[:-len(tail)] or "montage"
+            break
+    versions = [v for v in (versions or [])
+                if isinstance(v, str) and v]
+    if not versions:
+        return {}
+
+    def _targets(candidate):
+        return {v: p.with_name(f"{candidate}_{v}{suffix}")
+                for v in versions}
+
+    candidate = stem
+    if any(t.exists() for t in _targets(candidate).values()):
+        m = re.search(r"_(\d+)$", stem)
+        if m:
+            base = stem[:m.start()] or "montage"
+            n = int(m.group(1)) + 1
+        else:
+            base = stem
+            n = 2
+        while n < 10000:
+            candidate = f"{base}_{n}"
+            if not any(t.exists() for t in _targets(candidate).values()):
+                break
+            n += 1
+    return {v: str(t) for v, t in _targets(candidate).items()}
+
+
+def _log_critic_summary(version_tag, critic, cfg, progress):
+    if not isinstance(critic, dict):
+        return False
+    tag = f"[{version_tag}] " if version_tag else ""
+    model = critic.get("model") or cfg.get("vlm_model")
+    progress(
+        f"  {tag}[CRITIC] model={model}, "
+        f"evaluated={critic.get('evaluated', 0)}, "
+        f"boosted={critic.get('changed', 0)}, "
+        f"rerender={bool(critic.get('rerender'))}, "
+        f"error={critic.get('error', '')}")
+    for _sid, _ev in (critic.get("evaluations") or {}).items():
+        if not isinstance(_ev, dict):
+            continue
+        progress(
+            f"  {tag}[CRITIC] {_sid}: vivid={_ev.get('vividness')}, "
+            f"color={_ev.get('color_harmony')}, "
+            f"motion={_ev.get('motion_energy')}, "
+            f"avg={_ev.get('score_average')}, "
+            f"decision={_ev.get('decision', '')}")
+    if _critic_is_unrated(critic):
+        progress(
+            f"  {tag}[CRITIC] WARN 未評価 (evaluated=0) のため"
+            f"完了扱いにしません: error={critic.get('error')} "
+            f"reason={critic.get('reason', '')}")
+        return True
+    return False
+
+
 def one_click_pipeline(replay_path=None, recording_path=None,
                        audio_file=None, out_mp4=None,
                        config=None, progress=None,
@@ -2434,23 +3389,119 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         except (OSError, ValueError):
             return False
 
+    def _is_dir(p):
+        if not p or not isinstance(p, (str, os.PathLike)):
+            return False
+        try:
+            return Path(p).is_dir()
+        except (OSError, ValueError):
+            return False
+
     if not _is_file(audio_file):
         raise FileNotFoundError(
             f"Music file not found: {audio_file}")
     audio_file = str(audio_file)
-    source_video = recording_path or replay_path
-    if not _is_file(source_video):
-        raise FileNotFoundError(
-            "Neither recording nor replay file exists")
-    source_video = str(source_video)
+    replayonly = bool(cfg.get("replayonly_mode"))
+    # Recording input: a folder or an mp4 inside a folder both read the
+    # whole DOR folder (JSON + clips + full recording).  A folder input is
+    # resolved to its full recording so downstream rendering has a real
+    # video path; the folder metadata is still re-read in apply_kill_mapping.
+    rec_ok = False
+    rec_video = None
+    rec_resolve_reason = ""
+    if recording_path:
+        if _is_dir(recording_path):
+            try:
+                _resolved, _ctx = _killscene.resolve_recording_input(
+                    str(recording_path))
+            except Exception as _exc:
+                _resolved, _ctx = None, None
+                rec_resolve_reason = (
+                    f"DORフォルダーの読み込みに失敗: "
+                    f"{type(_exc).__name__}: {_exc}")
+            if _resolved and _is_file(_resolved) \
+                    and _looks_like_video(_resolved):
+                rec_ok = True
+                rec_video = str(_resolved)
+                _ctx = _ctx if isinstance(_ctx, dict) else {}
+                progress(
+                    f"  [DOR] フォルダー全体を読み込み: {recording_path} "
+                    f"-> フル録画 {Path(rec_video).name} "
+                    f"(kind={_ctx.get('kind')}, "
+                    f"clips={len(_ctx.get('clips') or {})}, "
+                    f"events={len(_ctx.get('events') or [])})")
+            else:
+                rec_resolve_reason = (
+                    "録画フォルダーに描画可能な動画がありません: "
+                    f"{recording_path}")
+                progress(f"  [WARN] {rec_resolve_reason}")
+        elif _is_file(recording_path) and _looks_like_video(recording_path):
+            rec_ok = True
+            rec_video = str(recording_path)
+    rep_ok = _is_file(replay_path) and _looks_like_video(replay_path)
     if isinstance(replay_path, (str, os.PathLike)):
         replay_path = str(replay_path)
     else:
         replay_path = None
+    if replayonly:
+        # Pure 3D-replay mode: a recording is never used, and a .rofl is
+        # events-only (not a renderable replay video).
+        if not rep_ok:
+            raise ValueError(
+                "replayonly は3Dリプレイ動画のみ使用できます。"
+                "録画は使用しません。3Dリプレイの動画(.mp4等)を"
+                "指定してください（.roflはイベント抽出専用）。")
+        source_video = str(replay_path)
+    elif rec_ok:
+        source_video = str(rec_video)
+    elif rep_ok:
+        source_video = str(replay_path)
+    elif _is_file(recording_path):
+        source_video = str(recording_path)
+    elif _is_file(replay_path):
+        source_video = str(replay_path)
+    else:
+        raise FileNotFoundError(
+            "Neither a recording video nor a replay video exists "
+            "(.rofl is events-only)")
+    # Which versions can be produced from the available materials?
+    legacy_single = (not rec_ok and not rep_ok)
+    versions = []
+    skipped_versions = {}
+    if not legacy_single:
+        if replayonly:
+            versions = ["replayonly"]
+            skipped_versions["multiangle"] = (
+                "replayonly_mode=True のため multiangle 版は生成しません")
+        else:
+            if rep_ok:
+                versions.append("replayonly")
+            else:
+                skipped_versions["replayonly"] = (
+                    "3Dリプレイ動画 (.mp4等) が指定されていないため、"
+                    "リプレイだけ版は作成できません"
+                    "（.rofl はイベント抽出専用です）")
+            if rec_ok:
+                versions.append("multiangle")
+            else:
+                _why = rec_resolve_reason or (
+                    "録画素材 (mp4 または DOR フォルダー) が"
+                    "指定されていない")
+                skipped_versions["multiangle"] = (
+                    f"録画素材がないため録画＆リプレイ版は作成できません: "
+                    f"{_why}")
     if not out_mp4 or not isinstance(out_mp4, (str, os.PathLike)):
         out_mp4 = str(Path.cwd() / "montage.mp4")
         progress(f"  [WARN] 出力先未指定のため {out_mp4} に保存")
     out_mp4 = str(out_mp4)
+    version_paths = (_version_output_paths(out_mp4, versions)
+                     if versions else {})
+    for _vreason in skipped_versions.values():
+        progress(f"  [WARN] [twoview] {_vreason}")
+    if versions:
+        progress(
+            "  [TWOVIEW] 生成版: "
+            + ", ".join(f"{v}={version_paths.get(v)}" for v in versions))
     if not shutil.which(FFMPEG):
         progress(
             "  [WARN] ffmpeg が PATH に見つかりません。"
@@ -2485,20 +3536,81 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"{', cache' if analysis.get('cache_hit') else ''})")
     t1 = time.monotonic()
     progress("Extracting replay events...")
+    replay_diag = {}
+    _scan_last_pct = [-1.0]
+
+    def _ev_log(msg):
+        text = "" if msg is None else str(msg)
+        if text.strip():
+            progress("  " + text)
+
+    def _ev_progress(pct, cur, length, kill_count):
+        p = _safe_float(pct)
+        if p is None:
+            return
+        if p >= 100.0 or p - _scan_last_pct[0] >= 10.0:
+            _scan_last_pct[0] = p
+            progress(
+                f"  replay scan: {p:.0f}% "
+                f"({_safe_float(cur, 0.0):.0f}/"
+                f"{_safe_float(length, 0.0):.0f}s, "
+                f"kills={_safe_int(kill_count, 0)})")
+
     try:
-        events = extract_replay_events(replay_path)
+        events = extract_replay_events(
+            replay_path, diagnostics=replay_diag,
+            progress=_ev_progress, log=_ev_log)
     except Exception as exc:
-        progress(f"  [WARN] replay parse failed: {exc}")
+        progress(f"  [WARN] replay parse failed: "
+                 f"{type(exc).__name__}: {exc}")
+        replay_diag["reason"] = (
+            f"replay parse failed: {type(exc).__name__}: {exc}")
         events = []
     if not isinstance(events, list):
         events = []
     events = [e for e in events if isinstance(e, dict)]
     timings["replay_parse"] = round(
         time.monotonic() - t1, 2)
+    if not isinstance(replay_diag, dict):
+        replay_diag = {}
+    _kills_now = [e for e in events if e.get("type") == "kill"]
+    if not _kills_now and rec_ok and not replayonly:
+        # Recording-only / DOR folder input: TotalEvents.json has the kill
+        # times (ChampionKill/EventTime) even when no .rofl replay is open.
+        try:
+            _ctx_ev = _killscene.load_dor_context(str(recording_path))
+            _dor_kills = (_ctx_ev.get("events")
+                          if isinstance(_ctx_ev, dict) else None)
+            if _dor_kills:
+                events = _finalize_extraction_events(_dor_kills, [], [])
+                replay_diag["source"] = "dor_json_total_events_auto"
+                replay_diag["reason"] = None
+                replay_diag["complete"] = True
+                replay_diag["kills"] = len(_dor_kills)
+                progress(
+                    f"  [EVENTS] 録画フォルダの DOR TotalEvents.json から "
+                    f"{len(_dor_kills)} kills を取得")
+        except Exception as _exc:
+            progress(f"  [WARN] DOR TotalEvents 読み込み失敗: {_exc}")
+    if replay_diag.get("source"):
+        progress(f"  events source: {replay_diag.get('source')} "
+                 f"(complete={bool(replay_diag.get('complete'))})")
+    for warning in replay_diag.get("warnings") or []:
+        if warning:
+            progress(f"  [EVENTS] {warning}")
+    _ev_reason = replay_diag.get("reason")
+    if _ev_reason:
+        progress(f"  [WARN] {_ev_reason}")
     kills = [e for e in events if e.get("type") == "kill"]
     skills = [e for e in kills if e.get("skillshot")]
     progress(f"  {len(kills)} kills, "
              f"{len(skills)} skillshots")
+    if not kills:
+        if not _ev_reason:
+            progress("  [WARN] キルイベントを取得できませんでした"
+                     "（理由不明）。リプレイが再生中か確認してください")
+        progress("  [WARN] キル0件のため、音楽ビートのみで"
+                 "1ショットのフォールバックになります")
     t1 = time.monotonic()
     progress("Selecting music segment...")
     segment = select_music_segment(
@@ -2515,6 +3627,11 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     t1 = time.monotonic()
     progress("Planning shots...")
     shot_plan = plan_shots(events, segment, cfg)
+    if isinstance(shot_plan, dict):
+        shot_plan["sources"] = {
+            "recording": str(recording_path) if rec_ok else None,
+            "replay": str(replay_path) if rep_ok else None,
+        }
     timings["planning"] = round(
         time.monotonic() - t1, 2)
     if shot_plan.get("shots"):
@@ -2526,74 +3643,231 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             f"  {len(shot_plan['shots'])} shots "
             f"(shot_dur={shot_dur}s, "
             f"from {len(kills)} kills)")
-    progress(
-        f"  [CFG] ai_director={cfg.get('ai_director')}, "
-        f"env={os.environ.get('MONTAGE_AI_DIRECTOR', '1')}, "
-        f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3:4b')}")
-    t1 = time.monotonic()
-    progress("AI director judgment...")
-    _rule_music = shot_plan.get("music")
-    try:
-        from .ai_director import apply_ai_director
-        _ai_plan = apply_ai_director(shot_plan, cfg, progress)
-        _ai_shots = (_ai_plan.get("shots")
-                     if isinstance(_ai_plan, dict) else None)
-        if isinstance(_ai_shots, list) and _ai_shots and all(
-                isinstance(sh, dict) for sh in _ai_shots):
-            shot_plan = _ai_plan
-            # AI側が music を落とすとBGMが0.1秒に切れるため復元
-            if not isinstance(shot_plan.get("music"), dict) \
-                    or not shot_plan.get("music"):
-                shot_plan["music"] = _rule_music
+    # One generation produces BOTH versions when materials allow:
+    #   replayonly = pure 3D replay (never touches the recording)
+    #   multiangle = recording intro/transition + 3D replay kills/skills/finale
+    # Each version gets its own AI director, camera solve, render and critic.
+    if legacy_single:
+        run_specs = [(None, out_mp4, cfg)]
+    else:
+        run_specs = [(v, version_paths[v], copy.deepcopy(cfg))
+                     for v in versions]
+        for _vn, _vp, _vc in run_specs:
+            _vc["replayonly_mode"] = (_vn == "replayonly")
+    _default_ai_model = (os.environ.get("MONTAGE_AI_MODEL", "").strip()
+                         or "qwen3:4b")
+    outputs = {}
+    version_results = {}
+    version_errors = {}
+    successful_plans = {}
+    for version_name, target_path, vcfg in run_specs:
+        label = version_name or "single"
+        tag = f"[{version_name}] " if version_name else ""
+        progress(f"  [TWOVIEW] ===== {version_name or 'single'} 版を生成 =====")
+        vplan = copy.deepcopy(shot_plan) if isinstance(shot_plan, dict) \
+            else {}
+        v_timings = {}
+        if version_name == "replayonly":
+            # Purity: the recording is not even referenced in the plan.
+            vplan["sources"] = {
+                "recording": None,
+                "replay": str(replay_path) if rep_ok else None,
+            }
+            v_source = str(replay_path) if rep_ok else source_video
+        elif version_name == "multiangle":
+            vplan["sources"] = {
+                "recording": str(rec_video) if rec_ok else None,
+                "replay": str(replay_path) if rep_ok else None,
+            }
+            v_source = str(rec_video) if rec_ok else source_video
         else:
-            progress("  [WARN] AI director returned no plan, "
-                     "keeping rule-based plan")
-    except Exception as exc:
-        # Ollama停止/モデル欠如でもルールベースで続行する
-        progress(f"  [WARN] AI director skipped: "
-                 f"{type(exc).__name__}: {exc}")
-    timings["ai_director"] = round(
-        time.monotonic() - t1, 2)
-    ai_info = shot_plan.get("ai_director")
-    if not isinstance(ai_info, dict):
-        ai_info = {}
-    progress(
-        f"  [AI] final: enabled={ai_info.get('enabled')}, "
-        f"model={ai_info.get('model')}, "
-        f"applied={ai_info.get('applied_fields', 0)}, "
-        f"error={ai_info.get('error', '')}")
-    t1 = time.monotonic()
-    progress("Solving camera keyframes...")
-    try:
-        _cam_plan = solve_camera_for_shots(shot_plan, cfg)
-        if isinstance(_cam_plan, dict):
-            shot_plan = _cam_plan
-    except Exception as exc:
-        progress(f"  [WARN] camera solve skipped: {exc}")
-    timings["camera_solve"] = round(
-        time.monotonic() - t1, 2)
-    if on_plan is not None:
+            if not isinstance(vplan.get("sources"), dict):
+                vplan["sources"] = {"recording": None, "replay": None}
+            v_source = source_video
         try:
-            on_plan(shot_plan)
-        except Exception:
-            pass
-    t1 = time.monotonic()
-    progress("Rendering final MP4...")
-    final = render_final_mp4(
-        shot_plan, source_video, audio_file,
-        out_mp4, cfg, progress)
-    timings["render"] = round(
-        time.monotonic() - t1, 2)
+            # Map match-time kills to the actual recording source BEFORE the
+            # AI director/camera solve so replacements are seen consistently.
+            if version_name == "replayonly" or (
+                    legacy_single and replayonly):
+                vplan["kill_mapping"] = {
+                    "mode": "replayonly", "reason": "replayonly",
+                    "mapped": [], "replacements": [], "warnings": [],
+                }
+            elif version_name == "multiangle" and rec_ok and \
+                    isinstance(vplan, dict):
+                progress(f"  {tag}[MAPPING] 録画素材のキル位置を対応付け...")
+                vplan, _mapping_diag = apply_kill_mapping(
+                    vplan, v_source, vcfg, events=events,
+                    progress=progress, replay_present=rep_ok)
+            else:
+                if isinstance(vplan, dict):
+                    vplan["kill_mapping"] = {
+                        "mode": "replayonly" if replayonly else "skipped",
+                        "reason": ("replayonly" if replayonly
+                                   else "recording not used"),
+                        "mapped": [], "replacements": [], "warnings": [],
+                    }
+            progress(
+                f"  {tag}[CFG] ai_director={vcfg.get('ai_director')}, "
+                f"env={os.environ.get('MONTAGE_AI_DIRECTOR', '1')}, "
+                f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3:4b')}")
+            t1 = time.monotonic()
+            progress(f"  {tag}AI director judgment...")
+            _rule_music = vplan.get("music")
+            try:
+                from .ai_director import apply_ai_director
+                _ai_plan = apply_ai_director(vplan, vcfg, progress)
+                _ai_shots = (_ai_plan.get("shots")
+                             if isinstance(_ai_plan, dict) else None)
+                if isinstance(_ai_shots, list) and _ai_shots and all(
+                        isinstance(sh, dict) for sh in _ai_shots):
+                    vplan = _ai_plan
+                    # AI側が music を落とすとBGMが0.1秒に切れるため復元
+                    if not isinstance(vplan.get("music"), dict) \
+                            or not vplan.get("music"):
+                        vplan["music"] = _rule_music
+                else:
+                    progress(f"  {tag}[WARN] AI director returned no plan, "
+                             "keeping rule-based plan")
+            except Exception as exc:
+                # Ollama停止/モデル欠如でもルールベースで続行する
+                # (決して ornith 等の別モデルへ黙ってフォールバックしない)
+                progress(f"  {tag}[WARN] AI director skipped: "
+                         f"{type(exc).__name__}: {exc}")
+            v_timings["ai_director"] = round(
+                time.monotonic() - t1, 2)
+            ai_info = vplan.get("ai_director")
+            if not isinstance(ai_info, dict):
+                ai_info = {}
+            ai_model = ai_info.get("model") or _default_ai_model
+            progress(
+                f"  {tag}[AI] final: enabled={ai_info.get('enabled')}, "
+                f"model={ai_model}, "
+                f"applied={ai_info.get('applied_fields', 0)}, "
+                f"error={ai_info.get('error', '')}")
+            t1 = time.monotonic()
+            progress(f"  {tag}Solving camera keyframes...")
+            try:
+                _cam_plan = solve_camera_for_shots(vplan, vcfg)
+                if isinstance(_cam_plan, dict):
+                    vplan = _cam_plan
+            except Exception as exc:
+                progress(f"  {tag}[WARN] camera solve skipped: {exc}")
+            v_timings["camera_solve"] = round(
+                time.monotonic() - t1, 2)
+            t1 = time.monotonic()
+            progress(f"  {tag}Assigning render sources...")
+            # replayonly: 3D replay only.  multiangle: recording + replay,
+            # with recording original framing and replay-only resize.
+            vplan, render_diag = assign_render_sources(
+                vplan, v_source, vcfg, progress)
+            v_timings["source_assign"] = round(
+                time.monotonic() - t1, 2)
+            _final_shots = (vplan.get("shots")
+                            if isinstance(vplan, dict) else None)
+            _dups = _killscene.detect_duplicate_intervals(
+                _final_shots if isinstance(_final_shots, list) else [])
+            if _dups:
+                _lines = [
+                    f"{d.get('a')} と {d.get('b')}: "
+                    f"overlap={d.get('overlap')}s ({d.get('source')})"
+                    for d in _dups[:5]]
+                progress(f"  {tag}[ERROR] 同一区間の重複ショットを検出: "
+                         + " / ".join(_lines))
+                raise RuntimeError(
+                    "同一区間の重複ショットを検出したため出力を中止しました: "
+                    + " / ".join(_lines))
+            if on_plan is not None:
+                try:
+                    on_plan(vplan)
+                except Exception:
+                    pass
+            t1 = time.monotonic()
+            progress(f"  {tag}Rendering final MP4 -> {target_path}")
+            final = render_final_mp4(
+                vplan, v_source, audio_file,
+                target_path, vcfg, progress)
+            v_timings["render"] = round(
+                time.monotonic() - t1, 2)
+            _critic = vplan.get("critic")
+            _unrated = _log_critic_summary(
+                version_name or "", _critic, vcfg, progress)
+            _critic_model = (
+                _critic.get("model") if isinstance(_critic, dict)
+                else None) or vcfg.get("vlm_model")
+            if isinstance(_critic, dict) and not _critic.get("model"):
+                _critic = dict(_critic)
+                _critic["model"] = _critic_model
+            _critic_complete = bool(
+                isinstance(_critic, dict)
+                and not _unrated
+                and _critic.get("enabled", True) is not False
+                and _safe_int(_critic.get("evaluated"), 0) > 0)
+            v_timings["total"] = round(time.monotonic() - t0, 2)
+            timings.update(v_timings)
+            outputs[label] = final
+            successful_plans[label] = vplan
+            version_results[label] = {
+                "version": version_name or "single",
+                "output": final,
+                "shots": vplan.get("shots") or [],
+                "ai_director": vplan.get("ai_director"),
+                "ai_model": ai_model,
+                "critic": _critic,
+                "critic_model": _critic_model,
+                "critic_unrated": bool(_unrated),
+                "critic_complete": _critic_complete,
+                "render_sources": render_diag,
+                "kill_mapping": vplan.get("kill_mapping"),
+                "lut_audit": vplan.get("lut_audit"),
+                "timings": v_timings,
+            }
+        except Exception as exc:
+            _msg = f"{type(exc).__name__}: {exc}"
+            version_errors[label] = _msg
+            progress(f"  {tag}[ERROR] {label} 版の生成に失敗: {_msg}")
+            if legacy_single or len(run_specs) <= 1:
+                raise
+            continue
+    if not outputs:
+        _details = "; ".join(
+            f"{k}: {v}" for k, v in version_errors.items()) or "unknown"
+        raise RuntimeError(
+            f"全バージョンの生成に失敗しました: {_details}")
+    _prefer = ("multiangle", "replayonly", "single")
+    _chosen_label = next(
+        (k for k in _prefer if k in successful_plans),
+        next(iter(successful_plans)))
+    _chosen_plan = successful_plans[_chosen_label]
+    _chosen_res = version_results[_chosen_label]
+    _main_output = outputs[_chosen_label]
+    for _label, _msg in version_errors.items():
+        progress(f"  [WARN] [twoview] {_label} 版は失敗: {_msg}")
+    if versions:
+        progress(
+            "  [TWOVIEW] 出力: "
+            + ", ".join(f"{k}={v}" for k, v in outputs.items()))
     timings["total"] = round(
         time.monotonic() - t0, 2)
     progress(f"  Timings: {timings}")
     return {
-        "output": final,
-        "shots": shot_plan.get("shots") or [],
-        "music": shot_plan.get("music") or {},
+        "output": _main_output,
+        "outputs": outputs,
+        "versions": version_results,
+        "skipped_versions": skipped_versions,
+        "errors": version_errors,
+        "critic_unrated": bool(_chosen_res.get("critic_unrated")),
+        "critic_complete": bool(_chosen_res.get("critic_complete")),
+        "shots": _chosen_plan.get("shots") or [],
+        "music": _chosen_plan.get("music") or {},
         "analysis": analysis,
         "events": events,
-        "ai_director": shot_plan.get("ai_director"),
+        "replay_events": replay_diag,
+        "ai_director": _chosen_plan.get("ai_director"),
+        "critic": _chosen_plan.get("critic"),
+        "render_sources": _chosen_res.get("render_sources"),
+        "kill_mapping": _chosen_plan.get("kill_mapping"),
+        "lut_audit": _chosen_plan.get("lut_audit"),
         "adaptation": adapt_info,
         "timings": timings,
     }

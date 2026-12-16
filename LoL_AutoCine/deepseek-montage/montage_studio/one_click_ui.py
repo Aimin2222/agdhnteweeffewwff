@@ -243,15 +243,29 @@ def _ask_yes_no(parent, title, text):
     return exec_fn() == QMessageBox.Yes
 
 
+_DOR_MARKER_FILES = ("ClipEvents.json", "ReplayOffsets.json",
+                     "TotalEvents.json", "matchDetail.json")
+
+
+def _is_dor_folder(path):
+    try:
+        p = Path(path)
+        return p.is_dir() and any(
+            (p / name).is_file() for name in _DOR_MARKER_FILES)
+    except (OSError, ValueError):
+        return False
+
+
 class FileSlot(QLabel):
     fileChanged = Signal(str)
 
-    def __init__(self, label, filters, placeholder):
+    def __init__(self, label, filters, placeholder, allow_dir=False):
         super().__init__(placeholder)
         self._path = ""
         self._filters = filters
         self._placeholder = placeholder
         self._label = label
+        self._allow_dir = bool(allow_dir)
         self.manual = False
         self.setObjectName("fileDisplay")
         self.setAlignment(Qt.AlignCenter)
@@ -290,8 +304,9 @@ class FileSlot(QLabel):
                 event.ignore()
                 return
             for path in _local_paths(event):
-                # フォルダーや消えたファイルを掴まない。
-                if _is_file(path):
+                # 消えたファイルを掴まない。録画欄だけは DOR フォルダー
+                # （フォルダー全体を読む）も受け付ける。
+                if _is_file(path) or (self._allow_dir and _is_dir(path)):
                     self._set(path)
                     event.acceptProposedAction()
                     return
@@ -315,6 +330,15 @@ class FileSlot(QLabel):
         if not path:
             return
         path = str(path)
+        if self._allow_dir:
+            try:
+                p = Path(path)
+                if p.is_dir():
+                    note = note or "フォルダー全体を読み込み"
+                elif _is_dor_folder(p.parent):
+                    note = note or "親DORフォルダー全体を読み込み"
+            except (OSError, ValueError):
+                pass
         self._path = path
         self.manual = manual
         suffix = f"（{note}）" if note else ""
@@ -329,6 +353,17 @@ class FileSlot(QLabel):
 
     def path(self):
         return self._path
+
+    def _clear(self):
+        """自動検出パスを空に戻す。手動選択の保護は呼び出し側で行う。"""
+        self._path = ""
+        self.manual = False
+        self.setText(self._placeholder)
+        self.setToolTip("")
+        self.setProperty("filled", "false")
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.fileChanged.emit("")
 
 
 class DirSlot(FileSlot):
@@ -503,6 +538,7 @@ class SimpleWindow(QMainWindow):
         self._worker = None
         self._checker = None
         self._replay_worker = None
+        self._replay_basis = None
         self._detecting_replay = False
         self._ai_checking = False
         self._ai_check_seq = 0
@@ -547,7 +583,8 @@ class SimpleWindow(QMainWindow):
         self.recording_slot = FileSlot(
             "録画",
             "Video (*.mp4 *.mov *.mkv);;All Files (*)",
-            "🎬 録画 (.mp4) をドロップ（任意）")
+            "🎬 録画 (.mp4) または DOR フォルダーをドロップ（任意）",
+            allow_dir=True)
         self.recording_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.recording_slot)
         self.save_slot = DirSlot()
@@ -648,11 +685,33 @@ class SimpleWindow(QMainWindow):
                         "（再生中なら自動検出）")
                 return
             rofl = result.get("rofl_path")
+            basis = result.get("basis")
             if rofl and _is_file(rofl):
-                if rofl != self.replay_slot.path():
+                if basis == "lcu_game_id":
+                    note = "再生中を自動検出（gameId一致）"
+                elif basis == "latest_rofl":
+                    note = "最新候補・要確認（再生中試合と未照合）"
+                else:
+                    note = "再生中を自動検出"
+                if (rofl != self.replay_slot.path()
+                        or self._replay_basis != basis):
                     self.replay_slot._set(
-                        rofl, manual=False, note="再生中を自動検出")
+                        rofl, manual=False, note=note)
+                    self._replay_basis = basis
                     self._update_state()
+            elif basis == "game_id_no_match":
+                # 再生中だが gameId に一致する .rofl が無い。別試合を
+                # 掴まないよう、自動検出で残っている古いパスはクリアする
+                # (手動選択は冒頭の manual ガードと下の manual 条件で保護)。
+                self._replay_basis = None
+                if (self.replay_slot.path()
+                        and not self.replay_slot.manual):
+                    self.replay_slot._clear()
+                    self._update_state()
+                if not self.replay_slot.path():
+                    self.replay_slot.setText(
+                        "🎮 リプレイ再生中だが一致する .rofl が"
+                        "見つかりません。ドロップしてください")
             elif not rofl and not self.replay_slot.path():
                 self.replay_slot.setText(
                     "🎮 リプレイ再生中（.rofl が見つかりません。"
@@ -809,8 +868,17 @@ class SimpleWindow(QMainWindow):
             return
         # 選択後に移動・削除されたファイルを先に知らせる
         # (パイプライン側の英語エラーより分かりやすく)。
-        missing = [p for p in (music, replay, recording)
-                   if p and not _is_file(p)]
+        missing = []
+        for _slot_name, p in (("music", music), ("replay", replay),
+                              ("recording", recording)):
+            if not p:
+                continue
+            if _is_file(p):
+                continue
+            # 録画欄のフォルダー（DORフォルダー）はフォルダーのまま有効。
+            if _slot_name == "recording" and _is_dir(p):
+                continue
+            missing.append(p)
         if missing:
             _show_message(
                 self, QMessageBox.Warning, "ファイルが見つかりません",
@@ -839,12 +907,15 @@ class SimpleWindow(QMainWindow):
                 f"{save_value or Path(music).parent}\n"
                 f"{type(exc).__name__}: {exc}")
             return
-        output_path = save_dir / "montage.mp4"
+        # 2バージョン出力 (_replayonly / _multiangle) のどちらかでも
+        # 既存ならベース名を自動連番にして上書きを避ける。
+        stem = "montage"
         n = 2
-        while output_path.exists():
-            output_path = save_dir / f"montage_{n}.mp4"
+        while any((save_dir / f"{stem}_{ver}.mp4").exists()
+                  for ver in ("replayonly", "multiangle")):
+            stem = f"montage_{n}"
             n += 1
-        output = str(output_path)
+        output = str(save_dir / f"{stem}.mp4")
         config = {
             "replayonly_mode":
                 self.replayonly_check.isChecked(),
@@ -896,6 +967,19 @@ class SimpleWindow(QMainWindow):
         self.generate_btn.setText("▶ 生成する")
         self._update_state()
 
+    @staticmethod
+    def _critic_unrated(critic):
+        if not isinstance(critic, dict):
+            return False
+        try:
+            evaluated = int(critic.get("evaluated", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            evaluated = 0
+        return (bool(critic.get("enabled", True))
+                and evaluated <= 0
+                and str(critic.get("error", "") or "") not in (
+                    "", "disabled"))
+
     def _on_finished(self, result):
         self._is_generating = False
         try:
@@ -903,27 +987,176 @@ class SimpleWindow(QMainWindow):
                 return
             if not isinstance(result, dict):
                 result = {}
-            self._finish_ui("✅ 完了")
-            ai = result.get("ai_director")
-            if not isinstance(ai, dict):
-                ai = {}
+            versions = result.get("versions")
+            if not isinstance(versions, dict) or not versions:
+                versions = {"single": {
+                    "version": "single",
+                    "output": result.get("output"),
+                    "ai_director": result.get("ai_director"),
+                    "critic": result.get("critic"),
+                    "render_sources": result.get("render_sources"),
+                    "kill_mapping": result.get("kill_mapping"),
+                }}
+            errors = result.get("errors")
+            if not isinstance(errors, dict):
+                errors = {}
+            skipped = result.get("skipped_versions")
+            if not isinstance(skipped, dict):
+                skipped = {}
+            any_unrated = False
+            for _vn, _vi in versions.items():
+                if not isinstance(_vi, dict):
+                    continue
+                if _vi.get("critic_unrated") or self._critic_unrated(
+                        _vi.get("critic")):
+                    any_unrated = True
+            if any_unrated:
+                phase_text = "完了（VLM critic 未評価）"
+            elif errors:
+                phase_text = "⚠ 一部のみ完了"
+            else:
+                phase_text = "✅ 完了"
+            self._finish_ui(phase_text)
             timings = result.get("timings")
             if not isinstance(timings, dict):
                 timings = {}
             self._append_log("")
-            self._append_log(f"✅ 完了: {result.get('output')}")
-            if ai.get("enabled"):
+            for _sn, _sr in skipped.items():
                 self._append_log(
-                    f"🤖 AI: {ai.get('model')} "
+                    f"⚠ 未生成 [{_sn}]: {_sr}")
+            for _en, _er in errors.items():
+                self._append_log(f"❌ 失敗 [{_en}]: {_er}")
+            for vname, vinfo in versions.items():
+                if not isinstance(vinfo, dict):
+                    continue
+                output = vinfo.get("output") or (
+                    result.get("output") if vname == "single" else None)
+                ai = vinfo.get("ai_director")
+                if not isinstance(ai, dict):
+                    ai = result.get("ai_director") \
+                        if vname == "single" else {}
+                if not isinstance(ai, dict):
+                    ai = {}
+                critic = vinfo.get("critic")
+                if not isinstance(critic, dict) and vname == "single":
+                    critic = result.get("critic")
+                ai_model = (vinfo.get("ai_model") or ai.get("model")
+                            or "qwen3:4b")
+                critic_model = (
+                    vinfo.get("critic_model")
+                    or (critic.get("model") if isinstance(critic, dict)
+                        else None)
+                    or "qwen3-vl:4b")
+                if self._critic_unrated(critic) or vinfo.get(
+                        "critic_unrated"):
+                    self._append_log(
+                        f"⚠ [{vname}] VLM critic 未評価のため要確認: "
+                        f"error={(critic or {}).get('error')} "
+                        f"reason={(critic or {}).get('reason', '')}")
+                self._append_log(f"✅ 完了 [{vname}]: {output}")
+                self._append_log(
+                    f"🤖 [{vname}] AI: {ai_model} "
+                    f"enabled={bool(ai.get('enabled'))} "
                     f"({ai.get('applied_fields', 0)} fields)")
+                if isinstance(critic, dict):
+                    self._append_log(
+                        f"🎬 [{vname}] VLM critic: {critic_model} "
+                        f"evaluated={critic.get('evaluated', 0)} "
+                        f"boosted={critic.get('changed', 0)} "
+                        f"re-render="
+                        f"{'yes' if critic.get('rerender') else 'no'}"
+                        + (f" error={critic.get('error')}"
+                           if critic.get("error") else ""))
+                    for sid, ev in (
+                            critic.get("evaluations") or {}).items():
+                        if not isinstance(ev, dict):
+                            continue
+                        self._append_log(
+                            f"   {sid}: vivid={ev.get('vividness')} "
+                            f"color={ev.get('color_harmony')} "
+                            f"motion={ev.get('motion_energy')} "
+                            f"avg={ev.get('score_average')} "
+                            f"{ev.get('decision', '')}")
+                sources = vinfo.get("render_sources")
+                if not isinstance(sources, dict):
+                    sources = result.get("render_sources") \
+                        if vname == "single" else None
+                if isinstance(sources, dict):
+                    self._append_log(
+                        f"🎥 [{vname}] sources: mode={sources.get('mode')} "
+                        f"recording={sources.get('recording_used')} "
+                        f"replay={sources.get('replay_used')} "
+                        f"rec_original="
+                        f"{sources.get('recording_original_size')}")
+                mapping = vinfo.get("kill_mapping")
+                if not isinstance(mapping, dict):
+                    mapping = result.get("kill_mapping") \
+                        if vname == "single" else None
+                if isinstance(mapping, dict) and mapping.get("mapped"):
+                    self._append_log(
+                        f"🎯 [{vname}] kill mapping: "
+                        f"mode={mapping.get('mode')} "
+                        f"mapped={len(mapping.get('mapped') or [])}")
+                    for m in (mapping.get("mapped") or [])[:20]:
+                        if not isinstance(m, dict):
+                            continue
+                        self._append_log(
+                            f"   {m.get('shot_id')}: "
+                            f"kill@{m.get('kill_time')}s"
+                            f" -> {m.get('source_name')} "
+                            f"local={m.get('source_anchor')}s "
+                            f"(offset={m.get('source_offset')}s)")
+                    for warn in (mapping.get("warnings") or [])[:5]:
+                        self._append_log(f"   [MAPPING] {warn}")
             self._append_log(
                 f"⏱ 合計 {timings.get('total', '?')}s")
             # 閉じる確認ダイアログ表示中 (ネストしたイベントループ)
             # に完了モーダルを重ねない。結果はログに残っている。
             if not self._close_prompt_open:
-                _show_message(
-                    self, QMessageBox.Information, "完了",
-                    f"書き出し完了:\n{result.get('output')}")
+                out_lines = []
+                for vname, vinfo in versions.items():
+                    if not isinstance(vinfo, dict):
+                        continue
+                    out_lines.append(
+                        f"[{vname}] {vinfo.get('output')}")
+                if skipped:
+                    out_lines.append("")
+                    out_lines.append("未生成:")
+                    for _sn, _sr in skipped.items():
+                        out_lines.append(f"  [{_sn}] {_sr}")
+                if errors:
+                    out_lines.append("")
+                    out_lines.append("失敗:")
+                    for _en, _er in errors.items():
+                        out_lines.append(f"  [{_en}] {_er}")
+                if any_unrated:
+                    unrated_lines = []
+                    for _vn, _vi in versions.items():
+                        if not isinstance(_vi, dict):
+                            continue
+                        _c = _vi.get("critic")
+                        if isinstance(_c, dict) and (
+                                self._critic_unrated(_c)
+                                or _vi.get("critic_unrated")):
+                            unrated_lines.append(
+                                f"[{_vn}] error={_c.get('error')} "
+                                f"{_c.get('reason', '')}")
+                    _show_message(
+                        self, QMessageBox.Warning,
+                        "完了（VLM critic 未評価）",
+                        "書き出しは完了しましたが、VLM critic の評価が"
+                        "0件の版があります。\n理由: "
+                        + " / ".join(unrated_lines)
+                        + "\n\n" + "\n".join(out_lines))
+                elif errors:
+                    _show_message(
+                        self, QMessageBox.Warning, "一部のみ完了",
+                        "一部の版のみ書き出しました。\n"
+                        + "\n".join(out_lines))
+                else:
+                    _show_message(
+                        self, QMessageBox.Information, "完了",
+                        "書き出し完了:\n" + "\n".join(out_lines))
         except Exception:
             traceback.print_exc()
             try:

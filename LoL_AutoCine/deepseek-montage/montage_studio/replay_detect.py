@@ -22,6 +22,14 @@ from pathlib import Path
 
 REPLAY_API_BASE = "https://127.0.0.1:2999"
 
+# .rofl の直下保存先として追加で見るフォルダー。
+# E:\lol の実物は .rofl が直下にあり、サブフォルダー (DOR / montage / pdf 等)
+# には .rofl が無い。深い再帰は 3 秒ポーリングを重くし、montage 出力側の
+# コピー品を掴む危険もあるため、ここでは直下のみを対象にする。
+_EXTRA_REPLAY_DIRS = (
+    r"E:\lol",
+)
+
 _COMMON_LOL_DIRS = (
     r"C:\Riot Games\League of Legends",
     r"D:\Riot Games\League of Legends",
@@ -69,30 +77,37 @@ def playback_length(playback):
 
 
 def _replays_dir_candidates():
-    """Replays フォルダーの候補 (通常 / OneDrive リダイレクト)。
+    """Replays フォルダーの候補 (通常 / OneDrive / E:\\lol / 環境変数)。
 
     Windows の「ドキュメント」は OneDrive 配下へ移動されている
     ことが多く、その場合は ~/Documents 側に実体が無い。
+    MONTAGE_REPLAY_DIRS は os.pathsep 区切りで追加フォルダーを指定できる
+    (相対パス・存在しないパスは安全に無視する)。
     """
     candidates = []
     seen = set()
+
+    def add_path(path):
+        try:
+            if not path.is_absolute():
+                # 環境変数が相対パスだと cwd 次第で別フォルダーを
+                # 指すため候補にしない。
+                return
+            key = os.path.normcase(os.path.normpath(str(path)))
+        except (OSError, ValueError):
+            return
+        if key not in seen:
+            seen.add(key)
+            candidates.append(path)
 
     def add(base):
         if not base:
             return
         try:
-            path = (Path(base) / "Documents"
-                    / "League of Legends" / "Replays")
-            if not path.is_absolute():
-                # 環境変数が相対パスだと cwd 次第で別フォルダーを
-                # 指すため候補にしない。
-                return
+            add_path(Path(base) / "Documents"
+                     / "League of Legends" / "Replays")
         except (OSError, ValueError):
             return
-        key = str(path).lower()
-        if key not in seen:
-            seen.add(key)
-            candidates.append(path)
 
     try:
         add(os.path.expanduser("~"))
@@ -101,6 +116,24 @@ def _replays_dir_candidates():
     add(os.environ.get("USERPROFILE"))
     for var in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
         add(os.environ.get(var))
+    for extra in _EXTRA_REPLAY_DIRS:
+        try:
+            add_path(Path(os.path.expandvars(extra)))
+        except (OSError, ValueError):
+            continue
+    try:
+        raw = os.environ.get("MONTAGE_REPLAY_DIRS", "")
+    except Exception:
+        raw = ""
+    for part in raw.split(os.pathsep):
+        text = part.strip().strip('"').strip()
+        if not text:
+            continue
+        try:
+            text = os.path.expandvars(os.path.expanduser(text))
+            add_path(Path(text))
+        except (OSError, ValueError):
+            continue
     return candidates
 
 
@@ -138,7 +171,11 @@ def list_recent_replays():
                 mtime = path.stat().st_mtime
             except (OSError, ValueError):
                 continue
-            key = str(path).lower()
+            try:
+                key = os.path.normcase(
+                    os.path.normpath(os.path.abspath(str(path))))
+            except (OSError, ValueError):
+                continue
             if key not in found or mtime > found[key][0]:
                 found[key] = (mtime, path)
     return [path for _mtime, path in
@@ -290,8 +327,21 @@ def _valid_game_id(game_id):
     return None
 
 
+def _path_mtime(path):
+    try:
+        return path.stat().st_mtime
+    except (OSError, ValueError):
+        return None
+
+
 def match_rofl(recent, game_id):
-    """(rofl_path, basis) を返す。gameId 一致が無ければ最新を候補に。"""
+    """(rofl_path, basis) を返す。
+
+    gameId が取れている場合は一致する .rofl だけを返し、無ければ
+    (None, "game_id_no_match")。別試合の最新ファイルへは落とさない。
+    gameId が取れない場合だけ、全フォルダー統合の最新候補を返す。
+    複数フォルダーに同じ gameId があれば更新日時の新しい方を優先する。
+    """
     paths = []
     for entry in recent or []:
         if entry is None:
@@ -300,6 +350,16 @@ def match_rofl(recent, game_id):
             paths.append(Path(entry))
         except (TypeError, ValueError):
             continue
+    if paths:
+        # 呼び出し側の順序に依存せず、更新日時が新しいものを優先する
+        # (stat 不能な合成パスは元の順序を維持する)。
+        indexed = list(enumerate(paths))
+        indexed.sort(
+            key=lambda item: (
+                _path_mtime(item[1])
+                if _path_mtime(item[1]) is not None else -1.0),
+            reverse=True)
+        paths = [path for _idx, path in indexed]
     game_id = _valid_game_id(game_id)
     if game_id:
         suffix = str(game_id)
@@ -314,6 +374,7 @@ def match_rofl(recent, game_id):
         for path in paths:
             if path.stem.endswith(suffix):
                 return str(path), "lcu_game_id"
+        return None, "game_id_no_match"
     if paths:
         return str(paths[0]), "latest_rofl"
     return None, None
@@ -323,9 +384,9 @@ def detect_current_replay(playback=None, recent=None, game_id=None):
     """再生中リプレイを検出する。
 
     Returns {running, rofl_path, basis, length}。basis は
-    "lcu_game_id" / "latest_rofl" / None。引数はテスト注入用で、
-    省略時は実 API / 実フォルダを見る。再生中でなければ
-    rofl_path は返さない（古い候補を勝手に掴まない）。
+    "lcu_game_id" / "latest_rofl" / "game_id_no_match" / None。
+    引数はテスト注入用で、省略時は実 API / 実フォルダを見る。
+    再生中でなければ rofl_path は返さない（古い候補を勝手に掴まない）。
     """
     if playback is None:
         playback = _https_json(f"{REPLAY_API_BASE}/replay/playback")
@@ -340,9 +401,7 @@ def detect_current_replay(playback=None, recent=None, game_id=None):
             recent = list_recent_replays()
         except Exception:
             recent = []
-    if game_id is None and recent:
-        # 候補が無ければ gameId を取っても照合できないので、
-        # lockfile 読み込みと LCU 通信を省略する。
+    if game_id is None:
         try:
             game_id = current_game_id()
         except Exception:

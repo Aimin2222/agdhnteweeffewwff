@@ -10,6 +10,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+try:
+    from .model_gate import MODEL_LOCK
+except ImportError:  # direct script execution / partial vendoring
+    import threading
+    MODEL_LOCK = threading.RLock()
+
+
 def _env_int(name, default, lo, hi):
     """Int env var that can never crash import (bad/empty value)
     and is clamped so urlopen never gets a non-positive timeout."""
@@ -86,15 +93,19 @@ _STYLE_TO_PRESET = {
 JANETTO_STYLE_DOC = """\
 # 参考スタイル（この説明を「janetto風」として実装する）
 - カットは1〜3秒でビートに同期、速いテンポ
-- 2.35:1シネマバー、ヴィネット、フィルムグレイン
-- カメラは2.5度/秒以下のゆっくりした回り込み・寄り
-- キル瞬間: 明るさフラッシュ + 色収差 + ズームパンチ
-- スキルショット: 彩度1.5倍 + 金色オーバーレイ + 0.42xスロー
-  + 金色「SKILLSHOT」テキスト
-- マルチキル: 2対象を収めるスイープ + 「2 KILL」大テキスト
+- 2.35:1シネマバー。文字・フィルムグレイン・暗いビネット・色収差は使わない
+- カメラは2.5度/秒以下のゆっくりした回り込み・寄り、距離フロア950
+- キル瞬間: 滑らかなガウス包絡のフラッシュ + ブルーム + 控えめなズームパンチ
+  （between()のステップ点滅や定数CAは禁止）
+- スキル/スキン: ハイライトのブルーム/VFXグロー + 彩度・コントラスト強調
+  + 滑らかなフラッシュ + 制御されたシェイク。文字は出さない
+- マルチキル: 2対象を収めるスイープ。キル文字は出さない
 - フィナーレ: スロー + 俯瞰 + 最大ズーム + 暖色LUT
-- スピードランプ: 移動1.35x → キル0.5x → 余韻1.0x
+- スピードランプ: 移動1.20〜1.35x → キル0.55〜0.65x → 余韻1.0x
+  （0.50未満の極端なスローは使わない）
 - LUT: warm(金)/greencut(緑橙)/sun(明るい水色)
+- 却下済み: キル文字/SKILLSHOT文字、フィルムグレイン、between()点滅、
+  定数CA、過剰なshake、mpdecimate、チーズSFX、スマートカット
 """
 
 
@@ -114,6 +125,9 @@ def _cache_dir():
     return p
 
 
+CACHE_VERSION = 2
+
+
 def _cache_key(shot_plan):
     if isinstance(shot_plan, dict):
         # Exclude our own previous result: including it made
@@ -121,11 +135,12 @@ def _cache_key(shot_plan):
         shot_plan = {k: v for k, v in shot_plan.items()
                      if k != "ai_director"}
     try:
-        payload = json.dumps(shot_plan, sort_keys=True,
-                             ensure_ascii=False, default=str)
+        payload = json.dumps(
+            {"cache_version": CACHE_VERSION, "plan": shot_plan},
+            sort_keys=True, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         # Circular refs / exotic keys: cache simply misses.
-        payload = repr(type(shot_plan))
+        payload = repr((CACHE_VERSION, type(shot_plan)))
     return hashlib.sha256(
         payload.encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -210,16 +225,35 @@ def _build_prompt(shot_plan):
         "",
         "# ショット一覧",
     ]
+    raw_curve = music.get("energy_curve") or []
+    sorted_anchors = sorted(
+        _finite(s.get("anchor_time"), 0.0) for s in shots
+        if isinstance(s, dict))
     for s in shots[:500]:
         if not isinstance(s, dict):
             continue
+        anchor = _finite(s.get("anchor_time"), 0.0)
+        prev_anchors = [a for a in sorted_anchors if a < anchor - 1e-6]
+        gap = (anchor - prev_anchors[-1]) if prev_anchors else 0.0
+        out_start = _finite(s.get("output_start"), 0.0)
+        out_end = _finite(s.get("output_end"), out_start)
+        if isinstance(raw_curve, (list, tuple)) and raw_curve and mux_dur > 0:
+            n = len(raw_curve)
+            i0 = max(0, min(n - 1, int(out_start / mux_dur * n)))
+            i1 = max(i0 + 1, min(n, int(out_end / mux_dur * n) + 1))
+            seg = [_finite(v, 0.5) for v in raw_curve[i0:i1]]
+            shot_energy = round(sum(seg) / max(1, len(seg)), 2)
+        else:
+            shot_energy = 0.5
         lines.append(
             f"- {str(s.get('shot_id', '?'))[:64]}: "
-            f"kill@{_finite(s.get('anchor_time'), 0.0):.2f}s, "
+            f"kill@{anchor:.2f}s, "
+            f"gap_from_prev_kill={gap:.2f}s, "
+            f"music_energy={shot_energy:.2f}, "
             f"skillshot={bool(s.get('skillshot'))}, "
             f"multi_kill={max(1, min(99, int(_finite(s.get('multi_kill_count'), 1))))}, "
             f"finale={bool(s.get('is_finale'))}, "
-            f"duration={_finite(s.get('output_end'), 0.0) - _finite(s.get('output_start'), 0.0):.1f}s")
+            f"duration={out_end - out_start:.1f}s")
     lines += [
         "",
         "# カメラプリセット",
@@ -237,14 +271,10 @@ def _build_prompt(shot_plan):
         '      "camera_distance_mult": 1.0,',
         '      "punch_strength": 0.10,',
         '      "transition_in": "fade|fadeblack|wipeleft",',
-        '      "speed_ramp_slow": 0.55,',
-        '      "text": "",',
-        '      "rgbashift": 8,',
-        '      "vignette": "PI/5",',
-        '      "grain": 3,',
+        '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
-        '      "bloom_opacity": 0.22,',
-        '      "shake": 1.0,',
+        '      "bloom_opacity": 0.24,',
+        '      "shake": 0.8,',
         '      "flash_brightness": 0.45,',
         '      "reason": "日本語で理由"',
         '    }',
@@ -252,25 +282,29 @@ def _build_prompt(shot_plan):
         "}",
         "",
         "# 判断基準",
-        "- opening=quiet寄り、finale=hot必須",
+        "- opening は medium を基本（静かな場面でも quiet 固定にしない）、"
+        "finale=hot必須",
+        "- 全ショットを quiet にしない。音楽エネルギーが高い/キル間隔が短い/"
+        "マルチキルは hot または medium、quiet は本当に静かな遷移だけに使う",
         "- skillshotはlut=sun、punch強め(0.14-0.20)、"
-        "camera_preset=close_quarter または push_in",
-        "- multi_kill(>=2)はtext='2 KILL'など表示、"
-        "camera_preset=orbit_left または orbit_right",
+        "camera_preset=close_quarter または push_in、"
+        "bloom_opacity=0.24-0.34でスキル/スキンVFXの色と光を強める",
+        "- multi_kill(>=2)はcamera_preset=orbit_left または orbit_right、"
+        "文字は絶対に生成しない",
         "- finaleはcamera_preset=high_crane または pull_back",
         "- 静かな区間はspeed_ramp_slow=0.65-0.80、"
         "camera_preset=wide_establish または orbit_right",
-        "- クライマックス付近はspeed_ramp_slow=0.40-0.55",
+        "- クライマックス付近はspeed_ramp_slow=0.55-0.65",
         "- transition_in: finale前はfadeblack、通常はfade",
         "- punch_strengthは0.06-0.22の範囲",
-        "- camera_distance_mult: 0.85=寄り、1.0=標準、1.15=引き",
-        "- rgbashift: 0=なし、4-12=控えめ、12-20=派手",
-        "- vignette: 'PI/5'=標準、'PI/4'=強め、'PI/6'=弱め",
-        "- grain: 0=なし、3=標準、5=強め",
-        "- bloom_opacity: 0.10-0.30（スキンVFXが光るチャンプは0.25以上）",
-        "- shake: 0.0-1.5（キル時の振動。マルチ/フィナーレは1.3以上）",
-        "- flash_brightness: 0.30-0.65",
+        "- camera_distance_mult: 0.85=寄り、1.0=標準、1.15=引き"
+        "（カメラ速度2.5度/秒以下・距離フロア950はルール側で必ず守る）",
+        "- bloom_opacity: 0.10-0.34（スキル/スキンVFXが光るショットは0.24以上）",
+        "- shake: 0.0-1.5（キル時の滑らかな減衰振動。過剰にしない）",
+        "- flash_brightness: 0.30-0.55",
         "- skillshot_color: 物理=gold/orange、魔法=violet/cyan、炎=red",
+        "- 文字(text)、色収差(rgbashift)、ビネット(vignette)、"
+        "フィルムグレイン(grain)は禁止。出力JSONに含めない",
     ]
     return "\n".join(l for l in lines if l)
 
@@ -299,14 +333,21 @@ def _post_ollama(payload, url, timeout):
     return json.loads(response)
 
 
-def _ask_ollama(prompt, model, url, timeout):
+def _ollama_payload(prompt, model):
+    """Build the one-shot qwen3:4b request.
+
+    keep_alive=0 makes Ollama unload the model as soon as the response is
+    complete.  The GTX 1070 Ti has 8GB, so the director must not stay
+    resident while the renderer and then qwen3-vl:4b run.  think=false is
+    mandatory for qwen3 models (otherwise the JSON answer can be empty).
+    """
     model = str(model or AI_MODEL)
-    url = str(url or OLLAMA_URL).rstrip("/")
     payload = {
         "model": model,
         "prompt": prompt,
         "stream": False,
         "format": "json",
+        "keep_alive": 0,
         # num_ctx: the default 4096 truncates the prompt +
         # per-shot JSON on multi-shot plans, which surfaced
         # as unparseable JSON and a silent rule fallback.
@@ -315,13 +356,24 @@ def _ask_ollama(prompt, model, url, timeout):
     }
     if "qwen3" in model.lower():
         payload["think"] = False
-    try:
-        return _post_ollama(payload, url, timeout)
-    except urllib.error.HTTPError as e:
-        if e.code == 400 and "think" in payload:
-            payload.pop("think", None)
+    return payload
+
+
+def _ask_ollama(prompt, model, url, timeout):
+    model = str(model or AI_MODEL)
+    url = str(url or OLLAMA_URL).rstrip("/")
+    payload = _ollama_payload(prompt, model)
+    # All local model calls share one lock.  The pipeline is sequential
+    # already, but this also protects direct/parallel callers from asking
+    # Ollama to load qwen3:4b and qwen3-vl:4b at the same time.
+    with MODEL_LOCK:
+        try:
             return _post_ollama(payload, url, timeout)
-        raise
+        except urllib.error.HTTPError as e:
+            if e.code == 400 and "think" in payload:
+                payload.pop("think", None)
+                return _post_ollama(payload, url, timeout)
+            raise
 
 
 def _validate_and_apply(shot_plan, ai_result):
@@ -341,6 +393,7 @@ def _validate_and_apply(shot_plan, ai_result):
              if isinstance(row, dict)
              and isinstance(row.get("shot_id"), (str, int))}
     applied, skipped = 0, 0
+    banned_fields = set()
     plan_shots = shot_plan.get("shots")
     for shot in (plan_shots if isinstance(plan_shots, list)
                  else []):
@@ -387,7 +440,7 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         slow = ai.get("speed_ramp_slow")
         if _is_number(slow):
-            slow = max(0.35, min(0.85, slow))
+            slow = max(0.50, min(0.85, slow))
             ramp = shot.get("speed_ramp")
             if not isinstance(ramp, dict):
                 ramp = {}
@@ -399,22 +452,11 @@ def _validate_and_apply(shot_plan, ai_result):
             if len(segs) >= 2 and isinstance(segs[1], dict):
                 segs[1]["speed"] = round(slow, 3)
                 applied += 1
-        txt = ai.get("text")
-        if isinstance(txt, str) and txt.strip():
-            shot["ai_text"] = txt.strip()[:16]
-            applied += 1
-        ca = ai.get("rgbashift")
-        if _is_number(ca):
-            shot["ai_rgbashift"] = int(max(0, min(20, ca)))
-            applied += 1
-        vg = ai.get("vignette")
-        if vg in VALID_VIGNETTES:
-            shot["ai_vignette"] = vg
-            applied += 1
-        gr = ai.get("grain")
-        if _is_number(gr):
-            shot["ai_grain"] = int(max(0, min(8, gr)))
-            applied += 1
+        # Banned effects are ignored even when an old prompt/cache or a
+        # creative model still emits them.  They must never reach render.
+        banned_fields.update(
+            key for key in ("text", "rgbashift", "vignette", "grain")
+            if key in ai)
         sc = ai.get("skillshot_color")
         if sc in VALID_SS_COLORS:
             shot["ai_skillshot_color"] = sc
@@ -426,12 +468,12 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         sh = ai.get("shake")
         if _is_number(sh):
-            shot["ai_shake"] = round(max(0.0, min(2.0, sh)), 2)
+            shot["ai_shake"] = round(max(0.0, min(1.5, sh)), 2)
             applied += 1
         fb = ai.get("flash_brightness")
         if _is_number(fb):
             shot["ai_flash_brightness"] = round(
-                max(0.30, min(0.65, fb)), 3)
+                max(0.30, min(0.55, fb)), 3)
             applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
@@ -439,6 +481,15 @@ def _validate_and_apply(shot_plan, ai_result):
                 reasons = []
                 shot["ai_reasons"] = reasons
             reasons.append(str(ai["reason"])[:200])
+    # 全ショット quiet の偏りを防ぐ（旧キャッシュ/古いモデル対策の床）。
+    quiet_fixed = 0
+    known_shots = [s for s in (plan_shots if isinstance(plan_shots, list)
+                               else [])
+                   if isinstance(s, dict)]
+    tiers = [s.get("ai_tier") for s in known_shots if "ai_tier" in s]
+    if tiers and all(t == "quiet" for t in tiers):
+        known_shots[0]["ai_tier"] = "medium"
+        quiet_fixed = 1
     mood = ai_result.get("mood")
     shot_plan["ai_director"] = {
         "enabled": True,
@@ -446,6 +497,8 @@ def _validate_and_apply(shot_plan, ai_result):
         "mood": mood[:64] if isinstance(mood, str) else None,
         "applied_fields": applied,
         "skipped_shots": skipped,
+        "banned_fields_ignored": sorted(banned_fields),
+        "quiet_all_fixed": quiet_fixed,
     }
     return shot_plan
 
@@ -489,6 +542,7 @@ def apply_ai_director(shot_plan, cfg, progress=print):
                  f"using rules")
         shot_plan["ai_director"] = {
             "enabled": False,
+            "model": AI_MODEL,
             "error": f"{type(exc).__name__}: {exc}"[:200],
         }
         return shot_plan
