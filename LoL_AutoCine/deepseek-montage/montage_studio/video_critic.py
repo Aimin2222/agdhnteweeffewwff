@@ -139,8 +139,8 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
             # を生成し、num_predict 600 では思考で食い切って content
             # 空になる。JSON schema 指定だと思考が短くなり暖機
             # 15-21秒で正常JSONが返った。ctx4096/predict1600。
-            "options": {"temperature": 0.2, "num_ctx": 4096,
-                        "num_predict": 1600}}
+            "options": {"temperature": 0.2, "num_ctx": 8192,
+                        "num_predict": 2400}}
     low = str(model).lower()
     think_ok = "qwen3" in low or "qwen2.5-vl" in low
     schema = {

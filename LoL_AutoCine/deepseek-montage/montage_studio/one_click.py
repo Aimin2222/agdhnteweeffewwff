@@ -457,7 +457,7 @@ DEFAULT_CONFIG = {
     # 待ち、timeout 時は従来どおり即中止して完成扱いにする。
     "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 120),
     "use_janetto_refs": True,
-    "ref_frames_per_shot": 3,
+    "ref_frames_per_shot": 1,  # fix102c: 3 refs -> VLM empty
 }
 
 
