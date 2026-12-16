@@ -428,7 +428,7 @@ def _ollama_payload(prompt, model):
         # num_ctx: the default 4096 truncates the prompt +
         # per-shot JSON on multi-shot plans, which surfaced
         # as unparseable JSON and a silent rule fallback.
-        "options": {"temperature": 0.3, "num_predict": 2048,
+        "options": {"temperature": 0.3, "num_predict": 2600,
                     "num_ctx": 8192},
     }
     if "qwen3" in model.lower():
@@ -888,8 +888,10 @@ def build_master_prompt(analysis, kills, cfg):
         f"- 全長: {total:.1f}秒, BPM: "
         f"{_finite(analysis.get('bpm'), 120.0):.0f}",
         f"- 使う区間の長さ: {lo:.0f}〜{hi:.0f}秒の範囲で決める",
-        f"- 1ショット約{shot_s:.1f}秒。区間長÷{shot_s:.1f}個の"
-        "キルを順番に選ぶ（最後がフィナーレ）",
+        f"- 1ショット約{shot_s:.1f}秒。kill_orderは"
+        f"{max(1, int(lo // shot_s))}〜"
+        f"{min(len(kills), max(1, int(hi // shot_s)))}個選ぶ"
+        "（最後がフィナーレ）。区間長とキル数が合わない計画は不可",
         f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
         f"- 解析要約: {summarize_music_analysis(analysis)}",
         "- まず音楽を解釈すること（構成、クライマックス/ドロップ"
@@ -936,8 +938,7 @@ def build_master_prompt(analysis, kills, cfg):
         ' "kill_on": "downbeat|beat|free",'
         ' "transition_in": "fade|fadeblack|wipeleft",'
         ' "transition_seconds": 0.15,'
-        ' "source": "recording|replay|auto",'
-        ' "reason": "理由"}],',
+        ' "source": "recording|replay|auto"}],',
         '  "output_plan": {"fade_in_seconds": 0.5,'
         ' "fade_out_seconds": 1.0, "bgm_volume": 0.55,'
         ' "game_volume": 0.90, "beat_pulse": 0.5,'
@@ -961,8 +962,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "contrast": 1.08,',
         '      "bloom_opacity": 0.24,',
         '      "shake": 0.8,',
-        '      "flash_brightness": 0.45,',
-        '      "reason": "日本語で理由"',
+        '      "flash_brightness": 0.45',
         '    }',
         '  ],',
         '  "reason": "全体の構成理由を日本語で"',
@@ -1155,13 +1155,29 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 f"\n\n# 訂正\n前回のkill_orderは範囲外が多く"
                 f"使えませんでした。番号は0〜{len(kills) - 1}の"
                 f"範囲内で、{expected}個前後選んでください。")
-            result = _ask_ollama(retry_prompt, AI_MODEL,
-                                 OLLAMA_URL, AI_TIMEOUT)
-            plan = validate_master_plan(result, analysis, kills, cfg)
-            if plan and len(plan["kill_order"]) < max(
+            first_plan, first_result = plan, result
+            try:
+                result = _ask_ollama(retry_prompt, AI_MODEL,
+                                     OLLAMA_URL, AI_TIMEOUT)
+                plan = validate_master_plan(
+                    result, analysis, kills, cfg)
+            except Exception as exc:
+                # fix101実測: retry JSON truncated.  A usable
+                # first plan (>=3 kills) beats rule fallback.
+                progress(f"  [AI-MASTER] retry failed ({exc})")
+                plan = None
+            if not plan or len(plan["kill_order"]) < max(
                     2, expected - 1):
-                progress("  [AI-MASTER] still unusable, using rules")
-                return None
+                if len(first_plan["kill_order"]) >= 3:
+                    progress("  [AI-MASTER] keeping first AI plan "
+                             f"({first_plan['kill_order']})")
+                    plan, result = first_plan, first_result
+                elif plan and len(plan["kill_order"]) >= 3:
+                    pass
+                else:
+                    progress("  [AI-MASTER] still unusable, "
+                             "using rules")
+                    return None
         if not plan:
             progress("  [AI-MASTER] unusable plan, using rules")
             return None
@@ -1174,10 +1190,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "music_start/music_durationと"
                 "music_interpretationのclimax_time/drop_time、"
                 "reasonの時刻を一致させてください。")
-            result2 = _ask_ollama(retry_prompt, AI_MODEL,
-                                  OLLAMA_URL, AI_TIMEOUT)
-            plan2 = validate_master_plan(
-                result2, analysis, kills, cfg)
+            try:
+                result2 = _ask_ollama(retry_prompt, AI_MODEL,
+                                      OLLAMA_URL, AI_TIMEOUT)
+                plan2 = validate_master_plan(
+                    result2, analysis, kills, cfg)
+            except Exception as exc:
+                progress(f"  [AI-EDIT] retry failed ({exc}), "
+                         "keeping first plan")
+                plan2 = None
+                if isinstance(plan.get("music_interpretation"), dict):
+                    plan["music_interpretation"]["mismatch"] = mismatch
             if plan2 and not _music_mismatch(plan2):
                 plan, result = plan2, result2
             elif plan2:
