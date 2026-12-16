@@ -1143,7 +1143,14 @@ def solve_camera_for_shots(shot_plan, cfg):
             dist_mult=_clamp(
                 shot.get("ai_camera_distance_mult"),
                 0.1, 10.0, 1.0),
-            is_first_shot=is_first_shot)
+            is_first_shot=is_first_shot,
+            yaw_offset_deg=_clamp(
+                shot.get("ai_camera_yaw_offset_deg"),
+                -30.0, 30.0, 0.0),
+            pitch_deg=(shot.get("ai_camera_pitch_deg")
+                       if isinstance(
+                           shot.get("ai_camera_pitch_deg"),
+                           (int, float)) else None))
         keys = apply_rate_limits(keys)
         if not isinstance(keys, (list, tuple)) or not keys:
             raise ValueError("preset keys empty")
@@ -1197,6 +1204,13 @@ def solve_camera_for_shots(shot_plan, cfg):
                 usage[chosen] = usage.get(chosen, 0) + 1
                 preset_sequence.append(chosen)
                 preset_count += 1
+                _safe_print(
+                    f"  [CAM-AI] {shot.get('shot_id')}: "
+                    f"preset={chosen}({chosen_source}) "
+                    f"yaw_off={shot.get('ai_camera_yaw_offset_deg')} "
+                    f"pitch={shot.get('ai_camera_pitch_deg')} "
+                    f"dist_mult={shot.get('ai_camera_distance_mult')} "
+                    f"track={shot.get('ai_camera_track_target') or 'midpoint'}")
                 applied = True
                 break
             except Exception as exc:
@@ -3507,10 +3521,14 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
                         if isinstance(e, dict) and e.get("killer")), "")
         key = (round(float(shot.get("start") or 0), 3), round(float(shot.get("end") or 0), 3),
                str((shot.get("camera") or {}).get("preset") or ""),
-               _killer, "fix97-track-hud")
+               _killer, "fix98-ai-camera",
+               shot.get("ai_camera_yaw_offset_deg"),
+               shot.get("ai_camera_pitch_deg"),
+               shot.get("ai_camera_distance_mult"),
+               shot.get("ai_camera_track_target"))
         clip = _FILM_CACHE.get(key)
         if not clip or not Path(clip).is_file():
-            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix97.webm", progress)
+            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix98.webm", progress)
             _FILM_CACHE[key] = clip
         else:
             progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")

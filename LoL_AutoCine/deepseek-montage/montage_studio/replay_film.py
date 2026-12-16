@@ -133,8 +133,14 @@ def _hide_hud(progress=print):
         if not wrong:
             progress("  [HUD] HUD・体力バーを全部隠しました（読み戻し確認済み）")
             return saved
-    progress(f"  [HUD] 非表示の読み戻しが不一致です: {wrong}")
-    return saved
+    # fix98: HUD hide is mandatory (Aimin).  Filming with the HUD
+    # in frame is the defect being fixed, so fail visibly instead
+    # of silently producing HUD footage; saved rides the exception
+    # so the caller can still restore.
+    err = ReplayFilmError(
+        f"HUDを消せませんでした（まだ表示中: {wrong}）。撮影を中止します")
+    err.saved_hud = saved
+    raise err
 
 def _restore_hud(saved, progress=print):
     if not saved:
@@ -299,20 +305,39 @@ def _interp_track(track, t):
     u = 0.0 if t1 <= t0 else (t - t0) / (t1 - t0)
     return tuple(a + (b - a) * u for a, b in zip(p0, p1))
 
-def blend_focus_track(killer_track, victim_track, kill_time):
-    """Focus = protagonist, blended toward victim near the kill.
+def blend_focus_track(killer_track, victim_track, kill_time,
+                      mode="midpoint"):
+    """Focus track by AI-chosen tracking target (fix98).
 
-    Diagnostics 2026-12-15: victim focus_weight 0.35-0.46 at the
-    kill, 1 victim track/shot.  Gaussian weight peaking at 0.42.
+    midpoint (default): protagonist blended toward victim near
+    the kill (diagnostics 2026-12-15 focus_weight 0.35-0.46,
+    Gaussian peak 0.42).  protagonist: killer only.  victim:
+    victim primary, blended toward killer near the kill so both
+    stay in frame at the moment that matters.
     """
+    if mode not in ("protagonist", "victim", "midpoint"):
+        mode = "midpoint"
+    if mode == "protagonist" or not victim_track:
+        return list(killer_track)
+    primary, secondary = ((victim_track, killer_track)
+                          if mode == "victim"
+                          else (killer_track, victim_track))
     out = []
-    for t, pos in killer_track:
-        if victim_track and kill_time is not None:
+    for t, pos in primary:
+        if kill_time is not None:
             w = 0.42 * math.exp(-(((t - kill_time) / 1.0) ** 2))
-            v = _interp_track(victim_track, t)
+            v = _interp_track(secondary, t)
             pos = tuple((1.0 - w) * a + w * b
                         for a, b in zip(pos, v))
         out.append((t, pos))
+    # victim track only spans kill-2..+2.5; extend focus coverage
+    # to the whole shot with the killer track outside that window
+    # (clamped interp would freeze the focus at the window edge).
+    if mode == "victim" and killer_track:
+        lo, hi = victim_track[0][0], victim_track[-1][0]
+        out = ([(t, pos) for t, pos in killer_track if t < lo]
+               + out
+               + [(t, pos) for t, pos in killer_track if t > hi])
     return out
 
 def _smooth_points(points, radius=2, passes=2):
@@ -423,7 +448,9 @@ def film_shot(shot, out_path, progress=print, timeout=None):
             progress(f"  [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読み取ります")
             killer_track = sample_trajectory(killer, start, end, progress)
             victim_track = None
-            if victim and kill_time is not None:
+            track_mode = shot.get("ai_camera_track_target") or "midpoint"
+            if victim and kill_time is not None \
+                    and track_mode != "protagonist":
                 try:
                     victim_track = sample_trajectory(
                         victim, max(start, kill_time - 2.0),
@@ -431,8 +458,8 @@ def film_shot(shot, out_path, progress=print, timeout=None):
                 except Exception as exc:
                     progress(f"  [FILM] 被害者（{victim}）の軌道を読めませんでした（{exc}）。主人公中心で撮影します")
             focus_track = blend_focus_track(
-                killer_track, victim_track, kill_time)
-            progress(f"  [FILM] {shot.get('shot_id')} 追従軌道 {len(killer_track)}点"
+                killer_track, victim_track, kill_time, mode=track_mode)
+            progress(f"  [FILM] {shot.get('shot_id')} 追従対象={track_mode} 軌道 {len(killer_track)}点"
                      + (f"＋被害者{len(victim_track)}点（キル前後は2人の中点）"
                         if victim_track else "（主人公中心）"))
         except Exception as exc:
@@ -443,7 +470,11 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     if out.exists():
         out.unlink()
     seq = build_sequence(shot, target, focus_track=focus_track)
-    saved_hud = _hide_hud(progress)
+    try:
+        saved_hud = _hide_hud(progress)
+    except ReplayFilmError as exc:
+        _restore_hud(getattr(exc, "saved_hud", None), progress)
+        raise
     try:
         return _record_sequence(shot, out, seq, start, end, timeout, progress)
     finally:

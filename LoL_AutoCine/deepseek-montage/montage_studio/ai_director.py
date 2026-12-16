@@ -1,4 +1,8 @@
-"""AI director for montage decisions (fix86)."""
+"""AI director for montage decisions (fix86; fix98 AI camera)."""
+# fix98: AI decides per-shot camera preset / yaw angle / pitch /
+# distance / tracking target; program clamps to safe bounds
+# (yaw offset +-30deg, pitch 40-60deg, dist mult 0.75-1.35,
+# angular rate 2.5deg/s, distance floor 950, HUD always hidden).
 from __future__ import annotations
 
 import hashlib
@@ -82,6 +86,7 @@ VALID_TRANSITIONS = ("fade", "fadeblack", "wipeleft",
 VALID_CAMERA_STYLES = ("orbit", "push_in", "pull_out", "crane")
 VALID_VIGNETTES = ("PI/6", "PI/5", "PI/4", "PI/3")
 VALID_SS_COLORS = ("gold", "violet", "cyan", "orange", "red")
+VALID_TRACK_TARGETS = ("protagonist", "victim", "midpoint")
 
 _STYLE_TO_PRESET = {
     "orbit": "orbit_right",
@@ -125,7 +130,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 2
+CACHE_VERSION = 3  # fix98: AI camera fields in prompt
 
 
 def _cache_key(shot_plan):
@@ -188,6 +193,13 @@ def _summarize_energy(curve, buckets=10):
         out.append(round(sum(seg) / max(1, len(seg)), 2)
                    if seg else 0.5)
     return out
+
+
+def _shot_name(shot, field):
+    for ev in shot.get("events") or []:
+        if isinstance(ev, dict) and ev.get(field):
+            return str(ev[field])[:48]
+    return "?"
 
 
 def _build_prompt(shot_plan):
@@ -253,7 +265,9 @@ def _build_prompt(shot_plan):
             f"skillshot={bool(s.get('skillshot'))}, "
             f"multi_kill={max(1, min(99, int(_finite(s.get('multi_kill_count'), 1))))}, "
             f"finale={bool(s.get('is_finale'))}, "
-            f"duration={out_end - out_start:.1f}s")
+            f"duration={out_end - out_start:.1f}s, "
+            f"killer={_shot_name(s, 'killer')}, "
+            f"victim={_shot_name(s, 'victim')}")
     lines += [
         "",
         "# カメラプリセット",
@@ -269,6 +283,9 @@ def _build_prompt(shot_plan):
         '      "lut": "warm|greencut|sun",',
         f'      "camera_preset": "{preset_names}",',
         '      "camera_distance_mult": 1.0,',
+        '      "camera_yaw_offset_deg": 0,',
+        '      "camera_pitch_deg": 45,',
+        '      "camera_track_target": "protagonist|victim|midpoint",',
         '      "punch_strength": 0.10,',
         '      "transition_in": "fade|fadeblack|wipeleft",',
         '      "speed_ramp_slow": 0.60,',
@@ -299,6 +316,17 @@ def _build_prompt(shot_plan):
         "- punch_strengthは0.06-0.22の範囲",
         "- camera_distance_mult: 0.85=寄り、1.0=標準、1.15=引き"
         "（カメラ速度2.5度/秒以下・距離フロア950はルール側で必ず守る）",
+        "- 撮影カメラはあなたがショットごとに決める: camera_preset、"
+        "camera_yaw_offset_deg（被写体まわりの角度 -30〜30、"
+        "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角40〜60、"
+        "低い迫力=40、俯瞰=55前後）、camera_distance_mult、"
+        "camera_track_target（追従対象: protagonist=主人公中心、"
+        "victim=被害者中心、midpoint=キル前後は2人の中点）",
+        "- 追従対象の目安: 通常キル=midpoint、スキルショットで"
+        "主人公の動きが主役=protagonist、被害者の倒れる瞬間を"
+        "見せたい=victim、マルチキル=midpoint",
+        "- HUDはプログラム側で必ず消すので考慮不要。安全範囲外の"
+        "カメラ値はプログラム側でクランプされる",
         "- bloom_opacity: 0.10-0.34（スキル/スキンVFXが光るショットは0.24以上）",
         "- shake: 0.0-1.5（キル時の滑らかな減衰振動。過剰にしない）",
         "- flash_brightness: 0.30-0.55",
@@ -430,6 +458,20 @@ def _validate_and_apply(shot_plan, ai_result):
         if _is_number(cd):
             shot["ai_camera_distance_mult"] = round(
                 max(0.75, min(1.35, cd)), 3)
+            applied += 1
+        # fix98 AI camera: angle / pitch / tracking target, clamped
+        yaw_off = ai.get("camera_yaw_offset_deg")
+        if _is_number(yaw_off):
+            shot["ai_camera_yaw_offset_deg"] = round(
+                max(-30.0, min(30.0, yaw_off)), 2)
+            applied += 1
+        pitch = ai.get("camera_pitch_deg")
+        if _is_number(pitch):
+            shot["ai_camera_pitch_deg"] = round(
+                max(40.0, min(60.0, pitch)), 2)
+            applied += 1
+        if ai.get("camera_track_target") in VALID_TRACK_TARGETS:
+            shot["ai_camera_track_target"] = ai["camera_track_target"]
             applied += 1
         ps = ai.get("punch_strength")
         if _is_number(ps):

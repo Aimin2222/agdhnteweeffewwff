@@ -113,7 +113,13 @@ def preset_menu_text():
 
 
 def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
-                          dist_mult=1.0, is_first_shot=False):
+                          dist_mult=1.0, is_first_shot=False,
+                          yaw_offset_deg=0.0, pitch_deg=None):
+    # fix98: AI-chosen angle/pitch, clamped to safe bounds here too
+    # (defense in depth; ai_director already clamps).
+    yaw_offset_deg = max(-30.0, min(30.0, _finite(yaw_offset_deg, 0.0)))
+    if pitch_deg is not None:
+        pitch_deg = max(40.0, min(60.0, _finite(pitch_deg, 45.0)))
     if not isinstance(preset_name, str):
         preset_name = DEFAULT_PRESET
     preset = CAMERA_PRESETS.get(preset_name,
@@ -149,8 +155,11 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
             u = max(0.0, min(1.0, (t - kill_rel) / after_dur))
             ease = peak_ease + (1 - peak_ease) * (
                 3 * u * u - 2 * u * u * u)
-        yaw = yaw0 + (yaw1 - yaw0) * ease
+        yaw = yaw0 + (yaw1 - yaw0) * ease + yaw_offset_deg
         pitch = pitch0 + (pitch1 - pitch0) * ease
+        if pitch_deg is not None:
+            # AI pitch is the base angle; preset motion delta kept
+            pitch = max(40.0, min(60.0, pitch_deg + (pitch - pitch0)))
         dist = max(DIST_FLOOR,
                    (dist0 + (dist1 - dist0) * ease) * mult)
         keys.append({
