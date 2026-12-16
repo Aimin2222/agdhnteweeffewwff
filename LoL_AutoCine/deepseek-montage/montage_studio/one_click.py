@@ -434,6 +434,7 @@ DEFAULT_CONFIG = {
     "critic_enabled": True,
     "critic_abort_on_timeout": True,
     "recording_dir": None,
+    "replay_film": True,
     "critic_max_rounds": 1,
     "vlm_model": os.environ.get(
         "MONTAGE_VLM_MODEL", "qwen3-vl:4b"),
@@ -1389,6 +1390,14 @@ def assign_render_sources(shot_plan, source_video, cfg,
         else:
             recording = source_video
     mode = "replayonly" if cfg.get("replayonly_mode") else "multiangle"
+    filmed = [sh for sh in shots if isinstance(sh, dict) and sh.get("filmed_3d")]
+    if mode == "replayonly" and filmed and len(filmed) == len([sh for sh in shots if isinstance(sh, dict)]):
+        diag = {"mode": mode, "recording_used": False, "replay_used": True,
+                "recording_original_size": True, "replay_resized": True,
+                "shot_sources": ["3d"] * len(shots), "filmed_3d": len(filmed)}
+        progress(f"  [REPLAYONLY] Replay API撮影 {len(filmed)} shots (録画不使用)")
+        shot_plan["render_sources"] = diag
+        return shot_plan, diag
     if mode == "replayonly":
         if not replay:
             raise ValueError(
@@ -1415,6 +1424,8 @@ def assign_render_sources(shot_plan, source_video, cfg,
             if not isinstance(shot, dict):
                 kinds.append("recording")
                 continue
+            if shot.get("filmed_3d"):
+                kinds.append("3d"); continue
             use_replay = bool(
                 shot.get("skillshot") or shot.get("multi_kill")
                 or shot.get("is_finale"))
@@ -1447,6 +1458,8 @@ def assign_render_sources(shot_plan, source_video, cfg,
         progress("  [MULTIANGLE] 録画なし: 3Dリプレイのみ")
     elif recording:
         for shot in shots:
+            if isinstance(shot, dict) and shot.get("filmed_3d"):
+                continue
             if isinstance(shot, dict):
                 shot["source_kind"] = "recording"
                 shot["render_source"] = str(
@@ -1455,7 +1468,7 @@ def assign_render_sources(shot_plan, source_video, cfg,
             "mode": mode, "recording_used": True,
             "replay_used": False, "recording_original_size": True,
             "replay_resized": False,
-            "shot_sources": ["recording"] * len(shots),
+            "shot_sources": [("3d" if isinstance(sh, dict) and sh.get("filmed_3d") else "recording") for sh in shots],
         }
         progress("  [MULTIANGLE] 3Dリプレイ動画なし: "
                  "録画のみ（原寸維持）")
@@ -3377,6 +3390,41 @@ def _log_critic_summary(version_tag, critic, cfg, progress):
     return False
 
 
+_FILM_CACHE = {}
+def _film_3d_shots(vplan, version_name, target_path, progress):
+    """Film needed shots; set render_source/source_offset per shot.
+    replayonly: all shots (failure raises, no recording fallback).
+    multiangle: kill/skill/finale shots (failure keeps recording)."""
+    from .replay_film import film_shot
+    shots = vplan.get("shots") or []
+    out_dir = Path(str(target_path)).parent / ".montage_film_cache"
+    filmed = 0
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        need = version_name == "replayonly" or bool(
+            shot.get("skillshot") or shot.get("multi_kill") or shot.get("is_finale"))
+        if not need:
+            continue
+        key = (round(float(shot.get("start") or 0), 3), round(float(shot.get("end") or 0), 3),
+               str((shot.get("camera") or {}).get("preset") or ""))
+        clip = _FILM_CACHE.get(key)
+        if not clip or not Path(clip).is_file():
+            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}.webm", progress)
+            _FILM_CACHE[key] = clip
+        else:
+            progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
+        shot["render_source"] = clip
+        shot["source_kind"] = "3d"
+        shot["source_offset"] = float(shot.get("start") or 0.0)
+        shot["filmed_3d"] = True
+        filmed += 1
+    if version_name == "replayonly" and filmed == 0:
+        raise RuntimeError("3D撮影できたショットがありません")
+    progress(f"  [FILM] {version_name}: {filmed} shots filmed")
+    return filmed
+
+
 def one_click_pipeline(replay_path=None, recording_path=None,
                        recording_dir=None,
                        audio_file=None, out_mp4=None,
@@ -3448,6 +3496,23 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             rec_ok = True
             rec_video = str(recording_path)
     rep_ok = _is_file(replay_path) and _looks_like_video(replay_path)
+    # fix92: .rofl / replay folder is filmable via Replay API (main-app
+    # sequence+game-recording route), not events-only anymore.
+    rofl_path = None
+    film_ok = False
+    if not rep_ok and cfg.get("replay_film", True):
+        try:
+            from .replay_film import resolve_rofl, is_api_alive
+            rofl_path = resolve_rofl(replay_path, progress)
+            if rofl_path:
+                film_ok = is_api_alive()
+                if film_ok:
+                    progress(f"  [FILM] Replay API撮影で3D版を作成: {Path(rofl_path).name}")
+                else:
+                    progress("  [WARN] [FILM] Replay API未起動のため3D撮影不可。LoLでリプレイを開いてから生成してください")
+        except Exception as _exc:
+            progress(f"  [WARN] [FILM] 撮影可否確認失敗: {_exc}")
+    rep_film_ok = bool(rofl_path and film_ok)
     if isinstance(replay_path, (str, os.PathLike)):
         replay_path = str(replay_path)
     else:
@@ -3455,12 +3520,12 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     if replayonly:
         # Pure 3D-replay mode: a recording is never used, and a .rofl is
         # events-only (not a renderable replay video).
-        if not rep_ok:
+        if not rep_ok and not rep_film_ok:
             raise ValueError(
-                "replayonly は3Dリプレイ動画のみ使用できます。"
-                "録画は使用しません。3Dリプレイの動画(.mp4等)を"
-                "指定してください（.roflはイベント抽出専用）。")
-        source_video = str(replay_path)
+                "replayonly は3Dリプレイ映像のみ使用できます。録画は使用しません。"
+                "LoLでリプレイを開いた状態で .rofl / リプレイフォルダーを指定するか、"
+                "3Dリプレイ動画(.mp4等)を指定してください。")
+        source_video = str(replay_path) if rep_ok else str(rofl_path)
     elif rec_ok:
         source_video = str(rec_video)
     elif rep_ok:
@@ -3474,7 +3539,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             "Neither a recording video nor a replay video exists "
             "(.rofl is events-only)")
     # Which versions can be produced from the available materials?
-    legacy_single = (not rec_ok and not rep_ok)
+    legacy_single = (not rec_ok and not rep_ok and not rep_film_ok)
     versions = []
     skipped_versions = {}
     if not legacy_single:
@@ -3483,13 +3548,16 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             skipped_versions["multiangle"] = (
                 "replayonly_mode=True のため multiangle 版は生成しません")
         else:
-            if rep_ok:
+            if rep_ok or rep_film_ok:
                 versions.append("replayonly")
+            elif rofl_path:
+                skipped_versions["replayonly"] = (
+                    "Replay APIが起動していないためリプレイだけ版は作成できません。"
+                    "LoLでリプレイを開いてから生成してください")
             else:
                 skipped_versions["replayonly"] = (
-                    "3Dリプレイ動画 (.mp4等) が指定されていないため、"
-                    "リプレイだけ版は作成できません"
-                    "（.rofl はイベント抽出専用です）")
+                    ".rofl / リプレイフォルダー / 3Dリプレイ動画が指定されていないため、"
+                    "リプレイだけ版は作成できません")
             if rec_ok:
                 versions.append("multiangle")
             else:
@@ -3639,7 +3707,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     if isinstance(shot_plan, dict):
         shot_plan["sources"] = {
             "recording": str(recording_path) if rec_ok else None,
-            "replay": str(replay_path) if rep_ok else None,
+            "replay": str(replay_path) if rep_ok else (str(rofl_path) if rep_film_ok else None),
         }
     timings["planning"] = round(
         time.monotonic() - t1, 2)
@@ -3680,13 +3748,13 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             # Purity: the recording is not even referenced in the plan.
             vplan["sources"] = {
                 "recording": None,
-                "replay": str(replay_path) if rep_ok else None,
+                "replay": str(replay_path) if rep_ok else (str(rofl_path) if rep_film_ok else None),
             }
-            v_source = str(replay_path) if rep_ok else source_video
+            v_source = str(replay_path) if rep_ok else (str(rofl_path) if rep_film_ok else source_video)
         elif version_name == "multiangle":
             vplan["sources"] = {
                 "recording": str(rec_video) if rec_ok else None,
-                "replay": str(replay_path) if rep_ok else None,
+                "replay": str(replay_path) if rep_ok else (str(rofl_path) if rep_film_ok else None),
             }
             v_source = str(rec_video) if rec_ok else source_video
         else:
@@ -3768,6 +3836,15 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             progress(f"  {tag}Assigning render sources...")
             # replayonly: 3D replay only.  multiangle: recording + replay,
             # with recording original framing and replay-only resize.
+            # fix92: film 3D shots from .rofl via Replay API when no
+            # pre-recorded 3D video. Shared cache across versions.
+            if rep_film_ok and not rep_ok and version_name in ("replayonly", "multiangle"):
+                try:
+                    _film_3d_shots(vplan, version_name, target_path, progress)
+                except Exception as _fexc:
+                    progress(f"  {tag}[WARN] [FILM] 撮影失敗: {_fexc}")
+                    if version_name == "replayonly":
+                        raise
             vplan, render_diag = assign_render_sources(
                 vplan, v_source, vcfg, progress)
             v_timings["source_assign"] = round(

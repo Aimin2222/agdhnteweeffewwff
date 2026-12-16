@@ -618,7 +618,8 @@ class SimpleWindow(QMainWindow):
         self.replay_slot = FileSlot(
             "リプレイ",
             "League Replay (*.rofl);;All Files (*)",
-            "🎮 再生中のリプレイを自動検出中…（ドロップも可）")
+            "🎮 再生中のリプレイを自動検出中…（.rofl／フォルダードロップも可）",
+            allow_dir=True)
         self.replay_slot.fileChanged.connect(self._update_state)
         v.addWidget(self.replay_slot)
         self.recording_slot = RecordingDirSlot()
@@ -913,7 +914,7 @@ class SimpleWindow(QMainWindow):
             if _is_file(p):
                 continue
             # 録画欄のフォルダー（DORフォルダー）はフォルダーのまま有効。
-            if _slot_name == "recording" and _is_dir(p):
+            if _slot_name in ("recording", "replay") and _is_dir(p):
                 continue
             missing.append(p)
         if missing:
