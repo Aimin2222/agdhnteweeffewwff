@@ -453,16 +453,27 @@ DEFAULT_CONFIG = {
     "replay_film": True,
     "critic_max_rounds": 1,
     "vlm_model": os.environ.get(
-        "MONTAGE_VLM_MODEL", "qwen3-vl:4b"),
+        "MONTAGE_VLM_MODEL", "qwen3-vl-janetto-v3:latest"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
-    # fix96: 30秒では qwen3-vl:4b のコールドロード+推論に足りず
+    # fix96: 30秒では VLM のコールドロード+推論に足りず
     # 実機で毎回 timeout していた (暖機時実測21秒)。初回だけ長く
     # 待ち、timeout 時は従来どおり即中止して完成扱いにする。
     "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 120),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 1,  # fix102c: 3 refs -> VLM empty
 }
+
+
+def _configured_ai_model():
+    """Actual director model name (env override respected, new default)."""
+    try:
+        from .ai_director import AI_MODEL as _m
+    except Exception:
+        _m = ""
+    return (str(_m or "").strip()
+            or os.environ.get("MONTAGE_AI_MODEL", "").strip()
+            or "qwen3-janetto-text-v2:latest")
 
 
 def _duration_steps(lo, hi):
@@ -3230,6 +3241,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     if max_rounds <= 0:
         shot_plan["critic"] = {
             "enabled": False, "model": cfg.get("vlm_model"),
+            "status": "DISABLED",
             "evaluated": 0, "changed": 0, "rerender": False,
             "error": "disabled", "evaluations": {},
         }
@@ -3388,6 +3400,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 shot_plan["critic"] = {
                     "enabled": True,
                     "model": cfg.get("vlm_model"),
+                    "status": "UNAVAILABLE",
                     "evaluated": 0, "changed": 0, "rerender": False,
                     "error": f"{type(exc).__name__}: {exc}"[:200],
                     "evaluations": {},
@@ -3398,11 +3411,14 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             if cfg.get("ai_required"):
                 _crit = shot_plan.get("critic") or {}
                 if int(_crit.get("evaluated") or 0) <= 0:
+                    _vlm = cfg.get("vlm_model") or \
+                        DEFAULT_CONFIG["vlm_model"]
                     raise RuntimeError(
                         "AI評価 (critic) が評価できなかったため、"
-                        "クリップを完成扱いにせず中止しました: "
+                        "クリップを完成扱いにせず中止しました "
+                        f"(model={_vlm}): "
                         f"{_crit.get('error') or 'evaluated=0'}。"
-                        "Ollama/qwen3-vl:4bを確認してください。")
+                        f"Ollama/{_vlm}を確認してください。")
             shots = new_shots
             if changed == 0:
                 if isinstance(shot_plan.get("critic"), dict):
@@ -3762,6 +3778,7 @@ def _log_critic_summary(version_tag, critic, cfg, progress):
     model = critic.get("model") or cfg.get("vlm_model")
     progress(
         f"  {tag}[CRITIC] model={model}, "
+        f"status={critic.get('status', '')}, "
         f"evaluated={critic.get('evaluated', 0)}, "
         f"boosted={critic.get('changed', 0)}, "
         f"rerender={bool(critic.get('rerender'))}, "
@@ -3866,6 +3883,24 @@ def build_direction_record(plan, master, segment, outputs,
         shots.append(row)
     ai_master = plan.get("ai_master") if isinstance(
         plan.get("ai_master"), dict) else None
+    _ai_director_info = (plan.get("ai_director")
+                         if isinstance(plan.get("ai_director"), dict)
+                         else {})
+    _ai_model = (_ai_director_info.get("model")
+                 or (ai_master or {}).get("model")
+                 or _configured_ai_model())
+    _critic_info = (plan.get("critic")
+                    if isinstance(plan.get("critic"), dict) else {})
+    _critic_model = _critic_info.get("model")
+    for _vr in (version_results or {}).values():
+        if not isinstance(_vr, dict):
+            continue
+        _critic_model = _critic_model or _vr.get("critic_model")
+        if not _critic_model and isinstance(_vr.get("critic"), dict):
+            _critic_model = _vr["critic"].get("model")
+    _critic_model = (_critic_model
+                     or (cfg or {}).get("vlm_model")
+                     or DEFAULT_CONFIG["vlm_model"])
     return {
         "schema": "AI_DIRECTION_V1",
         "説明": "AIが決めた演出の記録。音楽解析の解釈・音楽区間・"
@@ -3877,9 +3912,9 @@ def build_direction_record(plan, master, segment, outputs,
                             plan.get("ai_director"), dict)
                         and plan["ai_director"].get("enabled")
                         else "rule_fallback"),
-        "ai_model": (plan.get("ai_director") or {}).get("model")
-                    if isinstance(plan.get("ai_director"), dict)
-                    else None,
+        "ai_model": _ai_model,
+        "critic_model": _critic_model,
+        "critic": plan.get("critic"),
         "protagonist": (cfg or {}).get("target_player"),
         "music_file": str(audio_file) if audio_file else None,
         "music_segment": segment,
@@ -3899,6 +3934,8 @@ def build_direction_record(plan, master, segment, outputs,
         "outputs": {k: str(v) for k, v in (outputs or {}).items()},
         "versions": {
             k: {"output": str(v.get("output")),
+                "ai_model": v.get("ai_model"),
+                "critic_model": v.get("critic_model"),
                 "critic": v.get("critic"),
                 "ai_director": v.get("ai_director")}
             for k, v in (version_results or {}).items()
@@ -4250,6 +4287,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     # fix99: the AI directs everything first (music segment,
     # kill selection/order, camera, effects, colour, ramps,
     # skillshot emphasis).  Rules below are fallback only.
+    _default_ai_model = _configured_ai_model()
     master = None
     if kills:
         try:
@@ -4267,7 +4305,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         raise RuntimeError(
             "AI演出 (AI-MASTER) を取得できなかったため、"
             "クリップを作成せず中止しました。Ollamaが起動して"
-            "qwen3:4bが使えるか確認して、もう一度生成してください。"
+            f"{_default_ai_model}が使えるか確認して、もう一度生成してください。"
             "（ルールfallbackでは作りません）")
     t1 = time.monotonic()
     if master:
@@ -4332,8 +4370,6 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                      for v in versions]
         for _vn, _vp, _vc in run_specs:
             _vc["replayonly_mode"] = (_vn == "replayonly")
-    _default_ai_model = (os.environ.get("MONTAGE_AI_MODEL", "").strip()
-                         or "qwen3:4b")
     outputs = {}
     version_results = {}
     version_errors = {}
@@ -4392,7 +4428,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             progress(
                 f"  {tag}[CFG] ai_director={vcfg.get('ai_director')}, "
                 f"env={os.environ.get('MONTAGE_AI_DIRECTOR', '1')}, "
-                f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3:4b')}")
+                f"model={_default_ai_model}, "
+                f"vlm_model={vcfg.get('vlm_model')}")
             t1 = time.monotonic()
             _rule_music = vplan.get("music")
             if isinstance(vplan.get("ai_master"), dict):
@@ -4422,10 +4459,19 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             except _MasterAlreadyApplied:
                 pass
             except Exception as exc:
-                # Ollama停止/モデル欠如でもルールベースで続行する
+                # 非AI必須 (ai_required=False) のテスト/直接呼び出しだけ
+                # ルールベースで続行。主経路は下の raise で中止する
                 # (決して ornith 等の別モデルへ黙ってフォールバックしない)
                 progress(f"  {tag}[WARN] AI director skipped: "
                          f"{type(exc).__name__}: {exc}")
+                if vcfg.get("ai_required") and not isinstance(
+                        vplan.get("ai_master"), dict):
+                    raise RuntimeError(
+                        "AI演出 (AI director) を取得できなかったため、"
+                        "クリップを作成せず中止しました: "
+                        f"{type(exc).__name__}: {exc}。"
+                        f"Ollama/{_default_ai_model}を確認してください。"
+                        "（ルールfallbackでは作りません）") from exc
             v_timings["ai_director"] = round(
                 time.monotonic() - t1, 2)
             ai_info = vplan.get("ai_director")
@@ -4437,7 +4483,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 raise RuntimeError(
                     "AI演出 (AI director) を取得できなかったため、"
                     "クリップを作成せず中止しました。Ollama/"
-                    "qwen3:4bを確認してください。"
+                    f"{_default_ai_model}を確認してください。"
                     "（ルールfallbackでは作りません）")
             ai_model = ai_info.get("model") or _default_ai_model
             progress(
@@ -4580,7 +4626,10 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         "events": events,
         "replay_events": replay_diag,
         "ai_director": _chosen_plan.get("ai_director"),
+        "ai_model": _chosen_res.get("ai_model") or _default_ai_model,
         "critic": _chosen_plan.get("critic"),
+        "critic_model": _chosen_res.get("critic_model")
+                        or cfg.get("vlm_model"),
         "render_sources": _chosen_res.get("render_sources"),
         "kill_mapping": _chosen_plan.get("kill_mapping"),
         "lut_audit": _chosen_plan.get("lut_audit"),

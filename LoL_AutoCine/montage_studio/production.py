@@ -2784,7 +2784,7 @@ def produce(project,output,ffmpeg=None,ffprobe=None,*,instruction="",preset="aut
                 else:
                     progress("ローカルAI演出判断：モデル未選択のため"
                              "ルール判断で制作します"
-                             "（AI演出で qwen3:4b を選ぶと"
+                             "（AI演出で qwen3-janetto-text-v2:latest を選ぶと"
                              "ローカルAIが演出とカメラを決めます）")
             elif model:
                 progress("ローカルAI演出判断：エフェクトおまかせ"

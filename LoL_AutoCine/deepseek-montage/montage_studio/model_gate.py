@@ -1,6 +1,7 @@
 """Serial gate for local Ollama model calls (8GB VRAM rule).
 
-The AI director (qwen3:4b) and the VLM critic (qwen3-vl:4b) must never be
+The AI director (qwen3-janetto-text-v2:latest) and the VLM critic
+(qwen3-vl-janetto-v3:latest) must never be
 loaded at the same time.  Pipeline calls are already sequential, and this
 shared re-entrant lock keeps direct/parallel callers sequential too.  Each
 request also sends keep_alive=0 so Ollama unloads the model right after the

@@ -14,7 +14,8 @@ Configuration (project ``optional_tools`` dict, environment wins):
   installed.
 * ``ollama_presentation`` / ``MONTAGE_OLLAMA_PRESENTATION``:
   default off; ``ollama_model`` / ``MONTAGE_OLLAMA_MODEL`` selects
-  the already-installed local model (default ``qwen3:4b``).
+  the already-installed local model (default
+  ``qwen3-janetto-text-v2:latest``).
 
 This module never downloads anything.  Since fix47 the normal
 Beat This! path is the isolated venv installed by
@@ -77,7 +78,7 @@ def optional_config(project=None):
         "beat_this": True,
         "pyscenedetect": True,
         "ollama_presentation": False,
-        "ollama_model": "qwen3:4b",
+        "ollama_model": "qwen3-janetto-text-v2:latest",
         "beat_this_checkpoint": "final0",
         "beat_this_device": "cpu",
     }
@@ -104,7 +105,7 @@ def optional_config(project=None):
             config[key] = value
     if not _MODEL_RE.fullmatch(config["ollama_model"]):
         config["ollama_presentation"] = False
-        config["ollama_model"] = "qwen3:4b"
+        config["ollama_model"] = "qwen3-janetto-text-v2:latest"
     if config["beat_this_device"] not in ("cpu", "cuda", "auto"):
         config["beat_this_device"] = "cpu"
     # A checkpoint is either a Beat This! named checkpoint or a local
@@ -655,7 +656,7 @@ def choose_presentation_ollama(plan, judgment, config=None, *,
     config = config or optional_config()
     if not config.get("ollama_presentation"):
         return None, _report("ollama_presentation", "DISABLED")
-    model = config.get("ollama_model", "qwen3:4b")
+    model = config.get("ollama_model", "qwen3-janetto-text-v2:latest")
     if not _MODEL_RE.fullmatch(str(model)):
         return None, _report("ollama_presentation", "INVALID_MODEL")
     rows = (judgment or {}).get("shots") or []

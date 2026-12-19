@@ -241,7 +241,12 @@ def _film_one_shot_3d(shot, cfg, progress):
         return {"kind": "multiangle",
                 "clips": clip_list}
 
-    preset = shot.get("ai_camera_preset", "orbit_right")
+    preset = shot.get("ai_camera_preset")
+    if not preset:
+        # fix108: camera preset is an AI decision; no program default.
+        raise ValueError(
+            f"{shot.get('shot_id')}: ai_camera_presetが無いため"
+            "撮影しません（演出判断はAI必須）")
     try:
         keys = generate_preset_keys(
             preset, kill_rel=kill_rel,

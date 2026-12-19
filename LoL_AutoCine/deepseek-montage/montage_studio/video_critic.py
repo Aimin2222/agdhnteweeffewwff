@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -14,9 +15,10 @@ from pathlib import Path
 VLM_ENABLED = os.environ.get(
     "MONTAGE_VLM_CRITIC", "1").strip() not in ("0", "false", "no")
 VLM_MODEL = os.environ.get(
-    "MONTAGE_VLM_MODEL", "qwen3-vl:4b")
+    "MONTAGE_VLM_MODEL", "qwen3-vl-janetto-v3:latest")
 VLM_URL = os.environ.get(
     "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434")
+VLM_MAX_SIDE = 448
 # fix96: 30秒ではコールドロード+推論に足りず実機で毎回 timeout。
 # 初回を120秒まで待ち、timeout 時は即中止して完成扱い (fix91)。
 VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "120"))
@@ -31,6 +33,78 @@ BOOST_ZOOM = 0.04
 def _encode_image(path):
     return base64.b64encode(
         Path(path).read_bytes()).decode("ascii")
+
+
+def _dimensions_from_bytes(data):
+    """Read (width, height) from a JPEG or PNG header without new deps."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        return (int.from_bytes(data[16:20], "big"),
+                int.from_bytes(data[20:24], "big"))
+    if data[:2] != b"\xff\xd8":
+        return None
+    i, n = 2, len(data)
+    while i + 9 <= n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+            i += 2
+            continue
+        if marker == 0xFF:
+            i += 1
+            continue
+        seg_len = int.from_bytes(data[i + 2:i + 4], "big")
+        if seg_len < 2:
+            return None
+        if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6,
+                      0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            height = int.from_bytes(data[i + 5:i + 7], "big")
+            width = int.from_bytes(data[i + 7:i + 9], "big")
+            return (width, height)
+        i += 2 + seg_len
+    return None
+
+
+def _image_dimensions(path):
+    try:
+        return _dimensions_from_bytes(Path(path).read_bytes())
+    except Exception:
+        return None
+
+
+def _scale_for_vlm(src, dst, ffmpeg, max_side=VLM_MAX_SIDE):
+    """Scale one image so its long edge is <= max_side (ffmpeg only).
+
+    Returns the verified (width, height) of the written JPEG, or None when
+    scaling failed or the result still exceeds max_side.
+    """
+    try:
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(ffmpeg), "-y", "-hide_banner", "-nostats",
+            "-i", str(src),
+            "-frames:v", "1",
+            "-vf",
+            f"scale='min({max_side},iw)':'min({max_side},ih)'"
+            ":force_original_aspect_ratio=decrease",
+            "-q:v", "3",
+            str(dst),
+        ]
+        proc = subprocess.run(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            timeout=60)
+        if proc.returncode or not Path(dst).is_file():
+            return None
+        dims = _image_dimensions(dst)
+        if not dims:
+            return None
+        w, h = dims
+        if w <= 0 or h <= 0 or max(w, h) > max_side:
+            return None
+        return (w, h)
+    except Exception:
+        return None
 
 
 def _extract_frame(video, t, out, ffmpeg):
@@ -109,7 +183,7 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
     if video_dur and video_dur > 0.3:
         kill_t = max(0.15, min(video_dur - 0.15, kill_t))
     # fix94: 1 frame (kill) only, downscaled.  3 full-size frames
-    # made qwen3-vl:4b return HTTP 400 on the real machine.
+    # made the VLM return HTTP 400 on the real machine.
     points = [("kill", kill_t)]
     frames = []
     for lbl, t in points:
@@ -133,7 +207,7 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
     images = [_encode_image(p) for p in image_paths]
     low = str(model).lower()
     think_ok = "qwen3" in low or "qwen2.5-vl" in low
-    # fix103実測 (PC qwen3-vl:4b thinking variant): think:false /
+    # fix103実測 (thinking variant): think:false /
     # /no_think は無視され thinking が約2000tok (90-110秒) 続いて
     # num_predict を食い切り content 空 -> timeout 評価0だった。
     # assistant に空の <think></think> を prefill すると thinking
@@ -297,18 +371,51 @@ def evaluate_shot(shot, frames, cfg, progress=print):
     # fix102 verify: long prompt + refs made qwen3-vl think
     # until length limit (empty content, thinking_len=6676).
     # Compact prompt already carries refs + measured criteria.
-    prompt = build_critic_prompt(
-        shot, labels, n_refs=len(ref_paths),
-        compact=True)
-    all_paths = paths + ref_paths
+    ffmpeg = cfg.get("ffmpeg", "ffmpeg")
     timeout = cfg.get("vlm_timeout", VLM_TIMEOUT)
     try:
-        result = _ask_vlm(
-            prompt, all_paths,
-            cfg.get("vlm_model", VLM_MODEL),
-            cfg.get("vlm_url", VLM_URL),
-            timeout, progress=progress,
-            keep_alive=cfg.get("vlm_keep_alive", "180s"))
+        with tempfile.TemporaryDirectory(prefix="critic-img-") as td:
+            td = Path(td)
+            scaled_shots = []
+            for i, p in enumerate(paths):
+                dst = td / f"shot_{i:02d}.jpg"
+                dims = _scale_for_vlm(p, dst, ffmpeg)
+                if dims:
+                    scaled_shots.append(dst)
+                elif not Path(p).is_file():
+                    # Placeholder path from legacy mocks: forward as-is so
+                    # _ask_vlm reports the missing file instead of masking
+                    # it as a scale failure (real frames are always files).
+                    scaled_shots.append(Path(p))
+                else:
+                    progress(f"  [CRITIC] image prepare failed: {p}")
+                    return None
+            scaled_refs = []
+            for i, p in enumerate(ref_paths):
+                dst = td / f"ref_{i:02d}.jpg"
+                dims = _scale_for_vlm(p, dst, ffmpeg)
+                if not dims:
+                    progress(
+                        f"  [CRITIC] ref image skipped (scale failed): {p}")
+                    continue
+                scaled_refs.append(dst)
+            all_paths = scaled_shots + scaled_refs
+            sizes = [_image_dimensions(p) for p in all_paths]
+            max_side = max(
+                (max(s) for s in sizes if s), default=0)
+            progress(
+                f"  [CRITIC] {shot['shot_id']}: {len(all_paths)} images "
+                f"<= {VLM_MAX_SIDE}px (max={max_side}, "
+                f"sizes={['%dx%d' % s for s in sizes if s]})")
+            prompt = build_critic_prompt(
+                shot, labels, n_refs=len(scaled_refs),
+                compact=True)
+            result = _ask_vlm(
+                prompt, all_paths,
+                cfg.get("vlm_model", VLM_MODEL),
+                cfg.get("vlm_url", VLM_URL),
+                timeout, progress=progress,
+                keep_alive=cfg.get("vlm_keep_alive", "180s"))
         if not isinstance(result, dict):
             return None
         return result
@@ -632,37 +739,75 @@ def apply_critic_feedback(shot_plan, evaluations, cfg, progress=print):
                 shot["ai_tier"] = saved[shot["shot_id"]]
 
 
-def _unload_vlm(cfg):
+def _unload_vlm(cfg, progress=print):
     """critic ラウンド終了時に VLM をアンロード (8GB VRAM rule)。
 
     ラウンド内は keep_alive で常駐させる代わりに、次工程
-    (AI director qwen3:4b 等) と同時ロードにならないよう
-    ここで必ず落とす。失敗しても生成は止めない。
+    (AI director 等) と同時ロードにならないようここで必ず落とす。
+    失敗しても生成は止めない。unload 後に /api/ps を確認してログに残す。
     """
+    url = str(cfg.get("vlm_url", VLM_URL)).rstrip("/")
+    model = cfg.get("vlm_model", VLM_MODEL)
     try:
         req = urllib.request.Request(
-            f"{cfg.get('vlm_url', VLM_URL)}/api/generate",
+            f"{url}/api/generate",
             data=json.dumps({
-                "model": cfg.get("vlm_model", VLM_MODEL),
-                "keep_alive": 0}).encode(),
+                "model": model, "keep_alive": 0}).encode(),
             headers={"Content-Type": "application/json"},
             method="POST")
         with urllib.request.urlopen(req, timeout=5) as r:
             r.read()
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            progress(f"  [CRITIC] unload request failed for {model}: "
+                     f"{type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+        return
+    try:
+        req = urllib.request.Request(f"{url}/api/ps")
+        with urllib.request.urlopen(req, timeout=5) as r:
+            body = json.loads(r.read())
+        names = [m.get("name") or m.get("model") or ""
+                 for m in (body.get("models") or [])
+                 if isinstance(m, dict)]
+        base = str(model).split(":")[0]
+        still = [n for n in names if n and (
+            n == model or n.split(":")[0] == base)]
+        if still:
+            progress(f"  [CRITIC] unload requested for {model}, "
+                     f"still loaded in /api/ps: {still}")
+        elif names:
+            progress(f"  [CRITIC] unloaded {model} "
+                     f"(/api/ps: {names})")
+        else:
+            progress(f"  [CRITIC] unloaded {model} "
+                     f"(/api/ps empty)")
+    except Exception as exc:
+        try:
+            progress(f"  [CRITIC] unloaded {model}; "
+                     f"/api/ps check failed: {type(exc).__name__}: {exc}")
+        except Exception:
+            pass
 
 
 def critic_round(shot_plan, video_path, cfg, tmp_dir,
                  progress=print, diagnostics=None):
     cfg = cfg if isinstance(cfg, dict) else {}
-    try:
-        return _critic_round_impl(
-            shot_plan, video_path, cfg, tmp_dir,
-            progress=progress, diagnostics=diagnostics)
-    finally:
-        if cfg.get("critic_enabled", True):
-            _unload_vlm(cfg)
+    # 8GB VRAM single-model rule: hold the shared lock for the whole round
+    # (the VLM stays resident via keep_alive during the round) and always
+    # unload it afterwards, even when the round fails.
+    with MODEL_LOCK:
+        try:
+            return _critic_round_impl(
+                shot_plan, video_path, cfg, tmp_dir,
+                progress=progress, diagnostics=diagnostics)
+        finally:
+            if cfg.get("critic_enabled", True):
+                try:
+                    _unload_vlm(cfg, progress)
+                except Exception:
+                    pass
 
 
 def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
@@ -671,6 +816,8 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
     shots = shot_plan.get("shots") or [] if isinstance(shot_plan, dict) else []
     diag = {"enabled": bool(cfg.get("critic_enabled", True)),
             "model": cfg.get("vlm_model", VLM_MODEL),
+            "status": "DISABLED" if not cfg.get("critic_enabled", True)
+                      else "RUNNING",
             "evaluated": 0, "changed": 0, "rerender": False,
             "evaluations": {}, "boosted_shots": [], "error": "",
             "reason": "", "quiet_shots": 0,
@@ -684,6 +831,7 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
         progress("  [CRITIC] disabled")
         diag["error"] = "disabled"
         return shot_plan, 0
+    progress(f"  [CRITIC] model={diag['model']}")
     ffmpeg = cfg.get("ffmpeg", "ffmpeg")
     evaluations, reasons = {}, []
     for shot in shots:
@@ -698,6 +846,7 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
             if cfg.get("critic_abort_on_timeout", True):
                 progress(f"  [CRITIC] TIMEOUT at {sid} - aborting, "
                          f"keeping current output: {exc}")
+                diag["status"] = "UNAVAILABLE"
                 diag["error"] = "timeout"
                 diag["reason"] = str(exc)[:200]
                 diag["evaluations"] = evaluations
@@ -715,6 +864,7 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
                 ev = evaluate_shot(shot, frames, cfg, progress)
             except TimeoutError as exc:
                 if cfg.get("critic_abort_on_timeout", True):
+                    diag["status"] = "UNAVAILABLE"
                     diag["error"] = "timeout"
                     diag["reason"] = str(exc)[:200]
                     diag["evaluations"] = evaluations
@@ -746,14 +896,16 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
     diag["evaluations"] = evaluations
     diag["evaluated"] = len(evaluations)
     if not evaluations:
+        diag["status"] = "UNAVAILABLE"
         diag["error"] = "no_evaluations"
         diag["reason"] = "; ".join(reasons) or "no evaluations"
-        progress("  [CRITIC] no evaluations")
+        progress(f"  [CRITIC] no evaluations (critic未実施: {diag['model']})")
         if isinstance(diagnostics, dict):
             diagnostics.update(diag)
         return shot_plan, 0
     shot_plan, changed = apply_critic_feedback(
         shot_plan, evaluations, cfg, progress)
+    diag["status"] = "USED"
     diag["changed"] = changed
     diag["rerender"] = changed > 0
     diag["boosted_shots"] = [s.get("shot_id") for s in shots

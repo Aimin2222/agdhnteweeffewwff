@@ -9,7 +9,7 @@ import time
 from .planner import PlanError, number
 
 STYLES = ("clean", "cinematic", "impact")
-MODELS = ("qwen3:1.7b", "qwen3:4b")
+MODELS = ("qwen3-janetto-text-v2:latest", "qwen3:1.7b", "qwen3:4b")
 
 # Effects adopted in v1 (effects-nvenc-shorts-design.md section 3.3):
 # the Trial effects that run on plain FFmpeg filters, in Trial

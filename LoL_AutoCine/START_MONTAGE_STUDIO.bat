@@ -2,10 +2,10 @@
 chcp 65001 > nul
 cd /d "%~dp0"
 if not set MONTAGE_AI_MODEL (
-    set MONTAGE_AI_MODEL=qwen3:4b
+    set MONTAGE_AI_MODEL=qwen3-janetto-text-v2:latest
 )
 if not set MONTAGE_VLM_MODEL (
-    set MONTAGE_VLM_MODEL=ornith-1.5:9b
+    set MONTAGE_VLM_MODEL=qwen3-vl-janetto-v3:latest
 )
 python -c "import PySide6" >nul 2>&1
 if not errorlevel 1 goto pyside_ok

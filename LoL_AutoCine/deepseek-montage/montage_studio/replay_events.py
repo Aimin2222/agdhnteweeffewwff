@@ -908,7 +908,7 @@ def _result(source, *, kills, skills, objectives, length, complete,
     }
 
 
-def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
+def _collect_replay_events_impl(replay_path, *, api=None, progress=None, log=None,
                           stop=None, allow_scan=True, scan_speed=None,
                           dor_roots=None):
     """リプレイからキル等を取得する。戻り値は _result と同じ dict。"""
@@ -976,7 +976,6 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         if note:
             warnings.append(note)
         if saved is not None:
-            enrich_kill_positions(saved["kills"], path, dor_roots, warnings)
             attempts.append("saved_scan")
             warnings.append(
                 f"保存済みスキャンを再利用しました ({len(saved['kills'])}件)")
@@ -997,7 +996,6 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         if live_parsed is not None and playback_time is not None \
                 and live_length - playback_time <= 2.0 \
                 and isinstance(live_raw, list) and live_raw:
-            enrich_kill_positions(live_parsed["kills"], path, dor_roots, warnings)
             attempts.append("replay_api_end")
             reason = None
             if not live_parsed["kills"]:
@@ -1044,7 +1042,6 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
                 elif not parsed_scan["kills"]:
                     reason = ("この試合に ChampionKill イベントは"
                               "ありませんでした (全編スキャン完了)")
-                enrich_kill_positions(parsed_scan["kills"], path, dor_roots, warnings)
                 return _result(
                     source, kills=parsed_scan["kills"],
                     skills=parsed_scan["skills"],
@@ -1101,7 +1098,6 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         if note:
             warnings.append(note)
         if saved is not None:
-            enrich_kill_positions(saved["kills"], path, dor_roots, warnings)
             attempts.append("saved_scan")
             warnings.append(
                 "Replay APIに接続できないため、保存済みスキャンを"
@@ -1135,3 +1131,27 @@ def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
         None, **base, length=live_length, complete=False,
         warnings=warnings, attempts=attempts,
         reason="。".join(parts))
+
+
+def collect_replay_events(replay_path, *, api=None, progress=None, log=None,
+                          stop=None, allow_scan=True, scan_speed=None,
+                          dor_roots=None):
+    """fix108: enrich kill positions ONCE for every collection path.
+
+    Previously only saved_scan / replay_api_end / replay_api_scan
+    called enrich_kill_positions; partial-live, allow_scan=False and
+    DOR TotalEvents paths never got positions.  The wrapper runs it
+    once on whatever kills were collected (no-op when all already
+    have positions or no matching dor.gg folder exists)."""
+    result = _collect_replay_events_impl(
+        replay_path, api=api, progress=progress, log=log, stop=stop,
+        allow_scan=allow_scan, scan_speed=scan_speed,
+        dor_roots=dor_roots)
+    kills = result.get("kills") if isinstance(result, dict) else None
+    if kills:
+        warnings = result.setdefault("warnings", [])
+        try:
+            enrich_kill_positions(kills, replay_path, dor_roots, warnings)
+        except Exception as exc:
+            warnings.append(f"キル位置補完に失敗: {exc}")
+    return result

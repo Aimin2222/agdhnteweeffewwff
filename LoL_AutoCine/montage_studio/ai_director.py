@@ -10,7 +10,8 @@ from pathlib import Path
 
 AI_DIRECTOR_ENABLED = os.environ.get(
     "MONTAGE_AI_DIRECTOR", "1").strip() not in ("0", "false", "no")
-AI_MODEL = os.environ.get("MONTAGE_AI_MODEL", "qwen3:4b")
+AI_MODEL = os.environ.get(
+    "MONTAGE_AI_MODEL", "qwen3-janetto-text-v2:latest")
 OLLAMA_URL = os.environ.get(
     "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434")
 AI_TIMEOUT = int(os.environ.get("MONTAGE_AI_TIMEOUT", "45"))
@@ -54,6 +55,7 @@ def _cache_dir():
 def _cache_key(shot_plan):
     payload = json.dumps(shot_plan, sort_keys=True,
                          ensure_ascii=False, default=str)
+    payload += f"\nmodel={AI_MODEL}"
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
@@ -191,6 +193,9 @@ def _ask_ollama(prompt, model, url, timeout):
         "prompt": prompt,
         "stream": False,
         "format": "json",
+        # 8GB VRAM: unload the director as soon as the response completes
+        # so it never stays resident alongside the VLM critic.
+        "keep_alive": 0,
         "options": {"temperature": 0.3, "num_predict": 1500},
     }
     if "qwen3" in model.lower():
@@ -335,12 +340,16 @@ def apply_ai_director(shot_plan, cfg, progress=print):
         return _validate_and_apply(shot_plan, ai_result)
     except Exception as exc:
         progress(f"  [AI] FAILED ({type(exc).__name__}: {exc}), "
-                 f"using rules")
+                 f"AI-required: aborting without creating clips")
         shot_plan["ai_director"] = {
             "enabled": False,
+            "model": AI_MODEL,
             "error": f"{type(exc).__name__}: {exc}"[:200],
+            "aborted": True,
         }
-        return shot_plan
+        raise RuntimeError(
+            f"AI director failed ({AI_MODEL}): "
+            f"{type(exc).__name__}: {exc}") from exc
 
 
 def status():

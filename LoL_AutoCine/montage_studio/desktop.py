@@ -1626,7 +1626,7 @@ class Studio:
         ttk.Label(eff,text="AI演出").pack(side="left",padx=(8,0))
         self._ai_model_combo=ttk.Combobox(
             eff,textvariable=self.model,state="readonly",width=12,
-            values=("", "qwen3:1.7b", "qwen3:4b"))
+            values=("", "qwen3-janetto-text-v2:latest", "qwen3:1.7b", "qwen3:4b"))
         self._ai_model_combo.pack(side="left",padx=(0,4))
         self._ai_model_combo.bind(
             "<<ComboboxSelected>>",

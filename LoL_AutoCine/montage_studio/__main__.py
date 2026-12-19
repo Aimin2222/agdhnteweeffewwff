@@ -17,7 +17,7 @@ def main():
     parser.add_argument("--end",type=float)
     parser.add_argument("--instruction",default="")
     parser.add_argument("--preset",choices=("auto","clean","cinematic","impact"),default="auto")
-    parser.add_argument("--model",choices=("qwen3:1.7b","qwen3:4b"))
+    parser.add_argument("--model",choices=("qwen3-janetto-text-v2:latest","qwen3:1.7b","qwen3:4b"))
     parser.add_argument("--capture-options",help="explicit local capture options JSON")
     parser.add_argument("--confirm-live-capture",action="store_true",help="explicit fresh owner confirmation for this invocation")
     parser.add_argument("--camera-factor",type=float)

@@ -5,6 +5,7 @@ import importlib
 import sys
 import tempfile
 import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -483,6 +484,22 @@ class PipelineWorker(QObject):
         self.music = music
         self.output = output
         self.config = config
+        # fix108: UI progress/errors also go to montage.log next to
+        # the output (start.log only had stdout; the 2026-12-19
+        # ReplayFilmError left no trace in any file).
+        try:
+            self.log_path = str(Path(output).parent / "montage.log")
+        except Exception:
+            self.log_path = None
+
+    def _write_log(self, msg):
+        if not self.log_path:
+            return
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+        except OSError:
+            pass
 
     def run(self):
         try:
@@ -493,6 +510,7 @@ class PipelineWorker(QObject):
                 # progress(None) 等でも生成自体を落とさない。
                 # ウィンドウが閉じられた後の emit 失敗も同様。
                 text = "" if msg is None else str(msg)
+                self._write_log(text)
                 try:
                     self.progress.emit(text)
                 except Exception:
@@ -506,6 +524,9 @@ class PipelineWorker(QObject):
                             pass
                         return
 
+            self._write_log("=== RUN START ===")
+            self._write_log(f"replay={self.replay} recording={self.recording} "
+                            f"music={self.music} out={self.output}")
             result = one_click_pipeline(
                 replay_path=self.replay,
                 recording_path=self.recording,
@@ -520,8 +541,12 @@ class PipelineWorker(QObject):
                 if not result.get("output"):
                     # 完了表示が「None」にならないよう出力先を補う。
                     result["output"] = self.output
+            self._write_log("=== RUN DONE ===")
             self.finished.emit(result)
         except Exception as exc:
+            self._write_log("=== RUN ERROR ===")
+            self._write_log(f"{type(exc).__name__}: {exc}")
+            self._write_log(traceback.format_exc())
             try:
                 self.failed.emit(
                     f"{type(exc).__name__}: {exc}\n"
@@ -1235,12 +1260,12 @@ class SimpleWindow(QMainWindow):
                 if not isinstance(critic, dict) and vname == "single":
                     critic = result.get("critic")
                 ai_model = (vinfo.get("ai_model") or ai.get("model")
-                            or "qwen3:4b")
+                            or "qwen3-janetto-text-v2:latest")
                 critic_model = (
                     vinfo.get("critic_model")
                     or (critic.get("model") if isinstance(critic, dict)
                         else None)
-                    or "qwen3-vl:4b")
+                    or "qwen3-vl-janetto-v3:latest")
                 if self._critic_unrated(critic) or vinfo.get(
                         "critic_unrated"):
                     self._append_log(

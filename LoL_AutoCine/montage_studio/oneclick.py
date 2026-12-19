@@ -95,7 +95,7 @@ _ENUMS = {
     "mode": MODES,
     "preset": ("auto", "clean", "cinematic", "impact"),
     "capture_scope": ("off", "scan", "first", "all", "auto"),
-    "model": ("", "qwen3:1.7b", "qwen3:4b"),
+    "model": ("", "qwen3-janetto-text-v2:latest", "qwen3:1.7b", "qwen3:4b"),
     "material_source": ("", "combined", "dor", "replay"),
 }
 

@@ -78,7 +78,7 @@ DEFAULT_CONFIG = {
     "critic_enabled": True,
     "critic_max_rounds": 1,
     "vlm_model": os.environ.get(
-        "MONTAGE_VLM_MODEL", "ornith-1.5:9b"),
+        "MONTAGE_VLM_MODEL", "qwen3-vl-janetto-v3:latest"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
     "vlm_timeout": int(os.environ.get(
@@ -1184,6 +1184,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         tmp = Path(tmp)
         final_path = out_mp4
         for round_idx in range(max_rounds + 1):
+            shots = shot_plan["shots"]
             progress(
                 f"  [RENDER] round {round_idx + 1}/"
                 f"{max_rounds + 1}")
@@ -1260,9 +1261,15 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 break
             progress("  [CRITIC] evaluating rendered video...")
             from . import video_critic
-            shots, changed = video_critic.critic_round(
+            updated_plan, changed = video_critic.critic_round(
                 shot_plan, round_out, cfg, tmp,
                 progress=progress)
+            if isinstance(updated_plan, list):
+                shot_plan["shots"] = updated_plan
+            elif (isinstance(updated_plan, dict)
+                    and updated_plan is not shot_plan):
+                shot_plan.clear()
+                shot_plan.update(updated_plan)
             if changed == 0:
                 progress("  [CRITIC] no shots boosted")
                 if round_out != out_mp4:
@@ -1273,7 +1280,6 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 break
             progress(f"  [CRITIC] {changed} shots boosted, "
                      f"re-rendering...")
-            shot_plan["shots"] = shots
     return final_path
 
 
@@ -1540,7 +1546,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     progress(
         f"  [CFG] ai_director={cfg.get('ai_director')}, "
         f"env={os.environ.get('MONTAGE_AI_DIRECTOR', '1')}, "
-        f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3:4b')}")
+        f"model={os.environ.get('MONTAGE_AI_MODEL', 'qwen3-janetto-text-v2:latest')}, "
+        f"vlm_model={cfg.get('vlm_model')}")
     t1 = time.monotonic()
     progress("AI director judgment...")
     from .ai_director import apply_ai_director
@@ -1573,6 +1580,13 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     timings["total"] = round(
         time.monotonic() - t0, 2)
     progress(f"  Timings: {timings}")
+    critic_info = shot_plan.get("critic") or {}
+    if critic_info:
+        progress(
+            f"  [CRITIC] final: model={critic_info.get('model')}, "
+            f"status={critic_info.get('status')}, "
+            f"evaluated={critic_info.get('evaluated', 0)}, "
+            f"changed={critic_info.get('changed', 0)}")
     return {
         "output": final,
         "shots": shot_plan["shots"],
@@ -1580,6 +1594,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         "analysis": analysis,
         "events": events,
         "ai_director": shot_plan.get("ai_director"),
+        "critic": shot_plan.get("critic"),
         "adaptation": adapt_info,
         "timings": timings,
     }

@@ -117,8 +117,10 @@ finale={is_final}, multi_kill={multi}. The image is a 3-panel strip
 (before / kill / after) so motion between panels counts.
 Return only JSON with integer scores 1-5 (your own judgment, no
 example values to copy) and a short reason naming what you see:
+重要: JSON の "reason" と "adjustments"（なぜその調整を選んだか）の
+説明は必ず日本語で書いてください。プロンプトが英語でも英語で書かないこと。
 {{"vividness":<1-5>,"color_harmony":<1-5>,"motion_energy":<1-5>,
-"adjustments":[<allowed names>],"reason":"<what is missing>"}}
+"adjustments":[<allowed names>],"reason":"<what is missing / 日本語で説明>"}}
 Allowed adjustments: boost_bloom, increase_contrast,
 more_saturation, stronger_shake, stronger_zoom.
 """
@@ -136,6 +138,8 @@ finale={is_final}, multi_kill={multi}.
 {ref_note}
 {JANETTO_CRITERIA}
 
+重要: JSON の "reason" と "adjustments"（なぜその調整を選んだか）の
+説明は必ず日本語で書いてください。プロンプトが英語でも英語で書かないこと。
 Respond with ONLY a JSON object.  Use integers 1-5 for the scores and
 only the adjustment names listed above:
 {{

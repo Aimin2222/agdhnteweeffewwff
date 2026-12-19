@@ -50,7 +50,7 @@ AI_DIRECTOR_ENABLED = os.environ.get(
     "MONTAGE_AI_DIRECTOR", "1").strip().lower() not in (
         "0", "false", "no", "off")
 AI_MODEL = os.environ.get(
-    "MONTAGE_AI_MODEL", "").strip() or "qwen3:4b"
+    "MONTAGE_AI_MODEL", "").strip() or "qwen3-janetto-text-v2:latest"
 OLLAMA_URL = (os.environ.get(
     "MONTAGE_OLLAMA_URL", "").strip().rstrip("/")
     or "http://127.0.0.1:11434")
@@ -177,11 +177,12 @@ def _cache_key(shot_plan):
                      if k != "ai_director"}
     try:
         payload = json.dumps(
-            {"cache_version": CACHE_VERSION, "plan": shot_plan},
+            {"cache_version": CACHE_VERSION, "model": AI_MODEL,
+             "plan": shot_plan},
             sort_keys=True, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         # Circular refs / exotic keys: cache simply misses.
-        payload = repr((CACHE_VERSION, type(shot_plan)))
+        payload = repr((CACHE_VERSION, AI_MODEL, type(shot_plan)))
     return hashlib.sha256(
         payload.encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -334,6 +335,8 @@ def _build_prompt(shot_plan):
         '      "camera_yaw_offset_deg": 0,',
         '      "camera_pitch_deg": 42,',
         '      "camera_track_target": "protagonist|victim|midpoint",',
+        '      "target_focus": {"killer": 0.7, "victim": 0.3},',
+        '      "target_focus_fallback": "killer_only|victim_only|raise",',
         '      "punch_strength": 0.10,',
         '      "transition_in": "fade|fadeblack|wipeleft",',
         '      "speed_ramp_slow": 0.60,',
@@ -382,6 +385,12 @@ def _build_prompt(shot_plan):
         "主人公の動きが主役=protagonist、被害者の倒れる瞬間を"
         "見せたい=victim、マルチキル=midpoint。主人公だけの"
         "アップにはしない（戦闘全体が見える2人構図が基本）",
+        "- target_focus: キル地点の焦点を主人公と被害者のどちらに"
+        "寄せるかをあなたが決める（killer+victim=1.0）。通常は"
+        "killer 0.6-0.8、被害者の倒れる瞬間が主役ならvictimを上げる",
+        "- target_focus_fallback: 軌道が片方しか取れない場合の代替を"
+        "あなたが決める（killer_only/victim_only/raise）。"
+        "target_focusとtarget_focus_fallbackは必須。欠けると撮影停止",
         "- HUDはプログラム側で必ず消すので考慮不要。安全範囲外の"
         "カメラ値はプログラム側でクランプされる",
         "- bloom_opacity: 0.05-0.22（スキル/スキンVFXが光るショットは0.16前後。"
@@ -518,12 +527,12 @@ def _post_ollama(payload, url, timeout):
 
 
 def _ollama_payload(prompt, model):
-    """Build the one-shot qwen3:4b request.
+    """Build the one-shot director request.
 
     keep_alive=0 makes Ollama unload the model as soon as the response is
     complete.  The GTX 1070 Ti has 8GB, so the director must not stay
-    resident while the renderer and then qwen3-vl:4b run.  think=false is
-    mandatory for qwen3 models (otherwise the JSON answer can be empty).
+    resident while the renderer and then the VLM critic run.  think=false
+    is mandatory for qwen3 models (otherwise the JSON answer can be empty).
     """
     model = str(model or AI_MODEL)
     messages = [{"role": "user", "content": "/no_think\n" + str(prompt)}]
@@ -557,14 +566,23 @@ def _ask_ollama(prompt, model, url, timeout, num_predict=None):
                                   num_predict=int(num_predict))
     # All local model calls share one lock.  The pipeline is sequential
     # already, but this also protects direct/parallel callers from asking
-    # Ollama to load qwen3:4b and qwen3-vl:4b at the same time.
+    # Ollama to load the director and critic models at the same time.
     with MODEL_LOCK:
         try:
             return _post_ollama(payload, url, timeout)
         except urllib.error.HTTPError as e:
-            if e.code == 400 and "think" in payload:
+            if e.code == 400 and ("think" in payload or "format" in payload):
+                # qwen3-janetto-text-v2 は /api/chat + format=json で
+                # Ollama が sampler 初期化に失敗し HTTP400 を返す実測
+                # (2026-12-19)。think -> format の順に外して再試行する。
                 payload.pop("think", None)
-                return _post_ollama(payload, url, timeout)
+                try:
+                    return _post_ollama(payload, url, timeout)
+                except urllib.error.HTTPError as e2:
+                    if e2.code == 400 and "format" in payload:
+                        payload.pop("format", None)
+                        return _post_ollama(payload, url, timeout)
+                    raise
             if e.code >= 500:
                 # fix101実測: 長いマスタープロンプトでOllamaが
                 # HTTP500を返すことがある。予測枠を絞って1回だけ
@@ -644,6 +662,22 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         if ai.get("camera_track_target") in VALID_TRACK_TARGETS:
             shot["ai_camera_track_target"] = ai["camera_track_target"]
+            applied += 1
+        # fix108: AI decides kill-target focus blend; program clamps
+        # to sum 1.0 only (no creative hardcoding in the program).
+        tf = ai.get("target_focus")
+        if isinstance(tf, dict) and _is_number(tf.get("killer")) \
+                and _is_number(tf.get("victim")):
+            kw = max(0.0, float(tf["killer"]))
+            vw = max(0.0, float(tf["victim"]))
+            if kw + vw > 0:
+                shot["ai_target_focus"] = {
+                    "killer": round(kw / (kw + vw), 3),
+                    "victim": round(vw / (kw + vw), 3)}
+                applied += 1
+        fb = ai.get("target_focus_fallback")
+        if fb in ("killer_only", "victim_only", "raise"):
+            shot["ai_target_focus_fallback"] = fb
             applied += 1
         ps = ai.get("punch_strength")
         if _is_number(ps):
@@ -784,13 +818,16 @@ def apply_ai_director(shot_plan, cfg, progress=print):
         return _validate_and_apply(shot_plan, ai_result)
     except Exception as exc:
         progress(f"  [AI] FAILED ({type(exc).__name__}: {exc}), "
-                 f"using rules")
+                 f"AI-required: aborting without creating clips")
         shot_plan["ai_director"] = {
             "enabled": False,
             "model": AI_MODEL,
             "error": f"{type(exc).__name__}: {exc}"[:200],
+            "aborted": True,
         }
-        return shot_plan
+        raise RuntimeError(
+            f"AI director failed ({AI_MODEL}): "
+            f"{type(exc).__name__}: {exc}") from exc
 
 
 # ------------------------------------------------------------------
@@ -1067,6 +1104,8 @@ def build_master_prompt(analysis, kills, cfg):
         '      "camera_yaw_offset_deg": 0,',
         '      "camera_pitch_deg": 42,',
         '      "camera_track_target": "protagonist|victim|midpoint",',
+        '      "target_focus": {"killer": 0.7, "victim": 0.3},',
+        '      "target_focus_fallback": "killer_only|victim_only|raise",',
         '      "punch_strength": 0.10,',
         '      "transition_in": "fade|fadeblack|wipeleft",',
         '      "speed_ramp_fast": 1.08,',
@@ -1208,6 +1247,7 @@ def validate_master_plan(result, analysis, kills, cfg):
         "music_analysis_summary": summarize_music_analysis(analysis),
         "edit_plan": edit,
         "output_plan": output,
+        "model": AI_MODEL,
     }
 
 
@@ -1228,11 +1268,16 @@ def _music_mismatch(plan):
 
 
 def ask_ai_master_plan(analysis, kills, cfg, progress=print):
-    """Ask the AI to direct everything.  None = use rule fallback."""
+    """Ask the AI to direct everything.
+
+    None = no AI plan. The AI-required main path (one_click) then stops
+    with an error; only non-required callers may use rule fallback.
+    """
     progress = _safe_progress(progress)
     cfg = cfg if isinstance(cfg, dict) else {}
+    _fallback_note = "" if cfg.get("ai_required") else ", using rules"
     if not AI_DIRECTOR_ENABLED or not cfg.get("ai_director", True):
-        progress("  [AI-MASTER] disabled, using rules")
+        progress(f"  [AI-MASTER] disabled{_fallback_note}")
         return None
     kills = [k for k in (kills or []) if isinstance(k, dict)]
     if not kills:
@@ -1276,7 +1321,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         # Quality gate (measured 2026-12-16): the model copied
         # example numbers, leaving 1 valid kill of 5.  Retry once
         # with the valid index range spelled out; still bad means
-        # honest rule fallback, never a 1-shot "AI" montage.
+        # no AI plan (AI-required main path aborts, never a 1-shot
+        # "AI" montage).
         lo_r, hi_r = _master_target_range(
             cfg, _finite((analysis or {}).get("duration"), 0.0))
         expected = min(len(kills), max(
@@ -1309,11 +1355,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 elif plan and len(plan["kill_order"]) >= 3:
                     pass
                 else:
-                    progress("  [AI-MASTER] still unusable, "
-                             "using rules")
+                    progress(f"  [AI-MASTER] still unusable"
+                             f"{_fallback_note}")
                     return None
         if not plan:
-            progress("  [AI-MASTER] unusable plan, using rules")
+            progress(f"  [AI-MASTER] unusable plan{_fallback_note}")
             return None
         mismatch = _music_mismatch(plan)
         if mismatch:
@@ -1371,7 +1417,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         return plan
     except Exception as exc:
         progress(f"  [AI-MASTER] FAILED "
-                 f"({type(exc).__name__}: {exc}), using rules")
+                 f"({type(exc).__name__}: {exc}){_fallback_note}")
         return None
 
 
@@ -1408,6 +1454,7 @@ def apply_master_shots(shot_plan, master):
             "music_analysis_summary"),
         "edit_plan": master.get("edit_plan"),
         "output_plan": master.get("output_plan"),
+        "model": master.get("model") or AI_MODEL,
     }
     if master.get("output_plan"):
         shot_plan["ai_output_plan"] = master["output_plan"]

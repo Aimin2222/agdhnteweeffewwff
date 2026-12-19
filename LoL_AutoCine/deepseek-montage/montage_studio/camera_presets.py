@@ -120,10 +120,13 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
     yaw_offset_deg = max(-30.0, min(30.0, _finite(yaw_offset_deg, 0.0)))
     if pitch_deg is not None:
         pitch_deg = max(40.0, min(60.0, _finite(pitch_deg, 45.0)))
-    if not isinstance(preset_name, str):
-        preset_name = DEFAULT_PRESET
-    preset = CAMERA_PRESETS.get(preset_name,
-                                  CAMERA_PRESETS[DEFAULT_PRESET])
+    # fix108: preset is an AI decision; missing/invalid -> raise
+    # (no program-side creative default).
+    if not isinstance(preset_name, str) \
+            or preset_name not in CAMERA_PRESETS:
+        raise ValueError(
+            f"camera presetが無い/不正です: {preset_name!r}（AI必須）")
+    preset = CAMERA_PRESETS[preset_name]
     yaw0, pitch0, dist0 = preset["offset_start"]
     yaw1, pitch1, dist1 = preset["offset_end"]
     total_dur = max(0.1, _finite(total_dur, 3.0))

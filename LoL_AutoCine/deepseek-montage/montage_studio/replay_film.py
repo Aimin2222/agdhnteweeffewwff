@@ -444,6 +444,111 @@ def build_sequence(shot, target, focus_track=None,
             "playbackSpeed": [{"time": round(start, 6), "value": 1.0, "blend": "linear"},
                               {"time": round(end, 6), "value": 1.0, "blend": "linear"}]}
 
+def _target_focus_weights(shot):
+    """AI-chosen killer/victim blend for the kill target (fix108).
+
+    Presentation is decided by the local AI director; the program
+    only clamps.  shot["ai_target_focus"] = {"killer": w, "victim": w}
+    from the director JSON.  Missing/invalid -> 0.7/0.3 default
+    (technical default only, not a creative decision)."""
+    tf = shot.get("ai_target_focus")
+    if isinstance(tf, dict):
+        try:
+            kw = float(tf.get("killer")); vw = float(tf.get("victim"))
+        except (TypeError, ValueError):
+            kw = vw = None
+        if kw is not None and vw is not None and kw >= 0 and vw >= 0 \
+                and (kw + vw) > 0:
+            total = kw + vw
+            return kw / total, vw / total
+    # fix108: no creative default.  Missing/invalid AI output is an
+    # AI failure -> error stop (AI-required, fix105).
+    raise ReplayFilmError(
+        f"{shot.get('shot_id')}: AIのtarget_focusが無い/不正なため"
+        "撮影しません（演出判断はAI必須）")
+
+
+def _build_kill_context(shot, progress=print):
+    """Sample killer/victim trajectories ONCE and derive the target.
+
+    fix108 (real-machine error 2026-12-19): a replay with no matching
+    dor.gg folder has kills with no position (Live Client eventdata
+    carries none), so film_shot raised before trajectory sampling --
+    even though the trajectories themselves give the kill position.
+    Order now: sample trajectories first, derive the target from the
+    kill-time positions (AI target_focus weights), and raise only
+    when neither trajectory nor event position is available (the
+    "stop rather than film the wrong place" safety rule is kept).
+    Returns dict(target, focus_track, killer_track, victim_track,
+    target_source)."""
+    start, end = float(shot["start"]), float(shot["end"])
+    kill_ev = next((e for e in (shot.get("events") or [])
+                    if isinstance(e, dict) and e.get("killer")), None)
+    killer_track = victim_track = None
+    kill_time = None
+    if kill_ev:
+        killer, victim = kill_ev.get("killer"), kill_ev.get("victim")
+        kt = kill_ev.get("time")
+        kill_time = float(kt) if isinstance(kt, (int, float)) \
+            else shot.get("anchor_time")
+        try:
+            progress(f"  [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読み取ります")
+            killer_track = sample_trajectory(killer, start, end, progress)
+        except Exception as exc:
+            progress(f"  [WARN] [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読めませんでした（{exc}）")
+        if victim and kill_time is not None:
+            try:
+                victim_track = sample_trajectory(
+                    victim, start, min(end, kill_time + 2.5), progress)
+            except Exception as exc:
+                progress(f"  [FILM] 被害者（{victim}）の軌道を読めませんでした（{exc}）")
+    target = _target_from_shot(shot)
+    source = "event_position" if target is not None else None
+    if target is None and kill_time is not None:
+        kw, vw = _target_focus_weights(shot)
+        kpos = _interp_track(killer_track, kill_time) if killer_track else None
+        vpos = _interp_track(victim_track, kill_time) if victim_track else None
+        if kpos is not None and vpos is not None:
+            target = tuple(kw * a + vw * b for a, b in zip(kpos, vpos))
+            source = "trajectory_two_shot"
+        elif kpos is not None or vpos is not None:
+            # fix108: one-sided data -> AI-chosen fallback only.
+            fb = shot.get("ai_target_focus_fallback")
+            if fb == "killer_only" and kpos is not None:
+                target = tuple(kpos); source = "trajectory_killer"
+            elif fb == "victim_only" and vpos is not None:
+                target = tuple(vpos); source = "trajectory_victim"
+            elif fb == "raise":
+                raise ReplayFilmError(
+                    f"{shot.get('shot_id')}: 軌道が片方しか取れず、"
+                    "AI指定のtarget_focus_fallback=raiseのため停止します")
+            else:
+                raise ReplayFilmError(
+                    f"{shot.get('shot_id')}: 軌道が片方しか取れず、"
+                    "AIのtarget_focus_fallbackが無い/不正/取得側と"
+                    "不一致のため撮影しません（代替動作もAI必須）")
+    if target is None:
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: キル位置が取れないため撮影しません"
+            "（別場所を映すより停止。dor.ggフォルダーのmatchDetail.json"
+            "があれば位置を補完できます）")
+    target = (float(target[0]), float(target[1]), float(target[2]))
+    focus_track = None
+    if killer_track:
+        track_mode = shot.get("ai_camera_track_target") or "midpoint"
+        focus_track = blend_focus_track(
+            killer_track, victim_track, kill_time, mode=track_mode)
+        progress(f"  [FILM] {shot.get('shot_id')} 追従対象={track_mode} 軌道 {len(killer_track)}点"
+                 + (f"＋被害者{len(victim_track)}点（主人公＋被害者の2人が入る構図）"
+                    if victim_track else "（主人公中心）"))
+    elif victim_track:
+        focus_track = list(victim_track)
+    progress(f"  [FILM] {shot.get('shot_id')} target=({target[0]:.0f},{target[2]:.0f}) source={source}")
+    return {"target": target, "focus_track": focus_track,
+            "killer_track": killer_track, "victim_track": victim_track,
+            "target_source": source}
+
+
 def film_shot(shot, out_path, progress=print, timeout=None):
     """Film one shot from the currently-open replay. Returns path or raises.
 
@@ -465,56 +570,11 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     start, end = float(shot["start"]), float(shot["end"])
     dur = end - start
     timeout = timeout or (dur * 4 + 60)
-    try:
-        render = _http("GET", "/replay/render", timeout=2.0)
-    except Exception:
-        render = {}
-    target = _target_from_shot(shot, render if isinstance(render, dict) else {})
-    if target is None:
-        raise ReplayFilmError(
-            f"{shot.get('shot_id')}: キル位置が取れないため撮影しません"
-            "（別場所を映すより停止。dor.ggフォルダーのmatchDetail.json"
-            "があれば位置を補完できます）")
-    progress(f"  [FILM] {shot.get('shot_id')} target=({target[0]:.0f},{target[2]:.0f})")
-    # fix97: 2-pass trajectory tracking (main-app method).  Sample
-    # the protagonist over the whole shot and the victim around
-    # the kill, then aim every key at the blended focus.  Failure
-    # is logged and falls back to the static kill point -- never
-    # silent (that silence is what filmed empty ground).
-    focus_track = None
-    killer_track = victim_track = None
-    kill_ev = next((e for e in (shot.get("events") or [])
-                    if isinstance(e, dict) and e.get("killer")), None)
-    if kill_ev:
-        killer, victim = kill_ev.get("killer"), kill_ev.get("victim")
-        kill_time = kill_ev.get("time")
-        kill_time = float(kill_time) if isinstance(
-            kill_time, (int, float)) else shot.get("anchor_time")
-        try:
-            progress(f"  [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読み取ります")
-            killer_track = sample_trajectory(killer, start, end, progress)
-            track_mode = shot.get("ai_camera_track_target") or "midpoint"
-            # fix100: sample the victim in EVERY mode (protagonist
-            # mode previously skipped it, guaranteeing a solo
-            # close-up) and from the shot start so the two-shot
-            # focus/distance covers the whole lead-in.
-            if victim and kill_time is not None:
-                try:
-                    victim_track = sample_trajectory(
-                        victim, start,
-                        min(end, kill_time + 2.5), progress)
-                except Exception as exc:
-                    progress(f"  [FILM] 被害者（{victim}）の軌道を読めませんでした（{exc}）。主人公中心で撮影します")
-            focus_track = blend_focus_track(
-                killer_track, victim_track, kill_time, mode=track_mode)
-            progress(f"  [FILM] {shot.get('shot_id')} 追従対象={track_mode} 軌道 {len(killer_track)}点"
-                     + (f"＋被害者{len(victim_track)}点（主人公＋被害者の2人が入る構図）"
-                        if victim_track else "（主人公中心）"))
-        except Exception as exc:
-            progress(f"  [WARN] [FILM] {shot.get('shot_id')} 軌道追従に失敗（{exc}）。"
-                     "キル地点固定カメラで撮影します")
-            focus_track = None
-            killer_track = victim_track = None
+    ctx = _build_kill_context(shot, progress)
+    target = ctx["target"]
+    focus_track = ctx["focus_track"]
+    killer_track = ctx["killer_track"]
+    victim_track = ctx["victim_track"]
     out = Path(out_path); out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
         out.unlink()

@@ -7,8 +7,8 @@ set "PYTHONUNBUFFERED=1"
 set "PYTHONUTF8=1"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONFAULTHANDLER=1"
-if not defined MONTAGE_AI_MODEL set "MONTAGE_AI_MODEL=qwen3:4b"
-if not defined MONTAGE_VLM_MODEL set "MONTAGE_VLM_MODEL=qwen3-vl:4b"
+if not defined MONTAGE_AI_MODEL set "MONTAGE_AI_MODEL=qwen3-janetto-text-v2:latest"
+if not defined MONTAGE_VLM_MODEL set "MONTAGE_VLM_MODEL=qwen3-vl-janetto-v3:latest"
 
 rem Keep the previous log so a second double-click does not erase
 rem the evidence of the first failure.

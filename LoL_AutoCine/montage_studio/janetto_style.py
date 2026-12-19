@@ -57,13 +57,16 @@ finale={is_final}, multi_kill={shot.get('multi_kill_count', 1)}.
 {ref_note}
 {JANETTO_CRITERIA}
 
+    "reason" と "missing_vs_ref" は必ず日本語で書いてください。
+    （プロンプトが英語でも英語で書かないこと）
+
 Respond with ONLY a JSON object:
 {{
   "vividness": 1-5,
   "color_harmony": 1-5,
   "motion_energy": 1-5,
   "adjustments": ["boost_bloom", ...],
-  "missing_vs_ref": "janetto参照と比べて足りないもの",
+  "missing_vs_ref": "janetto参照と比べて足りないもの（日本語）",
   "reason": "日本語で理由"
 }}
 """
