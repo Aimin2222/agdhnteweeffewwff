@@ -1650,9 +1650,21 @@ def _probe_video_info(path):
             _h = max(0, _safe_int(stream.get("height"), 0))
             if _w <= 0 or _h <= 0:
                 continue
+            _vdur = _safe_float(stream.get("duration"), 0.0) or 0.0
+            if _vdur <= 0:
+                _nb = _safe_float(stream.get("nb_frames"), 0.0) or 0.0
+                _fps0 = _parse_fps(stream.get("avg_frame_rate"))
+                if _nb > 0 and _fps0 > 0:
+                    _vdur = _nb / _fps0
             video = {
                 "width": _w, "height": _h,
                 "fps": _parse_fps(stream.get("r_frame_rate")),
+                # fix115: video-stream duration.  Format duration
+                # follows the (longer) audio stream when filmed
+                # video ends early (montage_12: video 3.80s vs
+                # format 5.13s), which inflated every declared
+                # shot duration and shrank the xfade join by 9.3s.
+                "video_duration": _vdur,
             }
         elif ct == "audio" and audio is None:
             audio = {
@@ -3010,6 +3022,12 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # fix113: shot base is an intermediate (ramp/xfade/grade
     # re-encode after it); crf12/fast instead of final crf14/
     # medium.  Final grade keeps cfg crf/preset untouched.
+    # fix115: filmed video can end before total_dur (sparse
+    # capture); pad with cloned last frame and trim so the video
+    # stream itself spans total_dur, matching the audio/declared
+    # duration instead of silently shortening the shot.
+    vf = (vf + f",tpad=stop_mode=clone:stop=-1,"
+          f"trim=0:{total_dur:.3f},setpts=PTS-STARTPTS")
     cmd += ["-vf", vf] + audio_args + [
         "-c:v", "libx264", "-crf", "12",
         "-preset", "fast", str(out_path)]
@@ -3099,9 +3117,14 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                 f"end={seg['end']:.3f},"
                 f"asetpts=PTS-STARTPTS,{atempo}[a{i}]")
     v_in = "".join(f"[v{i}]" for i in range(len(segs)))
+    _pad = ""
+    if target_dur and target_dur > 0:
+        # fix115: same duration-integrity pad as shot base.
+        _pad = (f",tpad=stop_mode=clone:stop=-1,"
+                f"trim=0:{target_dur:.3f},setpts=PTS-STARTPTS")
     parts.append(
         f"{v_in}concat=n={len(segs)}:v=1:a=0,"
-        f"fps={fps},format=yuv420p[vout]")
+        f"fps={fps},format=yuv420p{_pad}[vout]")
     if has_audio:
         a_in = "".join(f"[a{i}]" for i in range(len(segs)))
         parts.append(
@@ -3237,6 +3260,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     vparts = []
     if _nw:
         for i in range(n):
+            _dur_i = clips_and_durations[i][1]
             vparts.append(
                 f"[{i}:v]scale={_nw}:{_nh}:"
                 "force_original_aspect_ratio=decrease:flags=lanczos"
@@ -3246,7 +3270,13 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                 # settb alone does not rescale them, so xfade saw
                 # ~0-length inputs and output collapsed to one shot
                 # (real: 5x5.15s -> 4.9s).  Rebase PTS first.
+                # fix115: also pad/trim to the declared duration;
+                # a video stream shorter than declared (montage_12
+                # sparse capture) made xfade offsets overshoot and
+                # the join shrank 57.28s -> 47.98s.
                 f"fps={_nfps:.3f},format=yuv420p,"
+                f"tpad=stop_mode=clone:stop=-1,"
+                f"trim=0:{_dur_i:.3f},"
                 f"setpts=PTS-STARTPTS,settb=AVTB[vin{i}]")
         prev = "[vin0]"
     else:
@@ -3322,7 +3352,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     # per-clip fades so every kill shot actually appears.
     _info = _probe_video_info(out_path)
     _got = _safe_float((_info or {}).get("duration"), 0.0) or 0.0
-    if _got and _got < total_dur * 0.8:
+    if _got and _got < total_dur * 0.92:  # fix115 (was 0.8; montage_12 ratio 0.857 slipped through)
         cparts = []
         for i, (_, dur) in enumerate(clips_and_durations):
             fi = fade_in if i == 0 else fade
@@ -3406,7 +3436,8 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
             base, ramped, shot.get("speed_ramp") or {}, fps,
             has_audio, target_dur=target_dur)
         info = _probe_video_info(ramped)
-        dur_s = info["duration"] if info else 0.0
+        dur_s = ((info.get("video_duration") or info["duration"])
+                 if info else 0.0)  # fix115
         return idx, ramped, max(0.3, dur_s), has_audio, None
     except Exception as exc:
         import traceback

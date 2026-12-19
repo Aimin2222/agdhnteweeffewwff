@@ -15,7 +15,7 @@ disabled/unreachable/returns an unusable plan.
 """
 # fix98: AI decides per-shot camera preset / yaw angle / pitch /
 # distance / tracking target; program clamps to safe bounds
-# (yaw offset +-30deg, pitch 40-60deg, dist mult 0.75-1.35,
+# (yaw offset +-30deg, pitch 25-65deg fix115, dist mult 0.75-1.35,
 # angular rate 2.5deg/s, distance floor 950, HUD always hidden).
 from __future__ import annotations
 
@@ -189,7 +189,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 11  # fix114: music context + skillshot_timing
+CACHE_VERSION = 12  # fix115: pitch 25-65 + height prompt
 
 
 def _cache_key(shot_plan):
@@ -616,9 +616,12 @@ def _build_prompt(shot_plan):
         "（カメラ速度2.5度/秒以下・距離フロア950はルール側で必ず守る）",
         "- 撮影カメラはあなたがショットごとに決める: camera_preset、"
         "camera_yaw_offset_deg（被写体まわりの角度 -30〜30、"
-        "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角40〜60。"
-        "通常40-45、ワイド/フィナーレだけ50-55。全ショット俯瞰に"
-        "しない）、camera_distance_mult、"
+        "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角25〜65。"
+        "25-35=ローアングルで山場/スキルキル、40-48=通常、"
+        "55-65=俯瞰でワイド/導入/フィナーレ。全ショット同じ高さに"
+        "しない。高さの変化自体が演出になる。オブジェクト消し"
+        "nearClipで壁・地形の遮蔽はプログラムが防ぐので低く降りて"
+        "よい）、camera_distance_mult、"
         "camera_track_target（追従対象: protagonist=主人公寄り、"
         "victim=被害者寄り、midpoint=2人の中点。どの場合も主人公と"
         "被害者の2人が画に入る構図をプログラムが保証する）",
@@ -932,7 +935,7 @@ def _validate_and_apply(shot_plan, ai_result):
         pitch = ai.get("camera_pitch_deg")
         if _is_number(pitch):
             shot["ai_camera_pitch_deg"] = round(
-                max(40.0, min(60.0, pitch)), 2)
+                max(25.0, min(65.0, pitch)), 2)  # fix115
             applied += 1
         if ai.get("camera_track_target") in VALID_TRACK_TARGETS:
             shot["ai_camera_track_target"] = ai["camera_track_target"]
@@ -1514,8 +1517,8 @@ def build_master_prompt(analysis, kills, cfg):
         "camera_preset=close_quarterまたはpush_in、"
         "saturation/bloomでスキル・スキンVFXを強調",
         "- camera_yaw_offset_deg -30〜30、camera_pitch_deg "
-        "40〜60（通常40-45、ワイド/フィナーレだけ50-55。"
-        "全ショット俯瞰にしない）、camera_distance_mult "
+        "25〜65（25-35=ローアングル山場、40-48=通常、55-65=俯瞰。"
+        "全ショット同じ高さにしない）、camera_distance_mult "
         "0.75〜1.35（基本は広く1.15-1.35、決めどころだけ寄る。"
         "ずっと近い画禁止）。カメラ速度2.5度/秒以下・HUD非表示は"
         "プログラム側で必ず守る。主人公と被害者の2人が画に入る"
@@ -1908,6 +1911,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "wide_establish・effect控えめ・emphasis低め。"
         "全ショット同じ強さにしない。音の流れに合わせて"
         "視点の組み合わせも変えること",
+        "- 高さ（fix115）: camera_pitch_degは25〜65で、山場/"
+        "ドロップ/スキルキルは25-35まで降りる、導入/静か/余韻は"
+        "55-65まで上がる、通常40-48。42前後に全ショット固めない。"
+        "出力形式の例の数値を写さないこと。高さの変化自体が演出",
         f"- 使用済みviewpoint組み合わせ: {_combo_note or 'なし'}。"
         "同じ組み合わせの連続・全体の偏りは避け、"
         "orbit/push_in/pull_back/high_crane/wide_establish等を"
@@ -1945,7 +1952,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         f'  "camera_preset": "{preset_names}",',
         '  "camera_distance_mult": 1.25,',
         '  "camera_yaw_offset_deg": 0,',
-        '  "camera_pitch_deg": 42,',
+        '  "camera_pitch_deg": 34,',
         '  "camera_track_target": "protagonist|victim|midpoint",',
         '  "target_focus": {"killer": 0.7, "victim": 0.3},',
         '  "target_focus_fallback": "killer_only|victim_only|raise",',
@@ -1967,15 +1974,15 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '  "camera_mode": "preset|free",',
         '  "camera_keyframes": [{"beat_offset": 0, "yaw": 0,'
-        ' "pitch": 48, "dist": 2100, "easing": "smoothstep"},'
-        ' {"beat_offset": 8, "yaw": 20, "pitch": 44,'
-        ' "dist": 1600, "easing": "ease_in_out"}],',
+        ' "pitch": 52, "dist": 2100, "easing": "smoothstep"},'
+        ' {"beat_offset": 8, "yaw": 20, "pitch": 30,'
+        ' "dist": 1500, "easing": "ease_in_out"}],',
         '  "motion_blur": "none|low|medium|strong",',
         '  "reason": "このショットの演出理由を日本語で"',
         "}]}",
         "- 全フィールド必須。欠けると訂正再質問の後、作成停止",
         "- camera_distance_mult 0.75〜1.35（基本広く、決めだけ寄る）、"
-        "camera_pitch_deg 40〜60、camera_yaw_offset_deg -30〜30",
+        "camera_pitch_deg 25〜65（低25-35/通常40-48/俯瞰55-65）、camera_yaw_offset_deg -30〜30",
         "- saturation 0.95〜1.15、contrast 0.98〜1.12、"
         "bloom_opacity 0.05〜0.22、flash_brightness 0.05〜0.20、"
         "cinema_bar_fraction 0〜0.15、punch_strength 0.04〜0.30",

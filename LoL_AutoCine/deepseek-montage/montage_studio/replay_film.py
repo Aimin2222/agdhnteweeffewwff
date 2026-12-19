@@ -15,8 +15,11 @@ ollama_presentation=False.  AI picks preset/presentation only;
 tracking and HUD are rule-based, as in the main app.
 
 Main-app proven route only: quasi-dense linear sequence keys POSTed
-once to /replay/sequence, then game-side /replay/recording with
-enforceFrameRate=False.  No 60Hz live camera POST (rejected: jitter),
+once to /replay/sequence, then game-side /replay/recording.
+fix115: enforceFrameRate=True (montage_12 filmed only
+9.5-18.8 effective fps with False+lossless vp9; video stream
+ended 0.5-1.3s before the audio/format duration, causing
+duplicate-frame judder and the 9.3s xfade shrink).  No 60Hz live camera POST (rejected: jitter),
 no invented /replay/play or {enable:..} recording schema (DeepSeek
 web draft had those; not adopted).
 """
@@ -65,7 +68,7 @@ def build_recording_request(path, start, end, fps=60):
     # the first quality loss in the chain; the game-side recorder
     # supports lossless and every later encode starts from it.
     return {"recording": True, "codec": "webm", "startTime": start,
-            "endTime": end, "enforceFrameRate": False,
+            "endTime": end, "enforceFrameRate": True,
             "lossless": True, "path": p, "framesPerSecond": int(fps)}
 
 def _target_from_shot(shot, render=None):
@@ -158,6 +161,99 @@ def _restore_hud(saved, progress=print):
         progress("  [HUD] HUDを元に戻しました")
     except Exception as exc:
         progress(f"  [HUD] HUD復元に失敗しました（{exc}）")
+
+# --- fix115: nearClip object-erase (lolnam-style, ported from
+# main montage_studio/render_fx.py fix59: NEAR_CLIP_MODEST=300).
+# Raising nearClip erases foreground geometry the camera sits
+# inside (walls/terrain between camera and subject) without
+# reaching the subject at filming distance 950+.  This is a
+# safety/execution clamp, not a creative decision, so the value
+# is program-side (AI-required fields stay presentation-only).
+NEAR_CLIP_OBJECT_ERASE = 300.0
+FAR_CLIP_MINIMUM = 6000.0
+
+def near_clip_values(before):
+    """Render values to send for object-erase, or {} if unsafe.
+
+    Only when the client reports numeric nearClip/farClip (main
+    app rule).  nearClip is raised to 300 when below it; a
+    farClip under 6000 is raised so the backdrop is not clipped;
+    a pair that would end with near>=far is dropped entirely."""
+    if not isinstance(before, dict):
+        return {}
+    def _num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) \
+            and math.isfinite(float(v))
+    values = {}
+    near, far = before.get("nearClip"), before.get("farClip")
+    if _num(near) and 0.0 <= float(near) < NEAR_CLIP_OBJECT_ERASE:
+        values["nearClip"] = NEAR_CLIP_OBJECT_ERASE
+    if _num(far) and 0.0 < float(far) < FAR_CLIP_MINIMUM:
+        values["farClip"] = FAR_CLIP_MINIMUM
+    eff_near = values.get("nearClip", near)
+    eff_far = values.get("farClip", far)
+    if _num(eff_near) and _num(eff_far) \
+            and not float(eff_near) < float(eff_far):
+        return {}
+    return values
+
+def _apply_near_clip(progress=print):
+    """Apply object-erase nearClip; return saved originals or {}."""
+    try:
+        before = _http("GET", "/replay/render", timeout=2.0)
+    except Exception:
+        before = {}
+    if not isinstance(before, dict):
+        before = {}
+    values = near_clip_values(before)
+    if not values:
+        progress("  [NEARCLIP] 適用なし"
+                 f"（nearClip={before.get('nearClip')} "
+                 f"farClip={before.get('farClip')}）")
+        return {}
+    saved = {k: before[k] for k in values if k in before}
+    try:
+        _http("POST", "/replay/render", values, timeout=3.0)
+        state = _http("GET", "/replay/render", timeout=2.0)
+    except Exception as exc:
+        progress(f"  [NEARCLIP] 適用に失敗しました（{exc}）。そのまま撮影します")
+        return saved
+    got = {k: (state.get(k) if isinstance(state, dict) else None)
+           for k in values}
+    progress(f"  [NEARCLIP] オブジェクト消し適用 {values} "
+             f"読み戻し={got} 元={saved}")
+    return saved
+
+def _restore_near_clip(saved, progress=print):
+    if not saved:
+        return
+    try:
+        _http("POST", "/replay/render", dict(saved), timeout=3.0)
+        progress(f"  [NEARCLIP] 元に戻しました {saved}")
+    except Exception as exc:
+        progress(f"  [NEARCLIP] 復元に失敗しました（{exc}）")
+
+def _probe_filmed_frames(path):
+    """(frame_count, last_pts, effective_fps) of a filmed file.
+
+    fix115 measurement: montage_12 shots held only 32-71 video
+    packets (9.5-18.8 effective fps) while the container claimed
+    60fps; that sparse capture is the judder source, so log it."""
+    try:
+        import subprocess as _sp
+        r = _sp.run(
+            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+             "-show_entries", "packet=pts_time", "-of", "csv=p=0",
+             str(path)], capture_output=True, text=True, timeout=60)
+        pts = [float(x) for x in (r.stdout or "").split()
+               if x.replace(".", "", 1).replace("-", "", 1).isdigit()]
+    except Exception:
+        return None
+    if not pts:
+        return None
+    span = max(pts) - min(pts)
+    eff = (len(pts) - 1) / span if span > 0 and len(pts) > 1 else 0.0
+    return len(pts), round(max(pts), 3), round(eff, 1)
 
 # --- fix97: trajectory sampling (main live_capture/sequence_capture) ---
 def _norm_name(name):
@@ -445,8 +541,10 @@ def build_sequence(shot, target, focus_track=None,
     for k, (tx, ty, tz), dist_floor in zip(picked, focuses, dist_floors):
         t = start + float(k.get("t") or 0.0)
         yaw = math.radians(float(k.get("yaw") or 0.0))
-        # pitch floor 40deg (2026-12-15 diagnostics min_elevation_deg)
-        pitch = math.radians(max(40.0, min(72.0, float(k.get("pitch") or 40.0))))
+        # fix115: pitch floor 25deg (was 40; nearClip object-erase
+        # now guards foreground geometry, so low angles are safe).
+        # Min height: dist>=950 & pitch>=25 -> dy>=401 units.
+        pitch = math.radians(max(25.0, min(65.0, float(k.get("pitch") or 40.0))))
         dist = max(950.0, dist_floor, float(k.get("dist") or 1100.0))
         horiz = dist * math.cos(pitch)
         # offset south of target, rotated by yaw (preset yaw is small orbit)
@@ -457,7 +555,7 @@ def build_sequence(shot, target, focus_track=None,
                     "value": {"x": tx + dx, "y": ty + dy, "z": tz + dz}})
         rot.append({"time": round(t, 6), "blend": "linear", "value": {
             "x": math.degrees(math.atan2(-dx, -dz)),
-            "y": max(40.0, min(72.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
+            "y": max(25.0, min(65.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
             "z": 0.0}})
         fov.append({"time": round(t, 6), "blend": "linear", "value": 40.0})
     return {"cameraPosition": pos, "cameraRotation": rot, "fieldOfView": fov,
@@ -610,9 +708,11 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     except ReplayFilmError as exc:
         _restore_hud(getattr(exc, "saved_hud", None), progress)
         raise
+    saved_clip = _apply_near_clip(progress)
     try:
         return _record_sequence(shot, out, seq, start, end, timeout, progress)
     finally:
+        _restore_near_clip(saved_clip, progress)
         _restore_hud(saved_hud, progress)
 
 def _record_sequence(shot, out, seq, start, end, timeout, progress):
@@ -713,9 +813,16 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         _probe = (_r.stdout or "").strip()
     except Exception:
         _probe = ""
+    _frames = _probe_filmed_frames(out)
     progress(f"  [FILM] {shot.get('shot_id')} ok "
              f"({out.stat().st_size} bytes"
-             + (f", {_probe}" if _probe else "") + ")")
+             + (f", {_probe}" if _probe else "")
+             + (f", frames={_frames[0]} last_pts={_frames[1]}s "
+                f"effective_fps={_frames[2]}" if _frames else "")
+             + ")")
+    if _frames and _frames[2] < 50.0:
+        progress(f"  [WARN] [FILM] {shot.get('shot_id')} 実効fps "
+                 f"{_frames[2]}（60未満: 重複フレームでカクつきます）")
     return str(out)
 
 def resolve_rofl(replay_path, progress=print):

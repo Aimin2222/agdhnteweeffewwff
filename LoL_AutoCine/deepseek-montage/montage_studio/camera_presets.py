@@ -23,22 +23,22 @@ CAMERA_PRESETS = {
     "push_in": {
         "description": "前進（被写体に寄る）",
         "offset_start": (0.0, 46.0, 2200.0),
-        "offset_end": (0.0, 40.0, 1350.0),
+        "offset_end": (0.0, 33.0, 1350.0),
     },
     "pull_back": {
         "description": "後退（余韻を残して引く）",
-        "offset_start": (0.0, 40.0, 1450.0),
-        "offset_end": (0.0, 48.0, 2150.0),
+        "offset_start": (0.0, 32.0, 1450.0),
+        "offset_end": (0.0, 52.0, 2150.0),
     },
     "low_hero": {
         "description": "ローアングル（低い位置から見上げる）",
-        "offset_start": (5.0, 40.0, 1750.0),
-        "offset_end": (8.0, 40.0, 1350.0),
+        "offset_start": (5.0, 32.0, 1750.0),
+        "offset_end": (8.0, 26.0, 1350.0),
     },
     "high_crane": {
         "description": "俯瞰（高い位置から見下ろす）",
-        "offset_start": (0.0, 48.0, 2050.0),
-        "offset_end": (0.0, 54.0, 1850.0),
+        "offset_start": (0.0, 52.0, 2050.0),
+        "offset_end": (0.0, 62.0, 1850.0),
     },
     "close_quarter": {
         "description": "寄り（正面斜め45度、密着）",
@@ -119,7 +119,7 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
     # (defense in depth; ai_director already clamps).
     yaw_offset_deg = max(-30.0, min(30.0, _finite(yaw_offset_deg, 0.0)))
     if pitch_deg is not None:
-        pitch_deg = max(40.0, min(60.0, _finite(pitch_deg, 45.0)))
+        pitch_deg = max(25.0, min(65.0, _finite(pitch_deg, 45.0)))  # fix115
     # fix108: preset is an AI decision; missing/invalid -> raise
     # (no program-side creative default).
     if not isinstance(preset_name, str) \
@@ -169,7 +169,7 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
         pitch = pitch0 + (pitch1 - pitch0) * ease
         if pitch_deg is not None:
             # AI pitch is the base angle; preset motion delta kept
-            pitch = max(40.0, min(60.0, pitch_deg + (pitch - pitch0)))
+            pitch = max(25.0, min(65.0, pitch_deg + (pitch - pitch0)))  # fix115
         dist = max(DIST_FLOOR,
                    (dist0 + (dist1 - dist0) * ease) * mult)
         keys.append({
@@ -325,7 +325,7 @@ def generate_free_keys(keyframes, total_dur, fps, beat_period=None):
     for k in rows[:8]:
         pts.append((max(0.0, _finite(k.get("beat_offset"), 0.0)) * period,
                     _clamp(_finite(k.get("yaw"), 0.0), -60, 60),
-                    _clamp(_finite(k.get("pitch"), 45.0), 40, 60),
+                    _clamp(_finite(k.get("pitch"), 45.0), 25, 65),  # fix115
                     _clamp(_finite(k.get("dist"), 1800.0), 950, 2600),
                     k.get("easing") if k.get("easing") in
                     ("linear", "ease_in", "ease_out",
