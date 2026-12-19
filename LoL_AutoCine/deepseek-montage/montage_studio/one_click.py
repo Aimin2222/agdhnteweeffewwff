@@ -2203,11 +2203,13 @@ def _select_lut(shot, cfg):
         shot = {}
     if not isinstance(cfg, dict):
         cfg = {}
+    # fix109: LUT choice is an AI creative decision.  No ai_lut
+    # means no LUT; the program must not auto-select sun/warm/
+    # greencut from shot flags.
     _ai_lut = shot.get("ai_lut")
-    name = _ai_lut if isinstance(_ai_lut, str) and _ai_lut else (
-        "sun" if shot.get("skillshot") else
-        "warm" if shot.get("is_finale") else
-        "greencut")
+    if not (isinstance(_ai_lut, str) and _ai_lut):
+        return None
+    name = _ai_lut
     luts = cfg.get("luts")
     fname = luts.get(name) if isinstance(luts, dict) else None
     if not fname or not isinstance(fname, (str, os.PathLike)):
@@ -4681,10 +4683,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     bar = cfg["cinema_bar_fraction"]
     w, h = cfg["resolution"]
     filters = []
-    lut_name = (shot.get("ai_lut") or
-                ("sun" if shot.get("skillshot") else
-                 "warm" if shot.get("is_finale") else
-                 "greencut"))
+    lut_name = shot.get("ai_lut")  # fix109: AI choice only
     lut = _select_lut(shot, cfg)
     if lut:
         filters.append(

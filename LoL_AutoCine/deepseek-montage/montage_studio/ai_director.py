@@ -166,7 +166,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 6  # fix105: colour/camera ranges, no rule fallback  # fix101: +music interpretation/edit/output plan, janetto measured criteria
+CACHE_VERSION = 7  # fix109: target_focus/fallback/preset required (fix108 schema); old cache must not be reused
 
 
 def _cache_key(shot_plan):
@@ -185,6 +185,68 @@ def _cache_key(shot_plan):
         payload = repr((CACHE_VERSION, AI_MODEL, type(shot_plan)))
     return hashlib.sha256(
         payload.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+VALID_TARGET_FOCUS_FALLBACKS = ("killer_only", "victim_only", "raise")
+
+
+def _valid_preset_names():
+    try:
+        from .camera_presets import CAMERA_PRESETS
+        return set(CAMERA_PRESETS.keys())
+    except Exception:
+        return set()
+
+
+def missing_required_ai_fields(result, n_shots=None):
+    """fix109: AI-required per-shot fields gate.
+
+    Returns a list of "shot-i:field" strings for every required
+    AI decision that is absent/invalid.  Empty list = usable.
+    The program never fills these with defaults: a cached plan
+    from an older prompt schema, or a fresh AI answer that drops
+    a field, must be re-asked, not silently completed.
+    """
+    missing = []
+    shots = result.get("shots") if isinstance(result, dict) else None
+    if not isinstance(shots, list) or not shots:
+        return ["shots"]
+    if n_shots is not None and len(shots) < n_shots:
+        missing.append(f"shots[{len(shots)}<{n_shots}]")
+    valid_presets = _valid_preset_names()
+    for i, ai in enumerate(shots):
+        if not isinstance(ai, dict):
+            missing.append(f"shot-{i + 1:03d}:not_dict")
+            continue
+        tf = ai.get("target_focus")
+        if not (isinstance(tf, dict)
+                and _is_number(tf.get("killer"))
+                and _is_number(tf.get("victim"))
+                and max(0.0, float(tf["killer"]))
+                + max(0.0, float(tf["victim"])) > 0):
+            missing.append(f"shot-{i + 1:03d}:target_focus")
+        if ai.get("target_focus_fallback") not in \
+                VALID_TARGET_FOCUS_FALLBACKS:
+            missing.append(
+                f"shot-{i + 1:03d}:target_focus_fallback")
+        preset = ai.get("camera_preset")
+        if valid_presets and preset not in valid_presets:
+            # camera_style is an older AI vocabulary that maps to a
+            # preset; accept it only when the AI actually chose it.
+            if ai.get("camera_style") not in VALID_CAMERA_STYLES:
+                missing.append(f"shot-{i + 1:03d}:camera_preset")
+    return missing
+
+
+def _correction_prompt(prompt, missing):
+    return prompt + (
+        "\n\n# Correction (required fields missing)\n"
+        "The previous answer was missing/invalid required "
+        "per-shot AI decisions: " + ", ".join(missing[:20]) + ". "
+        "Return the full JSON again with EVERY shot containing "
+        "target_focus {killer, victim}, target_focus_fallback "
+        "(killer_only|victim_only|raise) and a valid "
+        "camera_preset. Do not omit any shot.")
 
 
 def _cache_get(key):
@@ -800,16 +862,38 @@ def apply_ai_director(shot_plan, cfg, progress=print):
         return shot_plan
     try:
         key = _cache_key(shot_plan)
+        n_plan = len(shot_plan.get("shots") or [])
         cached = _cache_get(key)
         if cached:
-            progress(f"  [AI] cache hit (key={key})")
-            return _validate_and_apply(shot_plan, cached)
+            missing = missing_required_ai_fields(cached, n_plan)
+            if not missing:
+                progress(f"  [AI] cache hit (key={key})")
+                return _validate_and_apply(shot_plan, cached)
+            progress(
+                "  [AI] cache rejected (missing required AI "
+                f"fields: {', '.join(missing[:8])}), re-asking AI")
         prompt = _build_prompt(shot_plan)
         progress(f"  [AI] asking {AI_MODEL} at {OLLAMA_URL}...")
         ai_result = _ask_ollama(
             prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT)
         if not isinstance(ai_result, dict):
             raise ValueError(f"not a dict: {type(ai_result)}")
+        missing = missing_required_ai_fields(ai_result, n_plan)
+        if missing:
+            progress(
+                "  [AI] missing required fields "
+                f"({', '.join(missing[:8])}), correction retry")
+            ai_result = _ask_ollama(
+                _correction_prompt(prompt, missing),
+                AI_MODEL, OLLAMA_URL, AI_TIMEOUT)
+            if not isinstance(ai_result, dict):
+                raise ValueError(f"not a dict: {type(ai_result)}")
+            missing = missing_required_ai_fields(
+                ai_result, n_plan)
+            if missing:
+                raise ValueError(
+                    "AI omitted required fields after retry: "
+                    + ", ".join(missing[:12]))
         ai_shots = ai_result.get("shots")
         n = len(ai_shots) if isinstance(ai_shots, list) else 0
         progress(f"  [AI] response ok ({n} shots, "
@@ -1297,8 +1381,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         if cached:
             plan = validate_master_plan(cached, analysis, kills, cfg)
             if plan:
-                progress(f"  [AI-MASTER] cache hit (key={key})")
-                return plan
+                missing = missing_required_ai_fields(
+                    cached, len(plan["kill_order"]))
+                if not missing:
+                    progress(f"  [AI-MASTER] cache hit (key={key})")
+                    return plan
+                progress(
+                    "  [AI-MASTER] cache rejected (missing "
+                    "required AI fields: "
+                    f"{', '.join(missing[:8])}), re-asking AI")
         prompt = build_master_prompt(analysis, kills, cfg)
         progress(f"  [AI-MASTER] asking {AI_MODEL} to direct "
                  f"music/kills/camera/effects...")
@@ -1361,6 +1452,36 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         if not plan:
             progress(f"  [AI-MASTER] unusable plan{_fallback_note}")
             return None
+        missing = missing_required_ai_fields(
+            result, len(plan["kill_order"]))
+        if missing:
+            progress(
+                "  [AI-MASTER] missing required fields "
+                f"({', '.join(missing[:8])}), correction retry")
+            try:
+                result = _ask_ollama(
+                    _correction_prompt(prompt, missing),
+                    AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
+                    num_predict=2400)
+                plan = validate_master_plan(
+                    result, analysis, kills, cfg)
+            except Exception as exc:
+                progress(
+                    f"  [AI-MASTER] correction retry failed ({exc})")
+                return None
+            if not plan:
+                progress(
+                    "  [AI-MASTER] unusable plan after correction"
+                    f"{_fallback_note}")
+                return None
+            missing = missing_required_ai_fields(
+                result, len(plan["kill_order"]))
+            if missing:
+                progress(
+                    "  [AI-MASTER] AI omitted required fields "
+                    "after retry: " + ", ".join(missing[:12])
+                    + f"{_fallback_note}")
+                return None
         mismatch = _music_mismatch(plan)
         if mismatch:
             progress(f"  [AI-EDIT] 音楽区間と解釈のずれ: {mismatch}"
