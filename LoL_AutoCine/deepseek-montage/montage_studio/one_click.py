@@ -1039,6 +1039,10 @@ def plan_shots(events, music, cfg, selected_kills=None,
             buckets.setdefault(idx, []).append(k)
     else:
         buckets[0] = list(kills)
+    # fix112: AI chose ALL kills; segment capacity must not
+    # truncate them (montage_10: 13 selected -> max_shots 5-10).
+    if ai_selected:
+        max_shots = max(max_shots, len(ai_selected))
     selected_kills = list(ai_selected[:max_shots]) if ai_selected else []
     for idx in (sorted(buckets) if not ai_selected else []):
         cands = sorted(
@@ -1112,27 +1116,59 @@ def plan_shots(events, music, cfg, selected_kills=None,
             this_pre = max(2.0, min(5.5, _ep,
                                     max(2.0, this_dur - 0.8)))
         cut_on = erow.get("cut_on")
-        grid = (downbeats if cut_on == "downbeat" else
-                beats if cut_on == "beat" else
-                energy_peaks if cut_on == "energy_peak" else
-                beats if cut_on is None else [])
-        if grid and i > 0:
-            tol = max(cfg["beat_snap_tolerance"],
-                      (beat_period or 0.5) * 0.75)
-            out_cursor = max(out_cursor, _snap(
-                out_cursor, grid, tol))
-        elif beats and cut_on is None:
-            out_cursor = max(out_cursor, _snap(
-                out_cursor, beats, cfg["beat_snap_tolerance"]))
         kill_on = erow.get("kill_on")
+        # fix112: joint cut+kill grid placement.  montage_10
+        # kill_downbeat_delta=[350,360,270,1120,240]ms because
+        # the old code snapped the cut forward-only, then gave
+        # up on the kill when the nearest downbeat fell outside
+        # the pre-kill window.  The AI already decided cut_on /
+        # kill_on / pre_kill; execution searches (cut, pre) pairs
+        # that put BOTH on the measured grid, closest to the
+        # AI's ask.  No clamp-and-continue: if no pair exists in
+        # bounds, the AI values stand and the delta log shows it.
+        cgrid = (downbeats if cut_on == "downbeat" else
+                 beats if cut_on in ("beat", None) else
+                 energy_peaks if cut_on == "energy_peak" else [])
         kgrid = (downbeats if kill_on == "downbeat" else
                  beats if kill_on == "beat" else [])
-        if kgrid:
-            want = out_cursor + this_pre
-            near = min(kgrid, key=lambda g: abs(g - want))
-            cand_pre = near - out_cursor
-            if 2.0 <= cand_pre <= min(5.5, this_dur - 0.8):
-                this_pre = round(cand_pre, 3)
+        if i == 0:
+            out_cursor = 0.0
+        pre_hi = min(5.5, this_dur - 0.8)
+        if kgrid and pre_hi >= 2.0:
+            ai_pre = this_pre
+            best = None
+            cut_cands = [out_cursor]
+            if cgrid and i > 0:
+                cut_cands = [g for g in cgrid
+                             if out_cursor - (beat_period or 0.5)
+                             <= g <= out_cursor
+                             + (beat_period or 0.5) * 1.5]
+                if not cut_cands:
+                    cut_cands = [out_cursor]
+            for cut_t in cut_cands:
+                for kt in kgrid:
+                    cand_pre = kt - cut_t
+                    if 2.0 <= cand_pre <= pre_hi:
+                        # Forward cut shifts accumulate and push
+                        # the finale past the music end; penalise
+                        # shift (and segment overflow) heavily.
+                        cost = (abs(cand_pre - ai_pre)
+                                + 2.0 * abs(cut_t - out_cursor)
+                                + (10.0 if cut_t + this_dur
+                                   > duration + 0.31 else 0.0))
+                        if best is None or cost < best[0]:
+                            best = (cost, cut_t, cand_pre)
+            if best is not None:
+                out_cursor = round(best[1], 3)
+                this_pre = round(best[2], 3)
+            elif cgrid and i > 0:
+                near = min(cgrid, key=lambda g: abs(g - out_cursor))
+                if abs(near - out_cursor) <= (beat_period or 0.5):
+                    out_cursor = round(near, 3)
+        elif cgrid and i > 0:
+            near = min(cgrid, key=lambda g: abs(g - out_cursor))
+            if abs(near - out_cursor) <= (beat_period or 0.5):
+                out_cursor = round(near, 3)
         shot_dur_i = this_dur
         pre_i = this_pre
         start_src = max(0.0, k["time"] - pre_i)
@@ -1162,6 +1198,7 @@ def plan_shots(events, music, cfg, selected_kills=None,
             "kill_time": k["time"],
             "output_start": round(out_cursor, 3),
             "output_end": round(out_cursor + shot_dur_i, 3),
+            "pre_kill_seconds": round(pre_i, 3),
             "ai_edit": dict(erow) if erow else None,
             "ai_transition_seconds": erow.get(
                 "transition_seconds"),
@@ -2457,6 +2494,38 @@ def _beat_params(beat_times, strength=0.5):
     }
 
 
+def _tmix_filter(motion_blur):
+    """fix112: motion blur execution cap tmix<=2 frames.
+
+    montage_10: tmix=frames=4 on 4/5 shots averages 4 frames =
+    15fps-equivalent temporal smoothing at 60fps, the main
+    "fpsが出てない" cause (duplicate ratio was only 2.1%).
+    AI still chooses none/low/medium/strong; only the frame
+    count mapping is capped, strength differs by weights."""
+    return {"low": "tmix=frames=2:weights='3 1'",
+            "medium": "tmix=frames=2:weights='2 1'",
+            "strong": "tmix=frames=2:weights='1 1'"}.get(motion_blur)
+
+
+def _shake_freq_rad(cfg):
+    """fix112: shake angular freq cap.  cfg shake_frequency is
+    rad/s (sin(t*freq)), default 55 = 8.8Hz, second path 100 =
+    15.9Hz (DeepSeek read it as 100Hz).  Cap 40 rad/s = 6.4Hz
+    (y axis x1.3 = 8.3Hz) so shake stops aliasing at 60fps."""
+    return _clamp((cfg or {}).get("shake_frequency"),
+                  0.0, 40.0, 40.0)
+
+
+def _pulse_width_ms(period):
+    """Half-max width of the cos^8 beat pulse (fix112 log)."""
+    if not period or period <= 0:
+        return None
+    import math as _math
+    # cos^8(x)=0.5 -> x=acos(0.5**(1/8)); width=2x/(2pi)*period
+    return round(2 * _math.acos(0.5 ** 0.125)
+                 / (2 * _math.pi) * period * 1000)
+
+
 def measure_beat_sync(shots, beats, downbeats):
     """fix111: cut/kill beat alignment deltas (ms) for QA log.
 
@@ -2475,9 +2544,13 @@ def measure_beat_sync(shots, beats, downbeats):
         if d is not None:
             cuts.append(d)
         ko = _safe_float(sh.get("output_start"))
-        pre = _safe_float((sh.get("ai_edit") or {}).get(
-            "pre_kill_seconds")) if isinstance(
-            sh.get("ai_edit"), dict) else None
+        # fix112: measure the executed pre-kill (plan_shots may
+        # have snapped it to the downbeat), not the AI's raw ask.
+        pre = _safe_float(sh.get("pre_kill_seconds"))
+        if pre is None:
+            pre = _safe_float((sh.get("ai_edit") or {}).get(
+                "pre_kill_seconds")) if isinstance(
+                sh.get("ai_edit"), dict) else None
         if ko is not None and pre is not None:
             d = _delta(ko + pre, downbeats or beats)
             if d is not None:
@@ -2657,10 +2730,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shot.get("ai_flash_brightness"), 0.0, 0.20,
         cfg.get("kill_flash_brightness", 0.18))
     shake_scale = _clamp(shot.get("ai_shake"), 0.0, 1.5, 1.0)
-    shake_amp = min(24.0, cfg.get("shake_amplitude", 10.0)
+    shake_amp = min(14.0, cfg.get("shake_amplitude", 10.0)
                     * shake_scale)
-    shake_freq = _clamp(
-        cfg.get("shake_frequency"), 0.0, 200.0, 55.0)
+    shake_freq = _shake_freq_rad(cfg)
     if source_kind != "recording":
         # Only the replay/3D side is allowed to resize/zoom.  Recording
         # shots keep the original framing (normalised to the output canvas
@@ -2677,7 +2749,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                    - _safe_float(cfg.get("_beat_first"), 0.0))
         if _be in ("camera_pulse", "both") and _bper:
             # smooth beat pulse (cos^8, no step/flicker)
-            z_expr = (f"({z_expr})+0.030*pow((cos(2*PI*"
+            z_expr = (f"({z_expr})+0.012*pow((cos(2*PI*"
                       f"(in_time+{_bphase:.3f})/{_bper:.3f})"
                       f"+abs(cos(2*PI*(in_time+{_bphase:.3f})"
                       f"/{_bper:.3f})))/2,8)")
@@ -2721,9 +2793,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_motion_blurが無い/不正な"
             "ため描画しません（演出判断はAI必須）")
-    _mb_frames = {"low": 2, "medium": 3, "strong": 4}.get(_mb)
-    if _mb_frames and source_kind != "recording":
-        filters.append(f"tmix=frames={_mb_frames}")
+    _mb_filter = _tmix_filter(_mb)
+    if _mb_filter and source_kind != "recording":
+        filters.append(_mb_filter)
     bright_terms = []
     flash_width = 0.11 if is_skill else 0.09
     if _ke in (None, "flash", "bloom_burst"):
@@ -2746,7 +2818,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             _bph2 = (_safe_float(shot.get("output_start"), 0.0)
                      - _safe_float(cfg.get("_beat_first"), 0.0))
             eq_parts.append(
-                f"saturation='{_sat:.3f}+0.18*pow((cos(2*PI*"
+                f"saturation='{_sat:.3f}+0.07*pow((cos(2*PI*"
                 f"(t+{_bph2:.3f})/{_bper2:.3f})+abs(cos(2*PI*"
                 f"(t+{_bph2:.3f})/{_bper2:.3f})))/2,8)'")
         else:
@@ -3364,6 +3436,31 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     progress(f"  [BEAT-SYNC] cut_delta_ms={_bs['cut_beat_delta_ms']}"
              f" kill_downbeat_delta_ms="
              f"{_bs['kill_downbeat_delta_ms']}")
+    # fix112 measurement-first logs (fps feel / diversity / fill)
+    _bp0 = _beat_params(music.get("beats") or [], 0.5)
+    _tmix = [(_tmix_filter(sh.get("ai_motion_blur")) or "none")
+             for sh in shots]
+    progress(f"  [TEMPORAL] tmix={_tmix} "
+             f"shake_freq_hz={_shake_freq_rad(cfg) / 6.2832:.1f} "
+             f"pulse_width_ms={_pulse_width_ms(_bp0['period'])} "
+             f"beat_period={_bp0['period']}")
+    _eff = sorted({str(sh.get("ai_kill_effect")) for sh in shots})
+    _col = sorted({str(sh.get("ai_skillshot_color"))
+                   for sh in shots})
+    _fast = [_safe_float(sh.get("ai_speed_fast")) for sh in shots]
+    _fast = [f for f in _fast if f is not None]
+    progress(f"  [DIVERSITY] kill_effect={_eff} color={_col} "
+             f"speed_fast_range="
+             f"{(min(_fast), max(_fast)) if _fast else None}")
+    _seg_dur = _safe_float(music.get("duration"))
+    _shots_total = sum(
+        max(0.0, _safe_float(sh.get("output_end"), 0.0)
+            - _safe_float(sh.get("output_start"), 0.0))
+        for sh in shots)
+    progress(f"  [SEGMENT] shots={len(shots)} "
+             f"shots_total={_shots_total:.2f}s "
+             f"segment={_seg_dur}s fill="
+             f"{(_shots_total / _seg_dur) if _seg_dur else None}")
     _bp = _beat_params(music.get("beats") or [], 0.5)
     if _bp["period"]:
         cfg = dict(cfg)
@@ -5011,8 +5108,9 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     kf_a = max(0.0, kill_rel - 0.04)
     kf_b = kill_rel + 0.04
     shake_scale = shot.get("ai_shake", 1.0)
-    shake_amp = cfg.get("shake_amplitude", 10.0) * shake_scale
-    shake_freq = cfg.get("shake_frequency", 100.0)
+    shake_amp = min(14.0, cfg.get("shake_amplitude", 10.0)
+                    * _clamp(shake_scale, 0.0, 1.5, 1.0))
+    shake_freq = _shake_freq_rad(cfg)
     if shake_amp > 0.5:
         shake_x = (
             f"if(between(in_time,{kf_a:.3f},"

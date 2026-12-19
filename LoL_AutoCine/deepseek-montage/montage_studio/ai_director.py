@@ -187,7 +187,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 9  # fix111: viewpoint_sequence + kill_effect required
+CACHE_VERSION = 10  # fix112: split global/per-shot, all kills required
 
 
 def _cache_key(shot_plan):
@@ -816,10 +816,15 @@ def _ollama_payload(prompt, model):
     return payload
 
 
-def _ask_ollama(prompt, model, url, timeout, num_predict=None):
+def _ask_ollama(prompt, model, url, timeout, num_predict=None,
+                keep_alive=None):
     model = str(model or AI_MODEL)
     url = str(url or OLLAMA_URL).rstrip("/")
     payload = _ollama_payload(prompt, model)
+    if keep_alive is not None:
+        # fix112: split inference (1 global + N per-shot) must not
+        # reload the model every call; caller unloads at the end.
+        payload["keep_alive"] = keep_alive
     if num_predict:
         payload["options"] = dict(payload.get("options") or {},
                                   num_predict=int(num_predict))
@@ -1145,7 +1150,7 @@ def _master_shot_seconds(cfg):
     return max(1.6, min(12.0, pre + post))
 
 
-def _master_target_range(cfg, total):
+def _master_target_range(cfg, total, n_kills=0):
     cfg = cfg if isinstance(cfg, dict) else {}
     rng = cfg.get("target_duration_seconds")
     lo = hi = None
@@ -1154,10 +1159,42 @@ def _master_target_range(cfg, total):
     if lo is None:
         lo, hi = 20.0, 40.0
     lo, hi = max(5.0, min(lo, hi)), max(5.0, max(lo, hi))
+    # fix112 (montage_10: 13 kills -> 5 shots): the fixed 25-50s
+    # cap made all-kills impossible (13 x ~4.5s = 58s > 50s).
+    # Segment length is the AI's presentation call; the program
+    # only widens the allowed window so every kill can fit.
+    n = int(n_kills or 0)
+    if n > 0:
+        hi = max(hi, n * 5.2)
+        lo = max(lo, min(hi, n * 3.4))
     if total > 0:
         hi = min(hi, total)
         lo = min(lo, hi)
     return lo, hi
+
+
+def segment_fill(result):
+    """fix112: edit_plan total (minus xfade overlaps) / music
+    segment length.  <0.90 = AI segment longer than its shots
+    (music left over / shots starved); measured, not guessed."""
+    if not isinstance(result, dict):
+        return None
+    dur = _finite(result.get("music_duration"), 0.0)
+    edit = result.get("edit_plan")
+    if dur <= 0 or not isinstance(edit, list) or not edit:
+        return None
+    total = 0.0
+    for i, row in enumerate(edit):
+        if not isinstance(row, dict):
+            return None
+        d = row.get("shot_duration_seconds")
+        if not _is_number(d):
+            return None
+        total += max(3.2, min(7.5, float(d)))
+        if i > 0 and _is_number(row.get("transition_seconds")):
+            total -= max(0.0, min(0.15,
+                                  float(row["transition_seconds"])))
+    return round(total / dur, 3)
 
 
 def summarize_music_analysis(analysis):
@@ -1306,7 +1343,7 @@ def build_master_prompt(analysis, kills, cfg):
     analysis = analysis if isinstance(analysis, dict) else {}
     kills = [k for k in (kills or []) if isinstance(k, dict)]
     total = max(0.0, _finite(analysis.get("duration"), 0.0))
-    lo, hi = _master_target_range(cfg, total)
+    lo, hi = _master_target_range(cfg, total, len(kills))
     shot_s = _master_shot_seconds(cfg)
     curve = analysis.get("energy_curve") or []
     # Energy in 5-second buckets with timestamps, so the AI can
@@ -1343,12 +1380,9 @@ def build_master_prompt(analysis, kills, cfg):
         f"- 全長: {total:.1f}秒, BPM: "
         f"{_finite(analysis.get('bpm'), 120.0):.0f}",
         f"- 使う区間の長さ: {lo:.0f}〜{hi:.0f}秒の範囲で決める",
-        f"- 1ショット約{shot_s:.1f}秒。kill_orderは原則"
-        f"{min(len(kills), max(1, int(hi // shot_s)))}個"
-        f"（最低{max(1, int(lo // shot_s))}個、最後がフィナーレ）"
-        "選ぶこと。キル候補が十分あるのに少なく絞ると、拾われない"
-        "キルが増えてモンタージュにならない。音楽区間もキル数に"
-        "合う長さにすること。区間長とキル数が合わない計画は不可",
+        f"- kill_orderには全{len(kills)}件を重複なく並べること"
+        "（最後がフィナーレ）。1件でも落とすと不可。"
+        "音楽区間はショット合計と一致させること（fill 90〜102%）",
         f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
         "- ダウンビート時刻(秒): " + " ".join(
             f"{_finite(b, 0.0):.1f}" for b in
@@ -1504,7 +1538,7 @@ def validate_master_plan(result, analysis, kills, cfg):
     total = max(0.0, _finite(analysis.get("duration"), 0.0))
     if total <= 0:
         return None
-    lo, hi = _master_target_range(cfg, total)
+    lo, hi = _master_target_range(cfg, total, len(kills))
     shot_s = _master_shot_seconds(cfg)
     duration = _finite(result.get("music_duration"), 0.0)
     if duration <= 0:
@@ -1536,19 +1570,14 @@ def validate_master_plan(result, analysis, kills, cfg):
             order.append(idx)
     if not order:
         return None
-    capacity = max(1, int((duration + 1e-6) // shot_s))
-    if len(order) > capacity:
-        # AI picked more kills than its own segment holds: keep
-        # its order, drop the overflow from the middle so the
-        # opening and finale it chose survive.
-        keep = capacity
-        order = order[:max(1, keep - 1)] + order[-1:] \
-            if keep >= 2 else order[-1:]
-    elif len(order) < capacity:
-        # AI picked fewer: shrink its segment to fit its picks
-        # (still inside the allowed range when possible).
-        duration = max(lo, min(duration, len(order) * shot_s
-                                + shot_s * 0.5))
+    # fix112: never drop AI-chosen kills to fit the segment
+    # (montage_10 lost 8/13).  If the AI edit_plan total exceeds
+    # its segment, extend the segment inside the music instead;
+    # the fill gate in ask_ai_master_plan re-asks the AI when
+    # segment and shots disagree, so this is execution only.
+    _fill = segment_fill(result)
+    if _fill is not None and _fill > 1.02:
+        duration = min(total, duration * _fill)
         start = max(0.0, min(start, max(0.0, total - duration)))
     shots_raw = result.get("shots")
     shots = []
@@ -1594,11 +1623,234 @@ def _music_mismatch(plan):
     return None
 
 
-def ask_ai_master_plan(analysis, kills, cfg, progress=print):
-    """Ask the AI to direct everything.
 
-    None = no AI plan. The AI-required main path (one_click) then stops
-    with an error; only non-required callers may use rule fallback.
+def build_global_prompt(analysis, kills, cfg):
+    """fix112 Phase 1: global direction only (no per-shot detail).
+
+    One 13-shot JSON overflowed the output budget and the AI
+    truncated kill_order to 5 (montage_10).  Phase 1 decides
+    music segment + ALL kills order + edit/output plan; Phase 2
+    asks per-shot detail one shot at a time."""
+    analysis = analysis if isinstance(analysis, dict) else {}
+    kills = [k for k in (kills or []) if isinstance(k, dict)]
+    total = max(0.0, _finite(analysis.get("duration"), 0.0))
+    lo, hi = _master_target_range(cfg, total, len(kills))
+    n = len(kills)
+    curve = analysis.get("energy_curve") or []
+    buckets = []
+    if isinstance(curve, (list, tuple)) and curve and total > 0:
+        per = max(1, int(round(5.0 / max(total / len(curve), 1e-6))))
+        for i in range(0, len(curve), per):
+            seg = [_finite(v, 0.5) for v in curve[i:i + per]]
+            buckets.append(f"{i * total / len(curve):.0f}s:"
+                           f"{sum(seg) / len(seg):.2f}")
+    lines = [
+        JANETTO_STYLE_DOC, "",
+        "あなたはLeague of Legendsモンタージュの演出家です。"
+        "全ての演出をあなたが決めます。プログラムは撮影・HUD消し・"
+        "追従・音楽測定・安全クランプだけを行います。",
+        "",
+        "# 今回の仕事（全体構成のみ。ショット詳細は後で1件ずつ聞く）",
+        f"- キル候補は全部で{n}件。kill_orderには{n}件全てを"
+        f"0〜{max(0, n - 1)}の番号で重複なく並べること。"
+        "1件でも落とすと訂正再質問の後、作成停止になる。"
+        "順番はあなたの演出判断（最後がフィナーレ、一番強いキル）",
+        f"- 音楽全長{total:.1f}秒、BPM"
+        f"{_finite(analysis.get('bpm'), 120.0):.0f}。"
+        f"使う区間は{lo:.0f}〜{hi:.0f}秒で決めること",
+        "- 区間長とショット合計を一致させること: edit_planの"
+        "shot_duration_seconds合計（遷移の重なりを引く）が"
+        "music_durationの90〜102%に収まること。"
+        "音楽が余る区間・ショットが溢れる区間は不可。"
+        f"目安は1ショット{lo / max(1, n):.1f}〜{hi / max(1, n):.1f}秒",
+        "- shot_duration_seconds 3.2〜7.5、pre_kill_seconds "
+        "2.0〜5.5（キル前を十分見せる）。finaleは余韻長め",
+        "- 音ハメ: kill_onは原則downbeat、cut_onはbeatかdownbeat。"
+        "BPM200級は倍テンポの可能性、ダウンビート間隔を正とする",
+        f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
+        "- ダウンビート時刻(秒): " + " ".join(
+            f"{_finite(b, 0.0):.1f}" for b in
+            (analysis.get("downbeats") or [])[:80]),
+        f"- 解析要約: {summarize_music_analysis(analysis)}",
+        "- music_interpretationのclimax_time/drop_timeは選んだ"
+        "区間の中に収めること。盛り上がりに一番強いキルが来るよう"
+        "区間開始とキル順を組むこと。数値プレースホルダのコピー禁止",
+        "",
+        "# キル候補（番号で全件並べる）",
+    ]
+    for i, k in enumerate(kills[:80]):
+        lines.append(
+            f"- {i}: kill@{_finite(k.get('time'), 0.0):.1f}s, "
+            f"skillshot={bool(k.get('skillshot'))}, "
+            f"multi_kill={max(1, min(99, int(_finite(k.get('multi_kill_count'), 1))))}, "
+            f"killer={str(k.get('killer') or '?')[:48]}, "
+            f"victim={str(k.get('victim') or '?')[:48]}")
+    lines += [
+        "",
+        "# 出力形式（JSONのみ、説明文不要）",
+        "{",
+        '  "mood": "energetic|cinematic|dramatic",',
+        '  "music_start": <開始秒>,',
+        '  "music_duration": <区間秒>,',
+        f'  "kill_order": [<0〜{max(0, n - 1)}の全番号を演出順に>],',
+        '  "music_interpretation": {"structure": "構成の解釈",'
+        ' "climax_time": <秒>, "drop_time": <秒>,'
+        ' "energy_arc": "エネルギーの弧", "reason": "理由"},',
+        f'  "edit_plan": [<{n}件。各件 {{"shot_duration_seconds": 4.5,'
+        ' "pre_kill_seconds": 3.4,'
+        ' "cut_on": "downbeat|beat|energy_peak|free",'
+        ' "kill_on": "downbeat|beat|free",'
+        ' "transition_in": "fade|fadeblack|wipeleft",'
+        ' "transition_seconds": 0.15,'
+        ' "source": "recording|replay|auto"}}>],',
+        '  "output_plan": {"fade_in_seconds": 0.5,'
+        ' "fade_out_seconds": 1.0, "bgm_volume": 0.55,'
+        ' "game_volume": 0.90, "beat_pulse": 0.5,'
+        ' "sfx_ducking": "none|low|medium|strong",'
+        ' "reason": "理由"},',
+        '  "reason": "全体の構成理由を日本語で"',
+        "}",
+        "- edit_planはkill_orderと同じ個数・同じ順番。"
+        "transition_seconds 0〜0.15。fade_in 0〜1.5、"
+        "fade_out 0.3〜2.5、bgm_volume 0.25〜0.90、"
+        "game_volume 0.20〜1.30、beat_pulse 0〜1",
+    ]
+    return "\n".join(l for l in lines if l)
+
+
+def build_shot_prompt(global_plan, kills, index, prev_choices):
+    """fix112 Phase 2: one shot's full presentation detail."""
+    order = global_plan.get("kill_order") or []
+    n = len(order)
+    kill_idx = order[index] if index < n else index
+    k = kills[kill_idx] if 0 <= kill_idx < len(kills) else {}
+    edit = (global_plan.get("edit_plan") or [])
+    erow = edit[index] if index < len(edit) else {}
+    try:
+        from .camera_presets import preset_menu_text, get_preset_names
+        preset_options = preset_menu_text()
+        preset_names = "|".join(get_preset_names())
+    except ImportError:
+        preset_options = "  - orbit_right"
+        preset_names = "orbit_right"
+    prev = "; ".join(
+        f"shot{j + 1}: preset={c.get('camera_preset')},"
+        f"effect={c.get('kill_effect')},"
+        f"color={c.get('skillshot_color')},"
+        f"fast={c.get('speed_ramp_fast')},"
+        f"slow={c.get('speed_ramp_slow')}"
+        for j, c in enumerate(prev_choices or []))
+    role = ("opening" if index == 0 else
+            "finale（最後。一番強いキル、hot必須、余韻長め）"
+            if index == n - 1 else "中盤")
+    lines = [
+        JANETTO_STYLE_DOC, "",
+        "あなたはLoLモンタージュの演出家です。全演出をあなたが"
+        "決め、プログラムは撮影・補間・安全クランプだけ行います。",
+        f"# 対象: 全{n}ショット中 {index + 1}番目（{role}）",
+        f"- mood: {global_plan.get('mood')}",
+        f"- キル: kill@{_finite(k.get('time'), 0.0):.1f}s, "
+        f"skillshot={bool(k.get('skillshot'))}, "
+        f"multi_kill={max(1, min(99, int(_finite(k.get('multi_kill_count'), 1))))}, "
+        f"killer={str(k.get('killer') or '?')[:48]}, "
+        f"victim={str(k.get('victim') or '?')[:48]}",
+        f"- 編集計画: {erow}",
+        f"- 前ショットまでの選択: {prev or 'なし'}",
+        "- 多様性: kill_effectとskillshot_colorは前ショットと"
+        "同じものを続けない。全体でkill_effect3種以上・色2種以上"
+        "になるよう、既出を見て選ぶこと。camera_presetを"
+        "3ショット連続で同じにしない",
+        (f"- 使用禁止（前ショットと同じ値）: "
+         f"camera_preset={prev_choices[-1].get('camera_preset')}, "
+         f"kill_effect={prev_choices[-1].get('kill_effect')}, "
+         f"skillshot_color={prev_choices[-1].get('skillshot_color')}"
+         "。この3つは必ず別の値を選ぶこと"
+         if prev_choices else "- 多様性を意識すること"),
+        "- 速度の緩急: speed_ramp_fastは calm=1.00〜1.02 / "
+        "drive=1.06〜1.09 / surge=1.10〜1.12 から場面で選び、"
+        "speed_ramp_slowは shallow=0.75〜0.85 / deep=0.50〜0.65 "
+        "から選ぶ。全ショット等速（fast約1.0・slow約0.85）に"
+        "しない。キル前加速→キル瞬間スローの落差を作る",
+        "- motion_blurはstrongでも実行側で上限がかかる。"
+        "滑らかさ優先で、通常はnone/low、山場だけmedium/strong",
+        "- shakeは0〜1.5。過剰なshakeはfps感を壊すので"
+        "キル瞬間だけ効く前提で控えめに",
+        "",
+        "# カメラプリセット",
+        preset_options,
+        "",
+        "# 出力形式（JSONのみ。shotsは1件だけ）",
+        '{"shots": [{',
+        '  "tier": "quiet|medium|hot",',
+        '  "lut": "warm|greencut|sun",',
+        f'  "camera_preset": "{preset_names}",',
+        '  "camera_distance_mult": 1.25,',
+        '  "camera_yaw_offset_deg": 0,',
+        '  "camera_pitch_deg": 42,',
+        '  "camera_track_target": "protagonist|victim|midpoint",',
+        '  "target_focus": {"killer": 0.7, "victim": 0.3},',
+        '  "target_focus_fallback": "killer_only|victim_only|raise",',
+        '  "punch_strength": 0.10,',
+        '  "transition_in": "fade|fadeblack|wipeleft",',
+        '  "speed_ramp_fast": 1.08,',
+        '  "speed_ramp_slow": 0.60,',
+        '  "skillshot_color": "gold|violet|cyan|orange|red",',
+        '  "skillshot_emphasis": 0.7,',
+        '  "saturation": 1.08,',
+        '  "contrast": 1.08,',
+        '  "bloom_opacity": 0.16,',
+        '  "shake": 0.8,',
+        '  "flash_brightness": 0.15,',
+        '  "cinema_bar_fraction": 0.06,',
+        '  "viewpoint_sequence": ["wide_establish", "push_in"],',
+        '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
+        '  "beat_effect": "none|camera_pulse|effect_pulse|both",',
+        '  "camera_mode": "preset|free",',
+        '  "camera_keyframes": [{"beat_offset": 0, "yaw": 0,'
+        ' "pitch": 48, "dist": 2100, "easing": "smoothstep"},'
+        ' {"beat_offset": 8, "yaw": 20, "pitch": 44,'
+        ' "dist": 1600, "easing": "ease_in_out"}],',
+        '  "motion_blur": "none|low|medium|strong",',
+        '  "reason": "このショットの演出理由を日本語で"',
+        "}]}",
+        "- 全フィールド必須。欠けると訂正再質問の後、作成停止",
+        "- camera_distance_mult 0.75〜1.35（基本広く、決めだけ寄る）、"
+        "camera_pitch_deg 40〜60、camera_yaw_offset_deg -30〜30",
+        "- saturation 0.95〜1.15、contrast 0.98〜1.12、"
+        "bloom_opacity 0.05〜0.22、flash_brightness 0.05〜0.20、"
+        "cinema_bar_fraction 0〜0.15、punch_strength 0.04〜0.30",
+        "- viewpoint_sequenceは1〜3個のプリセット名。"
+        "camera_mode=freeの時だけcamera_keyframes 2〜8件必須",
+        "- openingはmedium基本、finaleはhot必須。全ショットquiet禁止",
+    ]
+    return "\n".join(l for l in lines if l)
+
+
+def _unload_ollama(model, url):
+    """fix112: unload director after split inference (VRAM)."""
+    try:
+        req = urllib.request.Request(
+            f"{str(url).rstrip('/')}/api/generate",
+            data=json.dumps({"model": model, "prompt": "",
+                             "keep_alive": 0}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=30) as r:
+            r.read(100000)
+    except Exception:
+        pass
+
+
+def ask_ai_master_plan(analysis, kills, cfg, progress=print):
+    """Ask the AI to direct everything (fix112 split inference).
+
+    Phase 1 global: music segment + ALL kills order + edit/output
+    plan.  Phase 2: per-shot detail, one call per shot with the
+    previous choices as diversity context.  montage_10 proved a
+    single 13-shot JSON truncates kill_order to 5; the split is
+    what lets the AI actually direct every kill.  Missing/invalid
+    AI decisions get named correction retries, then AI failure
+    (None; the ai_required main path stops, no rule fallback).
     """
     progress = _safe_progress(progress)
     cfg = cfg if isinstance(cfg, dict) else {}
@@ -1609,6 +1861,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     kills = [k for k in (kills or []) if isinstance(k, dict)]
     if not kills:
         return None
+    n = len(kills)
     try:
         key = _cache_key({"master": {
             "duration": _finite(
@@ -1628,189 +1881,220 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     cached, len(plan["kill_order"])) \
                     + missing_master_fields(
                         cached, len(plan["kill_order"]))
+                if sorted(plan["kill_order"]) != list(range(n)):
+                    missing.append("kill_order_all_kills")
+                _f = segment_fill(cached)
+                if _f is None or not (0.90 <= _f <= 1.02):
+                    missing.append(f"segment_fill={_f}")
                 if not missing:
                     progress(f"  [AI-MASTER] cache hit (key={key})")
                     return plan
                 progress(
-                    "  [AI-MASTER] cache rejected (missing "
-                    "required AI fields: "
+                    "  [AI-MASTER] cache rejected ("
                     f"{', '.join(missing[:8])}), re-asking AI")
-        prompt = build_master_prompt(analysis, kills, cfg)
-        progress(f"  [AI-MASTER] asking {AI_MODEL} to direct "
-                 f"music/kills/camera/effects...")
-        try:
-            result = _ask_ollama(prompt, AI_MODEL, OLLAMA_URL,
-                                 AI_TIMEOUT, num_predict=3400)
-        except Exception as exc:
-            # fix105: one compact retry (short reasons, no prose)
-            # before giving up -- AI failure must not silently
-            # become a rule montage (montage_7 JSONDecodeError).
-            progress(f"  [AI-MASTER] 失敗 ({type(exc).__name__}: "
-                     f"{exc})、短縮プロンプトで1回リトライ")
-            compact = prompt + (
-                "\n\n# 重要: JSONのみ。reasonは各40字以内、"
-                "music_interpretationの文章は各30字以内。"
-                "途中で切れないよう短く返すこと。")
-            result = _ask_ollama(compact, AI_MODEL, OLLAMA_URL,
-                                 AI_TIMEOUT, num_predict=3400)
-        plan = validate_master_plan(result, analysis, kills, cfg)
-        # Quality gate (measured 2026-12-16): the model copied
-        # example numbers, leaving 1 valid kill of 5.  Retry once
-        # with the valid index range spelled out; still bad means
-        # no AI plan (AI-required main path aborts, never a 1-shot
-        # "AI" montage).
-        lo_r, hi_r = _master_target_range(
-            cfg, _finite((analysis or {}).get("duration"), 0.0))
-        expected = min(len(kills), max(
-            1, int((hi_r + 1e-6) // _master_shot_seconds(cfg))))
-        if plan and len(plan["kill_order"]) < max(2, expected - 4) \
-                and len(kills) >= 2:
-            progress("  [AI-MASTER] kill_order too short "
-                     f"({plan['kill_order']}), retrying once")
-            retry_prompt = prompt + (
-                f"\n\n# 訂正\n前回のkill_orderは範囲外が多く"
-                f"使えませんでした。番号は0〜{len(kills) - 1}の"
-                f"範囲内で、{expected}個前後選んでください。")
-            first_plan, first_result = plan, result
-            try:
-                result = _ask_ollama(retry_prompt, AI_MODEL,
-                                     OLLAMA_URL, AI_TIMEOUT)
-                plan = validate_master_plan(
-                    result, analysis, kills, cfg)
-            except Exception as exc:
-                # fix101実測: retry JSON truncated.  A usable
-                # first plan (>=3 kills) beats rule fallback.
-                progress(f"  [AI-MASTER] retry failed ({exc})")
-                plan = None
-            if not plan or len(plan["kill_order"]) < max(
-                    2, expected - 1):
-                # fix110: one more correction naming the minimum
-                # shot count (montage_8 kept a 5-of-13 plan after a
-                # single retry).  Still short -> keep the longer
-                # AI plan only when it meets expected-1; otherwise
-                # no AI plan (AI-required path aborts) instead of
-                # silently shipping a kill-starved montage.
-                try:
-                    result3 = _ask_ollama(
-                        prompt + (
-                            f"\n\n# 訂正（2回目）\nkill_orderは"
-                            f"最低{max(2, expected - 4)}個、原則"
-                            f"{expected}個選んでください。番号は"
-                            f"0〜{len(kills) - 1}の範囲内のみ。"
-                            "音楽区間もキル数に合う長さにし、"
-                            "shots/edit_planも同じ個数返すこと。"),
-                        AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
-                        num_predict=3400)
-                    plan3 = validate_master_plan(
-                        result3, analysis, kills, cfg)
-                except Exception as exc:
-                    progress(
-                        f"  [AI-MASTER] retry2 failed ({exc})")
-                    plan3 = None
-                _cands = [(len(p["kill_order"]), p, r)
-                          for p, r in ((first_plan, first_result),
-                                       (plan, result),
-                                       (plan3, result3 if plan3
-                                        else None))
-                          if p]
-                _cands.sort(key=lambda c: -c[0])
-                if _cands and _cands[0][0] >= max(2, expected - 4):
-                    plan, result = _cands[0][1], _cands[0][2]
-                    progress(
-                        "  [AI-MASTER] kill_order corrected to "
-                        f"{plan['kill_order']}")
-                elif _cands and _cands[0][0] >= 3 and \
-                        not cfg.get("ai_required"):
-                    plan, result = _cands[0][1], _cands[0][2]
-                    progress(
-                        "  [AI-MASTER] keeping longest AI plan "
-                        f"({plan['kill_order']})")
-                else:
-                    progress(
-                        "  [AI-MASTER] kill_order still too "
-                        f"short (best="
-                        f"{_cands[0][0] if _cands else 0} < "
-                        f"{max(2, expected - 4)})"
-                        f"{_fallback_note}")
-                    return None
-        if not plan:
-            progress(f"  [AI-MASTER] unusable plan{_fallback_note}")
-            return None
-        missing = missing_required_ai_fields(
-            result, len(plan["kill_order"])) \
-            + missing_master_fields(result, len(plan["kill_order"]))
-        if missing:
-            progress(
-                "  [AI-MASTER] missing required fields "
-                f"({', '.join(missing[:8])}), correction retry")
+        # ---- Phase 1: global ----
+        prompt = build_global_prompt(analysis, kills, cfg)
+        progress(f"  [AI-MASTER] asking {AI_MODEL} global plan "
+                 f"(all {n} kills, music segment, edit plan)...")
+        result = None
+        problems = []
+        for attempt in range(3):
+            ask_prompt = prompt
+            if attempt:
+                ask_prompt = prompt + (
+                    "\n\n# 訂正\n前回の全体計画の問題: "
+                    + "; ".join(problems[:10])
+                    + f"。kill_orderには0〜{n - 1}の全{n}件を"
+                    "重複なく並べ、edit_planも同じ個数・順番で返し、"
+                    "shot_duration_seconds合計がmusic_durationの"
+                    "90〜102%に収まるよう区間長と配分を一致させて"
+                    "ください。JSONのみ。")
             try:
                 result = _ask_ollama(
-                    _correction_prompt(prompt, missing),
-                    AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
-                    num_predict=3400)
-                plan = validate_master_plan(
-                    result, analysis, kills, cfg)
+                    ask_prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
+                    num_predict=2200, keep_alive="5m")
             except Exception as exc:
-                progress(
-                    f"  [AI-MASTER] correction retry failed ({exc})")
+                if attempt == 2:
+                    raise
+                progress(f"  [AI-MASTER] global失敗 "
+                         f"({type(exc).__name__}: {exc})、リトライ")
+                problems = [f"global inference failed: {exc}"]
+                continue
+            problems = []
+            order_raw = result.get("kill_order") \
+                if isinstance(result, dict) else None
+            order = []
+            if isinstance(order_raw, list):
+                for idx in order_raw:
+                    if isinstance(idx, bool) or not isinstance(
+                            idx, (int, float)):
+                        continue
+                    if 0 <= int(idx) < n and int(idx) not in order:
+                        order.append(int(idx))
+            missing_kills = [i for i in range(n) if i not in order]
+            if missing_kills:
+                problems.append(
+                    f"kill_orderに不足 {missing_kills} "
+                    f"({len(order)}/{n}件しかない)")
+            problems += missing_master_fields(result, n)
+            # fix112 measured: the 4B cannot do fill arithmetic
+            # (fill 1.88/1.45/2.04 over 3 attempts).  Segment
+            # length is still the AI's call via its per-shot
+            # durations; aligning music_duration to their exact
+            # sum is program arithmetic, not a creative default.
+            _f = segment_fill(result)
+            if _f is not None and isinstance(result, dict):
+                _dur = _finite(result.get("music_duration"), 0.0)
+                _total_music = max(0.0, _finite(
+                    (analysis or {}).get("duration"), 0.0))
+                _aligned = round(_dur * _f, 3)
+                if 0 < _aligned <= _total_music:
+                    if _finite(result.get("music_start"), 0.0) \
+                            + _aligned > _total_music:
+                        result["music_start"] = round(
+                            _total_music - _aligned, 3)
+                    result["music_duration"] = _aligned
+                    progress(
+                        f"  [AI-MASTER] segment aligned: "
+                        f"fill={_f} duration {_dur:.1f}->"
+                        f"{_aligned:.1f}s (= edit_plan sum)")
+            plan_probe = validate_master_plan(
+                result, analysis, kills, cfg)
+            if plan_probe is None:
+                problems.append("music_start/music_duration不正")
+            elif _music_mismatch(plan_probe):
+                problems.append(_music_mismatch(plan_probe))
+            if not problems:
+                break
+            progress("  [AI-MASTER] global plan rejected: "
+                     + "; ".join(problems[:6])
+                     + (", correction retry" if attempt < 2 else ""))
+        if problems:
+            progress("  [AI-MASTER] global plan still invalid "
+                     f"after retries{_fallback_note}")
+            _unload_ollama(AI_MODEL, OLLAMA_URL)
+            return None
+        global_result = dict(result)
+        global_result["kill_order"] = order
+        progress(f"  [AI-MASTER] global ok: music "
+                 f"{_finite(result.get('music_start'), 0):.1f}-"
+                 f"{_finite(result.get('music_start'), 0) + _finite(result.get('music_duration'), 0):.1f}s, "
+                 f"kill_order={order} ({len(order)}/{n}), "
+                 f"segment_fill={segment_fill(result)}")
+        # ---- Phase 2: per-shot detail ----
+        shots = []
+        prev_choices = []
+        for i in range(n):
+            shot_prompt = build_shot_prompt(
+                global_result, kills, i, prev_choices)
+            row = None
+            shot_problems = []
+            for attempt in range(2):
+                ask_prompt = shot_prompt
+                if attempt:
+                    ask_prompt = shot_prompt + (
+                        "\n\n# 訂正\n前回の不足/不正: "
+                        + ", ".join(shot_problems[:16])
+                        + "。shots 1件に全必須フィールドを入れて"
+                        "JSONのみ返してください。")
+                try:
+                    res = _ask_ollama(
+                        ask_prompt, AI_MODEL, OLLAMA_URL,
+                        AI_TIMEOUT, num_predict=800,
+                        keep_alive="5m")
+                except Exception as exc:
+                    shot_problems = [f"inference failed: {exc}"]
+                    continue
+                # Accept {"shots":[row]} or a bare row object.
+                cand = None
+                if isinstance(res, dict):
+                    if isinstance(res.get("shots"), list) \
+                            and res["shots"]:
+                        cand = res["shots"][0]
+                    elif res.get("camera_preset") or res.get("tier"):
+                        cand = res
+                if not isinstance(cand, dict):
+                    shot_problems = ["shots[0]が無い"]
+                    continue
+                shot_problems = missing_required_ai_fields(
+                    {"shots": [cand]}, 1)
+                # fix112 measured: prompt-only diversity failed
+                # (13/13 orbit_right/zoom_punch/cyan).  Same
+                # preset+effect+color as previous shot gets one
+                # named correction retry; program never swaps
+                # values itself.  Second identical answer is
+                # accepted and logged (completion over gate).
+                if not shot_problems and prev_choices and attempt == 0:
+                    _prev = prev_choices[-1]
+                    if (cand.get("camera_preset")
+                            == _prev.get("camera_preset")
+                            and cand.get("kill_effect")
+                            == _prev.get("kill_effect")
+                            and cand.get("skillshot_color")
+                            == _prev.get("skillshot_color")):
+                        shot_problems = [
+                            "diversity: preset/effect/colorが"
+                            "前ショットと全て同じ "
+                            f"({cand.get('camera_preset')}/"
+                            f"{cand.get('kill_effect')}/"
+                            f"{cand.get('skillshot_color')})。"
+                            "3つとも別の値を選ぶこと"]
+                        continue
+                if not shot_problems:
+                    row = cand
+                    break
+            if row is None:
+                progress(f"  [AI-MASTER] shot-{i + 1:03d} detail "
+                         "invalid after retry: "
+                         + ", ".join(shot_problems[:10])
+                         + _fallback_note)
+                _unload_ollama(AI_MODEL, OLLAMA_URL)
                 return None
-            if not plan:
-                progress(
-                    "  [AI-MASTER] unusable plan after correction"
-                    f"{_fallback_note}")
-                return None
-            missing = missing_required_ai_fields(
-                result, len(plan["kill_order"])) \
-                + missing_master_fields(
-                    result, len(plan["kill_order"]))
-            # fix111: correction retry must not bypass the kill
-            # count gate (montage_9 shipped 5/13 this way).
-            if len(plan["kill_order"]) < max(2, expected - 4) \
-                    and len(kills) >= 2:
-                missing.append(
-                    f"kill_order[{len(plan['kill_order'])}"
-                    f"<{max(2, expected - 4)}]")
-            if missing:
-                progress(
-                    "  [AI-MASTER] AI omitted required fields "
-                    "after retry: " + ", ".join(missing[:12])
-                    + f"{_fallback_note}")
-                return None
-        mismatch = _music_mismatch(plan)
-        if mismatch:
-            progress(f"  [AI-EDIT] 音楽区間と解釈のずれ: {mismatch}"
-                     "、訂正リトライ")
-            retry_prompt = prompt + (
-                f"\n\n# 訂正\n前回は{mismatch}でした。"
-                "music_start/music_durationと"
-                "music_interpretationのclimax_time/drop_time、"
-                "reasonの時刻を一致させてください。")
-            try:
-                result2 = _ask_ollama(retry_prompt, AI_MODEL,
-                                      OLLAMA_URL, AI_TIMEOUT)
-                plan2 = validate_master_plan(
-                    result2, analysis, kills, cfg)
-            except Exception as exc:
-                progress(f"  [AI-EDIT] retry failed ({exc}), "
-                         "keeping first plan")
-                plan2 = None
-                if isinstance(plan.get("music_interpretation"), dict):
-                    plan["music_interpretation"]["mismatch"] = mismatch
-            if plan2 and not _music_mismatch(plan2):
-                plan, result = plan2, result2
-            elif plan2:
-                plan, result = plan2, result2
-                progress("  [AI-EDIT] ずれが残るため解釈に"
-                         "mismatchを記録して続行")
-                if isinstance(plan.get("music_interpretation"), dict):
-                    plan["music_interpretation"]["mismatch"] = \
-                        _music_mismatch(plan)
+            shots.append(row)
+            prev_choices.append({
+                "camera_preset": row.get("camera_preset"),
+                "kill_effect": row.get("kill_effect"),
+                "skillshot_color": row.get("skillshot_color"),
+                "speed_ramp_fast": row.get("speed_ramp_fast"),
+                "speed_ramp_slow": row.get("speed_ramp_slow"),
+            })
+            progress(f"  [AI-MASTER] shot-{i + 1:03d}/{n} "
+                     f"preset={row.get('camera_preset')} "
+                     f"effect={row.get('kill_effect')} "
+                     f"color={row.get('skillshot_color')} "
+                     f"fast={row.get('speed_ramp_fast')} "
+                     f"slow={row.get('speed_ramp_slow')}")
+        _unload_ollama(AI_MODEL, OLLAMA_URL)
+        result = dict(global_result)
+        result["shots"] = shots
+        plan = validate_master_plan(result, analysis, kills, cfg)
+        if not plan or sorted(plan["kill_order"]) != list(range(n)):
+            progress("  [AI-MASTER] assembled plan invalid"
+                     f"{_fallback_note}")
+            return None
+        missing = missing_required_ai_fields(result, n) \
+            + missing_master_fields(result, n)
+        # camera_preset_repeat3 across the assembled plan: the
+        # per-shot prompts already forbid it; if it still happens
+        # it is logged, not silently rewritten by the program.
+        repeat3 = [m for m in missing
+                   if "camera_preset_repeat3" in m]
+        missing = [m for m in missing
+                   if "camera_preset_repeat3" not in m]
+        if repeat3:
+            progress("  [AI-MASTER] WARN preset 3連続: "
+                     + ", ".join(repeat3))
+        if missing:
+            progress("  [AI-MASTER] assembled plan missing: "
+                     + ", ".join(missing[:12]) + _fallback_note)
+            return None
         _cache_set(key, result)
         progress(
             f"  [AI-MASTER] music {plan['music_start']:.1f}-"
             f"{plan['music_start'] + plan['music_duration']:.1f}s, "
-            f"kills order={plan['kill_order']}, "
-            f"mood={plan['mood']}")
+            f"kills order={plan['kill_order']} "
+            f"({len(plan['kill_order'])}/{n}), mood={plan['mood']}, "
+            f"segment_fill={segment_fill(result)}")
         if plan["reason"]:
             progress(f"  [AI-MASTER] {plan['reason']}")
         interp = plan.get("music_interpretation") or {}
@@ -1829,10 +2113,20 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     for e in plan["edit_plan"]))
         if plan.get("output_plan"):
             progress(f"  [AI-EDIT] 出力構成: {plan['output_plan']}")
+        effects = sorted({str(r.get("kill_effect"))
+                          for r in shots})
+        colors = sorted({str(r.get("skillshot_color"))
+                         for r in shots})
+        fasts = [_finite(r.get("speed_ramp_fast"), 1.0)
+                 for r in shots]
+        progress(f"  [AI-MASTER] diversity kill_effect={effects} "
+                 f"color={colors} speed_fast_range="
+                 f"{min(fasts):.2f}-{max(fasts):.2f}")
         return plan
     except Exception as exc:
         progress(f"  [AI-MASTER] FAILED "
                  f"({type(exc).__name__}: {exc}){_fallback_note}")
+        _unload_ollama(AI_MODEL, OLLAMA_URL)
         return None
 
 
