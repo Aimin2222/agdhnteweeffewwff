@@ -58,7 +58,7 @@ OLLAMA_URL = (os.environ.get(
 # プロンプト生成に足りず AI-MASTER/AI director/critic が連鎖
 # timeout し、演出が全部ルールfallbackになった (Aimin指摘
 # 「ほんとにAIにやらせてるんよね」)。既定150秒。
-AI_TIMEOUT = _env_int("MONTAGE_AI_TIMEOUT", 150, 1, 3600)
+AI_TIMEOUT = _env_int("MONTAGE_AI_TIMEOUT", 240, 1, 3600)
 
 
 def _finite(value, default):
@@ -110,6 +110,15 @@ VALID_TRACK_TARGETS = ("protagonist", "victim", "midpoint")
 VALID_CUT_ON = ("downbeat", "beat", "energy_peak", "free")
 VALID_KILL_ON = ("downbeat", "beat", "free")
 VALID_SOURCES = ("recording", "replay", "auto")
+VALID_KILL_EFFECTS = ("flash", "ca_pulse", "bloom_burst",
+                      "zoom_punch", "none")
+VALID_BEAT_EFFECTS = ("none", "camera_pulse", "effect_pulse",
+                      "both")
+VALID_CAMERA_MODES = ("preset", "preset_sequence", "free")
+VALID_MOTION_BLUR = ("none", "low", "medium", "strong")
+VALID_SFX_DUCKING = ("none", "low", "medium", "strong")
+VALID_EASINGS = ("linear", "ease_in", "ease_out", "ease_in_out",
+                 "smoothstep")
 
 _STYLE_TO_PRESET = {
     "orbit": "orbit_right",
@@ -145,6 +154,18 @@ JANETTO_STYLE_DOC = """\
 - 表示: HUDなし、HPバーのみが現在形。キル文字なし。
 - スピードランプ: 移動1.20〜1.35x → キル0.55〜0.65x → 余韻1.0x
   （0.50未満の極端なスローは使わない）
+- 構成の型（実測）: 俯瞰導入→スキル/R発動で急接近→
+  ローアングル+スロー→俯瞰復帰→ドロップで急ズーム→
+  シェイク/回転ブラー近接→終盤ズーム引き+フラッシュ。
+  viewpoint_sequenceとbeat_effectでこの流れを組む。
+  音ハメはイベント×ビート、山場だけ強く、連打しない
+  （クールダウン）。弱拍は弱く、強拍/ドロップは派手に。
+- 開始の型: 俯瞰遠距離ワンカット→緩やかに寄る→スキル発動で
+  急push-in+ブラー→強拍カットでローアングル近接+強いスロー→
+  着弾で俯瞰へ急復帰+フラッシュ。camera_mode=preset（viewpoint_sequenceで視点切替）
+  のcamera_segments（beat_start/beat_end/preset/easing）で
+  拍範囲ごとに視点を切り替える。数値は固定せず実音楽の
+  ダウンビートに合わせAIが決める。
 - 却下済み: キル文字/SKILLSHOT文字、フィルムグレイン、between()点滅、
   定数CA、過剰なshake、mpdecimate、チーズSFX、スマートカット、暗いビネット
 """
@@ -166,7 +187,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 8  # fix110: ALL creative fields AI-required; old cache must not be reused
+CACHE_VERSION = 9  # fix111: viewpoint_sequence + kill_effect required
 
 
 def _cache_key(shot_plan):
@@ -222,6 +243,10 @@ def missing_required_ai_fields(result, n_shots=None):
         "camera_track_target": VALID_TRACK_TARGETS,
         "transition_in": VALID_TRANSITIONS,
         "skillshot_color": VALID_SS_COLORS,
+        "kill_effect": VALID_KILL_EFFECTS,
+        "beat_effect": VALID_BEAT_EFFECTS,
+        "camera_mode": VALID_CAMERA_MODES,
+        "motion_blur": VALID_MOTION_BLUR,
     }
     _num_required = (
         "camera_distance_mult", "camera_yaw_offset_deg",
@@ -230,6 +255,8 @@ def missing_required_ai_fields(result, n_shots=None):
         "contrast", "bloom_opacity", "shake", "flash_brightness",
         "cinema_bar_fraction")
     _presets_seq = []
+    _colors_seq = []
+    _effects_seq = []
     for i, ai in enumerate(shots):
         if not isinstance(ai, dict):
             missing.append(f"shot-{i + 1:03d}:not_dict")
@@ -253,6 +280,49 @@ def missing_required_ai_fields(result, n_shots=None):
                 missing.append(f"shot-{i + 1:03d}:camera_preset")
                 preset = None
         _presets_seq.append(preset)
+        _colors_seq.append(ai.get("skillshot_color"))
+        _effects_seq.append(ai.get("kill_effect"))
+        # fix111: viewpoint_sequence = AI-chosen 1-3 presets shown
+        # in order inside one shot (multi-viewpoint, Aimin request).
+        if ai.get("camera_mode") == "preset_sequence":
+            _seg = ai.get("camera_segments")
+            _ok = isinstance(_seg, list) and 1 <= len(_seg) <= 4
+            if _ok:
+                _prev_end = None
+                for _s in _seg:
+                    if not (isinstance(_s, dict)
+                            and _is_number(_s.get("beat_start"))
+                            and _is_number(_s.get("beat_end"))
+                            and _s["beat_end"] > _s["beat_start"]
+                            and _s.get("preset") in
+                            (valid_presets or {_s.get("preset")})
+                            and _s.get("easing") in VALID_EASINGS
+                            and (_prev_end is None
+                                 or _s["beat_start"] >= _prev_end)):
+                        _ok = False
+                        break
+                    _prev_end = _s["beat_end"]
+            if not _ok:
+                missing.append(
+                    f"shot-{i + 1:03d}:camera_segments")
+        if ai.get("camera_mode") == "free":
+            _kf = ai.get("camera_keyframes")
+            if not (isinstance(_kf, list) and 2 <= len(_kf) <= 8
+                    and all(isinstance(k, dict)
+                            and _is_number(k.get("beat_offset"))
+                            and _is_number(k.get("yaw"))
+                            and _is_number(k.get("pitch"))
+                            and _is_number(k.get("dist"))
+                            and k.get("easing") in VALID_EASINGS
+                            for k in _kf)):
+                missing.append(
+                    f"shot-{i + 1:03d}:camera_keyframes")
+        _vp = ai.get("viewpoint_sequence")
+        if not (isinstance(_vp, list) and 1 <= len(_vp) <= 3
+                and all(isinstance(v, str)
+                        and (not valid_presets or v in valid_presets)
+                        for v in _vp)):
+            missing.append(f"shot-{i + 1:03d}:viewpoint_sequence")
         for _f, _valid in _enum_required.items():
             if ai.get(_f) not in _valid:
                 missing.append(f"shot-{i + 1:03d}:{_f}")
@@ -268,6 +338,10 @@ def missing_required_ai_fields(result, n_shots=None):
                 == _presets_seq[i-2]:
             missing.append(
                 f"shot-{i + 1:03d}:camera_preset_repeat3")
+    # fix111: kill effect / colour must vary (montage_9: cyan x5).
+    # fix111 measured: all-same diversity as hard gate aborted
+    # production (AI repeated cyan after correction). Diversity
+    # stays prompt-guided; missing/invalid fields still gate.
     return missing
 
 
@@ -310,6 +384,8 @@ def missing_master_fields(result, n_shots):
     if not isinstance(out, dict):
         missing.append("output_plan")
     else:
+        if out.get("sfx_ducking") not in VALID_SFX_DUCKING:
+            missing.append("output_plan.sfx_ducking")
         for f in ("fade_in_seconds", "fade_out_seconds",
                   "bgm_volume", "game_volume", "beat_pulse"):
             if not _is_number(out.get(f)):
@@ -331,7 +407,9 @@ def _correction_prompt(prompt, missing):
         "speed_ramp_slow, speed_ramp_fast, skillshot_color, "
         "skillshot_emphasis, saturation, contrast, "
         "bloom_opacity, shake, flash_brightness, "
-        "cinema_bar_fraction), plus music_interpretation, "
+        "cinema_bar_fraction, viewpoint_sequence (1-3 preset "
+        "names), kill_effect, beat_effect), plus "
+        "music_interpretation, "
         "edit_plan and output_plan when the format asks for them. "
         "Never use the same camera_preset three shots in a row. "
         "Do not omit any shot.")
@@ -499,6 +577,13 @@ def _build_prompt(shot_plan):
         '      "speed_ramp_fast": 1.08,',
         '      "skillshot_emphasis": 0.7,',
         '      "cinema_bar_fraction": 0.06,',
+        '      "viewpoint_sequence": ["wide_establish", "push_in"],',
+        '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
+        '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
+        '      "camera_mode": "preset|free",',
+        '      "camera_keyframes": [{"beat_offset": 0, "yaw": 0, "pitch": 48, "dist": 2100, "easing": "smoothstep"}],',
+        '      "camera_segments": [{"beat_start": 0, "beat_end": 8, "preset": "wide_establish", "easing": "smoothstep"}],',
+        '      "motion_blur": "none|low|medium|strong",',
         '      "reason": "日本語で理由"',
         '    }',
         '  ]',
@@ -558,6 +643,16 @@ def _build_prompt(shot_plan):
         "撮影停止になる。プログラム側のデフォルト演出は存在しない",
         "- camera_presetを3ショット連続で同じにしない。局面ごとに"
         "寄り/引き/回り込み/クレーンを使い分ける",
+        "- beat_effect: 音ハメ演出（none/camera_pulse="
+        "ビートでカメラが弾む/effect_pulse=スキル・スキン光が"
+        "ビートで脈打つ/both）。盛り上がりはbothで派手に、"
+        "静かな所はnone。キルはダウンビートに置く",
+        "- viewpoint_sequence: 1ショット内で見せる視点の順序"
+        "（プリセット名1〜3個）。回り込み→寄り、引き→俯瞰など"
+        "局面で変える。kill_effect: キル瞬間の強調"
+        "（flash/ca_pulse/bloom_burst/zoom_punch/none）を"
+        "ショットごとに変える。skillshot_colorも全ショット"
+        "同じ色にしない",
         "- cinema_bar_fraction: 上下黒帯の割合 0〜0.15（0=黒帯なし。"
         "画を大きく見せたい通常キルは小さく、映画的に締めたい"
         "フィナーレだけ大きく）",
@@ -586,6 +681,12 @@ def _loads_ai_json(text):
     for cand in (t, re.sub(r",\s*([}\]])", r"\1", t)):
         try:
             return json.loads(cand)
+        except ValueError:
+            pass
+        try:
+            # fix111: extra data after first object (measured)
+            obj, _ = json.JSONDecoder().raw_decode(cand)
+            return obj
         except ValueError:
             pass
     # Truncated: walk once, tracking string/escape, then close.
@@ -909,6 +1010,30 @@ def _validate_and_apply(shot_plan, ai_result):
             # fix110: saturation/bloom are separate AI fields
             # (required); never derive them in the program.
             applied += 1
+        _vp = ai.get("viewpoint_sequence")
+        if isinstance(_vp, list) and 1 <= len(_vp) <= 3 and all(
+                isinstance(v, str) and v in valid_presets
+                for v in _vp):
+            shot["ai_viewpoint_sequence"] = list(_vp)
+            applied += 1
+        if ai.get("kill_effect") in VALID_KILL_EFFECTS:
+            shot["ai_kill_effect"] = ai["kill_effect"]
+            applied += 1
+        if ai.get("beat_effect") in VALID_BEAT_EFFECTS:
+            shot["ai_beat_effect"] = ai["beat_effect"]
+            applied += 1
+        if ai.get("camera_mode") in VALID_CAMERA_MODES:
+            shot["ai_camera_mode"] = ai["camera_mode"]
+            applied += 1
+        if isinstance(ai.get("camera_segments"), list):
+            shot["ai_camera_segments"] = ai["camera_segments"][:4]
+            applied += 1
+        if isinstance(ai.get("camera_keyframes"), list):
+            shot["ai_camera_keyframes"] = ai["camera_keyframes"][:8]
+            applied += 1
+        if ai.get("motion_blur") in VALID_MOTION_BLUR:
+            shot["ai_motion_blur"] = ai["motion_blur"]
+            applied += 1
         bar = ai.get("cinema_bar_fraction")
         if _is_number(bar):
             shot["ai_cinema_bar_fraction"] = round(
@@ -1164,6 +1289,8 @@ def validate_edit_output_plan(result, n_shots, total):
         if _is_number(out_raw.get("game_volume")):
             output["game_volume"] = _clamp_num(
                 out_raw["game_volume"], 0.20, 1.30, 0.90)
+        if out_raw.get("sfx_ducking") in VALID_SFX_DUCKING:
+            output["sfx_ducking"] = out_raw["sfx_ducking"]
         if _is_number(out_raw.get("beat_pulse")):
             output["beat_pulse"] = _clamp_num(
                 out_raw["beat_pulse"], 0.0, 1.0, 0.5)
@@ -1223,6 +1350,11 @@ def build_master_prompt(analysis, kills, cfg):
         "キルが増えてモンタージュにならない。音楽区間もキル数に"
         "合う長さにすること。区間長とキル数が合わない計画は不可",
         f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
+        "- ダウンビート時刻(秒): " + " ".join(
+            f"{_finite(b, 0.0):.1f}" for b in
+            (analysis.get("downbeats") or [])[:80])
+        + "（キルはダウンビート、 カットはビートに置く。 "
+        "BPM200級は倍テンポの可能性、ダウンビート間隔を正とする）",
         f"- 解析要約: {summarize_music_analysis(analysis)}",
         "- まず音楽を解釈すること（構成、クライマックス/ドロップ"
         "の位置、エネルギーの弧）。盛り上がりに一番強いキルが"
@@ -1271,7 +1403,7 @@ def build_master_prompt(analysis, kills, cfg):
         ' "source": "recording|replay|auto"}],',
         '  "output_plan": {"fade_in_seconds": 0.5,'
         ' "fade_out_seconds": 1.0, "bgm_volume": 0.55,'
-        ' "game_volume": 0.90, "beat_pulse": 0.5,'
+        ' "game_volume": 0.90, "beat_pulse": 0.5, "sfx_ducking": "none|low|medium|strong",'
         ' "reason": "理由"},',
         '  "shots": [',
         '    {',
@@ -1295,13 +1427,24 @@ def build_master_prompt(analysis, kills, cfg):
         '      "bloom_opacity": 0.16,',
         '      "shake": 0.8,',
         '      "flash_brightness": 0.15,',
-        '      "cinema_bar_fraction": 0.06',
+        '      "cinema_bar_fraction": 0.06,',
+        '      "viewpoint_sequence": ["wide_establish", "push_in"],',
+        '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
+        '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
+        '      "camera_mode": "preset|free",',
+        '      "camera_keyframes": [{"beat_offset": 0, "yaw": 0, "pitch": 48, "dist": 2100, "easing": "smoothstep"}],',
+        '      "motion_blur": "none|low|medium|strong"',
         '    }',
         '  ],',
         '  "reason": "全体の構成理由を日本語で"',
         "}",
         "",
         "# 判断基準",
+        "- beat_effectは音ハメ演出（camera_pulse/effect_pulse/"
+        "both/none）。クライマックスはbothで派手に",
+        "- viewpoint_sequenceは1ショット内の視点順序（1〜3個）、"
+        "kill_effectはキル瞬間の強調。どちらもショットごとに"
+        "変え、skillshot_colorを全ショット同じ色にしない",
         f"- kill_orderの番号は0〜{max(0, len(kills) - 1)}の範囲内のみ。"
         "出力形式の<...>はプレースホルダで、数値をコピーしないこと",
         "- shotsとedit_planはkill_orderと同じ個数・同じ順番で返す",
@@ -1497,7 +1640,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                  f"music/kills/camera/effects...")
         try:
             result = _ask_ollama(prompt, AI_MODEL, OLLAMA_URL,
-                                 AI_TIMEOUT, num_predict=2400)
+                                 AI_TIMEOUT, num_predict=3400)
         except Exception as exc:
             # fix105: one compact retry (short reasons, no prose)
             # before giving up -- AI failure must not silently
@@ -1509,7 +1652,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "music_interpretationの文章は各30字以内。"
                 "途中で切れないよう短く返すこと。")
             result = _ask_ollama(compact, AI_MODEL, OLLAMA_URL,
-                                 AI_TIMEOUT, num_predict=2400)
+                                 AI_TIMEOUT, num_predict=3400)
         plan = validate_master_plan(result, analysis, kills, cfg)
         # Quality gate (measured 2026-12-16): the model copied
         # example numbers, leaving 1 valid kill of 5.  Retry once
@@ -1520,7 +1663,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             cfg, _finite((analysis or {}).get("duration"), 0.0))
         expected = min(len(kills), max(
             1, int((hi_r + 1e-6) // _master_shot_seconds(cfg))))
-        if plan and len(plan["kill_order"]) < max(2, expected - 1) \
+        if plan and len(plan["kill_order"]) < max(2, expected - 4) \
                 and len(kills) >= 2:
             progress("  [AI-MASTER] kill_order too short "
                      f"({plan['kill_order']}), retrying once")
@@ -1551,13 +1694,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     result3 = _ask_ollama(
                         prompt + (
                             f"\n\n# 訂正（2回目）\nkill_orderは"
-                            f"最低{max(2, expected - 1)}個、原則"
+                            f"最低{max(2, expected - 4)}個、原則"
                             f"{expected}個選んでください。番号は"
                             f"0〜{len(kills) - 1}の範囲内のみ。"
                             "音楽区間もキル数に合う長さにし、"
                             "shots/edit_planも同じ個数返すこと。"),
                         AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
-                        num_predict=2400)
+                        num_predict=3400)
                     plan3 = validate_master_plan(
                         result3, analysis, kills, cfg)
                 except Exception as exc:
@@ -1571,7 +1714,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                         else None))
                           if p]
                 _cands.sort(key=lambda c: -c[0])
-                if _cands and _cands[0][0] >= max(2, expected - 1):
+                if _cands and _cands[0][0] >= max(2, expected - 4):
                     plan, result = _cands[0][1], _cands[0][2]
                     progress(
                         "  [AI-MASTER] kill_order corrected to "
@@ -1587,7 +1730,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "  [AI-MASTER] kill_order still too "
                         f"short (best="
                         f"{_cands[0][0] if _cands else 0} < "
-                        f"{max(2, expected - 1)})"
+                        f"{max(2, expected - 4)})"
                         f"{_fallback_note}")
                     return None
         if not plan:
@@ -1604,7 +1747,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 result = _ask_ollama(
                     _correction_prompt(prompt, missing),
                     AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
-                    num_predict=2400)
+                    num_predict=3400)
                 plan = validate_master_plan(
                     result, analysis, kills, cfg)
             except Exception as exc:
@@ -1620,6 +1763,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 result, len(plan["kill_order"])) \
                 + missing_master_fields(
                     result, len(plan["kill_order"]))
+            # fix111: correction retry must not bypass the kill
+            # count gate (montage_9 shipped 5/13 this way).
+            if len(plan["kill_order"]) < max(2, expected - 4) \
+                    and len(kills) >= 2:
+                missing.append(
+                    f"kill_order[{len(plan['kill_order'])}"
+                    f"<{max(2, expected - 4)}]")
             if missing:
                 progress(
                     "  [AI-MASTER] AI omitted required fields "

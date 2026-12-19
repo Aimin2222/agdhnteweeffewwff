@@ -407,8 +407,9 @@ def build_sequence(shot, target, focus_track=None,
     if not keys:
         keys = [{"t": 0.0, "yaw": 0.0, "pitch": 35.0, "dist": 1100.0},
                 {"t": end - start, "yaw": 6.0, "pitch": 32.0, "dist": 950.0}]
-    # quasi-dense: decimate to ~0.15s, keep first/last
-    step = max(1, int(round(0.15 / max(1e-6, (keys[1]["t"] - keys[0]["t"]) if len(keys) > 1 else 0.15))))
+    # fix111: denser keys (~0.05s) so linear blend between keys
+    # approximates smooth motion (0.15s steps felt like fps drop).
+    step = max(1, int(round(0.05 / max(1e-6, (keys[1]["t"] - keys[0]["t"]) if len(keys) > 1 else 0.05))))
     picked = list(keys[::step])
     if picked[-1] is not keys[-1]:
         picked.append(keys[-1])

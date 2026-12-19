@@ -392,7 +392,7 @@ PARALLEL_WORKERS = 4
 DEFAULT_CONFIG = {
     "resolution": (1920, 1080),
     "fps": FPS,
-    "target_duration_seconds": (20.0, 40.0),
+    "target_duration_seconds": (25.0, 50.0),  # fix111: room for more kills
     "climax_position": (0.70, 0.95),
     "pre_kill_seconds": 4.0,
     "post_kill_seconds": 1.2,
@@ -1196,6 +1196,14 @@ def plan_shots(events, music, cfg, selected_kills=None,
 
 def solve_camera_for_shots(shot_plan, cfg):
     cfg = _sanitize_cfg(cfg)
+    _music = shot_plan.get("music") if isinstance(
+        shot_plan, dict) else None
+    if isinstance(_music, dict):
+        _bp = _beat_params(_music.get("beats") or [], 0.5)
+        if _bp["period"]:
+            cfg = dict(cfg)
+            cfg["_beat_period"] = _bp["period"]
+            cfg["_beat_first"] = _bp["first"]
     if not isinstance(shot_plan, dict):
         shot_plan = {"shots": []}
     if not isinstance(shot_plan.get("shots"), list):
@@ -1224,7 +1232,9 @@ def solve_camera_for_shots(shot_plan, cfg):
         has_solve_smooth = False
     try:
         from .camera_presets import (
-            generate_preset_keys, apply_rate_limits,
+            generate_preset_keys, generate_sequence_keys,
+            generate_free_keys, generate_segment_keys,
+            apply_rate_limits,
             compute_velocity_profile, CAMERA_PRESETS)
         has_presets = True
     except Exception:
@@ -1289,6 +1299,47 @@ def solve_camera_for_shots(shot_plan, cfg):
     def _build_preset_keys(preset_name, shot, is_first_shot):
         kill_rel = max(0.1, shot["anchor_time"] - shot["start"])
         total_dur = max(0.3, shot["end"] - shot["start"])
+        if shot.get("ai_camera_mode") == "preset_sequence":
+            keys = generate_segment_keys(
+                shot.get("ai_camera_segments"),
+                kill_rel=kill_rel, total_dur=total_dur,
+                fps=cfg["fps"],
+                dist_mult=shot.get("ai_camera_distance_mult"),
+                beat_period=cfg.get("_beat_period"),
+                yaw_offset_deg=_clamp(
+                    shot.get("ai_camera_yaw_offset_deg"),
+                    -30.0, 30.0, 0.0),
+                pitch_deg=(shot.get("ai_camera_pitch_deg")
+                           if isinstance(
+                               shot.get("ai_camera_pitch_deg"),
+                               (int, float)) else None))
+            keys = apply_rate_limits(keys)
+            return list(keys)
+        if shot.get("ai_camera_mode") == "free":
+            keys = generate_free_keys(
+                shot.get("ai_camera_keyframes"),
+                total_dur=total_dur, fps=cfg["fps"],
+                beat_period=cfg.get("_beat_period"))
+            keys = apply_rate_limits(keys)
+            return list(keys)
+        _vp = shot.get("ai_viewpoint_sequence")
+        if isinstance(_vp, list) and len(_vp) >= 2:
+            keys = generate_sequence_keys(
+                _vp, kill_rel=kill_rel, total_dur=total_dur,
+                fps=cfg["fps"],
+                dist_mult=shot.get("ai_camera_distance_mult"),
+                is_first_shot=is_first_shot,
+                yaw_offset_deg=_clamp(
+                    shot.get("ai_camera_yaw_offset_deg"),
+                    -30.0, 30.0, 0.0),
+                pitch_deg=(shot.get("ai_camera_pitch_deg")
+                           if isinstance(
+                               shot.get("ai_camera_pitch_deg"),
+                               (int, float)) else None))
+            keys = apply_rate_limits(keys)
+            if not isinstance(keys, (list, tuple)) or not keys:
+                raise ValueError("sequence keys empty")
+            return list(keys)
         keys = generate_preset_keys(
             preset_name,
             kill_rel=kill_rel,
@@ -2406,6 +2457,35 @@ def _beat_params(beat_times, strength=0.5):
     }
 
 
+def measure_beat_sync(shots, beats, downbeats):
+    """fix111: cut/kill beat alignment deltas (ms) for QA log.
+
+    DeepSeek target: cut_beat_delta<=30ms, kill_downbeat<=40ms.
+    Program measures only; AI decides placement (cut_on/kill_on).
+    """
+    def _delta(t, grid):
+        if t is None or not grid:
+            return None
+        return round(min(abs(t - g) for g in grid) * 1000)
+    cuts, kills = [], []
+    for sh in shots or []:
+        if not isinstance(sh, dict):
+            continue
+        d = _delta(_safe_float(sh.get("output_start")), beats)
+        if d is not None:
+            cuts.append(d)
+        ko = _safe_float(sh.get("output_start"))
+        pre = _safe_float((sh.get("ai_edit") or {}).get(
+            "pre_kill_seconds")) if isinstance(
+            sh.get("ai_edit"), dict) else None
+        if ko is not None and pre is not None:
+            d = _delta(ko + pre, downbeats or beats)
+            if d is not None:
+                kills.append(d)
+    return {"cut_beat_delta_ms": cuts,
+            "kill_downbeat_delta_ms": kills}
+
+
 def _grade_final_video(in_video, out_video, cfg, beat_times,
                         fps, progress=print):
     cfg = _sanitize_cfg(cfg)
@@ -2441,10 +2521,13 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
         cur = "[p2]"
     if bp["zoom_breath_expr"] and cfg.get(
             "zoom_breath_enabled", True):
+        # fix111: 2x supersample zoompan (pixel-snap judder fix)
         filters.append(
-            f"{cur}zoompan=z='{bp['zoom_breath_expr']}':d=1:"
+            f"{cur}scale={2*w}:{2*h}:flags=lanczos,"
+            f"zoompan=z='{bp['zoom_breath_expr']}':d=1:"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"s={w}x{h}:fps={fps}[p3]")
+            f"s={2*w}x{2*h}:fps={fps},"
+            f"scale={w}:{h}:flags=lanczos[p3]")
         cur = "[p3]"
     has_audio = _has_audio(in_video)
     same = _is_same_path(in_video, out_video)
@@ -2583,6 +2666,21 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         # shots keep the original framing (normalised to the output canvas
         # by scale+pad only) as required by Aimin's multiangle rule.
         z_expr = _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg)
+        _be = shot.get("ai_beat_effect")
+        if cfg.get("ai_required") and _be not in (
+                "none", "camera_pulse", "effect_pulse", "both"):
+            raise RuntimeError(
+                f"{shot.get('shot_id')}: ai_beat_effectが無い/"
+                "不正なため描画しません（演出判断はAI必須）")
+        _bper = _safe_float(cfg.get("_beat_period"))
+        _bphase = (_safe_float(shot.get("output_start"), 0.0)
+                   - _safe_float(cfg.get("_beat_first"), 0.0))
+        if _be in ("camera_pulse", "both") and _bper:
+            # smooth beat pulse (cos^8, no step/flicker)
+            z_expr = (f"({z_expr})+0.030*pow((cos(2*PI*"
+                      f"(in_time+{_bphase:.3f})/{_bper:.3f})"
+                      f"+abs(cos(2*PI*(in_time+{_bphase:.3f})"
+                      f"/{_bper:.3f})))/2,8)")
         if shake_amp > 0.5:
             env = f"exp(-pow((in_time-{kill_rel:.3f})/0.14,2))"
             shake_x = (
@@ -2597,18 +2695,43 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             shake_y = "0"
         x_expr = f"iw/2-(iw/zoom/2)+({shake_x})"
         y_expr = f"ih/2-(ih/zoom/2)+({shake_y})"
+        # fix111: 2x supersample zoompan; shake x2 in input px
         filters.append(
+            f"scale={2*w}:{2*h}:flags=lanczos,"
             f"zoompan=z='{z_expr}':d=1:"
-            f"x='{x_expr}':y='{y_expr}':"
-            f"s={w}x{h}:fps={fps}")
+            f"x='iw/2-(iw/zoom/2)+2*({shake_x})':"
+            f"y='ih/2-(ih/zoom/2)+2*({shake_y})':"
+            f"s={2*w}x{2*h}:fps={fps},"
+            f"scale={w}:{h}:flags=lanczos")
     else:
         # No zoompan / punch / shake: recording framing is untouched.
         shake_x = shake_y = "0"
-    bright_terms = []  # fix110: flash amount is AI-only
+    # fix111: kill effect is the AI's per-shot choice; only the
+    # chosen effect fires (was flash+CA on every shot).
+    _ke = shot.get("ai_kill_effect")
+    if cfg.get("ai_required") and _ke not in (
+            "flash", "ca_pulse", "bloom_burst", "zoom_punch",
+            "none"):
+        raise RuntimeError(
+            f"{shot.get('shot_id')}: ai_kill_effectが無い/不正な"
+            "ため描画しません（演出判断はAI必須）")
+    _mb = shot.get("ai_motion_blur")
+    if cfg.get("ai_required") and _mb not in (
+            "none", "low", "medium", "strong"):
+        raise RuntimeError(
+            f"{shot.get('shot_id')}: ai_motion_blurが無い/不正な"
+            "ため描画しません（演出判断はAI必須）")
+    _mb_frames = {"low": 2, "medium": 3, "strong": 4}.get(_mb)
+    if _mb_frames and source_kind != "recording":
+        filters.append(f"tmix=frames={_mb_frames}")
+    bright_terms = []
     flash_width = 0.11 if is_skill else 0.09
-    bright_terms.append(
-        f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
-        f"{flash_width:.2f},2))")
+    if _ke in (None, "flash", "bloom_burst"):
+        bright_terms.append(
+            f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
+            f"{flash_width:.2f},2))")
+    else:
+        bright_terms.append("0")
     # fix110: no program-added anticipation/secondary flash;
     # the AI flash_brightness term above is the whole flash.
     bright_expr = "+".join(bright_terms)
@@ -2616,14 +2739,26 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # fix110: AI saturation/contrast on every shot, exactly as
     # chosen (safety clamp only, no program ramp/boost).
     if _safe_float(shot.get("ai_saturation")) is not None:
-        eq_parts.append("saturation={:.3f}".format(_clamp(
-            shot.get("ai_saturation"), 0.80, 1.35, 1.0)))
+        _sat = _clamp(shot.get("ai_saturation"), 0.80, 1.35, 1.0)
+        _be2 = shot.get("ai_beat_effect")
+        _bper2 = _safe_float(cfg.get("_beat_period"))
+        if _be2 in ("effect_pulse", "both") and _bper2:
+            _bph2 = (_safe_float(shot.get("output_start"), 0.0)
+                     - _safe_float(cfg.get("_beat_first"), 0.0))
+            eq_parts.append(
+                f"saturation='{_sat:.3f}+0.18*pow((cos(2*PI*"
+                f"(t+{_bph2:.3f})/{_bper2:.3f})+abs(cos(2*PI*"
+                f"(t+{_bph2:.3f})/{_bper2:.3f})))/2,8)'")
+        else:
+            eq_parts.append(f"saturation={_sat:.3f}")
     if _safe_float(shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     ca = int(_clamp(cfg["kill_ca_shift"], 0, 32,
                     DEFAULT_CONFIG["kill_ca_shift"]))
+    if _ke not in (None, "ca_pulse"):
+        ca = 0
     if ca > 0:
         # Event CA only (never a constant CA layer outside the impact).
         # A short gate at the kill; no between() and no full-shot shift.
@@ -2765,12 +2900,17 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
     parts = []
     for i, seg in enumerate(segs):
         speed = max(0.05, seg["speed"])
+        # fix111: slow segments interpolate frames instead of
+        # duplicating them (judder = perceived fps drop).
+        _interp = (f",minterpolate=fps={fps}:mi_mode=mci"
+                   f":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                   if speed < 0.85 else "")
         parts.append(
             f"[0:v]trim=start={seg['start']:.3f}:"
             f"end={seg['end']:.3f},"
             # STARTPTS を引かないと絶対PTSが残り、concat後の
             # fps フィルタが隙間を複製フレームで埋めて尺が膨らむ
-            f"setpts=(PTS-STARTPTS)/{speed:.4f}[v{i}]")
+            f"setpts=(PTS-STARTPTS)/{speed:.4f}{_interp}[v{i}]")
         if has_audio:
             atempo = _atempo_chain(speed)
             parts.append(
@@ -3115,7 +3255,12 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"[0:a]{_anorm},volume={game_vol}[game];"
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
-            f"[bgm][game]amix=inputs=2:duration=longest:"
+            + (f"[bgm][game]sidechaincompress=threshold=0.02:"
+             f"ratio={ {'low':2,'medium':4,'strong':8}.get(cfg.get('ai_sfx_ducking'), 0) }:attack=5:release=200[bgmduck];"
+             f"[bgmduck][game]amix=inputs=2:duration=longest:"
+             if cfg.get("ai_sfx_ducking") in
+             ("low", "medium", "strong") else
+             f"[bgm][game]amix=inputs=2:duration=longest:") +
             f"dropout_transition=2,"
             f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]"
         )
@@ -3212,6 +3357,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     except OSError:
         pass
     fps = cfg["fps"]
+    # fix111: measured beat grid for AI beat_effect execution
+    _bs = measure_beat_sync(
+        shots, music.get("beats") or [],
+        music.get("downbeats") or [])
+    progress(f"  [BEAT-SYNC] cut_delta_ms={_bs['cut_beat_delta_ms']}"
+             f" kill_downbeat_delta_ms="
+             f"{_bs['kill_downbeat_delta_ms']}")
+    _bp = _beat_params(music.get("beats") or [], 0.5)
+    if _bp["period"]:
+        cfg = dict(cfg)
+        cfg["_beat_period"] = _bp["period"]
+        cfg["_beat_first"] = _bp["first"]
     try:
         _src_exists = bool(source_video) and \
             Path(str(source_video)).exists()
@@ -3386,6 +3543,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         shot_plan.get("ai_output_plan"), dict) else {}
                 if _op:
                     cfg = dict(cfg)
+                    if _op.get("sfx_ducking") in (
+                            "none", "low", "medium", "strong"):
+                        cfg["ai_sfx_ducking"] = _op["sfx_ducking"]
                     for _k in ("bgm_volume", "game_volume",
                                "fade_in_seconds",
                                "fade_out_seconds"):
@@ -4867,10 +5027,12 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     else:
         shake_x = shake_y = "0"
     filters.append(
+        f"scale={2*w}:{2*h}:flags=lanczos,"
         f"zoompan=z='{z_expr}':d=1:"
-        f"x='iw/2-(iw/zoom/2)+({shake_x})':"
-        f"y='ih/2-(ih/zoom/2)+({shake_y})':"
-        f"s={w}x{h}:fps={fps}")
+        f"x='iw/2-(iw/zoom/2)+2*({shake_x})':"
+        f"y='ih/2-(ih/zoom/2)+2*({shake_y})':"
+        f"s={2*w}x{2*h}:fps={fps},"
+        f"scale={w}:{h}:flags=lanczos")
     is_skill = shot.get("skillshot")
     kfb = shot.get("ai_flash_brightness",
                    cfg.get("kill_flash_brightness", 0.45))

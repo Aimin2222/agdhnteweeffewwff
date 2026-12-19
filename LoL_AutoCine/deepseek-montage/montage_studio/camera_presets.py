@@ -263,3 +263,141 @@ def compute_velocity_profile(keys):
         "max_acceleration_deg_per_s2": _capped(accelerations),
         "velocity_change_frames": jump_frames,
     }
+
+def generate_sequence_keys(viewpoints, kill_rel, total_dur, fps,
+                           dist_mult=None, is_first_shot=False,
+                           yaw_offset_deg=0.0, pitch_deg=None):
+    """fix111: AI viewpoint_sequence -> one smooth key track.
+
+    Each viewpoint preset contributes its own keys; segments are
+    spliced at even fractions of the shot with a 0.4s smoothstep
+    cross-blend of yaw/pitch/dist, so the camera rotates / pushes
+    / cranes within one shot without a hard cut or a re-film.
+    """
+    names = [v for v in (viewpoints or [])
+             if isinstance(v, str) and v in CAMERA_PRESETS][:3]
+    if not names:
+        raise ValueError(
+            f"viewpoint_sequenceが無い/不正です: {viewpoints!r}"
+            "（AI必須）")
+    tracks = [generate_preset_keys(
+        name, kill_rel, total_dur, fps, dist_mult=dist_mult,
+        is_first_shot=is_first_shot,
+        yaw_offset_deg=yaw_offset_deg, pitch_deg=pitch_deg)
+        for name in names]
+    if len(tracks) == 1:
+        return tracks[0]
+    total_dur = max(0.1, _finite(total_dur, 3.0))
+    blend = 0.4
+    out = []
+    n = len(tracks[0])
+    for i in range(n):
+        t = tracks[0][i]["t"]
+        seg = min(len(names) - 1,
+                  int(t / total_dur * len(names)))
+        cur = dict(tracks[seg][i])
+        # cross-blend across segment boundaries (both sides)
+        for b in range(1, len(names)):
+            boundary = total_dur * b / len(names)
+            if boundary - blend / 2 <= t < boundary + blend / 2:
+                u = (t - (boundary - blend / 2)) / blend
+                u = u * u * (3 - 2 * u)
+                prev = tracks[b - 1][i]
+                nxt = tracks[b][i]
+                for f in ("yaw", "pitch", "dist"):
+                    cur[f] = prev[f] * (1 - u) + nxt[f] * u
+                break
+        out.append(cur)
+    return out
+
+
+def generate_free_keys(keyframes, total_dur, fps, beat_period=None):
+    """fix111 free mode: AI keyframes (beat_offset,yaw,pitch,dist,
+    easing) -> dense keys. Program interpolates/clamps only.
+    beat_offset is in beats from shot start; beat_period converts
+    to seconds (measured music grid)."""
+    rows = [k for k in (keyframes or []) if isinstance(k, dict)]
+    if len(rows) < 2:
+        raise ValueError("camera_keyframes不足（AI必須）")
+    period = _finite(beat_period, 0.5)
+    period = max(0.1, min(2.0, period))
+    pts = []
+    for k in rows[:8]:
+        pts.append((max(0.0, _finite(k.get("beat_offset"), 0.0)) * period,
+                    _clamp(_finite(k.get("yaw"), 0.0), -60, 60),
+                    _clamp(_finite(k.get("pitch"), 45.0), 40, 60),
+                    _clamp(_finite(k.get("dist"), 1800.0), 950, 2600),
+                    k.get("easing") if k.get("easing") in
+                    ("linear", "ease_in", "ease_out",
+                     "ease_in_out", "smoothstep") else None))
+    if any(p[4] is None for p in pts):
+        raise ValueError("camera_keyframes easing不正（AI必須）")
+    pts.sort(key=lambda p: p[0])
+    total_dur = max(0.1, _finite(total_dur, 3.0))
+    fps = max(1.0, min(240.0, _finite(fps, 30.0)))
+    def _ease(name, u):
+        if name == "ease_in":
+            return u * u
+        if name == "ease_out":
+            return 1 - (1 - u) ** 2
+        if name in ("ease_in_out", "smoothstep"):
+            return u * u * (3 - 2 * u)
+        return u
+    out = []
+    n = max(3, int(round(total_dur * fps)))
+    for i in range(n):
+        t = i / fps
+        if t <= pts[0][0]:
+            _, yaw, pitch, dist, _ = pts[0]
+        elif t >= pts[-1][0]:
+            _, yaw, pitch, dist, _ = pts[-1]
+        else:
+            for a, b in zip(pts, pts[1:]):
+                if a[0] <= t <= b[0]:
+                    u = (t - a[0]) / max(1e-6, b[0] - a[0])
+                    e = _ease(b[4], u)
+                    yaw = a[1] + (b[1] - a[1]) * e
+                    pitch = a[2] + (b[2] - a[2]) * e
+                    dist = a[3] + (b[3] - a[3]) * e
+                    break
+        out.append({"t": t, "yaw": yaw, "pitch": pitch,
+                    "dist": dist})
+    return out
+
+
+def generate_segment_keys(segments, kill_rel, total_dur, fps,
+                          dist_mult=None, beat_period=None,
+                          yaw_offset_deg=0.0, pitch_deg=None):
+    """fix111 preset_sequence: AI segments (beat ranges + preset)
+    -> one key track, cross-blended at segment boundaries.
+    Single filming pass; program interpolates/clamps only."""
+    rows = [r for r in (segments or []) if isinstance(r, dict)]
+    if not rows:
+        raise ValueError("camera_segments不足（AI必須）")
+    period = max(0.1, min(2.0, _finite(beat_period, 0.5)))
+    tracks = []
+    for r in rows[:4]:
+        tracks.append((max(0.0, _finite(r.get("beat_start"), 0.0)) * period,
+                       max(0.0, _finite(r.get("beat_end"), 0.0)) * period,
+                       generate_preset_keys(
+                           r.get("preset"), kill_rel, total_dur, fps,
+                           dist_mult=dist_mult,
+                           yaw_offset_deg=yaw_offset_deg,
+                           pitch_deg=pitch_deg)))
+    base = tracks[0][2]
+    out = []
+    blend = 0.3
+    for i, key in enumerate(base):
+        t = key["t"]
+        cur = None
+        for (t0, t1, track) in tracks:
+            if t0 - blend / 2 <= t < t1 + blend / 2:
+                if cur is None:
+                    cur = dict(track[i])
+                else:
+                    u = min(1.0, max(0.0, (t - (t0 - blend / 2)) / blend))
+                    u = u * u * (3 - 2 * u)
+                    for f in ("yaw", "pitch", "dist"):
+                        cur[f] = cur[f] * (1 - u) + track[i][f] * u
+        out.append(cur if cur is not None else dict(key))
+    return out
