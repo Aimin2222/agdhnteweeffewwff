@@ -600,6 +600,12 @@ def _build_kill_context(shot, progress=print):
     Returns dict(target, focus_track, killer_track, victim_track,
     target_source)."""
     start, end = float(shot["start"]), float(shot["end"])
+    # fix116: capture passes of the same kill share trajectory
+    # sampling (12s/shot); cache on the shot dict.
+    _cache = shot.get("_kill_context_cache")
+    if isinstance(_cache, dict) and _cache.get("start") == start \
+            and _cache.get("end") == end:
+        return _cache["ctx"]
     kill_ev = next((e for e in (shot.get("events") or [])
                     if isinstance(e, dict) and e.get("killer")), None)
     killer_track = victim_track = None
@@ -666,9 +672,13 @@ def _build_kill_context(shot, progress=print):
     elif victim_track:
         focus_track = list(victim_track)
     progress(f"  [FILM] {shot.get('shot_id')} target=({target[0]:.0f},{target[2]:.0f}) source={source}")
-    return {"target": target, "focus_track": focus_track,
-            "killer_track": killer_track, "victim_track": victim_track,
-            "target_source": source}
+    ctx = {"target": target, "focus_track": focus_track,
+           "killer_track": killer_track,
+           "victim_track": victim_track,
+           "target_source": source}
+    shot["_kill_context_cache"] = {
+        "start": start, "end": end, "ctx": ctx}
+    return ctx
 
 
 def film_shot(shot, out_path, progress=print, timeout=None):

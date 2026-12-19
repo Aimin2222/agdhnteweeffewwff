@@ -114,7 +114,8 @@ def preset_menu_text():
 
 def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
                           dist_mult=None, is_first_shot=False,
-                          yaw_offset_deg=0.0, pitch_deg=None):
+                          yaw_offset_deg=0.0, pitch_deg=None,
+                          height_transition=None):
     # fix98: AI-chosen angle/pitch, clamped to safe bounds here too
     # (defense in depth; ai_director already clamps).
     yaw_offset_deg = max(-30.0, min(30.0, _finite(yaw_offset_deg, 0.0)))
@@ -170,6 +171,11 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
         if pitch_deg is not None:
             # AI pitch is the base angle; preset motion delta kept
             pitch = max(25.0, min(65.0, pitch_deg + (pitch - pitch0)))  # fix115
+        # fix116: AI height_transition executes as a +-10deg
+        # pitch ramp across the shot (rising=climb, falling=descend).
+        if height_transition in ("rising", "falling"):
+            _hd = 10.0 if height_transition == "rising" else -10.0
+            pitch = max(25.0, min(65.0, pitch + _hd * ease))
         dist = max(DIST_FLOOR,
                    (dist0 + (dist1 - dist0) * ease) * mult)
         keys.append({
@@ -266,7 +272,8 @@ def compute_velocity_profile(keys):
 
 def generate_sequence_keys(viewpoints, kill_rel, total_dur, fps,
                            dist_mult=None, is_first_shot=False,
-                           yaw_offset_deg=0.0, pitch_deg=None):
+                           yaw_offset_deg=0.0, pitch_deg=None,
+                           height_transition=None):
     """fix111: AI viewpoint_sequence -> one smooth key track.
 
     Each viewpoint preset contributes its own keys; segments are
@@ -283,7 +290,8 @@ def generate_sequence_keys(viewpoints, kill_rel, total_dur, fps,
     tracks = [generate_preset_keys(
         name, kill_rel, total_dur, fps, dist_mult=dist_mult,
         is_first_shot=is_first_shot,
-        yaw_offset_deg=yaw_offset_deg, pitch_deg=pitch_deg)
+        yaw_offset_deg=yaw_offset_deg, pitch_deg=pitch_deg,
+        height_transition=height_transition)
         for name in names]
     if len(tracks) == 1:
         return tracks[0]

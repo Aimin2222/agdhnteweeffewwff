@@ -903,3 +903,79 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
     progress(f"  [CRITIC] {len(evaluations)} evaluated, "
              f"{changed} boosted")
     return shot_plan, changed
+
+
+def select_capture_pass(shot, pass_clips, cfg, progress=print):
+    """fix116: critic AI picks the winning capture pass.
+
+    pass_clips = [(pass_dict, clip_path), ...] filmed from the
+    AI's own capture_passes patterns.  One VLM call with every
+    pass's kill-moment frame; returns the winner index, or None
+    when the AI cannot decide (caller stops; the program never
+    picks a pattern itself).
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    if not pass_clips:
+        return None
+    if len(pass_clips) == 1:
+        return 0
+    ffmpeg = cfg.get("ffmpeg", "ffmpeg")
+    kill_rel = max(0.1, float(shot.get("anchor_time", 0.0))
+                   - float(shot.get("start", 0.0)))
+    try:
+        with tempfile.TemporaryDirectory(
+                prefix="pass-select-") as td:
+            td = Path(td)
+            paths = []
+            for i, (_pd, clip) in enumerate(pass_clips):
+                raw = td / f"pass_{i}_raw.jpg"
+                if not _extract_frame(clip, kill_rel, raw, ffmpeg):
+                    progress(
+                        f"  [CRITIC] pass frame failed: {clip}")
+                    return None
+                dst = td / f"pass_{i}.jpg"
+                if _scale_for_vlm(raw, dst, ffmpeg):
+                    paths.append(dst)
+                else:
+                    paths.append(raw)
+            desc = "\n".join(
+                f"- 画像{i}: preset={pd.get('preset')} "
+                f"distance_band={pd.get('distance_band')} "
+                f"pitch_band={pd.get('pitch_band')}"
+                for i, (pd, _c) in enumerate(pass_clips)
+                if isinstance(pd, dict))
+            prompt = (
+                "League of Legendsモンタージュの同じキルを"
+                "別カメラパターンで撮影したキル瞬間フレームです。\n"
+                f"{desc}\n"
+                f"shot tier={shot.get('ai_tier')} "
+                f"skillshot={bool(shot.get('skillshot'))}\n"
+                "キルした相手が見えて死ぬ瞬間が伝わり、"
+                "画角・距離・高さが一番モンタージュらしい"
+                "パターンを1つ選んでください。"
+                "JSONのみ: {\"winner_pass_index\": 整数, "
+                "\"reason\": \"日本語で理由\"}")
+            result = _ask_vlm(
+                prompt, paths,
+                cfg.get("vlm_model", VLM_MODEL),
+                cfg.get("vlm_url", VLM_URL),
+                cfg.get("vlm_timeout", VLM_TIMEOUT),
+                progress=progress, keep_alive=0)
+        if not isinstance(result, dict):
+            return None
+        idx = result.get("winner_pass_index")
+        if isinstance(idx, bool) or not isinstance(
+                idx, (int, float)):
+            return None
+        idx = int(idx)
+        if not 0 <= idx < len(pass_clips):
+            return None
+        progress(
+            f"  [CRITIC] {shot.get('shot_id')} capture pass "
+            f"winner={idx}: {result.get('reason')}")
+        return idx
+    except Exception as exc:
+        progress(
+            f"  [CRITIC] pass select failed: "
+            f"{type(exc).__name__}: {exc}")
+        return None

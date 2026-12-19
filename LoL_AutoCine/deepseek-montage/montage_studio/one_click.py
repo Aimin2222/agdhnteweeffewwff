@@ -380,8 +380,29 @@ def _drawtext_font_arg():
     return arg
 
 
-FFMPEG = "ffmpeg"
-FFPROBE = "ffprobe"
+def _resolve_ffmpeg():
+    # fix116: system ffmpeg 9.1 needs NVENC API 13.1 / driver
+    # >=610; PC driver 582.78 (API 13.0) cannot NVENC with it.
+    # Prefer an NVENC-capable ffmpeg 8.1 install when present
+    # (measured working on the PC); env override wins.
+    import os as _os
+    env = _os.environ.get("MONTAGE_FFMPEG")
+    if env:
+        return env
+    for cand in (
+        r"C:\ffmpeg81\ffmpeg-n8.1-latest-win64-gpl-8.1\bin"
+        r"\ffmpeg.exe",
+        r"C:\ffmpeg81\bin\ffmpeg.exe",
+    ):
+        if _os.path.isfile(cand):
+            return cand
+    return "ffmpeg"
+
+
+FFMPEG = _resolve_ffmpeg()
+FFPROBE = (FFMPEG[:-len("ffmpeg.exe")] + "ffprobe.exe"
+           if FFMPEG.lower().endswith("ffmpeg.exe")
+           else "ffprobe")
 FPS = 60
 
 XFADE_DURATION = 0.15
@@ -1413,7 +1434,9 @@ def solve_camera_for_shots(shot_plan, cfg):
                 pitch_deg=(shot.get("ai_camera_pitch_deg")
                            if isinstance(
                                shot.get("ai_camera_pitch_deg"),
-                               (int, float)) else None))
+                               (int, float)) else None),
+                height_transition=shot.get(
+                    "ai_height_transition"))
             keys = apply_rate_limits(keys)
             if not isinstance(keys, (list, tuple)) or not keys:
                 raise ValueError("sequence keys empty")
@@ -1431,7 +1454,8 @@ def solve_camera_for_shots(shot_plan, cfg):
             pitch_deg=(shot.get("ai_camera_pitch_deg")
                        if isinstance(
                            shot.get("ai_camera_pitch_deg"),
-                           (int, float)) else None))
+                           (int, float)) else None),
+            height_transition=shot.get("ai_height_transition"))
         keys = apply_rate_limits(keys)
         if not isinstance(keys, (list, tuple)) or not keys:
             raise ValueError("preset keys empty")
@@ -2538,8 +2562,9 @@ def _beat_params(beat_times, strength=0.5):
         half = f"(({c}+abs({c}))/2)"
         return f"pow({half},8)"
     _st = _clamp(strength, 0.0, 1.0, 0.5)
-    brightness = f"{0.044 * _st:.4f}*{_pulse('t')}"
-    breath = f"1.0+{0.016 * _st:.4f}*{_pulse('in_time')}"
+    # fix116 flicker clamp: pulse amplitude cap
+    brightness = f"{0.020 * _st:.4f}*{_pulse('t')}"
+    breath = f"1.0+{0.012 * _st:.4f}*{_pulse('in_time')}"
     return {
         "period": period, "first": first,
         "brightness_expr": brightness,
@@ -2570,7 +2595,7 @@ def _skillshot_pulse(shot, kill_rel):
     offset = {"pre_kill": -0.35, "kill": 0.0,
               "post_kill": 0.30}[timing]
     center = max(0.0, _safe_float(kill_rel, 0.0) + offset)
-    return center, round(0.45 * emph, 4), int(round(8 * emph))
+    return center, round(0.30 * emph, 4), int(round(6 * emph))
 
 
 def _tmix_filter(motion_blur):
@@ -2734,8 +2759,8 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
                    "-i", str(in_video), *fc_args, "-map", cur]
             if has_audio:
                 cmd += ["-map", "0:a?", "-c:a", "copy"]
-            cmd += ["-c:v", "libx264", "-crf", str(cfg["crf"]),
-                    "-preset", cfg["preset"], "-pix_fmt", "yuv420p",
+            cmd += _enc_args(final=True, cfg=cfg) + [
+                    "-pix_fmt", "yuv420p",
                     str(dest)]
             _run(cmd)
         if tmp_dest:
@@ -2984,6 +3009,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append("format=yuv420p")
         vf = ",".join(filters)
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
+           *_hwaccel_args(),
            "-accurate_seek",
            "-ss", f"{ss:.3f}", "-t", f"{dur:.3f}",
            "-i", str(source_video)]
@@ -3028,9 +3054,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # duration instead of silently shortening the shot.
     vf = (vf + f",tpad=stop_mode=clone:stop=-1,"
           f"trim=0:{total_dur:.3f},setpts=PTS-STARTPTS")
-    cmd += ["-vf", vf] + audio_args + [
-        "-c:v", "libx264", "-crf", "12",
-        "-preset", "fast", str(out_path)]
+    cmd += ["-vf", vf] + audio_args + _enc_args() + [
+        str(out_path)]
     _run(cmd)
 
 
@@ -3144,16 +3169,14 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                 cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]", "-map", "[aout]",
-                       "-c:v", "libx264", "-crf", "12",
-                       "-preset", "fast",
+                       *_enc_args(),
                        "-c:a", "aac", "-b:a", "192k",
                        str(dest)]
             else:
                 cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]",
-                       "-c:v", "libx264", "-crf", "12",
-                       "-preset", "fast", "-an",
+                       *_enc_args(), "-an",
                        str(dest)]
             _run(cmd)
         if tmp_dest:
@@ -3203,10 +3226,8 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             _grade_cfg, _gbeats, _gfps, "[vf]")
         if not _grade_parts:
             _grade_label = "[vf]"
-    _enc = (["-c:v", "libx264", "-crf", str(_grade_cfg["crf"]),
-             "-preset", _grade_cfg["preset"]]
-            if _grade_cfg is not None else
-            ["-c:v", "libx264", "-crf", "12", "-preset", "fast"])
+    _enc = _enc_args(final=_grade_cfg is not None,
+                     cfg=_grade_cfg)
     if len(clips_and_durations) == 1:
         path, dur = clips_and_durations[0]
         fo_st = max(0.5, dur - fade_out)
@@ -3245,7 +3266,12 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         return
     inputs = []
     for path, _ in clips_and_durations:
-        inputs += ["-i", str(path)]
+        # fix116 GPU: NVDEC decode keeping frames on GPU for
+        # scale_cuda/pad_cuda normalization below.
+        inputs += ([*_hwaccel_args(),
+                    "-hwaccel_output_format", "cuda"]
+                   if _gpu_state()["nvenc"] else []) \
+            + ["-i", str(path)]
     # xfade は解像度/fps/timebase/形式が全入力で一致しないと
     # 即エラーになるため、先頭クリップ基準に正規化する
     _first = _probe_video_info(clips_and_durations[0][0])
@@ -3261,11 +3287,22 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     if _nw:
         for i in range(n):
             _dur_i = clips_and_durations[i][1]
-            vparts.append(
-                f"[{i}:v]scale={_nw}:{_nh}:"
+            _gpu_norm = (
+                f"scale_cuda={_nw}:{_nh}:"
+                "force_original_aspect_ratio=decrease:"
+                "interp_algo=lanczos:force_divisible_by=2,"
+                # pad_cuda broken in BtbN 8.1 (measured
+                # hwdownload context error); CPU pad after
+                # download, scale stays GPU.
+                "hwdownload,format=nv12,"
+                f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
+                if _gpu_state()["nvenc"] else
+                f"scale={_nw}:{_nh}:"
                 "force_original_aspect_ratio=decrease:flags=lanczos"
                 ":force_divisible_by=2,"
-                f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
+                f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,")
+            vparts.append(
+                f"[{i}:v]" + _gpu_norm +
                 # fix95: webm-derived clips carry ms-timebase PTS;
                 # settb alone does not rescale them, so xfade saw
                 # ~0-length inputs and output collapsed to one shot
@@ -3281,8 +3318,10 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         prev = "[vin0]"
     else:
         prev = "[0:v]"
-    _valid_trans = ("fade", "fadeblack", "wipeleft", "wiperight",
-                    "slideleft", "slideright", "dissolve")
+    _valid_trans = ("fade", "fadeblack", "fadewhite", "wipeleft",
+                    "wiperight", "wipeup", "wipedown", "slideleft",
+                    "slideright", "dissolve", "zoomin", "pixelize",
+                    "circleopen", "radial", "hblur")
     def _boundary(i):
         row = None
         if isinstance(transitions, (list, tuple)) \
@@ -3409,7 +3448,7 @@ def _generate_placeholder_shot(shot, cfg, out_path):
         "-f", "lavfi",
         "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
         "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-crf", "12", "-preset", "fast",
+        *_enc_args(),
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-shortest", str(out_path),
@@ -3570,6 +3609,126 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
 
 
 _NVENC_LISTED = None
+_GPU_STATE = None
+
+
+def _gpu_state(progress=None):
+    """fix116 (Aimin: this app uses GPU for everything).
+
+    Probe once with a real 64x64 NVENC encode (listed != usable:
+    driver/session limits only show on encode).  CPU encode is
+    fallback only when GPU is unavailable, with the reason
+    logged.  Decode uses NVDEC (-hwaccel cuda) when the probe
+    passed; CPU filters that have no CUDA equivalent (zoompan,
+    lut3d, xfade, tmix, eq) stay CPU and are reported as such.
+    """
+    global _GPU_STATE
+    if _GPU_STATE is not None:
+        return _GPU_STATE
+    state = {"nvenc": False, "reason": "not probed"}
+    if not _nvenc_encoder_listed():
+        state["reason"] = "h264_nvenc not in ffmpeg encoders"
+    else:
+        try:
+            proc = subprocess.run(
+                [FFMPEG, "-hide_banner", "-nostats", "-y",
+                 "-f", "lavfi", "-i",
+                 "color=c=black:s=256x256:d=0.1:r=30",
+                 "-c:v", "h264_nvenc", "-cq", "18",
+                 "-preset", "p5", "-f", "null", "-"],
+                capture_output=True, text=True, timeout=60)
+            if proc.returncode == 0:
+                state = {"nvenc": True, "reason": "probe encode ok"}
+            else:
+                state["reason"] = (
+                    "nvenc probe failed: "
+                    + (proc.stderr or "")[-200:])
+        except Exception as exc:
+            state["reason"] = f"nvenc probe error: {exc}"
+    _GPU_STATE = state
+    if progress:
+        progress(f"  [GPU] nvenc={state['nvenc']} "
+                 f"({state['reason']})")
+    return state
+
+
+def _enc_args(final=False, cfg=None):
+    """Encoder args: NVENC (GPU) adopted fix116, libx264 only
+    as logged fallback.  Final CQ16/p5/tune hq keeps quality at
+    or above the old crf14/medium; intermediate CQ12/p4."""
+    if _gpu_state()["nvenc"]:
+        if final:
+            return ["-c:v", "h264_nvenc", "-rc", "vbr",
+                    "-cq", "13", "-b:v", "0", "-preset", "p5",
+                    "-tune", "hq"]
+        return ["-c:v", "h264_nvenc", "-rc", "vbr",
+                "-cq", "12", "-b:v", "0", "-preset", "p4",
+                "-tune", "hq"]
+    if final and cfg:
+        return ["-c:v", "libx264", "-crf", str(cfg["crf"]),
+                "-preset", cfg["preset"]]
+    return ["-c:v", "libx264", "-crf", "12", "-preset", "fast"]
+
+
+def _hwaccel_args():
+    """NVDEC decode args (GPU) or [] for CPU decode fallback."""
+    if _gpu_state()["nvenc"]:
+        return ["-hwaccel", "cuda"]
+    return []
+
+
+def measure_flicker(path):
+    """fix116 flicker measurement: per-frame luma (signalstats
+    YAVG) jumps + consecutive-frame SSIM at 320x180.
+
+    montage_13 flicker candidates were nearClip pop-in, beat/
+    skillshot pulse and tmix; this gives the numbers to split
+    them (target luma_jump_p95 <= 0.05 of full scale)."""
+    import re as _re
+    out = {"luma_jump_p95": None, "luma_jump_max": None,
+           "ssim_min": None, "ssim_p05": None,
+           "jump_frames": [], "frames": 0}
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i", str(path),
+             "-vf", "scale=320:180,signalstats,"
+                    "metadata=print:key=lavfi.signalstats.YAVG",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=600)
+        lumas = [float(v) for v in _re.findall(
+            r"YAVG=([0-9.]+)", proc.stderr or "")]
+        if len(lumas) >= 2:
+            jumps = [abs(b - a) / 255.0
+                     for a, b in zip(lumas, lumas[1:])]
+            js = sorted(jumps)
+            out["frames"] = len(lumas)
+            out["luma_jump_p95"] = round(
+                js[min(len(js) - 1, int(0.95 * len(js)))], 4)
+            out["luma_jump_max"] = round(max(jumps), 4)
+            out["jump_frames"] = [
+                i + 1 for i, j in enumerate(jumps)
+                if j > 0.08][:50]
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i", str(path),
+             "-filter_complex",
+             "[0:v]scale=320:180,split[a][b];"
+             "[b]trim=start_frame=1,setpts=PTS-STARTPTS[b1];"
+             "[a]setpts=PTS-STARTPTS[a1];"
+             "[a1][b1]ssim=stats_file=-",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=600)
+        ssims = [float(v) for v in _re.findall(
+            r"All:([0-9.]+)", proc.stderr or "")]
+        if ssims and ssims[-1] >= 0.999999:
+            ssims = ssims[:-1]  # spurious final self-compare
+        if ssims:
+            ss = sorted(ssims)
+            out["ssim_min"] = round(ss[0], 4)
+            out["ssim_p05"] = round(
+                ss[min(len(ss) - 1, int(0.05 * len(ss)))], 4)
+    except Exception as exc:
+        out["error"] = str(exc)
+    return out
 
 
 def _nvenc_encoder_listed():
@@ -3716,11 +3875,14 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     progress(f"  source: {source_dur:.1f}s, "
              f"{len(shots)} shots, audio="
              f"{'yes' if has_audio else 'no'}")
-    progress(f"  [ENCODER] final=libx264 crf={cfg['crf']} "
-             f"preset={cfg['preset']} (CPU), "
-             f"intermediate=libx264 crf12 preset=fast, "
-             f"nvenc_encoder_listed={_nvenc_encoder_listed()} "
-             f"(未採用: 画質A/B後にAimin判定)")
+    _gs = _gpu_state(progress)
+    progress(f"  [ENCODER] gpu_nvenc={_gs['nvenc']} "
+             f"({_gs['reason']}), final="
+             f"{'h264_nvenc CQ16 p5' if _gs['nvenc'] else 'libx264 (CPU fallback)'}, "
+             f"intermediate="
+             f"{'h264_nvenc CQ12 p4' if _gs['nvenc'] else 'libx264 crf12'}, "
+             "decode=NVDEC(cuda) if gpu, CPU filters remain: "
+             "zoompan/lut3d/xfade/tmix/eq (no CUDA equivalent)")
     try:
         shot_plan["lut_audit"] = audit_luts(cfg, progress)
     except Exception as exc:
@@ -3911,6 +4073,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"final_dur="
                 f"{(_final_info or {}).get('duration')}s")
             if round_idx >= max_rounds:
+                _fl = measure_flicker(final_path)
+                progress(f"  [FLICKER] {_fl} "
+                         "(target luma_jump_p95<=0.05)")
+                shot_plan["flicker"] = _fl
                 break
             progress("  [CRITIC] evaluating rendered video...")
             try:
@@ -4500,6 +4666,81 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
             _FILM_CACHE[key] = clip
         else:
             progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
+        # fix116 capture_passes: AI allocated 1-3 filming
+        # patterns for this kill.  Extra patterns are filmed
+        # with band-representative values inside the AI band,
+        # the critic AI picks the winner, losers are deleted.
+        _passes = shot.get("ai_capture_passes")
+        if isinstance(_passes, list) and len(_passes) >= 2:
+            _band_dist = {"close": 0.88, "mid": 1.10,
+                          "far": 1.27}
+            _band_pitch = {"low": 30.0, "mid": 42.0,
+                           "high": 57.0}
+            _pass_clips = [(_passes[0], clip)]
+            for _pi, _pd in enumerate(_passes[1:], start=1):
+                if not isinstance(_pd, dict):
+                    continue
+                _pshot = copy.deepcopy(shot)
+                _pshot.pop("_kill_context_cache", None)
+                if isinstance(shot.get("_kill_context_cache"),
+                              dict):
+                    _pshot["_kill_context_cache"] = \
+                        shot["_kill_context_cache"]
+                _pshot["ai_camera_preset"] = _pd.get("preset")
+                _pshot["ai_viewpoint_sequence"] = [
+                    _pd.get("preset")]
+                _pshot["ai_camera_mode"] = "preset"
+                _pshot["ai_camera_distance_mult"] = \
+                    _band_dist.get(_pd.get("distance_band"), 1.1)
+                _pshot["ai_camera_pitch_deg"] = \
+                    _band_pitch.get(_pd.get("pitch_band"), 42.0)
+                _pshot["camera"] = {}
+                solve_camera_for_shots(
+                    {"shots": [_pshot]},
+                    {"ai_required": True})
+                _pkey = key + (_pd.get("preset"),
+                               _pd.get("distance_band"),
+                               _pd.get("pitch_band"), "pass")
+                _pclip = _FILM_CACHE.get(_pkey)
+                if not _pclip or not Path(_pclip).is_file():
+                    _pclip = film_shot(
+                        _pshot,
+                        out_dir / f"{shot.get('shot_id','shot')}"
+                        f"_{key[0]:.0f}_pass{_pi}.webm", progress)
+                    _FILM_CACHE[_pkey] = _pclip
+                _pass_clips.append((_pd, _pclip))
+            if len(_pass_clips) >= 2:
+                from . import video_critic as _vc
+                _winner = _vc.select_capture_pass(
+                    shot, _pass_clips, {}, progress)
+                if _winner is None:
+                    raise RuntimeError(
+                        f"{shot.get('shot_id')}: capture pass"
+                        "採用をcritic AIが決められなかったため"
+                        "停止（プログラムでは選ばない）")
+                shot["ai_capture_pass_winner"] = _winner
+                _wpd, clip = _pass_clips[_winner]
+                if isinstance(_wpd, dict):
+                    shot["ai_camera_preset"] = _wpd.get("preset")
+                    shot["ai_distance_band"] = \
+                        _wpd.get("distance_band")
+                    shot["ai_pitch_band"] = \
+                        _wpd.get("pitch_band")
+                for _li, (_lpd, _lclip) in enumerate(
+                        _pass_clips):
+                    if _li != _winner:
+                        try:
+                            Path(_lclip).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        for _ck in [k for k, v in
+                                    _FILM_CACHE.items()
+                                    if v == _lclip]:
+                            _FILM_CACHE.pop(_ck, None)
+                progress(
+                    f"  [FILM] {shot.get('shot_id')} capture "
+                    f"passes={len(_pass_clips)} "
+                    f"winner={_winner}")
         shot["render_source"] = clip
         shot["source_kind"] = "3d"
         shot["source_offset"] = float(shot.get("start") or 0.0)

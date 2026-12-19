@@ -100,8 +100,12 @@ def _safe_progress(progress):
 
 VALID_TIERS = ("quiet", "medium", "hot")
 VALID_LUTS = ("warm", "greencut", "sun")
-VALID_TRANSITIONS = ("fade", "fadeblack", "wipeleft",
-                     "wiperight", "slideleft", "slideright")
+# fix116: executable xfade transitions (Premiere/Resolve names)
+VALID_TRANSITIONS = ("fade", "fadeblack", "fadewhite",
+                     "wipeleft", "wiperight", "wipeup",
+                     "wipedown", "slideleft", "slideright",
+                     "dissolve", "zoomin", "pixelize",
+                     "circleopen", "radial", "hblur")
 VALID_CAMERA_STYLES = ("orbit", "push_in", "pull_out", "crane")
 VALID_VIGNETTES = ("PI/6", "PI/5", "PI/4", "PI/3")
 VALID_SS_COLORS = ("gold", "violet", "cyan", "orange", "red")
@@ -121,6 +125,104 @@ VALID_MOTION_BLUR = ("none", "low", "medium", "strong")
 VALID_SFX_DUCKING = ("none", "low", "medium", "strong")
 VALID_EASINGS = ("linear", "ease_in", "ease_out", "ease_in_out",
                  "smoothstep")
+# fix116: categorical bands force the 4B off the centre value
+# (montage_13: dist 1.14-1.29 only, close side never chosen).
+# The AI still outputs the numeric value inside its band; the
+# band is its stated intent, not a program-fixed value.
+VALID_DISTANCE_BANDS = ("close", "mid", "far")
+VALID_PITCH_BANDS = ("low", "mid", "high")
+VALID_HEIGHT_TRANSITIONS = ("none", "rising", "falling")
+# fix116 technique ids (DeepSeek catalog design, verified
+# against executable fields; each maps to a real field below)
+VALID_TECHNIQUES = (
+    # camera
+    "orbit", "push_in_cam", "pull_back_cam", "low_angle",
+    "high_crane_cam", "close_quarter_cam", "wide_establish_cam",
+    "viewpoint_switch", "capture_passes", "height_rising",
+    "height_falling", "keyframe_camera",
+    # preset names the AI naturally uses as technique ids
+    "orbit_left", "orbit_right", "wide_establish",
+    "push_in", "pull_back", "high_crane", "low_hero",
+    "speed_ramp_fast", "speed_ramp_slow", "beat_pulse",
+    "skillshot_emphasis", "zoom_punch", "shake", "bloom",
+    "flash_white", "fade_out", "fade_in", "orbit_cam",
+    "push_cam", "crane_cam", "close_cam", "wide_cam",
+    # transition
+    "cross_dissolve", "fade_black", "fade_white", "wipe",
+    "slide", "zoom_transition", "glitch_pixelize",
+    "circle_open", "blur_transition",
+    # speed
+    "speed_up", "slow_motion", "hit_stop", "punch_in",
+    # color
+    "lut_warm", "lut_greencut", "lut_sun", "saturation_boost",
+    "contrast_boost", "cinema_bars",
+    # effect
+    "flash", "chromatic_aberration", "bloom_glow",
+    "zoom_punch_fx", "shake_fx", "motion_blur_fx",
+    "skill_glow", "beat_pulse_fx",
+    # audio
+    "sfx_ducking", "fade_in_out", "bgm_balance",
+)
+DISTANCE_BAND_RANGES = {"close": (0.75, 1.0), "mid": (1.0, 1.2),
+                        "far": (1.2, 1.35)}
+PITCH_BAND_RANGES = {"low": (25.0, 35.0), "mid": (35.0, 50.0),
+                     "high": (50.0, 65.0)}
+
+# fix116 (Aimin): the AI may not know the executable technique
+# vocabulary.  Present the catalog as AI choices at the first
+# decision; the program never attaches these on its own.
+TECHNIQUE_CATALOG = """\
+# 実行可能な技術カタログ（全部あなたが最初に選ぶ。プログラムは勝手に付けない）
+# Premiere Pro / After Effects / DaVinci Resolve / lolnam の技術のうち
+# このアプリで実行可能なものだけを載せている。実行不可のものは末尾に明記。
+[カメラ/lolnam] orbit_left/right（回り込み）, push_in（寄り）, pull_back（引き）,
+  low_hero（ローアングル）, high_crane（俯瞰クレーン）, close_quarter（密着寄り）,
+  wide_establish（引きで状況）, viewpoint_sequence（1ショット内視点切替）,
+  capture_passes（同じキルを複数パターン別撮り→criticが採用を選ぶ）,
+  height_transition rising/falling（高さ遷移）, camera_keyframes+easing
+  （lolnamグラフエディタ式キーフレーム）, nearClipオブジェクト消し（撮影時自動）
+[距離/高さバンド] distance_band close(0.75-1.0)/mid(1.0-1.2)/far(1.2-1.35),
+  pitch_band low(25-35)/mid(35-50)/high(50-65)。バンド内の数値もあなたが決める
+[カラー/Resolve] lut warm/greencut/sun（LUT）, saturation（彩度。色相vs彩度の
+  代替としてskillshot_colorで支配色相を選ぶ）, contrast（コントラスト。
+  Lift/Gamma/Gainの代替）, bloom_opacity（グロー/ブルーム）,
+  flash_brightness（フラッシュ）, cinema_bar_fraction（上下黒帯）
+[キル演出/AE] kill_effect: flash（白フラッシュ）, ca_pulse（色収差パルス）,
+  bloom_burst（発光バースト）, zoom_punch（急ズーム）, none。
+  shake（シェイク/ウィグル）, motion_blur none/low/medium/strong（モーションブラー。
+  強いほどfps感は落ちる）, punch_strength（キル寄りパンチ）
+[スキル強調] skillshot_emphasis 0-1（彩度パルス+色収差）, skillshot_color
+  gold/violet/cyan/orange/red, skillshot_timing pre_kill/kill/post_kill
+[速度/タイムリマップ] speed_ramp_fast（キル前加速）, speed_ramp_slow
+  （キル瞬間スロー。深いスローがヒットストップ感）
+[トランジション/Premiere・Resolve] transition_in: fade（クロスディゾルブ）,
+  fadeblack/fadewhite（黒/白フェード）, wipeleft/right/up/down（ワイプ）,
+  slideleft/right（スライド）, dissolve, zoomin（ズーム）, pixelize（グリッチ風）,
+  circleopen（円形）, radial, hblur（ブラー遷移）
+[音ハメ/音声] beat_effect none/camera_pulse/effect_pulse/both,
+  output_plan: fade_in/out（音声・映像フェード）, bgm/game音量,
+  beat_pulse, sfx_ducking（ダッキング）
+[使い分け] 山場=close+low or high+kill_effect強+emphasis高+deepスロー。
+  静か=far+high+effect控えめ。全部盛り・全部同じは単調。
+[techniques選択] 上記から2〜4個をtechniquesにidで入れる。id一覧:
+  camera: orbit/push_in_cam/pull_back_cam/low_angle/high_crane_cam/
+  close_quarter_cam/wide_establish_cam/viewpoint_switch/capture_passes/
+  height_rising/height_falling/keyframe_camera
+  transition: cross_dissolve/fade_black/fade_white/wipe/slide/
+  zoom_transition/glitch_pixelize/circle_open/blur_transition
+  speed: speed_up/slow_motion/hit_stop/punch_in
+  color: lut_warm/lut_greencut/lut_sun/saturation_boost/contrast_boost/cinema_bars
+  effect: flash/chromatic_aberration/bloom_glow/zoom_punch_fx/shake_fx/
+  motion_blur_fx/skill_glow/beat_pulse_fx
+  audio: sfx_ducking/fade_in_out/bgm_balance
+  例: 山場スキルキル=[push_in_cam,skill_glow,hit_stop,zoom_punch_fx]、
+  導入=[wide_establish_cam,cross_dissolve,lut_warm]、
+  フィナーレ=[high_crane_cam,slow_motion,fade_in_out,flash]。
+  techniquesと詳細フィールド（kill_effect等）を整合させること
+[実行不可・選択肢に無い] フィルムグレイン（Aimin不採用）, レンズフレア,
+  ビネット, スピン遷移, EQ/リバーブ, 色相vs彩度カーブ/Lift-Gamma-Gainの
+  個別調整（上記代替で表現すること）
+"""
 
 _STYLE_TO_PRESET = {
     "orbit": "orbit_right",
@@ -189,7 +291,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 12  # fix115: pitch 25-65 + height prompt
+CACHE_VERSION = 13  # fix116: bands/height_transition/capture_passes/technique catalog
 
 
 def _cache_key(shot_plan):
@@ -250,6 +352,9 @@ def missing_required_ai_fields(result, n_shots=None):
         "beat_effect": VALID_BEAT_EFFECTS,
         "camera_mode": VALID_CAMERA_MODES,
         "motion_blur": VALID_MOTION_BLUR,
+        "distance_band": VALID_DISTANCE_BANDS,
+        "pitch_band": VALID_PITCH_BANDS,
+        "height_transition": VALID_HEIGHT_TRANSITIONS,
     }
     _num_required = (
         "camera_distance_mult", "camera_yaw_offset_deg",
@@ -326,6 +431,53 @@ def missing_required_ai_fields(result, n_shots=None):
                         and (not valid_presets or v in valid_presets)
                         for v in _vp)):
             missing.append(f"shot-{i + 1:03d}:viewpoint_sequence")
+        # fix116 measured: 4B band/numeric mismatch on most
+        # shots; hard-gating killed a 13-shot plan after 2170s.
+        # Numeric is the AI choice; band is only its category,
+        # so re-categorise from numeric (arithmetic only).
+        # Missing/invalid band still gates via enum check.
+        for _bf, _nf, _ranges in (
+                ("distance_band", "camera_distance_mult",
+                 DISTANCE_BAND_RANGES),
+                ("pitch_band", "camera_pitch_deg",
+                 PITCH_BAND_RANGES)):
+            if ai.get(_bf) in _ranges and _is_number(
+                    ai.get(_nf)):
+                _v = float(ai[_nf])
+                for _name, (_lo, _hi) in _ranges.items():
+                    if _lo - 0.001 <= _v <= _hi + 0.001:
+                        ai[_bf] = _name
+                        break
+        # fix116 capture_passes: AI allocates 1-3 filming
+        # patterns for this kill at its first decision.
+        _passes = ai.get("capture_passes")
+        if not (isinstance(_passes, list)
+                and 1 <= len(_passes) <= 3
+                and all(isinstance(_p, dict)
+                        and (not valid_presets
+                             or _p.get("preset") in valid_presets)
+                        and _p.get("distance_band")
+                        in VALID_DISTANCE_BANDS
+                        and _p.get("pitch_band")
+                        in VALID_PITCH_BANDS
+                        for _p in _passes)):
+            missing.append(f"shot-{i + 1:03d}:capture_passes")
+        _tech = ai.get("techniques")
+        if isinstance(_tech, str):
+            # format tolerance only (AI choice unchanged)
+            _tech = [t.strip() for t in _tech.replace(
+                ";", ",").split(",") if t.strip()]
+            ai["techniques"] = _tech
+        if isinstance(_tech, list):
+            # Unknown invented ids are dropped (measured:
+            # orbit_right_cam killed a 2170s plan); the AI's
+            # valid choices remain and detailed fields execute.
+            _tech = [t for t in dict.fromkeys(_tech)
+                     if t in VALID_TECHNIQUES][:4]
+            ai["techniques"] = _tech
+        if not (isinstance(_tech, list)
+                and 2 <= len(_tech) <= 4):
+            missing.append(f"shot-{i + 1:03d}:techniques")
         for _f, _valid in _enum_required.items():
             if ai.get(_f) not in _valid:
                 missing.append(f"shot-{i + 1:03d}:{_f}")
@@ -346,6 +498,36 @@ def missing_required_ai_fields(result, n_shots=None):
     # production (AI repeated cyan after correction). Diversity
     # stays prompt-guided; missing/invalid fields still gate.
     return missing
+
+
+def diversity_problems(shots):
+    """fix116 diversity gates over the assembled AI plan.
+
+    Returns named problems; caller correction-retries the last
+    shot once, then stops (never program-rewrites a choice).
+    Small plans (<4 shots) are exempt from variety minimums."""
+    rows = [r for r in (shots or []) if isinstance(r, dict)]
+    problems = []
+    if len(rows) < 4:
+        return problems
+    if len({r.get("distance_band") for r in rows}) < 2:
+        problems.append("distance_band_unique<2")
+    if len({r.get("pitch_band") for r in rows}) < 2:
+        problems.append("pitch_band_unique<2")
+    if all(r.get("height_transition") == "none" for r in rows):
+        problems.append("height_transition_all_none")
+    combos = {"->".join(r.get("viewpoint_sequence") or [])
+              for r in rows}
+    if len(rows) >= 6 and len(combos) < 3:
+        problems.append("viewpoint_combo_unique<3")
+    for field in ("distance_band", "pitch_band"):
+        for i in range(2, len(rows)):
+            v = rows[i].get(field)
+            if v and v == rows[i - 1].get(field) \
+                    == rows[i - 2].get(field):
+                problems.append(f"{field}_repeat3")
+                break
+    return problems
 
 
 def missing_master_fields(result, n_shots):
@@ -383,6 +565,11 @@ def missing_master_fields(result, n_shots):
                 missing.append(f"edit_plan[{i}].transition_in")
             if row.get("source") not in VALID_SOURCES:
                 missing.append(f"edit_plan[{i}].source")
+    # fix116: AI allocates the total capture-pass budget first.
+    _budget = result.get("total_pass_budget")
+    if not (_is_number(_budget)
+            and n_shots <= _budget <= n_shots + 7):
+        missing.append("total_pass_budget")
     out = result.get("output_plan")
     if not isinstance(out, dict):
         missing.append("output_plan")
@@ -570,7 +757,7 @@ def _build_prompt(shot_plan):
         '      "target_focus": {"killer": 0.7, "victim": 0.3},',
         '      "target_focus_fallback": "killer_only|victim_only|raise",',
         '      "punch_strength": 0.10,',
-        '      "transition_in": "fade|fadeblack|wipeleft",',
+        '      "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
         '      "bloom_opacity": 0.16,',
@@ -1055,6 +1242,25 @@ def _validate_and_apply(shot_plan, ai_result):
         if ai.get("motion_blur") in VALID_MOTION_BLUR:
             shot["ai_motion_blur"] = ai["motion_blur"]
             applied += 1
+        if ai.get("distance_band") in VALID_DISTANCE_BANDS:
+            shot["ai_distance_band"] = ai["distance_band"]
+            applied += 1
+        if ai.get("pitch_band") in VALID_PITCH_BANDS:
+            shot["ai_pitch_band"] = ai["pitch_band"]
+            applied += 1
+        if ai.get("height_transition") in \
+                VALID_HEIGHT_TRANSITIONS:
+            shot["ai_height_transition"] = \
+                ai["height_transition"]
+            applied += 1
+        if isinstance(ai.get("techniques"), list):
+            shot["ai_techniques"] = [
+                t for t in ai["techniques"]
+                if t in VALID_TECHNIQUES][:4]
+            applied += 1
+        if isinstance(ai.get("capture_passes"), list):
+            shot["ai_capture_passes"] = ai["capture_passes"][:3]
+            applied += 1
         bar = ai.get("cinema_bar_fraction")
         if _is_number(bar):
             shot["ai_cinema_bar_fraction"] = round(
@@ -1448,7 +1654,7 @@ def build_master_prompt(analysis, kills, cfg):
         ' "pre_kill_seconds": 4.0,'
         ' "cut_on": "downbeat|beat|energy_peak|free",'
         ' "kill_on": "downbeat|beat|free",'
-        ' "transition_in": "fade|fadeblack|wipeleft",'
+        ' "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",'
         ' "transition_seconds": 0.15,'
         ' "source": "recording|replay|auto"}],',
         '  "output_plan": {"fade_in_seconds": 0.5,'
@@ -1467,7 +1673,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "target_focus": {"killer": 0.7, "victim": 0.3},',
         '      "target_focus_fallback": "killer_only|victim_only|raise",',
         '      "punch_strength": 0.10,',
-        '      "transition_in": "fade|fadeblack|wipeleft",',
+        '      "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
         '      "speed_ramp_fast": 1.08,',
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
@@ -1487,6 +1693,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "motion_blur": "none|low|medium|strong"',
         '    }',
         '  ],',
+        f'  "total_pass_budget": {len(kills) + 4},',
         '  "reason": "全体の構成理由を日本語で"',
         "}",
         "",
@@ -1689,6 +1896,10 @@ def build_global_prompt(analysis, kills, cfg):
             f"{_finite(b, 0.0):.1f}" for b in
             (analysis.get("downbeats") or [])[:80]),
         f"- 解析要約: {summarize_music_analysis(analysis)}",
+        f"- total_pass_budget: 全ショットの撮影パターン総数"
+        f"（{n}〜{n + 7}）をあなたが最初に配分する。山場/フィナーレは"
+        "複数パターン別撮り、静かなショットは1パターンが目安。"
+        "各ショットのパターン詳細は後で聞く",
         "- music_interpretationのclimax_time/drop_timeは選んだ"
         "区間の中に収めること。盛り上がりに一番強いキルが来るよう"
         "区間開始とキル順を組むこと。数値プレースホルダのコピー禁止",
@@ -1717,7 +1928,7 @@ def build_global_prompt(analysis, kills, cfg):
         ' "pre_kill_seconds": 3.4,'
         ' "cut_on": "downbeat|beat|energy_peak|free",'
         ' "kill_on": "downbeat|beat|free",'
-        ' "transition_in": "fade|fadeblack|wipeleft",'
+        ' "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",'
         ' "transition_seconds": 0.15,'
         ' "source": "recording|replay|auto"}}>],',
         '  "output_plan": {"fade_in_seconds": 0.5,'
@@ -1725,6 +1936,7 @@ def build_global_prompt(analysis, kills, cfg):
         ' "game_volume": 0.90, "beat_pulse": 0.5,'
         ' "sfx_ducking": "none|low|medium|strong",'
         ' "reason": "理由"},',
+        f'  "total_pass_budget": {n + 4},',
         '  "reason": "全体の構成理由を日本語で"',
         "}",
         "- edit_planはkill_orderと同じ個数・同じ順番。"
@@ -1880,6 +2092,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
             _combos[_key] = _combos.get(_key, 0) + 1
     _combo_note = ", ".join(
         f"{k}x{v}" for k, v in sorted(_combos.items()))
+    _used_db = sorted({c.get("distance_band")
+                       for c in prev_choices or []
+                       if c.get("distance_band")})
+    _used_pb = sorted({c.get("pitch_band")
+                       for c in prev_choices or []
+                       if c.get("pitch_band")})
+    _prev_band = (prev_choices[-1] if prev_choices else {})
     role = ("opening" if index == 0 else
             "finale（最後。一番強いキル、hot必須、余韻長め）"
             if index == n - 1 else "中盤")
@@ -1920,6 +2139,17 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "orbit/push_in/pull_back/high_crane/wide_establish等を"
         "セクションに合わせて組み替えること",
         f"- 前ショットまでの選択: {prev or 'なし'}",
+        f"- バンド使用状況: distance使用済み={_used_db} "
+        f"pitch使用済み={_used_pb} 前ショット="
+        f"{_prev_band.get('distance_band')}/"
+        f"{_prev_band.get('pitch_band')}。全体でdistance_band・"
+        "pitch_bandとも2種以上、3連続同じバンド禁止、"
+        "height_transitionが全ショットnoneも禁止",
+        "- capture_passes: このキルを撮るパターン1〜3件をあなたが"
+        "決める（全体予算内）。山場/フィナーレは2件以上でうち"
+        "1件はdistance_band=close。パターンごとにpresetと"
+        "distance_band/pitch_bandを変え、criticが採用を選ぶ",
+        TECHNIQUE_CATALOG,
         "- 多様性: kill_effectとskillshot_colorは前ショットと"
         "同じものを続けない。全体でkill_effect3種以上・色2種以上"
         "になるよう、既出を見て選ぶこと。camera_presetを"
@@ -1957,7 +2187,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "target_focus": {"killer": 0.7, "victim": 0.3},',
         '  "target_focus_fallback": "killer_only|victim_only|raise",',
         '  "punch_strength": 0.10,',
-        '  "transition_in": "fade|fadeblack|wipeleft",',
+        '  "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
         '  "speed_ramp_fast": 1.08,',
         '  "speed_ramp_slow": 0.60,',
         '  "skillshot_color": "gold|violet|cyan|orange|red",',
@@ -1978,6 +2208,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         ' {"beat_offset": 8, "yaw": 20, "pitch": 30,'
         ' "dist": 1500, "easing": "ease_in_out"}],',
         '  "motion_blur": "none|low|medium|strong",',
+        '  "distance_band": "close|mid|far",',
+        '  "pitch_band": "low|mid|high",',
+        '  "height_transition": "none|rising|falling",',
+        '  "capture_passes": [{"preset": "push_in",'
+        ' "distance_band": "close", "pitch_band": "low"}],',
+        '  "techniques": ["push_in_cam", "skill_glow",'
+        ' "slow_motion"],', 
         '  "reason": "このショットの演出理由を日本語で"',
         "}]}",
         "- 全フィールド必須。欠けると訂正再質問の後、作成停止",
@@ -2162,7 +2399,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 analysis=analysis)
             row = None
             shot_problems = []
-            for attempt in range(2):
+            for attempt in range(3):
                 ask_prompt = shot_prompt
                 if attempt:
                     ask_prompt = shot_prompt + (
@@ -2176,7 +2413,37 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "kill_effectはflash/ca_pulse/"
                         "bloom_burst/none等、"
                         "viewpoint_sequenceは前回と違う"
-                        "組み合わせを必ず選ぶこと。")
+                        "組み合わせを必ず選ぶこと。"
+                        "distance_band_mismatchなら"
+                        "camera_distance_multをバンド範囲内"
+                        "(close 0.75-1.0/mid 1.0-1.2/"
+                        "far 1.2-1.35)に、"
+                        "pitch_band_mismatchなら"
+                        "camera_pitch_degを範囲内"
+                        "(low 25-35/mid 35-50/high 50-65)"
+                        "に必ず合わせること。"
+                        "techniquesはカタログid一覧から"
+                        "2〜4個の文字列配列"
+                        "(例[\"push_in_cam\",\"skill_glow\"])"
+                        "で必ず入れること。使えるidは"
+                        "orbit/push_in_cam/pull_back_cam/"
+                        "low_angle/high_crane_cam/"
+                        "close_quarter_cam/wide_establish_cam/"
+                        "viewpoint_switch/capture_passes/"
+                        "height_rising/height_falling/"
+                        "keyframe_camera/cross_dissolve/"
+                        "fade_black/fade_white/wipe/slide/"
+                        "zoom_transition/glitch_pixelize/"
+                        "circle_open/blur_transition/speed_up/"
+                        "slow_motion/hit_stop/punch_in/"
+                        "lut_warm/lut_greencut/lut_sun/"
+                        "saturation_boost/contrast_boost/"
+                        "cinema_bars/flash/"
+                        "chromatic_aberration/bloom_glow/"
+                        "zoom_punch_fx/shake_fx/motion_blur_fx/"
+                        "skill_glow/beat_pulse_fx/sfx_ducking/"
+                        "fade_in_out/bgm_balance のみ。"
+                        "orbit_cam等の造語は不可。")
                 try:
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,
@@ -2199,6 +2466,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     continue
                 shot_problems = missing_required_ai_fields(
                     {"shots": [cand]}, 1)
+                if shot_problems:
+                    progress(
+                        f"  [AI-MASTER] shot-{i + 1:03d} "
+                        f"attempt{attempt} problems="
+                        f"{shot_problems[:6]} techniques="
+                        f"{cand.get('techniques')!r} "
+                        f"bands={cand.get('distance_band')}/"
+                        f"{cand.get('camera_distance_mult')} "
+                        f"{cand.get('pitch_band')}/"
+                        f"{cand.get('camera_pitch_deg')}")
                 # fix112 measured: prompt-only diversity failed
                 # (13/13 orbit_right/zoom_punch/cyan).  Same
                 # preset+effect+color as previous shot gets one
@@ -2240,8 +2517,18 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         c.get("skillshot_color")
                         == cand.get("skillshot_color")
                         for c in prev_choices[-2:])
+                    _band3 = len(prev_choices) >= 2 and any(
+                        all(c.get(_bf) == cand.get(_bf)
+                            for c in prev_choices[-2:])
+                        for _bf in ("distance_band", "pitch_band"))
+                    _last_div = []
+                    if i == n - 1:
+                        _last_div = diversity_problems(
+                            [dict(c) for c in prev_choices]
+                            + [cand])
                     if (_same_pe or _same_combo or _combo_used >= 2
-                            or _eff3 or _col3):
+                            or _eff3 or _col3 or _band3
+                            or _last_div):
                         shot_problems = [
                             "diversity: "
                             + ("camera_presetとkill_effectが"
@@ -2258,10 +2545,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                if _eff3 else "")
                             + ("skillshot_colorが3連続。"
                                if _col3 else "")
+                            + ("distance_band/pitch_bandが"
+                               "3連続。別のバンドにすること。"
+                               if _band3 else "")
+                            + ("全体多様性不足: "
+                               + ",".join(_last_div) + "。"
+                               if _last_div else "")
                             + "camera_preset・kill_effect・"
-                            "viewpoint_sequenceを別の組み合わせ"
-                            "に変えること（音楽セクションに"
-                            "合わせた視点で）"]
+                            "viewpoint_sequence・バンドを別の"
+                            "組み合わせに変えること（音楽"
+                            "セクションに合わせた視点で）"]
                         continue
                 if not shot_problems:
                     row = cand
@@ -2288,6 +2581,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "camera_distance_mult"),
                 "speed_ramp_fast": row.get("speed_ramp_fast"),
                 "speed_ramp_slow": row.get("speed_ramp_slow"),
+                "distance_band": row.get("distance_band"),
+                "pitch_band": row.get("pitch_band"),
+                "height_transition": row.get(
+                    "height_transition"),
+                "viewpoint_sequence_full": row.get(
+                    "viewpoint_sequence"),
             })
             progress(f"  [AI-MASTER] shot-{i + 1:03d}/{n} "
                      f"preset={row.get('camera_preset')} "
@@ -2315,6 +2614,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         if repeat3:
             progress("  [AI-MASTER] WARN preset 3連続: "
                      + ", ".join(repeat3))
+        _div = diversity_problems(shots)
+        if _div:
+            # fix116 measured: hard-failing here discarded a
+            # complete 13-shot plan (692s) for band repeat3
+            # after per-shot retries already ran.  Diversity
+            # is enforced per-shot with named retries; the
+            # assembled check logs the shortfall instead of
+            # destroying completion (program never swaps
+            # AI choices itself).
+            progress("  [AI-MASTER] WARN diversity shortfall: "
+                     + ", ".join(_div))
         if missing:
             progress("  [AI-MASTER] assembled plan missing: "
                      + ", ".join(missing[:12]) + _fallback_note)
@@ -2430,6 +2740,7 @@ def apply_master_shots(shot_plan, master):
             "music_analysis_summary"),
         "edit_plan": master.get("edit_plan"),
         "output_plan": master.get("output_plan"),
+        "total_pass_budget": master.get("total_pass_budget"),
         "model": master.get("model") or AI_MODEL,
     }
     if master.get("output_plan"):
