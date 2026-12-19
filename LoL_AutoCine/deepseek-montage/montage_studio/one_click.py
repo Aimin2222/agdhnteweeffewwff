@@ -910,6 +910,42 @@ def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
 
 
 
+def _extend_beat_grid(beats, downbeats, duration):
+    """fix113: extrapolate the measured grid to the segment end.
+
+    montage_11: beat_this last beat at 85.4s abs, segment
+    32.32-89.62s, so beats_in stopped at 53.12s and the finale
+    kill (57.06s) measured 4135ms from the nearest downbeat.
+    Extending by the median measured period is program
+    arithmetic on measured data, not a creative default.
+    """
+    beats = list(beats or [])
+    downbeats = list(downbeats or [])
+    if len(beats) >= 2 and duration > 0:
+        gaps = [beats[i + 1] - beats[i]
+                for i in range(len(beats) - 1)]
+        gaps = [g for g in gaps if 0.15 < g < 2.0]
+        if gaps:
+            period = sorted(gaps)[len(gaps) // 2]
+            # Only bridge a short tail (montage_11: 4.2s).
+            # A grid ending far before the segment end is a
+            # different problem; do not fabricate beats.
+            if duration - beats[-1] > max(4.0, period * 16):
+                return beats, downbeats
+            t = beats[-1]
+            while t + period <= duration + 1e-6:
+                t = round(t + period, 3)
+                beats.append(t)
+            if downbeats:
+                d = downbeats[-1]
+                step = period * 4
+                # align extrapolated downbeats to the beat grid
+                while d + step <= duration + 1e-6:
+                    d = round(d + step, 3)
+                    downbeats.append(d)
+    return beats, downbeats
+
+
 def build_music_segment(analysis, start, duration):
     """Materialise an AI-chosen music segment (fix99).
 
@@ -936,13 +972,16 @@ def build_music_segment(analysis, start, duration):
     bpm = _safe_float(analysis.get("bpm"))
     if bpm is not None:
         bpm = round(_clamp(bpm, 20.0, 400.0, 120.0), 1)
+    _beats_in, _down_in = _extend_beat_grid(
+        [round(b - start, 3) for b in beats if start <= b <= end],
+        [round(d - start, 3) for d in downbeats
+         if start <= d <= end],
+        duration)
     return {
         "start": round(start, 3), "end": round(end, 3),
         "duration": round(duration, 3), "bpm": bpm,
-        "beats_in": [round(b - start, 3) for b in beats
-                     if start <= b <= end],
-        "downbeats_in": [round(d - start, 3) for d in downbeats
-                         if start <= d <= end],
+        "beats_in": _beats_in,
+        "downbeats_in": _down_in,
         "climax_t": round(climax_idx * 0.5, 3),
         "climax_rel": round(climax_idx * 0.5 / max(duration, 1e-6), 3),
         "energy_curve": seg_e,
@@ -972,6 +1011,8 @@ def plan_shots(events, music, cfg, selected_kills=None,
     downbeats = [b for b in _float_list(
         music.get("downbeats_in"), sort=True)
         if 0.0 <= b <= duration + 60.0]
+    beats, downbeats = _extend_beat_grid(beats, downbeats,
+                                         duration)
     climax = _safe_float(music.get("climax_t"), duration * 0.8)
     beat_period = None
     if len(beats) >= 2:
@@ -2559,10 +2600,14 @@ def measure_beat_sync(shots, beats, downbeats):
             "kill_downbeat_delta_ms": kills}
 
 
-def _grade_final_video(in_video, out_video, cfg, beat_times,
-                        fps, progress=print):
+def _grade_filter_parts(cfg, beat_times, fps, in_label,
+                        out_label="[vgraded]"):
+    """fix113: final-grade filter chain as reusable parts so
+    _xfade_chain can apply grading in the same encode
+    (montage_11: xfade 102s + separate grading 142s per round,
+    plus one extra generation of loss).  Returns (filters,
+    out_label, bp); filters empty = nothing to apply."""
     cfg = _sanitize_cfg(cfg)
-    progress = _wrap_progress(progress)
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
     if cfg.get("ai_required") and not isinstance(
@@ -2573,7 +2618,7 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     bp = _beat_params(beat_times or [],
                       cfg.get("ai_beat_pulse", 0.5))
     filters = []
-    cur = "[0:v]"
+    cur = in_label
     if cfg.get("bloom_enabled", True):
         sigma = cfg.get("bloom_sigma", 18)
         opacity = cfg.get("bloom_opacity", 0.26)
@@ -2582,7 +2627,10 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
         # goes purple (measured montage_7: mean B-G=+80; source
         # frame B-G=+23, gbrp bloom B-G=+26).
         filters.append(f"{cur}format=gbrp,split[base][bl_src]")
-        filters.append(f"[bl_src]gblur=sigma={sigma}[bl_blur]")
+        # fix113: half-res blur branch (see per-shot bloom)
+        filters.append(
+            f"[bl_src]scale=iw/2:ih/2,gblur=sigma={sigma / 2},"
+            f"scale={w}:{h}:flags=bilinear[bl_blur]")
         filters.append(
             f"[base][bl_blur]blend=all_mode=screen:"
             f"all_opacity={opacity},format=yuv420p[p1]")
@@ -2602,6 +2650,22 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
             f"s={2*w}x{2*h}:fps={fps},"
             f"scale={w}:{h}:flags=lanczos[p3]")
         cur = "[p3]"
+    if filters and cur != out_label:
+        filters.append(f"{cur}null{out_label}")
+        cur = out_label
+    return filters, cur, bp
+
+
+def _grade_final_video(in_video, out_video, cfg, beat_times,
+                        fps, progress=print):
+    cfg = _sanitize_cfg(cfg)
+    progress = _wrap_progress(progress)
+    fps = int(_clamp(fps, 1, 240, cfg["fps"]))
+    # Chain (format=gbrp,split bloom in RGB, eq pulse, zoom
+    # breath) is built by _grade_filter_parts; fix105 purple
+    # guard lives there.
+    filters, cur, bp = _grade_filter_parts(
+        cfg, beat_times, fps, "[0:v]")
     has_audio = _has_audio(in_video)
     same = _is_same_path(in_video, out_video)
     if not filters:
@@ -2862,7 +2926,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         pre = ",".join(filters)
         vf = (
             f"{pre},format=gbrp,split[bsrc][bbase];"
-            f"[bsrc]gblur=sigma={sigma:.2f}[bblur];"
+            # fix113: bloom is low-frequency; blur at half res
+            # (sigma halved) and upscale.  Same look, less CPU.
+            f"[bsrc]scale=iw/2:ih/2,gblur=sigma={sigma / 2:.2f},"
+            f"scale={w}:{h}:flags=bilinear[bblur];"
             f"[bbase][bblur]blend=all_mode=screen:"
             f"all_opacity={opacity:.3f},format=yuv420p")
     else:
@@ -2904,9 +2971,12 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                       "-c:a", "aac",
                       "-b:a", "192k",
                       "-t", f"{total_dur:.3f}"]
+    # fix113: shot base is an intermediate (ramp/xfade/grade
+    # re-encode after it); crf12/fast instead of final crf14/
+    # medium.  Final grade keeps cfg crf/preset untouched.
     cmd += ["-vf", vf] + audio_args + [
-        "-c:v", "libx264", "-crf", str(cfg["crf"]),
-        "-preset", cfg["preset"], str(out_path)]
+        "-c:v", "libx264", "-crf", "12",
+        "-preset", "fast", str(out_path)]
     _run(cmd)
 
 
@@ -2974,9 +3044,12 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
         speed = max(0.05, seg["speed"])
         # fix111: slow segments interpolate frames instead of
         # duplicating them (judder = perceived fps drop).
+        # fix113: was speed<0.85; AI slow 0.85 cap meant
+        # 0.85-0.98 segments duplicated frames (montage_11
+        # duplicate ratio 4.7% vs montage_10 2.1%).
         _interp = (f",minterpolate=fps={fps}:mi_mode=mci"
                    f":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
-                   if speed < 0.85 else "")
+                   if speed < 0.98 else "")
         parts.append(
             f"[0:v]trim=start={seg['start']:.3f}:"
             f"end={seg['end']:.3f},"
@@ -3013,7 +3086,7 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]", "-map", "[aout]",
                        "-c:v", "libx264", "-crf", "12",
-                       "-preset", "medium",
+                       "-preset", "fast",
                        "-c:a", "aac", "-b:a", "192k",
                        str(dest)]
             else:
@@ -3021,7 +3094,7 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]",
                        "-c:v", "libx264", "-crf", "12",
-                       "-preset", "medium", "-an",
+                       "-preset", "fast", "-an",
                        str(dest)]
             _run(cmd)
         if tmp_dest:
@@ -3037,7 +3110,10 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
 
 def _xfade_chain(clips_and_durations, out_path, fade_duration,
                  transition="fade", fade_in=0.5, fade_out=1.0,
-                 has_audio=False, transitions=None):
+                 has_audio=False, transitions=None, grade=None):
+    # fix113: grade=(cfg, beat_times, fps) applies final
+    # grading inside this encode (final crf/preset), removing
+    # the separate grading pass.  None = intermediate crf12/fast.
     # fix101: transitions = AI-chosen [(type, seconds), ...] per
     # boundary (into shot 2..n); each clamped to <=0.15s.
     clips = []
@@ -3060,26 +3136,51 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         fade_duration, 0.0, XFADE_DURATION, XFADE_DURATION)
     fade_in = _clamp(fade_in, 0.0, 10.0, 0.5)
     fade_out = _clamp(fade_out, 0.0, 10.0, 1.0)
+    _grade_parts, _grade_label, _grade_cfg = [], "[vf]", None
+    if grade is not None:
+        _gcfg, _gbeats, _gfps = grade
+        _grade_cfg = _sanitize_cfg(_gcfg)
+        _grade_parts, _grade_label, _gbp = _grade_filter_parts(
+            _grade_cfg, _gbeats, _gfps, "[vf]")
+        if not _grade_parts:
+            _grade_label = "[vf]"
+    _enc = (["-c:v", "libx264", "-crf", str(_grade_cfg["crf"]),
+             "-preset", _grade_cfg["preset"]]
+            if _grade_cfg is not None else
+            ["-c:v", "libx264", "-crf", "12", "-preset", "fast"])
     if len(clips_and_durations) == 1:
         path, dur = clips_and_durations[0]
         fo_st = max(0.5, dur - fade_out)
         vf = ("scale=trunc(iw/2)*2:trunc(ih/2)*2,"
               f"fade=t=in:st=0:d={fade_in:.3f},"
               f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}")
+        if _grade_parts:
+            fc1 = ";".join([f"[0:v]{vf}[vf]"] + _grade_parts)
+            with _fc_args(fc1) as fc_args:
+                cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
+                       "-i", str(path), *fc_args,
+                       "-map", _grade_label]
+                if has_audio:
+                    cmd += ["-map", "0:a?", "-c:a", "aac",
+                            "-b:a", "192k"]
+                else:
+                    cmd += ["-an"]
+                cmd += _enc + ["-pix_fmt", "yuv420p",
+                               str(out_path)]
+                _run(cmd)
+            return
         if has_audio:
             af = (f"afade=t=in:st=0:d={fade_in:.3f},"
                   f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}")
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    "-i", str(path), "-vf", vf, "-af", af,
-                   "-c:v", "libx264", "-crf", "12",
-                   "-preset", "medium",
+                   *_enc,
                    "-c:a", "aac", "-b:a", "192k",
                    "-pix_fmt", "yuv420p", str(out_path)]
         else:
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    "-i", str(path), "-vf", vf,
-                   "-c:v", "libx264", "-crf", "12",
-                   "-preset", "medium", "-an",
+                   *_enc, "-an",
                    "-pix_fmt", "yuv420p", str(out_path)]
         _run(cmd)
         return
@@ -3163,22 +3264,20 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                     f"[{i}:a]{_anorm}asetpts=PTS-STARTPTS[a{i}]")
         a_in = "".join(f"[a{i}]" for i in range(n))
         aparts.append(f"{a_in}concat=n={n}:v=0:a=1[aout]")
-    fc = ";".join(vparts + aparts)
+    fc = ";".join(vparts + _grade_parts + aparts)
     with _fc_args(fc) as fc_args:
         if has_audio:
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    *inputs, *fc_args,
-                   "-map", "[vf]", "-map", "[aout]",
-                   "-c:v", "libx264", "-crf", "12",
-                   "-preset", "medium",
+                   "-map", _grade_label, "-map", "[aout]",
+                   *_enc,
                    "-c:a", "aac", "-b:a", "192k",
                    "-pix_fmt", "yuv420p", str(out_path)]
         else:
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    *inputs, *fc_args,
-                   "-map", "[vf]",
-                   "-c:v", "libx264", "-crf", "12",
-                   "-preset", "medium", "-an",
+                   "-map", _grade_label,
+                   *_enc, "-an",
                    "-pix_fmt", "yuv420p", str(out_path)]
         _run(cmd)
     # fix95: FFmpeg 9.1 (PC PATH) xfade collapses the chain to about
@@ -3215,17 +3314,16 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                     f"asetpts=PTS-STARTPTS[ca{i}]")
             a_in = "".join(f"[ca{i}]" for i in range(n))
             caparts.append(f"{a_in}concat=n={n}:v=0:a=1[aout]")
-        cfc = ";".join(cparts + caparts)
+        cfc = ";".join(cparts + _grade_parts + caparts)
         with _fc_args(cfc) as fc_args:
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
-                   *inputs, *fc_args, "-map", "[vf]"]
+                   *inputs, *fc_args, "-map", _grade_label]
             if has_audio:
                 cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 cmd += ["-an"]
-            cmd += ["-c:v", "libx264", "-crf", "12",
-                    "-preset", "medium", "-pix_fmt", "yuv420p",
-                    str(out_path)]
+            cmd += _enc + ["-pix_fmt", "yuv420p",
+                           str(out_path)]
             _run(cmd)
 
 
@@ -3245,7 +3343,7 @@ def _generate_placeholder_shot(shot, cfg, out_path):
         "-f", "lavfi",
         "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
         "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-crf", "12", "-preset", "medium",
+        "-c:v", "libx264", "-crf", "12", "-preset", "fast",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-shortest", str(out_path),
@@ -3404,6 +3502,44 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                 f"{copy_exc}") from None
 
 
+_NVENC_LISTED = None
+
+
+def _nvenc_encoder_listed():
+    """fix113: probe only.  Final encode stays libx264 until
+    Aimin compares NVENC quality side by side; this just logs
+    whether the encoder exists in this ffmpeg build."""
+    global _NVENC_LISTED
+    if _NVENC_LISTED is None:
+        try:
+            proc = subprocess.run(
+                [FFMPEG, "-hide_banner", "-encoders"],
+                capture_output=True, text=True, timeout=30)
+            _NVENC_LISTED = "h264_nvenc" in (proc.stdout or "")
+        except Exception:
+            _NVENC_LISTED = False
+    return _NVENC_LISTED
+
+
+def _shot_render_hash(shot, cfg):
+    """fix113: identity of everything that changes a shot's
+    rendered pixels, for critic-round reuse of unboosted
+    shots.  Any doubt -> different hash -> re-render."""
+    try:
+        payload = json.dumps(
+            {"shot": shot,
+             "cfg": {k: cfg.get(k) for k in (
+                 "resolution", "fps", "bloom_enabled",
+                 "bloom_sigma", "shake_amplitude",
+                 "shake_frequency", "kill_ca_shift",
+                 "cinema_bar_fraction", "ai_required",
+                 "_beat_period", "_beat_first")}},
+            sort_keys=True, default=str)
+    except Exception:
+        return None
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def render_final_mp4(shot_plan, source_video, audio_file,
                      out_mp4, cfg, progress=print):
     cfg = _sanitize_cfg(cfg)
@@ -3504,6 +3640,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     progress(f"  source: {source_dur:.1f}s, "
              f"{len(shots)} shots, audio="
              f"{'yes' if has_audio else 'no'}")
+    progress(f"  [ENCODER] final=libx264 crf={cfg['crf']} "
+             f"preset={cfg['preset']} (CPU), "
+             f"intermediate=libx264 crf12 preset=fast, "
+             f"nvenc_encoder_listed={_nvenc_encoder_listed()} "
+             f"(未採用: 画質A/B後にAimin判定)")
     try:
         shot_plan["lut_audit"] = audit_luts(cfg, progress)
     except Exception as exc:
@@ -3526,11 +3667,27 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     with _tmp_ctx as tmp:
         tmp = Path(tmp)
         final_path = out_mp4
+        _prev_rendered = {}
         for round_idx in range(max_rounds + 1):
+            _t_round = time.monotonic()
             progress(
                 f"  [RENDER] round {round_idx + 1}/"
                 f"{max_rounds + 1}")
             rendered_by_idx = {}
+            _round_dir = tmp / f"round{round_idx}"
+            _round_dir.mkdir(exist_ok=True)
+            _reused = 0
+            for i, shot in enumerate(shots):
+                _h = _shot_render_hash(shot, cfg)
+                _prev = _prev_rendered.get(i)
+                if (_h and _prev and _prev[2] == _h
+                        and Path(str(_prev[0])).exists()):
+                    rendered_by_idx[i] = (_prev[0], _prev[1])
+                    _reused += 1
+            if _reused:
+                progress(f"  [RENDER] critic再利用: "
+                         f"{_reused}/{len(shots)} shots "
+                         f"(未boost分は再描画しない)")
             workers = max(
                 1, min(16, int(cfg.get("parallel_workers", 1))))
             if shots:
@@ -3539,10 +3696,12 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     max_workers=workers) as ex:
                 futures = {}
                 for i, shot in enumerate(shots):
+                    if i in rendered_by_idx:
+                        continue
                     src, src_dur, src_audio = _shot_source(shot)
                     futures[ex.submit(
                         _render_one_shot_worker,
-                        shot, i, src, cfg, tmp,
+                        shot, i, src, cfg, _round_dir,
                         fps, src_dur, src_audio)] = i
                 for fut in as_completed(futures):
                     try:
@@ -3556,7 +3715,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                             f"  shot {idx + 1} FAILED: "
                             f"{(err_lines[0] if err_lines else '')[:160]}")
                         placeholder = (
-                            tmp / f"shot-{idx:03d}-"
+                            _round_dir / f"shot-{idx:03d}-"
                                    f"placeholder.mp4")
                         try:
                             _generate_placeholder_shot(
@@ -3588,8 +3747,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 if i in rendered_by_idx]
             if not rendered:
                 raise RuntimeError("全ショットが失敗しました。")
+            _t_shots = time.monotonic() - _t_round
             video_only = tmp / f"video_only_r{round_idx}.mp4"
-            progress("  xfade transitions + fades...")
+            progress("  xfade transitions + fades + grading "
+                     "(fix113: 1 encode)...")
             # fix101: execute the AI output/edit plan (fades,
             # per-boundary transitions); absent = previous rules
             _out_plan = shot_plan.get("ai_output_plan") \
@@ -3600,19 +3761,6 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                  sh.get("ai_transition_seconds"))
                 if isinstance(sh, dict) else (None, None)
                 for sh in shots[1:]]
-            _xfade_chain(
-                rendered, video_only, XFADE_DURATION,
-                transition="dip_finale",
-                fade_in=_safe_float(
-                    _out_plan.get("fade_in_seconds"),
-                    cfg["fade_in_seconds"]),
-                fade_out=_safe_float(
-                    _out_plan.get("fade_out_seconds"),
-                    cfg["fade_out_seconds"]),
-                has_audio=has_audio,
-                transitions=_transitions)
-            graded = tmp / f"video_graded_r{round_idx}.mp4"
-            progress("  applying post-xfade grading...")
             if _safe_float(_out_plan.get("beat_pulse")) is not None:
                 cfg = dict(cfg)
                 cfg["ai_beat_pulse"] = _out_plan["beat_pulse"]
@@ -3626,10 +3774,30 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 cfg = dict(cfg)
                 cfg["bloom_opacity"] = round(
                     sum(_blooms) / len(_blooms), 3)
-            _grade_final_video(
-                video_only, graded, cfg,
-                beat_times=music.get("beats") or [],
-                fps=fps, progress=progress)
+            _t_xfade = time.monotonic()
+            _xfade_chain(
+                rendered, video_only, XFADE_DURATION,
+                transition="dip_finale",
+                fade_in=_safe_float(
+                    _out_plan.get("fade_in_seconds"),
+                    cfg["fade_in_seconds"]),
+                fade_out=_safe_float(
+                    _out_plan.get("fade_out_seconds"),
+                    cfg["fade_out_seconds"]),
+                has_audio=has_audio,
+                transitions=_transitions,
+                grade=(cfg, music.get("beats") or [], fps))
+            graded = video_only
+            _joined = _probe_video_info(graded)
+            _shots_sum = sum(d for _, d in rendered)
+            progress(
+                f"  [RENDER_TIMING] round={round_idx + 1} "
+                f"shots={_t_shots:.1f}s reused={_reused} "
+                f"xfade_grade={time.monotonic() - _t_xfade:.1f}s "
+                f"shots_sum={_shots_sum:.2f}s "
+                f"joined_dur="
+                f"{(_joined or {}).get('duration')}s "
+                f"segment_dur={music.get('duration')}s")
             round_out = (
                 out_mp4 if round_idx == max_rounds
                 else str(tmp / f"critic_r{round_idx}.mp4"))
@@ -3656,6 +3824,16 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 if not _is_same_path(graded, round_out):
                     shutil.copyfile(str(graded), round_out)
                 final_path = round_out
+            _prev_rendered = {
+                i: (rendered_by_idx[i][0], rendered_by_idx[i][1],
+                    _shot_render_hash(shots[i], cfg))
+                for i in rendered_by_idx if i < len(shots)}
+            _final_info = _probe_video_info(final_path)
+            progress(
+                f"  [RENDER_TIMING] round={round_idx + 1} "
+                f"total={time.monotonic() - _t_round:.1f}s "
+                f"final_dur="
+                f"{(_final_info or {}).get('duration')}s")
             if round_idx >= max_rounds:
                 break
             progress("  [CRITIC] evaluating rendered video...")

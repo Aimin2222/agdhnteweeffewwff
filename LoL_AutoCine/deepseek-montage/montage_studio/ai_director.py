@@ -2024,21 +2024,25 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # named correction retry; program never swaps
                 # values itself.  Second identical answer is
                 # accepted and logged (completion over gate).
+                # fix113: montage_11 still came out orbit_right
+                # 11/13 + zoom_punch 13/13 because the retry
+                # needed preset+effect+color ALL same and color
+                # alternated.  Preset+effect same as previous
+                # now retries once; second answer is accepted
+                # (completion over gate, program never swaps).
                 if not shot_problems and prev_choices and attempt == 0:
                     _prev = prev_choices[-1]
                     if (cand.get("camera_preset")
                             == _prev.get("camera_preset")
                             and cand.get("kill_effect")
-                            == _prev.get("kill_effect")
-                            and cand.get("skillshot_color")
-                            == _prev.get("skillshot_color")):
+                            == _prev.get("kill_effect")):
                         shot_problems = [
-                            "diversity: preset/effect/colorが"
-                            "前ショットと全て同じ "
+                            "diversity: camera_presetと"
+                            "kill_effectが前ショットと同じ "
                             f"({cand.get('camera_preset')}/"
-                            f"{cand.get('kill_effect')}/"
-                            f"{cand.get('skillshot_color')})。"
-                            "3つとも別の値を選ぶこと"]
+                            f"{cand.get('kill_effect')})。"
+                            "camera_presetとkill_effectの"
+                            "両方を別の値に変えること"]
                         continue
                 if not shot_problems:
                     row = cand
