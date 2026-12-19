@@ -105,6 +105,8 @@ VALID_TRANSITIONS = ("fade", "fadeblack", "wipeleft",
 VALID_CAMERA_STYLES = ("orbit", "push_in", "pull_out", "crane")
 VALID_VIGNETTES = ("PI/6", "PI/5", "PI/4", "PI/3")
 VALID_SS_COLORS = ("gold", "violet", "cyan", "orange", "red")
+# fix114: when the skillshot emphasis fires is an AI call.
+VALID_SS_TIMINGS = ("pre_kill", "kill", "post_kill")
 VALID_TRACK_TARGETS = ("protagonist", "victim", "midpoint")
 # fix101: AI edit/output plan vocabulary (program clamps+executes)
 VALID_CUT_ON = ("downbeat", "beat", "energy_peak", "free")
@@ -187,7 +189,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 10  # fix112: split global/per-shot, all kills required
+CACHE_VERSION = 11  # fix114: music context + skillshot_timing
 
 
 def _cache_key(shot_plan):
@@ -243,6 +245,7 @@ def missing_required_ai_fields(result, n_shots=None):
         "camera_track_target": VALID_TRACK_TARGETS,
         "transition_in": VALID_TRANSITIONS,
         "skillshot_color": VALID_SS_COLORS,
+        "skillshot_timing": VALID_SS_TIMINGS,
         "kill_effect": VALID_KILL_EFFECTS,
         "beat_effect": VALID_BEAT_EFFECTS,
         "camera_mode": VALID_CAMERA_MODES,
@@ -405,6 +408,7 @@ def _correction_prompt(prompt, missing):
         "camera_track_target, target_focus, "
         "target_focus_fallback, punch_strength, transition_in, "
         "speed_ramp_slow, speed_ramp_fast, skillshot_color, "
+        "skillshot_timing, "
         "skillshot_emphasis, saturation, contrast, "
         "bloom_opacity, shake, flash_brightness, "
         "cinema_bar_fraction, viewpoint_sequence (1-3 preset "
@@ -576,6 +580,7 @@ def _build_prompt(shot_plan):
         '      "contrast": 1.08,',
         '      "speed_ramp_fast": 1.08,',
         '      "skillshot_emphasis": 0.7,',
+        '      "skillshot_timing": "pre_kill|kill|post_kill",',
         '      "cinema_bar_fraction": 0.06,',
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
         '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
@@ -817,7 +822,7 @@ def _ollama_payload(prompt, model):
 
 
 def _ask_ollama(prompt, model, url, timeout, num_predict=None,
-                keep_alive=None):
+                keep_alive=None, temperature=None):
     model = str(model or AI_MODEL)
     url = str(url or OLLAMA_URL).rstrip("/")
     payload = _ollama_payload(prompt, model)
@@ -828,6 +833,11 @@ def _ask_ollama(prompt, model, url, timeout, num_predict=None,
     if num_predict:
         payload["options"] = dict(payload.get("options") or {},
                                   num_predict=int(num_predict))
+    if temperature is not None:
+        # fix114: diversity correction retry samples hotter;
+        # the choice itself remains the AI's.
+        payload["options"] = dict(payload.get("options") or {},
+                                  temperature=float(temperature))
     # All local model calls share one lock.  The pipeline is sequential
     # already, but this also protects direct/parallel callers from asking
     # Ollama to load the director and critic models at the same time.
@@ -1007,6 +1017,9 @@ def _validate_and_apply(shot_plan, ai_result):
             if isinstance(segs, list) and segs and isinstance(segs[0], dict) \
                     and _finite(segs[0].get("speed"), 1.0) >= 1.0:
                 segs[0]["speed"] = fast
+            applied += 1
+        if ai.get("skillshot_timing") in VALID_SS_TIMINGS:
+            shot["ai_skillshot_timing"] = ai["skillshot_timing"]
             applied += 1
         emph = ai.get("skillshot_emphasis")
         if _is_number(emph):
@@ -1456,6 +1469,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
         '      "skillshot_emphasis": 0.7,',
+        '      "skillshot_timing": "pre_kill|kill|post_kill",',
         '      "saturation": 1.08,',
         '      "contrast": 1.08,',
         '      "bloom_opacity": 0.16,',
@@ -1718,7 +1732,117 @@ def build_global_prompt(analysis, kills, cfg):
     return "\n".join(l for l in lines if l)
 
 
-def build_shot_prompt(global_plan, kills, index, prev_choices):
+
+def shot_music_context(analysis, global_plan, index, n):
+    """fix114: measured music facts for one shot (program measures,
+    AI judges).  montage_11 per-shot prompts carried no music
+    position/energy/section, so every shot got the same
+    wide->push_in / orbit_right / zoom_punch answer regardless of
+    where it sat in the song.  Returns relative position in the
+    chosen segment, mean energy over the shot window, energy
+    trend, a measured section label, downbeats inside the shot
+    window (seconds from shot start) and the kill moment's
+    offset from the nearest downbeat."""
+    analysis = analysis if isinstance(analysis, dict) else {}
+    gp = global_plan if isinstance(global_plan, dict) else {}
+    seg_start = _finite(gp.get("music_start"), 0.0)
+    seg_dur = max(0.1, _finite(gp.get("music_duration"), 0.1))
+    edit = gp.get("edit_plan") or []
+    starts, acc = [], 0.0
+    for e in edit:
+        starts.append(acc)
+        acc += max(0.0, _finite(
+            (e or {}).get("shot_duration_seconds"), 0.0)) \
+            if isinstance(e, dict) else 0.0
+    out_start = starts[index] if index < len(starts) else acc
+    erow = edit[index] if index < len(edit) \
+        and isinstance(edit[index], dict) else {}
+    dur = max(0.1, _finite(erow.get("shot_duration_seconds"), 4.5))
+    pre = _finite(erow.get("pre_kill_seconds"), dur * 0.7)
+    abs_start = seg_start + out_start
+    abs_end = abs_start + dur
+    total = max(0.1, _finite(analysis.get("duration"), seg_dur))
+    curve = [_finite(v, 0.5)
+             for v in (analysis.get("energy_curve") or [])]
+
+    def _energy(t0, t1):
+        if not curve:
+            return None
+        i0 = max(0, int(t0 / total * len(curve)))
+        i1 = min(len(curve), max(i0 + 1,
+                                 int(t1 / total * len(curve))))
+        seg = curve[i0:i1]
+        return round(sum(seg) / len(seg), 3) if seg else None
+
+    energy = _energy(abs_start, abs_end)
+    e_prev = _energy(abs_start - dur, abs_start)
+    e_next = _energy(abs_end, abs_end + dur)
+    trend = None
+    if energy is not None and e_prev is not None:
+        trend = round(energy - e_prev, 3)
+    rel = round(min(1.0, max(0.0, out_start / seg_dur)), 3)
+    interp = gp.get("music_interpretation") or {}
+    climax = interp.get("climax_time") \
+        if isinstance(interp, dict) else None
+    drop = interp.get("drop_time") \
+        if isinstance(interp, dict) else None
+    kill_abs = abs_start + pre
+    # Section label is a measurement summary (position + energy +
+    # AI's own climax/drop marks from Phase 1); how to stage it
+    # stays the AI's decision in Phase 2.
+    if index == 0:
+        section = "intro（導入）"
+    elif index == n - 1:
+        section = "finale（終盤・余韻）"
+    elif _is_number(climax) and abs(kill_abs - climax) <= dur:
+        section = "climax（山場）"
+    elif _is_number(drop) and abs(kill_abs - drop) <= dur:
+        section = "drop（ドロップ）"
+    elif energy is not None and energy >= 0.70:
+        section = "high（高エネルギー）"
+    elif energy is not None and energy <= 0.35:
+        section = "quiet（静かな区間）"
+    elif trend is not None and trend >= 0.08:
+        section = "build（盛り上がり中）"
+    elif trend is not None and trend <= -0.08:
+        section = "afterglow（山場の後）"
+    else:
+        section = "mid（中盤）"
+    downbeats = [float(d) for d in (analysis.get("downbeats") or [])
+                 if _is_number(d)]
+    in_shot = [round(d - abs_start, 2) for d in downbeats
+               if abs_start <= d < abs_end]
+    kill_db_delta = None
+    if downbeats:
+        kill_db_delta = round(
+            min(downbeats, key=lambda d: abs(d - kill_abs))
+            - kill_abs, 3)
+    _med = None
+    if curve:
+        _sorted = sorted(curve)
+        _med = round(_sorted[len(_sorted) // 2], 3)
+    _climax_dist = (round(climax - kill_abs, 2)
+                    if _is_number(climax) else None)
+    return {
+        "rel_position": rel, "section": section,
+        "energy_median": _med,
+        "energy_vs_median": (round(energy - _med, 3)
+                             if energy is not None
+                             and _med is not None else None),
+        "climax_distance_s": _climax_dist,
+        "beat_density": len(in_shot),
+        "energy": energy, "energy_prev": e_prev,
+        "energy_next": e_next, "energy_trend": trend,
+        "downbeats_in_shot_s": in_shot[:12],
+        "kill_downbeat_delta_s": kill_db_delta,
+        "remaining_shots": max(0, n - index - 1),
+        "segment_start_s": round(seg_start, 2),
+        "segment_duration_s": round(seg_dur, 2),
+        "shot_music_start_s": round(abs_start, 2),
+    }
+
+
+def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
     """fix112 Phase 2: one shot's full presentation detail."""
     order = global_plan.get("kill_order") or []
     n = len(order)
@@ -1735,11 +1859,24 @@ def build_shot_prompt(global_plan, kills, index, prev_choices):
         preset_names = "orbit_right"
     prev = "; ".join(
         f"shot{j + 1}: preset={c.get('camera_preset')},"
+        f"view={'->'.join(c.get('viewpoint_sequence') or [])},"
         f"effect={c.get('kill_effect')},"
         f"color={c.get('skillshot_color')},"
+        f"tier={c.get('tier')},beat={c.get('beat_effect')},"
+        f"dist={c.get('camera_distance_mult')},"
+        f"emph={c.get('skillshot_emphasis')},"
         f"fast={c.get('speed_ramp_fast')},"
         f"slow={c.get('speed_ramp_slow')}"
-        for j, c in enumerate(prev_choices or []))
+        for j, c in enumerate((prev_choices or [])[-4:],
+                              start=max(0, len(prev_choices or []) - 4)))
+    ctx = shot_music_context(analysis, global_plan, index, n)
+    _combos = {}
+    for c in prev_choices or []:
+        _key = "->".join(c.get("viewpoint_sequence") or [])
+        if _key:
+            _combos[_key] = _combos.get(_key, 0) + 1
+    _combo_note = ", ".join(
+        f"{k}x{v}" for k, v in sorted(_combos.items()))
     role = ("opening" if index == 0 else
             "finale（最後。一番強いキル、hot必須、余韻長め）"
             if index == n - 1 else "中盤")
@@ -1755,6 +1892,26 @@ def build_shot_prompt(global_plan, kills, index, prev_choices):
         f"killer={str(k.get('killer') or '?')[:48]}, "
         f"victim={str(k.get('victim') or '?')[:48]}",
         f"- 編集計画: {erow}",
+        f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
+        f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
+        f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "
+        f"次={ctx['energy_next']} 変化={ctx['energy_trend']}）、"
+        f"ショット内ダウンビート={ctx['downbeats_in_shot_s']}秒、"
+        f"キルの最寄りダウンビート差={ctx['kill_downbeat_delta_s']}秒、"
+        f"中央値比エネルギー={ctx['energy_vs_median']}、"
+        f"山場まで={ctx['climax_distance_s']}秒、"
+        f"残り{ctx['remaining_shots']}ショット",
+        "- 緩急の付け方（目安、最終判断はあなた）: エネルギーが高い/"
+        "山場/ドロップでは寄る（distance_mult小・pitch低）・回転・"
+        "kill_effect強め・skillshot_emphasis高め・beat_effect=both。"
+        "静かな区間/導入/余韻では引く（distance_mult大・pitch高）・"
+        "wide_establish・effect控えめ・emphasis低め。"
+        "全ショット同じ強さにしない。音の流れに合わせて"
+        "視点の組み合わせも変えること",
+        f"- 使用済みviewpoint組み合わせ: {_combo_note or 'なし'}。"
+        "同じ組み合わせの連続・全体の偏りは避け、"
+        "orbit/push_in/pull_back/high_crane/wide_establish等を"
+        "セクションに合わせて組み替えること",
         f"- 前ショットまでの選択: {prev or 'なし'}",
         "- 多様性: kill_effectとskillshot_colorは前ショットと"
         "同じものを続けない。全体でkill_effect3種以上・色2種以上"
@@ -1763,8 +1920,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices):
         (f"- 使用禁止（前ショットと同じ値）: "
          f"camera_preset={prev_choices[-1].get('camera_preset')}, "
          f"kill_effect={prev_choices[-1].get('kill_effect')}, "
-         f"skillshot_color={prev_choices[-1].get('skillshot_color')}"
-         "。この3つは必ず別の値を選ぶこと"
+         f"skillshot_color={prev_choices[-1].get('skillshot_color')}, "
+         f"viewpoint_sequence="
+         f"{prev_choices[-1].get('viewpoint_sequence')}"
+         "。これらは必ず別の値を選ぶこと"
          if prev_choices else "- 多様性を意識すること"),
         "- 速度の緩急: speed_ramp_fastは calm=1.00〜1.02 / "
         "drive=1.06〜1.09 / surge=1.10〜1.12 から場面で選び、"
@@ -1796,6 +1955,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices):
         '  "speed_ramp_slow": 0.60,',
         '  "skillshot_color": "gold|violet|cyan|orange|red",',
         '  "skillshot_emphasis": 0.7,',
+        '  "skillshot_timing": "pre_kill|kill|post_kill",',
         '  "saturation": 1.08,',
         '  "contrast": 1.08,',
         '  "bloom_opacity": 0.16,',
@@ -1821,6 +1981,11 @@ def build_shot_prompt(global_plan, kills, index, prev_choices):
         "cinema_bar_fraction 0〜0.15、punch_strength 0.04〜0.30",
         "- viewpoint_sequenceは1〜3個のプリセット名。"
         "camera_mode=freeの時だけcamera_keyframes 2〜8件必須",
+        "- skillshot_emphasis 0〜1（山場/スキルキルは0.8〜1.0、"
+        "静かな区間は0.2〜0.5）。skillshot_timingは強調が"
+        "効く瞬間（pre_kill=スキル発動、kill=着弾、"
+        "post_kill=余韻）。skillshot_colorはスキル色に合わせ"
+        "全ショット同じ色にしない",
         "- openingはmedium基本、finaleはhot必須。全ショットquiet禁止",
     ]
     return "\n".join(l for l in lines if l)
@@ -1986,7 +2151,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         prev_choices = []
         for i in range(n):
             shot_prompt = build_shot_prompt(
-                global_result, kills, i, prev_choices)
+                global_result, kills, i, prev_choices,
+                analysis=analysis)
             row = None
             shot_problems = []
             for attempt in range(2):
@@ -1996,12 +2162,20 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "\n\n# 訂正\n前回の不足/不正: "
                         + ", ".join(shot_problems[:16])
                         + "。shots 1件に全必須フィールドを入れて"
-                        "JSONのみ返してください。")
+                        "JSONのみ返してください。"
+                        "多様性の訂正では、camera_presetは"
+                        "push_in/pull_back/high_crane/"
+                        "wide_establish/orbit_left等、"
+                        "kill_effectはflash/ca_pulse/"
+                        "bloom_burst/none等、"
+                        "viewpoint_sequenceは前回と違う"
+                        "組み合わせを必ず選ぶこと。")
                 try:
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,
                         AI_TIMEOUT, num_predict=800,
-                        keep_alive="5m")
+                        keep_alive="5m",
+                        temperature=0.85 if attempt else None)
                 except Exception as exc:
                     shot_problems = [f"inference failed: {exc}"]
                     continue
@@ -2032,17 +2206,55 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # (completion over gate, program never swaps).
                 if not shot_problems and prev_choices and attempt == 0:
                     _prev = prev_choices[-1]
-                    if (cand.get("camera_preset")
-                            == _prev.get("camera_preset")
-                            and cand.get("kill_effect")
-                            == _prev.get("kill_effect")):
+                    _combo = tuple(
+                        cand.get("viewpoint_sequence") or [])
+                    _combo_used = sum(
+                        1 for c in prev_choices
+                        if tuple(c.get("viewpoint_sequence")
+                                 or []) == _combo)
+                    _same_pe = (
+                        cand.get("camera_preset")
+                        == _prev.get("camera_preset")
+                        and cand.get("kill_effect")
+                        == _prev.get("kill_effect"))
+                    _same_combo = bool(_combo) and _combo == tuple(
+                        _prev.get("viewpoint_sequence") or [])
+                    # fix114: montage_11 viewpoint combo was
+                    # wide->push on 11/13 while preset+effect
+                    # retry never saw it.  Same combo as previous
+                    # shot, or a combo already used twice, gets
+                    # one named correction retry; second answer
+                    # accepted (completion over gate).
+                    _eff3 = len(prev_choices) >= 2 and all(
+                        c.get("kill_effect")
+                        == cand.get("kill_effect")
+                        for c in prev_choices[-2:])
+                    _col3 = len(prev_choices) >= 2 and all(
+                        c.get("skillshot_color")
+                        == cand.get("skillshot_color")
+                        for c in prev_choices[-2:])
+                    if (_same_pe or _same_combo or _combo_used >= 2
+                            or _eff3 or _col3):
                         shot_problems = [
-                            "diversity: camera_presetと"
-                            "kill_effectが前ショットと同じ "
-                            f"({cand.get('camera_preset')}/"
-                            f"{cand.get('kill_effect')})。"
-                            "camera_presetとkill_effectの"
-                            "両方を別の値に変えること"]
+                            "diversity: "
+                            + ("camera_presetとkill_effectが"
+                               "前ショットと同じ "
+                               f"({cand.get('camera_preset')}/"
+                               f"{cand.get('kill_effect')})。"
+                               if _same_pe else "")
+                            + ("viewpoint_sequenceの組み合わせ"
+                               f"{list(_combo)}が"
+                               + ("前ショットと同じ。"
+                                  if _same_combo else
+                                  f"既に{_combo_used}回使用済み。"))
+                            + ("kill_effectが3連続。"
+                               if _eff3 else "")
+                            + ("skillshot_colorが3連続。"
+                               if _col3 else "")
+                            + "camera_preset・kill_effect・"
+                            "viewpoint_sequenceを別の組み合わせ"
+                            "に変えること（音楽セクションに"
+                            "合わせた視点で）"]
                         continue
                 if not shot_problems:
                     row = cand
@@ -2057,8 +2269,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             shots.append(row)
             prev_choices.append({
                 "camera_preset": row.get("camera_preset"),
+                "viewpoint_sequence": row.get(
+                    "viewpoint_sequence"),
                 "kill_effect": row.get("kill_effect"),
                 "skillshot_color": row.get("skillshot_color"),
+                "skillshot_emphasis": row.get(
+                    "skillshot_emphasis"),
+                "tier": row.get("tier"),
+                "beat_effect": row.get("beat_effect"),
+                "camera_distance_mult": row.get(
+                    "camera_distance_mult"),
                 "speed_ramp_fast": row.get("speed_ramp_fast"),
                 "speed_ramp_slow": row.get("speed_ramp_slow"),
             })
@@ -2117,6 +2337,42 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     for e in plan["edit_plan"]))
         if plan.get("output_plan"):
             progress(f"  [AI-EDIT] 出力構成: {plan['output_plan']}")
+        _combos_all = ["->".join(r.get("viewpoint_sequence")
+                                 or []) for r in shots]
+        progress(f"  [DIVERSITY] viewpoint_combos={_combos_all} "
+                 f"unique_combos={len(set(_combos_all))} "
+                 f"unique_presets="
+                 f"{len({r.get('camera_preset') for r in shots})}")
+        for _i, _r in enumerate(shots):
+            _c = shot_music_context(
+                analysis, global_result, _i, n)
+            progress(
+                f"  [ENERGY-ARC] shot-{_i + 1:03d} "
+                f"rel={_c['rel_position']} "
+                f"section={_c['section']} "
+                f"energy={_c['energy']} tier={_r.get('tier')} "
+                f"dist={_r.get('camera_distance_mult')} "
+                f"pitch={_r.get('camera_pitch_deg')} "
+                f"effect={_r.get('kill_effect')} "
+                f"emph={_r.get('skillshot_emphasis')} "
+                f"beat={_r.get('beat_effect')}")
+        _pts = []
+        for _i, _r in enumerate(shots):
+            _c = shot_music_context(
+                analysis, global_result, _i, n)
+            if _c["energy"] is not None:
+                _inten = (1.35 - _finite(
+                    _r.get("camera_distance_mult"), 1.1)) \
+                    + _finite(_r.get("skillshot_emphasis"), 0.0)
+                _pts.append((_c["energy"], _inten))
+        if len(_pts) >= 3:
+            _me = sum(a for a, _ in _pts) / len(_pts)
+            _mi = sum(b for _, b in _pts) / len(_pts)
+            _num = sum((a - _me) * (b - _mi) for a, b in _pts)
+            _den = (sum((a - _me) ** 2 for a, _ in _pts)
+                    * sum((b - _mi) ** 2 for _, b in _pts)) ** 0.5
+            progress(f"  [ENERGY-ARC] corr(energy,intensity)="
+                     f"{(_num / _den) if _den else None}")
         effects = sorted({str(r.get("kill_effect"))
                           for r in shots})
         colors = sorted({str(r.get("skillshot_color"))

@@ -2535,6 +2535,32 @@ def _beat_params(beat_times, strength=0.5):
     }
 
 
+
+def _skillshot_pulse(shot, kill_rel):
+    """fix114: execute the AI skillshot emphasis/colour/timing.
+
+    Measured gap: ai_skillshot_emphasis and ai_skillshot_color
+    were stored on the shot but never reached the render filter
+    graph, so "make the skill flashier" had no execution layer.
+    Returns (center_s, saturation_amp, ca_extra_px) or None when
+    the AI fields are absent (non-AI path).  Timing offsets are
+    execution constants; whether/how strong/what colour is the
+    AI's per-shot decision.  Amplitude caps are safety clamps
+    (saturation pulse <=0.45, CA extra <=8px)."""
+    if not isinstance(shot, dict):
+        return None
+    emph = _safe_float(shot.get("ai_skillshot_emphasis"))
+    timing = shot.get("ai_skillshot_timing")
+    if emph is None or timing not in (
+            "pre_kill", "kill", "post_kill"):
+        return None
+    emph = max(0.0, min(1.0, emph))
+    offset = {"pre_kill": -0.35, "kill": 0.0,
+              "post_kill": 0.30}[timing]
+    center = max(0.0, _safe_float(kill_rel, 0.0) + offset)
+    return center, round(0.45 * emph, 4), int(round(8 * emph))
+
+
 def _tmix_filter(motion_blur):
     """fix112: motion blur execution cap tmix<=2 frames.
 
@@ -2784,7 +2810,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         _missing = [f for f in (
             "ai_flash_brightness", "ai_shake", "ai_saturation",
             "ai_contrast", "ai_bloom_opacity", "ai_punch",
-            "ai_tier", "ai_transition")
+            "ai_tier", "ai_transition",
+            "ai_skillshot_emphasis", "ai_skillshot_timing",
+            "ai_skillshot_color")
             if shot.get(f) is None]
         if _missing:
             raise RuntimeError(
@@ -2874,19 +2902,26 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     eq_parts = [f"brightness='{bright_expr}'"]
     # fix110: AI saturation/contrast on every shot, exactly as
     # chosen (safety clamp only, no program ramp/boost).
+    _ss_pulse = _skillshot_pulse(shot, kill_rel)
     if _safe_float(shot.get("ai_saturation")) is not None:
         _sat = _clamp(shot.get("ai_saturation"), 0.80, 1.35, 1.0)
+        _sat_expr = f"{_sat:.3f}"
         _be2 = shot.get("ai_beat_effect")
         _bper2 = _safe_float(cfg.get("_beat_period"))
         if _be2 in ("effect_pulse", "both") and _bper2:
             _bph2 = (_safe_float(shot.get("output_start"), 0.0)
                      - _safe_float(cfg.get("_beat_first"), 0.0))
-            eq_parts.append(
-                f"saturation='{_sat:.3f}+0.07*pow((cos(2*PI*"
+            _sat_expr += (
+                f"+0.07*pow((cos(2*PI*"
                 f"(t+{_bph2:.3f})/{_bper2:.3f})+abs(cos(2*PI*"
-                f"(t+{_bph2:.3f})/{_bper2:.3f})))/2,8)'")
-        else:
-            eq_parts.append(f"saturation={_sat:.3f}")
+                f"(t+{_bph2:.3f})/{_bper2:.3f})))/2,8)")
+        if _ss_pulse and _ss_pulse[1] > 0:
+            # fix114: AI skillshot emphasis as a smooth
+            # saturation pulse at the AI-chosen moment.
+            _sat_expr += (
+                f"+{_ss_pulse[1]:.3f}*exp(-pow("
+                f"(t-{_ss_pulse[0]:.3f})/0.18,2))")
+        eq_parts.append(f"saturation='{_sat_expr}'")
     if _safe_float(shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
@@ -2898,7 +2933,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     if ca > 0:
         # Event CA only (never a constant CA layer outside the impact).
         # A short gate at the kill; no between() and no full-shot shift.
-        ca_val = min(20, ca + (4 if is_skill else 0))
+        ca_val = min(20, ca + (4 if is_skill else 0)
+                     + (_ss_pulse[2] if _ss_pulse else 0))
         ca_width = 0.18 if is_skill else 0.12
         filters.append(
             f"rgbashift=rh={ca_val}:bh=-{ca_val}:"
@@ -3585,9 +3621,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                    for sh in shots})
     _fast = [_safe_float(sh.get("ai_speed_fast")) for sh in shots]
     _fast = [f for f in _fast if f is not None]
+    _combos = ["->".join(sh.get("ai_viewpoint_sequence") or [])
+               for sh in shots]
+    _emph = [_safe_float(sh.get("ai_skillshot_emphasis"))
+             for sh in shots]
+    _emph = [e for e in _emph if e is not None]
     progress(f"  [DIVERSITY] kill_effect={_eff} color={_col} "
              f"speed_fast_range="
-             f"{(min(_fast), max(_fast)) if _fast else None}")
+             f"{(min(_fast), max(_fast)) if _fast else None} "
+             f"unique_viewpoint_combos={len(set(_combos))} "
+             f"viewpoint_combos={_combos} "
+             f"emphasis_range="
+             f"{(min(_emph), max(_emph)) if _emph else None}")
     _seg_dur = _safe_float(music.get("duration"))
     _shots_total = sum(
         max(0.0, _safe_float(sh.get("output_end"), 0.0)
