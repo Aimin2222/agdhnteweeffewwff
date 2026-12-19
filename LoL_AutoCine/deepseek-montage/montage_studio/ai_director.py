@@ -166,7 +166,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 7  # fix109: target_focus/fallback/preset required (fix108 schema); old cache must not be reused
+CACHE_VERSION = 8  # fix110: ALL creative fields AI-required; old cache must not be reused
 
 
 def _cache_key(shot_plan):
@@ -214,6 +214,22 @@ def missing_required_ai_fields(result, n_shots=None):
     if n_shots is not None and len(shots) < n_shots:
         missing.append(f"shots[{len(shots)}<{n_shots}]")
     valid_presets = _valid_preset_names()
+    # fix110: every creative decision is the AI's.  A field the AI
+    # did not return must trigger a correction retry / abort, never
+    # a program-side default (shake/bloom/flash/saturation/...).
+    _enum_required = {
+        "tier": VALID_TIERS, "lut": VALID_LUTS,
+        "camera_track_target": VALID_TRACK_TARGETS,
+        "transition_in": VALID_TRANSITIONS,
+        "skillshot_color": VALID_SS_COLORS,
+    }
+    _num_required = (
+        "camera_distance_mult", "camera_yaw_offset_deg",
+        "camera_pitch_deg", "punch_strength", "speed_ramp_slow",
+        "speed_ramp_fast", "skillshot_emphasis", "saturation",
+        "contrast", "bloom_opacity", "shake", "flash_brightness",
+        "cinema_bar_fraction")
+    _presets_seq = []
     for i, ai in enumerate(shots):
         if not isinstance(ai, dict):
             missing.append(f"shot-{i + 1:03d}:not_dict")
@@ -235,6 +251,69 @@ def missing_required_ai_fields(result, n_shots=None):
             # preset; accept it only when the AI actually chose it.
             if ai.get("camera_style") not in VALID_CAMERA_STYLES:
                 missing.append(f"shot-{i + 1:03d}:camera_preset")
+                preset = None
+        _presets_seq.append(preset)
+        for _f, _valid in _enum_required.items():
+            if ai.get(_f) not in _valid:
+                missing.append(f"shot-{i + 1:03d}:{_f}")
+        for _f in _num_required:
+            if not _is_number(ai.get(_f)):
+                missing.append(f"shot-{i + 1:03d}:{_f}")
+    # fix110: camera diversity is an AI decision, but three or more
+    # identical presets in a row is the measured failure shape
+    # (orbit_right x4, montage_8) -> correction retry, not a
+    # program-side preset substitution.
+    for i in range(2, len(_presets_seq)):
+        if _presets_seq[i] and _presets_seq[i] == _presets_seq[i-1] \
+                == _presets_seq[i-2]:
+            missing.append(
+                f"shot-{i + 1:03d}:camera_preset_repeat3")
+    return missing
+
+
+def missing_master_fields(result, n_shots):
+    """fix110: master-only AI decisions gate (music interpretation,
+    per-shot edit plan, output plan).  Missing pieces used to fall
+    back to program rule values; now they are correction-retried /
+    abort like every other creative field."""
+    missing = []
+    if not isinstance(result, dict):
+        return ["master_result"]
+    interp = result.get("music_interpretation")
+    if not isinstance(interp, dict):
+        missing.append("music_interpretation")
+    else:
+        for f in ("climax_time", "drop_time"):
+            if not _is_number(interp.get(f)):
+                missing.append(f"music_interpretation.{f}")
+    edit = result.get("edit_plan")
+    if not isinstance(edit, list) or len(edit) < n_shots:
+        missing.append("edit_plan")
+    else:
+        for i, row in enumerate(edit[:n_shots]):
+            if not isinstance(row, dict):
+                missing.append(f"edit_plan[{i}]")
+                continue
+            for f in ("shot_duration_seconds", "pre_kill_seconds",
+                      "transition_seconds"):
+                if not _is_number(row.get(f)):
+                    missing.append(f"edit_plan[{i}].{f}")
+            if row.get("cut_on") not in VALID_CUT_ON:
+                missing.append(f"edit_plan[{i}].cut_on")
+            if row.get("kill_on") not in VALID_KILL_ON:
+                missing.append(f"edit_plan[{i}].kill_on")
+            if row.get("transition_in") not in VALID_TRANSITIONS:
+                missing.append(f"edit_plan[{i}].transition_in")
+            if row.get("source") not in VALID_SOURCES:
+                missing.append(f"edit_plan[{i}].source")
+    out = result.get("output_plan")
+    if not isinstance(out, dict):
+        missing.append("output_plan")
+    else:
+        for f in ("fade_in_seconds", "fade_out_seconds",
+                  "bgm_volume", "game_volume", "beat_pulse"):
+            if not _is_number(out.get(f)):
+                missing.append(f"output_plan.{f}")
     return missing
 
 
@@ -244,9 +323,18 @@ def _correction_prompt(prompt, missing):
         "The previous answer was missing/invalid required "
         "per-shot AI decisions: " + ", ".join(missing[:20]) + ". "
         "Return the full JSON again with EVERY shot containing "
-        "target_focus {killer, victim}, target_focus_fallback "
-        "(killer_only|victim_only|raise) and a valid "
-        "camera_preset. Do not omit any shot.")
+        "ALL required per-shot fields from the output format "
+        "(tier, lut, camera_preset, camera_distance_mult, "
+        "camera_yaw_offset_deg, camera_pitch_deg, "
+        "camera_track_target, target_focus, "
+        "target_focus_fallback, punch_strength, transition_in, "
+        "speed_ramp_slow, speed_ramp_fast, skillshot_color, "
+        "skillshot_emphasis, saturation, contrast, "
+        "bloom_opacity, shake, flash_brightness, "
+        "cinema_bar_fraction), plus music_interpretation, "
+        "edit_plan and output_plan when the format asks for them. "
+        "Never use the same camera_preset three shots in a row. "
+        "Do not omit any shot.")
 
 
 def _cache_get(key):
@@ -410,6 +498,7 @@ def _build_prompt(shot_plan):
         '      "contrast": 1.08,',
         '      "speed_ramp_fast": 1.08,',
         '      "skillshot_emphasis": 0.7,',
+        '      "cinema_bar_fraction": 0.06,',
         '      "reason": "日本語で理由"',
         '    }',
         '  ]',
@@ -465,6 +554,13 @@ def _build_prompt(shot_plan):
         "- skillshot_color: 物理=gold/orange、魔法=violet/cyan、炎=red",
         "- 文字(text)、色収差(rgbashift)、ビネット(vignette)、"
         "フィルムグレイン(grain)は禁止。出力JSONに含めない",
+        "- 全フィールド必須。1つでも欠けると訂正再質問の後、"
+        "撮影停止になる。プログラム側のデフォルト演出は存在しない",
+        "- camera_presetを3ショット連続で同じにしない。局面ごとに"
+        "寄り/引き/回り込み/クレーンを使い分ける",
+        "- cinema_bar_fraction: 上下黒帯の割合 0〜0.15（0=黒帯なし。"
+        "画を大きく見せたい通常キルは小さく、映画的に締めたい"
+        "フィナーレだけ大きく）",
     ]
     return "\n".join(l for l in lines if l)
 
@@ -810,11 +906,13 @@ def _validate_and_apply(shot_plan, ai_result):
         if _is_number(emph):
             emph = round(max(0.0, min(1.0, emph)), 3)
             shot["ai_skillshot_emphasis"] = emph
-            # Emphasis drives colour/glow unless the AI set them itself.
-            shot.setdefault("ai_saturation",
-                            round(1.05 + 0.30 * emph, 3))
-            shot.setdefault("ai_bloom_opacity",
-                            round(0.06 + 0.14 * emph, 3))
+            # fix110: saturation/bloom are separate AI fields
+            # (required); never derive them in the program.
+            applied += 1
+        bar = ai.get("cinema_bar_fraction")
+        if _is_number(bar):
+            shot["ai_cinema_bar_fraction"] = round(
+                max(0.0, min(0.15, bar)), 3)
             applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
@@ -822,15 +920,9 @@ def _validate_and_apply(shot_plan, ai_result):
                 reasons = []
                 shot["ai_reasons"] = reasons
             reasons.append(str(ai["reason"])[:200])
-    # 全ショット quiet の偏りを防ぐ（旧キャッシュ/古いモデル対策の床）。
+    # fix110: tier is an AI decision; an all-quiet plan is the
+    # AI's call (prompt already forbids it), never rewritten here.
     quiet_fixed = 0
-    known_shots = [s for s in (plan_shots if isinstance(plan_shots, list)
-                               else [])
-                   if isinstance(s, dict)]
-    tiers = [s.get("ai_tier") for s in known_shots if "ai_tier" in s]
-    if tiers and all(t == "quiet" for t in tiers):
-        known_shots[0]["ai_tier"] = "medium"
-        quiet_fixed = 1
     mood = ai_result.get("mood")
     shot_plan["ai_director"] = {
         "enabled": True,
@@ -1124,10 +1216,12 @@ def build_master_prompt(analysis, kills, cfg):
         f"- 全長: {total:.1f}秒, BPM: "
         f"{_finite(analysis.get('bpm'), 120.0):.0f}",
         f"- 使う区間の長さ: {lo:.0f}〜{hi:.0f}秒の範囲で決める",
-        f"- 1ショット約{shot_s:.1f}秒。kill_orderは"
-        f"{max(1, int(lo // shot_s))}〜"
-        f"{min(len(kills), max(1, int(hi // shot_s)))}個選ぶ"
-        "（最後がフィナーレ）。区間長とキル数が合わない計画は不可",
+        f"- 1ショット約{shot_s:.1f}秒。kill_orderは原則"
+        f"{min(len(kills), max(1, int(hi // shot_s)))}個"
+        f"（最低{max(1, int(lo // shot_s))}個、最後がフィナーレ）"
+        "選ぶこと。キル候補が十分あるのに少なく絞ると、拾われない"
+        "キルが増えてモンタージュにならない。音楽区間もキル数に"
+        "合う長さにすること。区間長とキル数が合わない計画は不可",
         f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
         f"- 解析要約: {summarize_music_analysis(analysis)}",
         "- まず音楽を解釈すること（構成、クライマックス/ドロップ"
@@ -1200,7 +1294,8 @@ def build_master_prompt(analysis, kills, cfg):
         '      "contrast": 1.08,',
         '      "bloom_opacity": 0.16,',
         '      "shake": 0.8,',
-        '      "flash_brightness": 0.15',
+        '      "flash_brightness": 0.15,',
+        '      "cinema_bar_fraction": 0.06',
         '    }',
         '  ],',
         '  "reason": "全体の構成理由を日本語で"',
@@ -1241,6 +1336,11 @@ def build_master_prompt(analysis, kills, cfg):
         "- speed_ramp_fast 1.00〜1.12（キル前加速、早送りにしない）、"
         "speed_ramp_slow 0.50〜0.85（キル瞬間スロー）",
         "- 文字・フィルムグレイン・色収差・ビネットは禁止",
+        "- shots/edit_plan/output_plan/music_interpretationの"
+        "全フィールド必須。欠けると訂正再質問の後、作成停止になる",
+        "- camera_presetを3ショット連続で同じにしない",
+        "- cinema_bar_fraction: 上下黒帯 0〜0.15（通常は小さく、"
+        "フィナーレだけ大きく）",
     ]
     return "\n".join(l for l in lines if l)
 
@@ -1382,7 +1482,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             plan = validate_master_plan(cached, analysis, kills, cfg)
             if plan:
                 missing = missing_required_ai_fields(
-                    cached, len(plan["kill_order"]))
+                    cached, len(plan["kill_order"])) \
+                    + missing_master_fields(
+                        cached, len(plan["kill_order"]))
                 if not missing:
                     progress(f"  [AI-MASTER] cache hit (key={key})")
                     return plan
@@ -1439,21 +1541,61 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 plan = None
             if not plan or len(plan["kill_order"]) < max(
                     2, expected - 1):
-                if len(first_plan["kill_order"]) >= 3:
-                    progress("  [AI-MASTER] keeping first AI plan "
-                             f"({first_plan['kill_order']})")
-                    plan, result = first_plan, first_result
-                elif plan and len(plan["kill_order"]) >= 3:
-                    pass
+                # fix110: one more correction naming the minimum
+                # shot count (montage_8 kept a 5-of-13 plan after a
+                # single retry).  Still short -> keep the longer
+                # AI plan only when it meets expected-1; otherwise
+                # no AI plan (AI-required path aborts) instead of
+                # silently shipping a kill-starved montage.
+                try:
+                    result3 = _ask_ollama(
+                        prompt + (
+                            f"\n\n# 訂正（2回目）\nkill_orderは"
+                            f"最低{max(2, expected - 1)}個、原則"
+                            f"{expected}個選んでください。番号は"
+                            f"0〜{len(kills) - 1}の範囲内のみ。"
+                            "音楽区間もキル数に合う長さにし、"
+                            "shots/edit_planも同じ個数返すこと。"),
+                        AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
+                        num_predict=2400)
+                    plan3 = validate_master_plan(
+                        result3, analysis, kills, cfg)
+                except Exception as exc:
+                    progress(
+                        f"  [AI-MASTER] retry2 failed ({exc})")
+                    plan3 = None
+                _cands = [(len(p["kill_order"]), p, r)
+                          for p, r in ((first_plan, first_result),
+                                       (plan, result),
+                                       (plan3, result3 if plan3
+                                        else None))
+                          if p]
+                _cands.sort(key=lambda c: -c[0])
+                if _cands and _cands[0][0] >= max(2, expected - 1):
+                    plan, result = _cands[0][1], _cands[0][2]
+                    progress(
+                        "  [AI-MASTER] kill_order corrected to "
+                        f"{plan['kill_order']}")
+                elif _cands and _cands[0][0] >= 3 and \
+                        not cfg.get("ai_required"):
+                    plan, result = _cands[0][1], _cands[0][2]
+                    progress(
+                        "  [AI-MASTER] keeping longest AI plan "
+                        f"({plan['kill_order']})")
                 else:
-                    progress(f"  [AI-MASTER] still unusable"
-                             f"{_fallback_note}")
+                    progress(
+                        "  [AI-MASTER] kill_order still too "
+                        f"short (best="
+                        f"{_cands[0][0] if _cands else 0} < "
+                        f"{max(2, expected - 1)})"
+                        f"{_fallback_note}")
                     return None
         if not plan:
             progress(f"  [AI-MASTER] unusable plan{_fallback_note}")
             return None
         missing = missing_required_ai_fields(
-            result, len(plan["kill_order"]))
+            result, len(plan["kill_order"])) \
+            + missing_master_fields(result, len(plan["kill_order"]))
         if missing:
             progress(
                 "  [AI-MASTER] missing required fields "
@@ -1475,7 +1617,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     f"{_fallback_note}")
                 return None
             missing = missing_required_ai_fields(
-                result, len(plan["kill_order"]))
+                result, len(plan["kill_order"])) \
+                + missing_master_fields(
+                    result, len(plan["kill_order"]))
             if missing:
                 progress(
                     "  [AI-MASTER] AI omitted required fields "

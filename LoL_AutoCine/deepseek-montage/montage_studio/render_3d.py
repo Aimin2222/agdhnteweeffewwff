@@ -224,7 +224,7 @@ def _film_one_shot_3d(shot, cfg, progress):
                     angle, kill_rel=kill_rel,
                     total_dur=total_dur, fps=cfg["fps"],
                     dist_mult=shot.get(
-                        "ai_camera_distance_mult", 1.0),
+                        "ai_camera_distance_mult"),
                     is_first_shot=False)
                 keys = apply_rate_limits(keys)
                 clip = film_shot_safe(
@@ -251,8 +251,7 @@ def _film_one_shot_3d(shot, cfg, progress):
         keys = generate_preset_keys(
             preset, kill_rel=kill_rel,
             total_dur=total_dur, fps=cfg["fps"],
-            dist_mult=shot.get(
-                "ai_camera_distance_mult", 1.0),
+            dist_mult=shot.get("ai_camera_distance_mult"),
             is_first_shot=False)
         keys = apply_rate_limits(keys)
         clip = film_shot_safe(replay, ss, dur, keys, cfg)
@@ -289,7 +288,7 @@ def _cut_multiangle(angle_clips, shot, cfg, tmp_dir, idx):
         fc_parts.append(
             f"[{i}:v]trim=start={s0:.3f}:end={s1:.3f},"
             f"setpts=PTS-STARTPTS,"
-            f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,"
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
             f"fps={fps}[a{i}]")
     fade = cfg.get("multiangle_cut_fade_s", 0.10)
@@ -311,7 +310,7 @@ def _cut_multiangle(angle_clips, shot, cfg, tmp_dir, idx):
     subprocess.run([
         FFMPEG, "-y", "-hide_banner", "-nostats",
         *inputs, "-filter_complex", fc, "-map", "[vout]",
-        "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+        "-c:v", "libx264", "-crf", "12", "-preset", "medium",
         "-an", str(out_path)],
         check=True, stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE)
@@ -328,7 +327,7 @@ def _apply_filter_3d(clip_path, shot, cfg, tmp_dir, idx,
     kf_b = kill_rel + 0.04
     if is_multiangle:
         vf_parts = [
-            f"scale={w}:{h}:force_original_aspect_ratio=decrease",
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos",
             f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
             f"fps={fps}",
             f"eq=brightness='0.45*between(t,{kf_a:.3f},"

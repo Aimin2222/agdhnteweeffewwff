@@ -78,9 +78,11 @@ def build_critic_prompt(shot, frame_labels, n_refs=0, compact=False):
         n_refs = max(0, min(32, int(n_refs)))
     except (TypeError, ValueError, OverflowError):
         n_refs = 0
-    tier = shot.get("ai_tier", "medium")
+    # fix110: tier is the director AI's decision.  Missing tier is
+    # reported as-is to the critic instead of a program "medium".
+    tier = shot.get("ai_tier")
     if tier not in ("quiet", "medium", "hot"):
-        tier = "medium"
+        tier = "unspecified"
     is_skill = bool(shot.get("skillshot"))
     is_final = bool(shot.get("is_finale"))
     try:

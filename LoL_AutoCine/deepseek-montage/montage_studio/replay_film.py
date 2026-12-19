@@ -61,9 +61,12 @@ def build_recording_request(path, start, end, fps=60):
     p = str(path)
     if os.name == "nt" or (len(p) > 2 and p[1] == ":"):
         p = p.replace("/", "\\")
+    # fix110: lossless capture.  Lossy webm (~4.6-5.7MB/5s) was
+    # the first quality loss in the chain; the game-side recorder
+    # supports lossless and every later encode starts from it.
     return {"recording": True, "codec": "webm", "startTime": start,
             "endTime": end, "enforceFrameRate": False,
-            "lossless": False, "path": p, "framesPerSecond": int(fps)}
+            "lossless": True, "path": p, "framesPerSecond": int(fps)}
 
 def _target_from_shot(shot, render=None):
     """Kill position -> 3D target (x, height, z).
@@ -85,8 +88,11 @@ def _target_from_shot(shot, render=None):
             z = p.get("z") if isinstance(p.get("z"), (int, float)) else p.get("y")
             if isinstance(x, (int, float)) and isinstance(z, (int, float)):
                 return (float(x), 0.0, float(z))
-        if isinstance(p, (list, tuple)) and len(p) >= 2:
-            return (float(p[0]), 0.0, float(p[1]))
+        if isinstance(p, (list, tuple)) and len(p) >= 3:
+            # [x, height, z] 3D list only.  A 2-list is ambiguous
+            # (map x,y vs 3D x,z) and filming the wrong place is
+            # worse than stopping (fix110 coordinate guard).
+            return (float(p[0]), float(p[1]), float(p[2]))
     return None
 
 # --- fix97: HUD hide (main-app hud.py flag set, hp bars OFF default) ---
@@ -316,7 +322,11 @@ def blend_focus_track(killer_track, victim_track, kill_time,
     stay in frame at the moment that matters.
     """
     if mode not in ("protagonist", "victim", "midpoint"):
-        mode = "midpoint"
+        # fix110: tracking target is an AI decision; no midpoint
+        # program default.
+        raise ReplayFilmError(
+            f"AIのcamera_track_targetが無い/不正です: {mode!r}"
+            "（演出判断はAI必須）")
     if mode == "protagonist" or not victim_track:
         return list(killer_track)
     primary, secondary = ((victim_track, killer_track)
@@ -368,8 +378,12 @@ def _smooth_points(points, radius=2, passes=2):
 TRACK_VICTIM_WEIGHT = {"protagonist": 0.38, "midpoint": 0.50,
                        "victim": 0.62}
 
-def two_shot_focus(killer_pos, victim_pos, mode="midpoint"):
-    w = TRACK_VICTIM_WEIGHT.get(mode, 0.50)
+def two_shot_focus(killer_pos, victim_pos, mode=None):
+    if mode not in TRACK_VICTIM_WEIGHT:
+        raise ReplayFilmError(
+            f"AIのcamera_track_targetが無い/不正です: {mode!r}"
+            "（演出判断はAI必須）")
+    w = TRACK_VICTIM_WEIGHT[mode]
     return tuple((1.0 - w) * a + w * b
                  for a, b in zip(killer_pos, victim_pos))
 
@@ -403,7 +417,12 @@ def build_sequence(shot, target, focus_track=None,
     # (smoothed, zero-phase); static kill point only as fallback.
     focuses = []
     dist_floors = []
-    track_mode = shot.get("ai_camera_track_target") or "midpoint"
+    track_mode = shot.get("ai_camera_track_target")
+    if (killer_track and victim_track) and \
+            track_mode not in TRACK_VICTIM_WEIGHT:
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: AIのcamera_track_targetが"
+            "無い/不正なため撮影しません（演出判断はAI必須）")
     for k in picked:
         t = start + float(k.get("t") or 0.0)
         if killer_track and victim_track:
@@ -535,7 +554,11 @@ def _build_kill_context(shot, progress=print):
     target = (float(target[0]), float(target[1]), float(target[2]))
     focus_track = None
     if killer_track:
-        track_mode = shot.get("ai_camera_track_target") or "midpoint"
+        track_mode = shot.get("ai_camera_track_target")
+        if track_mode not in TRACK_VICTIM_WEIGHT:
+            raise ReplayFilmError(
+                f"{shot.get('shot_id')}: AIのcamera_track_targetが"
+                "無い/不正なため撮影しません（演出判断はAI必須）")
         focus_track = blend_focus_track(
             killer_track, victim_track, kill_time, mode=track_mode)
         progress(f"  [FILM] {shot.get('shot_id')} 追従対象={track_mode} 軌道 {len(killer_track)}点"
@@ -606,8 +629,15 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     try:
         _http("POST", "/replay/recording", req, timeout=5.0)
     except Exception:
-        req = dict(req, codec="h264")
-        _http("POST", "/replay/recording", req, timeout=5.0)
+        # Safe fallback chain (execution only): lossless webm ->
+        # lossy webm -> h264.  Never invent an unproven schema.
+        try:
+            req = dict(req, lossless=False)
+            _http("POST", "/replay/recording", req, timeout=5.0)
+            progress("  [FILM] lossless録画不可、lossy webmで撮影")
+        except Exception:
+            req = dict(req, codec="h264")
+            _http("POST", "/replay/recording", req, timeout=5.0)
     progress(f"  [FILM] {shot.get('shot_id')} {start:.1f}..{end:.1f}s 撮影中...")
     deadline = time.monotonic() + timeout
     seen, last_size, stable = False, -1, 0
@@ -663,9 +693,28 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         raise ReplayFilmError(f"{shot.get('shot_id')}: 撮影タイムアウト（{timeout:.0f}s）")
     try: _http("POST", "/replay/sequence", {}, timeout=2.0)
     except Exception: pass
-    if not out.exists() or out.stat().st_size <= 0:
-        raise ReplayFilmError(f"{shot.get('shot_id')}: 撮影ファイルができませんでした")
-    progress(f"  [FILM] {shot.get('shot_id')} ok ({out.stat().st_size} bytes)")
+    if not out.exists() or out.stat().st_size <= 1000:
+        # fix110: a 0/tiny-byte file is a failed recording, not a
+        # clip (it used to pass size>0 checks downstream).
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: 撮影ファイルができませんでした"
+            f"（{out.stat().st_size if out.exists() else 0} bytes）")
+    # fix110: verify the actual filmed file (resolution/fps) so a
+    # low-res capture is visible in the log, not guessed later.
+    _probe = ""
+    try:
+        import subprocess as _sp
+        _r = _sp.run(
+            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height,r_frame_rate,codec_name",
+             "-of", "csv=p=0", str(out)],
+            capture_output=True, text=True, timeout=30)
+        _probe = (_r.stdout or "").strip()
+    except Exception:
+        _probe = ""
+    progress(f"  [FILM] {shot.get('shot_id')} ok "
+             f"({out.stat().st_size} bytes"
+             + (f", {_probe}" if _probe else "") + ")")
     return str(out)
 
 def resolve_rofl(replay_path, progress=print):

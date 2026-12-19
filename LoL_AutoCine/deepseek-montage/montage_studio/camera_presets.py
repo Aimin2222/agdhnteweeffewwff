@@ -113,7 +113,7 @@ def preset_menu_text():
 
 
 def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
-                          dist_mult=1.0, is_first_shot=False,
+                          dist_mult=None, is_first_shot=False,
                           yaw_offset_deg=0.0, pitch_deg=None):
     # fix98: AI-chosen angle/pitch, clamped to safe bounds here too
     # (defense in depth; ai_director already clamps).
@@ -132,6 +132,13 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
     total_dur = max(0.1, _finite(total_dur, 3.0))
     kill_rel = max(0.0, min(total_dur, _finite(kill_rel, 0.0)))
     fps = max(1.0, min(240.0, _finite(fps, 30.0)))
+    # fix110: distance multiplier is an AI decision; the old 1.0
+    # program default is abolished (clamp only).
+    if dist_mult is None or isinstance(dist_mult, bool) or \
+            not isinstance(dist_mult, (int, float)):
+        raise ValueError(
+            f"camera_distance_multが無い/不正です: {dist_mult!r}"
+            "（AI必須）")
     mult = max(0.75, min(1.35, _finite(dist_mult, 1.0)))
     # Cap the key count so a corrupt duration/fps cannot try to
     # build an unbounded list (10 min at 60fps is far beyond a

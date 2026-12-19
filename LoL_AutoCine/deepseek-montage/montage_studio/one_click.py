@@ -416,7 +416,9 @@ DEFAULT_CONFIG = {
     "luts": {"warm": "warm.cube",
              "greencut": "greencut.cube",
              "sun": "sun.cube"},
-    "crf": 18,
+    # fix110: crf18 through 4+ re-encodes read as bad quality
+    # (montage_8).  Final crf14, intermediates crf12.
+    "crf": 14,
     "preset": "medium",
     "parallel_workers": PARALLEL_WORKERS,
     "beat_snap_tolerance": 0.30,
@@ -1292,9 +1294,7 @@ def solve_camera_for_shots(shot_plan, cfg):
             kill_rel=kill_rel,
             total_dur=total_dur,
             fps=cfg["fps"],
-            dist_mult=_clamp(
-                shot.get("ai_camera_distance_mult"),
-                0.1, 10.0, 1.0),
+            dist_mult=shot.get("ai_camera_distance_mult"),
             is_first_shot=is_first_shot,
             yaw_offset_deg=_clamp(
                 shot.get("ai_camera_yaw_offset_deg"),
@@ -1324,8 +1324,10 @@ def solve_camera_for_shots(shot_plan, cfg):
             chosen_source = "ai"
             if chosen != ai_preset:
                 shot["camera"]["direction_adjusted_from"] = ai_preset
-            if chosen == last_preset:
-                # Keep per-shot variety even when the AI repeats a preset.
+            if chosen == last_preset and not cfg.get("ai_required"):
+                # Non-AI-required only: rule variety.  In production
+                # the AI preset stands (diversity is gated at the
+                # AI-output stage, fix110 repeat3 correction).
                 _alt = _pick_rule_preset(
                     shot, idx, direction_sign, last_preset, usage)
                 if _alt and _alt != chosen:
@@ -1333,6 +1335,10 @@ def solve_camera_for_shots(shot_plan, cfg):
                     chosen = _alt
                     chosen_source = "rules"
         if chosen is None:
+            if cfg.get("ai_required"):
+                raise RuntimeError(
+                    f"{shot.get('shot_id')}: ai_camera_presetが"
+                    "無い/不正なため撮影しません（演出判断はAI必須）")
             chosen = _pick_rule_preset(
                 shot, idx, direction_sign, last_preset, usage)
             chosen_source = "rules"
@@ -1362,13 +1368,15 @@ def solve_camera_for_shots(shot_plan, cfg):
                     f"yaw_off={shot.get('ai_camera_yaw_offset_deg')} "
                     f"pitch={shot.get('ai_camera_pitch_deg')} "
                     f"dist_mult={shot.get('ai_camera_distance_mult')} "
-                    f"track={shot.get('ai_camera_track_target') or 'midpoint'}")
+                    f"track={shot.get('ai_camera_track_target')}")
                 applied = True
                 break
             except Exception as exc:
                 _safe_print(f"[WARN] preset {chosen} failed "
                             f"({shot.get('shot_id')}): "
                             f"{type(exc).__name__}: {exc}")
+                if cfg.get("ai_required"):
+                    raise
                 if chosen_source == "ai":
                     chosen = _pick_rule_preset(
                         shot, idx, direction_sign,
@@ -1378,6 +1386,10 @@ def solve_camera_for_shots(shot_plan, cfg):
                     chosen = None
         if applied:
             continue
+        if cfg.get("ai_required"):
+            raise RuntimeError(
+                f"{shot.get('shot_id')}: AIカメラキーを生成"
+                "できませんでした（ルール代替で撮影しません）")
         pos = None
         for ev in shot["events"]:
             if not isinstance(ev, dict):
@@ -2191,7 +2203,7 @@ def audit_luts(cfg, progress=print):
             else:
                 progress(
                     f"  [LUT] {name} ({fname}) を無効化: "
-                    f"{info.get('reason')} → 安全なカーブのみ適用")
+                    f"{info.get('reason')} → LUTなしで続行")
         except (OSError, ValueError) as exc:
             out[name] = {"path": str(fname), "valid": False,
                          "reason": str(exc)}
@@ -2321,6 +2333,10 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     if _safe_float(shot.get("ai_punch")) is not None:
         punch = _clamp(shot.get("ai_punch"), 0.0, 1.0, punch)
         z_settle = z_base + punch * 0.30
+    elif cfg.get("ai_required"):
+        raise RuntimeError(
+            f"{shot.get('shot_id')}: ai_punchが無いため描画"
+            "しません（演出判断はAI必須）")
     u_pre = f"clip(in/{kill_f},0,1)"
     buildup = (f"1.0+({z_base - 1.0:.4f})*"
                f"({u_pre}*{u_pre})")
@@ -2396,6 +2412,11 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
     progress = _wrap_progress(progress)
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
+    if cfg.get("ai_required") and not isinstance(
+            cfg.get("ai_beat_pulse"), (int, float)):
+        raise RuntimeError(
+            "ai_beat_pulse（AI output_plan）が無いため最終"
+            "グレーディングしません（演出判断はAI必須）")
     bp = _beat_params(beat_times or [],
                       cfg.get("ai_beat_pulse", 0.5))
     filters = []
@@ -2495,7 +2516,17 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shot = {}
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
-    bar = cfg["cinema_bar_fraction"]
+    # fix110: cinema bar is an AI decision (required field).
+    _bar = shot.get("ai_cinema_bar_fraction") \
+        if isinstance(shot, dict) else None
+    if cfg.get("ai_required") and not isinstance(
+            _bar, (int, float)):
+        raise RuntimeError(
+            f"{shot.get('shot_id')}: ai_cinema_bar_fractionが"
+            "無いため描画しません（演出判断はAI必須）")
+    bar = (max(0.0, min(0.15, float(_bar)))
+           if isinstance(_bar, (int, float))
+           else cfg["cinema_bar_fraction"])
     ss, dur, kill_rel, pad_before, total_dur = \
         _prepare_shot_timing(shot, source_duration, cfg)
     filters = []
@@ -2504,33 +2535,41 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             f"tpad=start_duration={pad_before:.3f}:"
             "start_mode=clone")
     filters += [
-        f"scale={w}:{h}:force_original_aspect_ratio=decrease"
+        f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos"
         ":force_divisible_by=2",
         f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
     ]
-    _ai_lut = shot.get("ai_lut")
-    lut_name = (_ai_lut if isinstance(_ai_lut, str) and _ai_lut
-                else ("sun" if shot.get("skillshot") else
-                      "warm" if shot.get("is_finale") else
-                      "greencut"))
-    # fix105 (Aimin): colour is the AI's call.  No program-side
-    # tint curves / colorbalance: only an AI-chosen valid cube LUT
-    # (bundled cubes are corrupt and stay skipped) plus the AI
-    # saturation/contrast below.  The purple was the YUV bloom.
+    # fix105/fix110: colour is the AI's call.  Only the AI-chosen
+    # cube LUT (regenerated neutral-safe in fix110) plus AI
+    # saturation/contrast.  No program tint/colorbalance layer.
+    if cfg.get("ai_required") and shot.get("ai_lut") not in (
+            "warm", "greencut", "sun"):
+        raise RuntimeError(
+            f"{shot.get('shot_id')}: ai_lutが無い/不正なため"
+            "描画しません（演出判断はAI必須）")
     lut = _select_lut(shot, cfg) if shot.get("ai_lut") else None
     if lut:
+        # fix110 LUT order: bt709 -> gbrp -> lut3d -> yuv420p.
         filters.append(
+            "scale=in_color_matrix=bt709:out_color_matrix=bt709,"
+            "format=gbrp,"
             f"lut3d=file={_escape_filter_path(lut)}"
-            f":interp=tetrahedral")
-    # Anti-purple guard only (blue midtones down); no tint curves.
-    filters.append(
-        "colorbalance=rs=0.02:gs=0.0:bs=-0.04:"
-        "rm=0.01:gm=0.015:bm=-0.05:rh=0.0:gh=0.0:bh=-0.02")
+            ":interp=tetrahedral,format=yuv420p")
     filters.append(f"fps={fps}")
     is_skill = bool(shot.get("skillshot"))
     source_kind = str(shot.get("source_kind") or "3d")
     # fix105: AI flash values were forced >=0.30 in validation and
     # reached 0.52 (white-out).  Execution cap 0.20.
+    if cfg.get("ai_required"):
+        _missing = [f for f in (
+            "ai_flash_brightness", "ai_shake", "ai_saturation",
+            "ai_contrast", "ai_bloom_opacity", "ai_punch",
+            "ai_tier", "ai_transition")
+            if shot.get(f) is None]
+        if _missing:
+            raise RuntimeError(
+                f"{shot.get('shot_id')}: AIフィールド欠落 "
+                f"{_missing} のため描画しません（演出判断はAI必須）")
     kfb = _clamp(
         shot.get("ai_flash_brightness"), 0.0, 0.20,
         cfg.get("kill_flash_brightness", 0.18))
@@ -2565,42 +2604,21 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     else:
         # No zoompan / punch / shake: recording framing is untouched.
         shake_x = shake_y = "0"
-    bright_terms = ["0.12*exp(-pow(t/0.05,2))"]
+    bright_terms = []  # fix110: flash amount is AI-only
     flash_width = 0.11 if is_skill else 0.09
     bright_terms.append(
         f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
         f"{flash_width:.2f},2))")
-    if is_skill:
-        # Smooth anticipation dip + soft secondary highlight, never a
-        # between() step flash.
-        if kill_rel > 0.45:
-            bright_terms.append(
-                f"-0.10*exp(-pow((t-{kill_rel - 0.28:.3f})/"
-                f"0.12,2))")
-        bright_terms.append(
-            f"0.16*exp(-pow((t-{kill_rel + 0.16:.3f})/0.09,2))")
+    # fix110: no program-added anticipation/secondary flash;
+    # the AI flash_brightness term above is the whole flash.
     bright_expr = "+".join(bright_terms)
     eq_parts = [f"brightness='{bright_expr}'"]
-    if is_skill:
-        sat_val = _clamp(
-            shot.get("ai_saturation"), 0.0, 1.18,
-            cfg.get("skillshot_saturation", 1.30))
-        # Smooth 0.82 -> target saturation through the kill, not a step.
-        u = (f"clip((t-{max(0.0, kill_rel - 0.35):.3f})/"
-             f"0.35,0,1)")
-        smooth = f"({u}*{u}*(3-2*{u}))"
-        sat_expr = f"0.82+({sat_val:.3f}-0.82)*{smooth}"
-        eq_parts.append(f"saturation='{sat_expr}'")
-        contrast_val = _clamp(
-            shot.get("ai_contrast"), 0.0, 3.0,
-            cfg.get("skillshot_contrast", 1.12))
-        eq_parts.append(f"contrast={contrast_val}")
-    elif _safe_float(shot.get("ai_saturation")) is not None or \
-            _safe_float(shot.get("ai_contrast")) is not None:
-        # fix99: AI colour call applies to every shot, not only
-        # skillshots.
+    # fix110: AI saturation/contrast on every shot, exactly as
+    # chosen (safety clamp only, no program ramp/boost).
+    if _safe_float(shot.get("ai_saturation")) is not None:
         eq_parts.append("saturation={:.3f}".format(_clamp(
-            shot.get("ai_saturation"), 0.80, 1.18, 1.0)))
+            shot.get("ai_saturation"), 0.80, 1.35, 1.0)))
+    if _safe_float(shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
@@ -2626,14 +2644,13 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # ignored even if an old cache still contains it.
     per_shot_bloom = bool(
         cfg.get("bloom_enabled", True)
-        and (is_skill or _safe_float(
-            shot.get("ai_bloom_opacity")) is not None))
+        and ((_safe_float(shot.get("ai_bloom_opacity")) is not None
+              and float(shot["ai_bloom_opacity"]) > 0)
+             or (is_skill and not cfg.get("ai_required"))))
     if per_shot_bloom:
         opacity = _clamp(
             shot.get("ai_bloom_opacity"), 0.0, 0.40,
             cfg.get("bloom_opacity", 0.26))
-        if is_skill:
-            opacity = max(opacity, 0.18)
         sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
         pre = ",".join(filters)
         vf = (
@@ -2783,7 +2800,7 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                 cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]", "-map", "[aout]",
-                       "-c:v", "libx264", "-crf", "18",
+                       "-c:v", "libx264", "-crf", "12",
                        "-preset", "medium",
                        "-c:a", "aac", "-b:a", "192k",
                        str(dest)]
@@ -2791,7 +2808,7 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                 cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]",
-                       "-c:v", "libx264", "-crf", "18",
+                       "-c:v", "libx264", "-crf", "12",
                        "-preset", "medium", "-an",
                        str(dest)]
             _run(cmd)
@@ -2842,14 +2859,14 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                   f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}")
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    "-i", str(path), "-vf", vf, "-af", af,
-                   "-c:v", "libx264", "-crf", "18",
+                   "-c:v", "libx264", "-crf", "12",
                    "-preset", "medium",
                    "-c:a", "aac", "-b:a", "192k",
                    "-pix_fmt", "yuv420p", str(out_path)]
         else:
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    "-i", str(path), "-vf", vf,
-                   "-c:v", "libx264", "-crf", "18",
+                   "-c:v", "libx264", "-crf", "12",
                    "-preset", "medium", "-an",
                    "-pix_fmt", "yuv420p", str(out_path)]
         _run(cmd)
@@ -2873,7 +2890,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         for i in range(n):
             vparts.append(
                 f"[{i}:v]scale={_nw}:{_nh}:"
-                "force_original_aspect_ratio=decrease"
+                "force_original_aspect_ratio=decrease:flags=lanczos"
                 ":force_divisible_by=2,"
                 f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
                 # fix95: webm-derived clips carry ms-timebase PTS;
@@ -2940,7 +2957,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    *inputs, *fc_args,
                    "-map", "[vf]", "-map", "[aout]",
-                   "-c:v", "libx264", "-crf", "18",
+                   "-c:v", "libx264", "-crf", "12",
                    "-preset", "medium",
                    "-c:a", "aac", "-b:a", "192k",
                    "-pix_fmt", "yuv420p", str(out_path)]
@@ -2948,7 +2965,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                    *inputs, *fc_args,
                    "-map", "[vf]",
-                   "-c:v", "libx264", "-crf", "18",
+                   "-c:v", "libx264", "-crf", "12",
                    "-preset", "medium", "-an",
                    "-pix_fmt", "yuv420p", str(out_path)]
         _run(cmd)
@@ -2964,7 +2981,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             fi = fade_in if i == 0 else fade
             fo = fade_out if i == n - 1 else fade
             norm = (f"scale={_nw}:{_nh}:"
-                    "force_original_aspect_ratio=decrease"
+                    "force_original_aspect_ratio=decrease:flags=lanczos"
                     ":force_divisible_by=2,"
                     f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
                     f"fps={_nfps:.3f},format=yuv420p,"
@@ -2994,7 +3011,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                 cmd += ["-map", "[aout]", "-c:a", "aac", "-b:a", "192k"]
             else:
                 cmd += ["-an"]
-            cmd += ["-c:v", "libx264", "-crf", "18",
+            cmd += ["-c:v", "libx264", "-crf", "12",
                     "-preset", "medium", "-pix_fmt", "yuv420p",
                     str(out_path)]
             _run(cmd)
@@ -3016,7 +3033,7 @@ def _generate_placeholder_shot(shot, cfg, out_path):
         "-f", "lavfi",
         "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
         "-t", f"{dur:.3f}",
-        "-c:v", "libx264", "-crf", "18", "-preset", "medium",
+        "-c:v", "libx264", "-crf", "12", "-preset", "medium",
         "-pix_fmt", "yuv420p",
         "-c:a", "aac", "-b:a", "192k",
         "-shortest", str(out_path),
@@ -3345,6 +3362,16 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             if _safe_float(_out_plan.get("beat_pulse")) is not None:
                 cfg = dict(cfg)
                 cfg["ai_beat_pulse"] = _out_plan["beat_pulse"]
+            # fix110: final bloom follows the AI per-shot bloom
+            # choices instead of a program cfg opacity.
+            _blooms = [float(sh["ai_bloom_opacity"])
+                       for sh in shots if isinstance(sh, dict)
+                       and isinstance(sh.get("ai_bloom_opacity"),
+                                      (int, float))]
+            if _blooms:
+                cfg = dict(cfg)
+                cfg["bloom_opacity"] = round(
+                    sum(_blooms) / len(_blooms), 3)
             _grade_final_video(
                 video_only, graded, cfg,
                 beat_times=music.get("beats") or [],
@@ -3496,7 +3523,7 @@ def analyze_music(audio_file):
                 cached = json.loads(
                     cache_file.read_text(encoding="utf-8"))
                 if isinstance(cached, dict) and \
-                        cached.get("schema") == "MUSIC_ANALYSIS_V1":
+                        cached.get("schema") == "MUSIC_ANALYSIS_V2":  # fix110: V1 BPM capped at 60
                     data = cached.get("data")
                     if isinstance(data, dict):
                         beats = _float_list(
@@ -3525,7 +3552,31 @@ def analyze_music(audio_file):
         _status = status()
         if isinstance(_status, dict) and \
                 _status.get("state") == "ready":
-            beats, downbeats, _ = analyze_via_worker(audio_file)
+            # fix110: Beat This! WAV loader cannot read mp3
+            # ("file does not start with RIFF id", measured on
+            # KICK BACK.mp3) and the failure was swallowed into
+            # the BPM-60 heuristic.  Convert to temp WAV first.
+            _bt_path = str(audio_file)
+            _bt_tmp = None
+            if Path(_bt_path).suffix.lower() != ".wav":
+                _fd, _bt_tmp = tempfile.mkstemp(
+                    prefix="montage-beat-", suffix=".wav")
+                os.close(_fd)
+                subprocess.run(
+                    [FFMPEG, "-y", "-hide_banner", "-nostats",
+                     "-i", _bt_path, "-ac", "1", "-ar", "22050",
+                     _bt_tmp],
+                    check=True, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, timeout=300)
+                _bt_path = _bt_tmp
+            try:
+                beats, downbeats, _ = analyze_via_worker(_bt_path)
+            finally:
+                if _bt_tmp:
+                    try:
+                        os.unlink(_bt_tmp)
+                    except OSError:
+                        pass
             beats = _float_list(beats, sort=True)[:100000]
             downbeats = _float_list(
                 downbeats, sort=True)[:100000]
@@ -3545,9 +3596,15 @@ def analyze_music(audio_file):
     if result is None:
         total = _audio_duration(audio_file)
         energy = _energy_curve(audio_file, total)
-        bpm = _estimate_bpm(energy)
-        period = 60.0 / max(bpm, 60.0)
-        beats, t = [], 0.0
+        # fix110: the 2Hz energy curve cannot represent a beat
+        # faster than 60 BPM (min peak gap 1 sample = 0.5s), so
+        # KICK BACK measured BPM 60 and every beat-sync was off.
+        # Measure tempo from a 100Hz onset envelope instead.
+        bpm, phase = _onset_bpm(audio_file, total)
+        if bpm is None:
+            bpm, phase = _estimate_bpm(energy), 0.0
+        period = 60.0 / max(bpm, 20.0)
+        beats, t = [], float(phase or 0.0)
         total = max(0.0, min(total, 4 * 3600.0))
         while t < total and len(beats) < 100000:
             beats.append(round(t, 3))
@@ -3566,7 +3623,7 @@ def analyze_music(audio_file):
             _tmp_cache = cache_file.with_name(
                 f"{cache_file.name}.{os.getpid()}.tmp")
             _tmp_cache.write_text(
-                json.dumps({"schema": "MUSIC_ANALYSIS_V1",
+                json.dumps({"schema": "MUSIC_ANALYSIS_V2",
                             "data": result},
                            ensure_ascii=False),
                 encoding="utf-8")
@@ -3628,6 +3685,100 @@ def _energy_curve(audio_file, total):
     return [norm[min(len(norm) - 1,
                      int(i * len(norm) / max(1, target)))]
             for i in range(target)]
+
+
+def _bpm_from_onset_envelope(vals, rate=100.0):
+    """Tempo from an onset envelope via autocorrelation.
+
+    Returns (bpm, phase_seconds) or (None, 0.0).  Lag range covers
+    50-240 BPM; a mild preference for the 70-180 band avoids
+    half/double-tempo picks, and slow songs stay slow because the
+    long lag must actually correlate, not just exist."""
+    vals = [max(0.0, _safe_float(v, 0.0) or 0.0) for v in vals]
+    n = len(vals)
+    if n < int(rate * 4):
+        return None, 0.0
+    mean = sum(vals) / n
+    vals = [v - mean for v in vals]
+    if sum(v * v for v in vals) <= 0:
+        return None, 0.0
+    lo = max(1, int(rate * 60.0 / 240.0))
+    hi = min(n // 2, int(rate * 60.0 / 50.0))
+    scores = {}
+    for lag in range(lo, hi + 1):
+        acc = 0.0
+        for i in range(n - lag):
+            acc += vals[i] * vals[i + lag]
+        scores[lag] = acc / (n - lag)
+    # Mild tempo prior centred on 120 BPM: dense music otherwise
+    # locks onto subdivisions (KICK BACK read 240).  The prior is
+    # weak enough that real 60/204 onsets still win (unit tests).
+    def _weighted(lag):
+        bpm_c = 60.0 * rate / lag
+        return scores[lag] * math.exp(
+            -0.55 * (math.log2(bpm_c / 120.0) ** 2))
+    best_lag = max(scores, key=_weighted)
+    # Octave-up correction: autocorrelation also peaks at 2x/3x
+    # the true period (170/204 BPM read as 57/102).  If a divisor
+    # lag correlates nearly as well, it is the real beat.  Slow
+    # songs are safe: their divisor lag has no onsets to match.
+    for _ in range(3):
+        moved = False
+        for div in (3, 2):
+            cand = [l for l in range(round(best_lag / div) - 2,
+                                      round(best_lag / div) + 3)
+                    if l >= lo and l in scores]
+            if cand:
+                sub = max(cand, key=lambda l: scores[l])
+                if scores[sub] >= 0.65 * scores[best_lag]:
+                    best_lag = sub
+                    moved = True
+                    break
+        if not moved:
+            break
+    if not best_lag:
+        return None, 0.0
+    bpm = round(60.0 * rate / best_lag, 1)
+    # Phase: offset (mod period) with the strongest onsets.
+    period = best_lag
+    phase_best, phase_score = 0, None
+    raw = [max(0.0, _safe_float(v, 0.0) or 0.0) for v in vals]
+    for off in range(period):
+        sc = sum(raw[i] for i in range(off, n, period))
+        if phase_score is None or sc > phase_score:
+            phase_best, phase_score = off, sc
+    return bpm, round(phase_best / rate, 3)
+
+
+def _onset_bpm(audio_file, total):
+    """100Hz RMS onset envelope via ffmpeg astats, then autocorr."""
+    try:
+        p = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats",
+             "-i", str(audio_file),
+             "-af", "aresample=44100,astats=metadata=1:reset=441,"
+                    "ametadata=print:key=lavfi.astats.Overall."
+                    "RMS_level",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=600,
+            encoding="utf-8", errors="replace")
+        text = p.stderr or ""
+    except Exception:
+        return None, 0.0
+    levels = []
+    for line in text.splitlines():
+        m = re.search(r"RMS_level=(-inf|nan|[-0-9.]+)", line)
+        if m:
+            levels.append(-90.0 if m.group(1) in ("-inf", "nan")
+                          else (_safe_float(m.group(1), -90.0)
+                                or -90.0))
+    if len(levels) < 400:
+        return None, 0.0
+    # Onset = positive jump in level (dB), clipped.
+    onset = [0.0]
+    for i in range(1, len(levels)):
+        onset.append(min(30.0, max(0.0, levels[i] - levels[i - 1])))
+    return _bpm_from_onset_envelope(onset, rate=100.0)
 
 
 def _estimate_bpm(energy):
@@ -4680,17 +4831,20 @@ if __name__ == "__main__":
 # --- DeepSeek web fix92 diff (verbatim) ---
 def _build_shot_filters(shot, cfg, kill_rel, fps):
     """fix92: per-shot フィルタ式リスト（3D版から再利用）。"""
-    bar = cfg["cinema_bar_fraction"]
+    _bar = shot.get("ai_cinema_bar_fraction")
+    bar = (max(0.0, min(0.15, float(_bar)))
+           if isinstance(_bar, (int, float))
+           else cfg["cinema_bar_fraction"])
     w, h = cfg["resolution"]
     filters = []
-    lut_name = shot.get("ai_lut")  # fix109: AI choice only
-    lut = _select_lut(shot, cfg)
+    lut = _select_lut(shot, cfg)  # fix109: AI choice only
     if lut:
+        # fix110: cube only; the extra program curves double-
+        # graded colour on top of the LUT.
         filters.append(
-            f"lut3d=file={lut}:interp=tetrahedral")
-        curves = _build_lut_curves(lut_name)
-        if curves:
-            filters.append(curves)
+            "scale=in_color_matrix=bt709:out_color_matrix=bt709,"
+            "format=gbrp,"
+            f"lut3d=file={lut}:interp=tetrahedral,format=yuv420p")
     filters.append(f"fps={fps}")
     z_expr = _build_zoom_expr(
         shot, kill_rel, kill_rel + 1.2, fps, cfg)

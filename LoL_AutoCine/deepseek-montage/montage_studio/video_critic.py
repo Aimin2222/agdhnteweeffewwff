@@ -108,30 +108,11 @@ def _scale_for_vlm(src, dst, ffmpeg, max_side=VLM_MAX_SIDE):
 
 
 def _extract_frame(video, t, out, ffmpeg):
-    # fix101: 3-panel consecutive strip (t-0.5 / t / t+0.5) in ONE
-    # image, so the critic can judge motion/composition change
-    # without the multi-image HTTP400 of fix94.  Total width 960.
+    # fix110: single kill frame.  The old 3-panel strip (960x180)
+    # was then shrunk to the critic's 448px cap -> 448x84, an
+    # unreadable sliver (montage_8 log).  A single 16:9 frame
+    # scales to 448x252, matching the critic's training size.
     t = max(0.0, float(t))
-    strip = [
-        str(ffmpeg), "-y", "-hide_banner", "-nostats",
-        "-ss", f"{max(0.0, t - 0.5):.3f}", "-i", str(video),
-        "-ss", f"{t:.3f}", "-i", str(video),
-        "-ss", f"{t + 0.5:.3f}", "-i", str(video),
-        "-filter_complex",
-        "[0:v]scale=320:-2[a];[1:v]scale=320:-2[b];"
-        "[2:v]scale=320:-2[c];[a][b][c]hstack=inputs=3,"
-        "scale=960:-2",
-        "-frames:v", "1", "-q:v", "3", str(out),
-    ]
-    try:
-        p = subprocess.run(
-            strip, stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE, timeout=60)
-        if p.returncode == 0 and Path(out).is_file() \
-                and Path(out).stat().st_size >= 200:
-            return out
-    except Exception:
-        pass
     cmd = [
         str(ffmpeg), "-y", "-hide_banner", "-nostats",
         "-ss", f"{t:.3f}", "-i", str(video),
@@ -245,7 +226,8 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
         attempts.append({**_slow, "format": schema,
                          "think": False})
     attempts.append({**base, "format": "json"})
-    attempts.append(dict(base))
+    # fix110: no plain (format-less) attempt -- it returned
+    # non-JSON prose.  format:json is always kept.
 
     def _post(pl):
         # fix104: streaming + deadline。timeout時に接続を閉じて
@@ -453,39 +435,45 @@ def apply_critic_feedback(shot_plan, evaluations, cfg,
         reason = ev.get("reason", "")
         notes = []
         if "boost_bloom" in adj:
-            cur = shot.get("ai_bloom_opacity",
-                           cfg.get("bloom_opacity", 0.22))
+            cur = shot.get("ai_bloom_opacity")
+            if not isinstance(cur, (int, float)):
+                continue  # fix110: no program default to boost from
             new = min(0.40, cur + BOOST_BLOOM)
             if new > cur + 0.005:
                 shot["ai_bloom_opacity"] = round(new, 3)
                 notes.append(
                     f"bloom {cur:.2f}->{new:.2f}")
         if "increase_contrast" in adj:
-            cur = shot.get("ai_contrast",
-                           cfg.get("skillshot_contrast", 1.08))
+            cur = shot.get("ai_contrast")
+            if not isinstance(cur, (int, float)):
+                continue  # fix110: no program default to boost from
             new = min(1.35, cur + BOOST_CONTRAST)
             if new > cur + 0.01:
                 shot["ai_contrast"] = round(new, 3)
                 notes.append(
                     f"contrast {cur:.2f}->{new:.2f}")
         if "more_saturation" in adj:
-            cur = shot.get("ai_saturation",
-                           cfg.get("skillshot_saturation", 1.35))
+            cur = shot.get("ai_saturation")
+            if not isinstance(cur, (int, float)):
+                continue  # fix110: no program default to boost from
             new = min(1.80, cur + BOOST_SATURATION)
             if new > cur + 0.01:
                 shot["ai_saturation"] = round(new, 3)
                 notes.append(
                     f"sat {cur:.2f}->{new:.2f}")
         if "stronger_shake" in adj:
-            cur = shot.get("ai_shake", 1.0)
+            cur = shot.get("ai_shake")
+            if not isinstance(cur, (int, float)):
+                continue  # fix110: no program default to boost from
             new = min(2.0, cur + BOOST_SHAKE)
             if new > cur + 0.01:
                 shot["ai_shake"] = round(new, 2)
                 notes.append(
                     f"shake {cur:.2f}->{new:.2f}")
         if "stronger_zoom" in adj:
-            cur = shot.get("ai_punch",
-                           cfg.get("punch_normal", 0.10))
+            cur = shot.get("ai_punch")
+            if not isinstance(cur, (int, float)):
+                continue  # fix110: no program default to boost from
             new = min(0.30, cur + BOOST_ZOOM)
             if new > cur + 0.005:
                 shot["ai_punch"] = round(new, 3)
@@ -513,7 +501,8 @@ def critic_round(shot_plan, video_path, cfg, tmp_dir,
         return _critic_round_inner(
             shot_plan, video_path, cfg, tmp_dir,
             progress)
-    except BaseException as exc:
+    except Exception as exc:
+        # fix110: BaseException swallowed KeyboardInterrupt too.
         progress(
             f"  [CRITIC] aborting: "
             f"{type(exc).__name__}: {exc}")
@@ -708,10 +697,8 @@ def apply_critic_feedback(shot_plan, evaluations, cfg, progress=print):
             if isinstance(ev, dict):
                 ev["decision"] = "score_ok"
             continue
-        if not norm["adjustments"]:
-            norm["adjustments"] = list(_VALID_ADJUSTMENTS)
-            if isinstance(ev, dict):
-                ev["adjustments"] = norm["adjustments"]
+        # fix110: no program-invented adjustments.  If the critic
+        # AI named none, nothing is boosted.
         gated[sid] = norm
     # DeepSeek version skips quiet shots; temporarily clear tier so
     # low quiet shots are still boosted, then restore.
