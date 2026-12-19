@@ -281,8 +281,23 @@ def _live_roster():
                     "championName"):
             if r.get(key):
                 roster[_norm_name(r[key])] = champ
-    _ROSTER_CACHE = roster
+    # fix117: never cache an empty roster.  A transient timeout on
+    # the first playerlist GET (montage_14, 2026-12-20: killer
+    # trajectory read timed out right after the long AI inference,
+    # victim then sampled fine) must not poison champion-name
+    # resolution for the whole run.
+    if roster:
+        _ROSTER_CACHE = roster
     return roster
+
+def _is_transient_http_error(exc):
+    """Replay API hiccup (timeout/reset), not a data problem.
+
+    urllib raises URLError (an OSError) / TimeoutError for these.
+    Execution-layer retry only: whether a one-sided trajectory is
+    acceptable stays the AI's target_focus_fallback decision."""
+    return isinstance(exc, (TimeoutError, ConnectionError, OSError)) \
+        and not isinstance(exc, ReplayFilmError)
 
 def _selection_candidates(name):
     """selectionName candidates: champion first (main-app rule), then name."""
@@ -314,10 +329,24 @@ def sample_trajectory(name, start, end, progress=print):
         raise ReplayFilmError(f"追従対象名がありません: {name!r}")
     last_err = None
     for selection in candidates:
-        try:
-            return _sample_with_selection(selection, name, start, end)
-        except Exception as exc:
-            last_err = exc
+        # fix117: retry transient Replay API timeouts.  montage_14
+        # died on shot-001 because the first trajectory read after
+        # ~8min of AI inference hit "The read operation timed out"
+        # (2-3s HTTP timeouts, no retry) while the victim sampled
+        # fine seconds later; AI fallback=raise then stopped the
+        # whole montage over a hiccup.  Retrying the read is
+        # execution, not a presentation decision.
+        for attempt in range(3):
+            try:
+                return _sample_with_selection(selection, name,
+                                              start, end)
+            except Exception as exc:
+                last_err = exc
+                if not _is_transient_http_error(exc) or attempt == 2:
+                    break
+                progress(f"  [FILM] {name} 軌道読み取り再試行"
+                         f" {attempt + 2}/3（{exc}）")
+                time.sleep(1.0 + attempt)
     raise ReplayFilmError(
         f"{name} の軌道を読めませんでした（{last_err}）")
 
@@ -350,7 +379,13 @@ def _sample_with_selection(selection, name, start, end):
     _http("POST", "/replay/playback", {"time": start}, timeout=3.0)
     seek_deadline = time.monotonic() + 6.0
     while time.monotonic() < seek_deadline:
-        pb = _http("GET", "/replay/playback", timeout=2.0)
+        try:
+            pb = _http("GET", "/replay/playback", timeout=2.0)
+        except Exception as exc:
+            if not _is_transient_http_error(exc):
+                raise
+            time.sleep(0.2)  # fix117: transient poll timeout
+            continue
         if not (isinstance(pb, dict) and pb.get("seeking")):
             break
         time.sleep(0.05)
@@ -358,16 +393,30 @@ def _sample_with_selection(selection, name, start, end):
           {"paused": False, "speed": 1.0}, timeout=3.0)
     samples = []
     deadline = time.monotonic() + (end - start) + 15.0
+    poll_failures = 0
     try:
         while True:
             if time.monotonic() > deadline:
                 raise ReplayFilmError(
                     f"軌道サンプリングがタイムアウトしました（{start:.1f}..{end:.1f}s）")
-            pb = _http("GET", "/replay/playback", timeout=2.0)
+            try:
+                pb = _http("GET", "/replay/playback", timeout=2.0)
+                state = _http("GET", "/replay/render", timeout=2.0)
+            except Exception as exc:
+                # fix117: one slow poll must not discard the whole
+                # trajectory; give up only on repeated failure
+                # (deadline above still bounds the total wait).
+                if not _is_transient_http_error(exc):
+                    raise
+                poll_failures += 1
+                if poll_failures > 10:
+                    raise
+                time.sleep(0.2)
+                continue
+            poll_failures = 0
             t = pb.get("time") if isinstance(pb, dict) else None
             if not isinstance(t, (int, float)):
                 raise ReplayFilmError("playback 応答に time がありません")
-            state = _http("GET", "/replay/render", timeout=2.0)
             cam = _vec3(state.get("cameraPosition")) \
                 if isinstance(state, dict) else None
             off = _vec3(state.get("selectionOffset")) \
@@ -637,16 +686,31 @@ def _build_kill_context(shot, progress=print):
             source = "trajectory_two_shot"
         elif kpos is not None or vpos is not None:
             # fix108: one-sided data -> AI-chosen fallback only.
+            # fix117: the AI may give an ordered priority list;
+            # execute it in the AI's own order (single string is
+            # the one-element case).  Diagnostic first so the log
+            # always says which side failed and with how many
+            # samples (montage_14: killer timeout, victim OK).
+            progress(f"  [FILM] {shot.get('shot_id')} 軌道診断: "
+                     f"killer={len(killer_track) if killer_track else 0}点 "
+                     f"victim={len(victim_track) if victim_track else 0}点 "
+                     f"kill_time={kill_time}")
             fb = shot.get("ai_target_focus_fallback")
-            if fb == "killer_only" and kpos is not None:
-                target = tuple(kpos); source = "trajectory_killer"
-            elif fb == "victim_only" and vpos is not None:
-                target = tuple(vpos); source = "trajectory_victim"
-            elif fb == "raise":
-                raise ReplayFilmError(
-                    f"{shot.get('shot_id')}: 軌道が片方しか取れず、"
-                    "AI指定のtarget_focus_fallback=raiseのため停止します")
-            else:
+            order = fb if isinstance(fb, list) else [fb]
+            for choice in order:
+                if choice == "killer_only" and kpos is not None:
+                    target = tuple(kpos)
+                    source = "trajectory_killer"
+                    break
+                if choice == "victim_only" and vpos is not None:
+                    target = tuple(vpos)
+                    source = "trajectory_victim"
+                    break
+                if choice == "raise":
+                    raise ReplayFilmError(
+                        f"{shot.get('shot_id')}: 軌道が片方しか取れず、"
+                        "AI指定のtarget_focus_fallback=raiseのため停止します")
+            if target is None:
                 raise ReplayFilmError(
                     f"{shot.get('shot_id')}: 軌道が片方しか取れず、"
                     "AIのtarget_focus_fallbackが無い/不正/取得側と"

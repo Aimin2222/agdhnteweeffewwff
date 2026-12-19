@@ -291,7 +291,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 13  # fix116: bands/height_transition/capture_passes/technique catalog
+CACHE_VERSION = 14  # fix117: target_focus_fallback judgment material in prompt
 
 
 def _cache_key(shot_plan):
@@ -313,6 +313,20 @@ def _cache_key(shot_plan):
 
 
 VALID_TARGET_FOCUS_FALLBACKS = ("killer_only", "victim_only", "raise")
+
+
+def _valid_target_focus_fallback(fb):
+    """Single value or AI-ordered priority list (fix117).
+
+    A list lets the AI rank e.g. ["killer_only", "victim_only",
+    "raise"] so a one-sided trajectory follows the AI's own order
+    instead of stopping on a mismatch; the program only executes
+    the order.  Single strings stay valid (backward compatible)."""
+    if isinstance(fb, str):
+        return fb in VALID_TARGET_FOCUS_FALLBACKS
+    return (isinstance(fb, list) and len(fb) > 0
+            and all(v in VALID_TARGET_FOCUS_FALLBACKS for v in fb)
+            and len(set(fb)) == len(fb))
 
 
 def _valid_preset_names():
@@ -376,8 +390,8 @@ def missing_required_ai_fields(result, n_shots=None):
                 and max(0.0, float(tf["killer"]))
                 + max(0.0, float(tf["victim"])) > 0):
             missing.append(f"shot-{i + 1:03d}:target_focus")
-        if ai.get("target_focus_fallback") not in \
-                VALID_TARGET_FOCUS_FALLBACKS:
+        if not _valid_target_focus_fallback(
+                ai.get("target_focus_fallback")):
             missing.append(
                 f"shot-{i + 1:03d}:target_focus_fallback")
         preset = ai.get("camera_preset")
@@ -821,6 +835,16 @@ def _build_prompt(shot_plan):
         "killer 0.6-0.8、被害者の倒れる瞬間が主役ならvictimを上げる",
         "- target_focus_fallback: 軌道が片方しか取れない場合の代替を"
         "あなたが決める（killer_only/victim_only/raise）。"
+        "判断材料: killer_onlyは主人公軌道だけでキル地点を決める"
+        "（主人公が映りキル瞬間も通常は画面内）、victim_onlyは"
+        "被害者軌道だけ（倒れる瞬間は確実に映るが主人公が外れる"
+        "ことがある）、raiseはモンタージュ全体が停止して動画が"
+        "1本もできない。片方軌道でも演出として成立するなら"
+        "killer_only/victim_onlyを選び、raiseは2人構図でなければ"
+        "意味がないショットだけにすること。優先順位リストでも"
+        "指定できる（例: [\"killer_only\",\"victim_only\",\"raise\"]"
+        "は主人公軌道が取れればそれ、無ければ被害者軌道、"
+        "どちらも無ければ停止）。"
         "target_focusとtarget_focus_fallbackは必須。欠けると撮影停止",
         "- HUDはプログラム側で必ず消すので考慮不要。安全範囲外の"
         "カメラ値はプログラム側でクランプされる",
@@ -1140,7 +1164,7 @@ def _validate_and_apply(shot_plan, ai_result):
                     "victim": round(vw / (kw + vw), 3)}
                 applied += 1
         fb = ai.get("target_focus_fallback")
-        if fb in ("killer_only", "victim_only", "raise"):
+        if _valid_target_focus_fallback(fb):
             shot["ai_target_focus_fallback"] = fb
             applied += 1
         ps = ai.get("punch_strength")
@@ -2231,6 +2255,17 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "post_kill=余韻）。skillshot_colorはスキル色に合わせ"
         "全ショット同じ色にしない",
         "- openingはmedium基本、finaleはhot必須。全ショットquiet禁止",
+        # fix117: this per-shot prompt had no fallback guidance at
+        # all, so the AI picked raise 9/13 (montage_13) and one
+        # transient trajectory timeout killed montage_14.
+        "- target_focus_fallback: 軌道が片方しか取れない場合の代替。"
+        "killer_only=主人公軌道だけでキル地点を決める（キル瞬間も"
+        "通常は画面内）、victim_only=被害者軌道だけ（倒れる瞬間は"
+        "確実だが主人公が外れることがある）、raise=モンタージュ"
+        "全体が停止し動画ができない。優先順位リストでも指定できる"
+        "（例: [\"killer_only\",\"victim_only\",\"raise\"]）。"
+        "片方軌道でも成立するならリストで順位を付け、raise単独は"
+        "2人構図でなければ意味がないショットだけにすること",
     ]
     return "\n".join(l for l in lines if l)
 
