@@ -42,6 +42,30 @@ EXPORT_SCHEMA = "AC_MONTAGE_EVENT_EXPORT_V1"
 DUPLICATE_KILL_WINDOW = 1.5
 DEFAULT_SCAN_SPEED = 8.0
 
+# fix125: skill-cast timing (checked 2026-12-20). No
+# SKILL_CAST-like event was observed in any checked source:
+# code (montage_studio/*.py + tests/*.py) 0 hits for
+# SKILL_CAST/SkillCast/skill_cast/CAST; E:\lol scan caches
+# 4 files / 227 events, all normalized kills only with no
+# EventName field (_save_scan_file stores kills only, so the
+# caches can neither prove nor disprove cast events); dor.gg
+# TotalEvents.json 5 non-empty files / 474 events / 15
+# distinct EventName values, none cast/ability/level-up;
+# logs 2 app logs + 9 montage log/txt, 0 hits. The existing
+# "skills" handling (SKILL_LEVEL_UP / ABILITY substrings,
+# also unobserved above) is unchanged. So the parser below
+# is defensive only: IF a future raw eventdata contains a
+# cast-like name it is parsed, but its existence is NOT
+# asserted. Until one is observed, callers get the
+# kill-minus-1.5s approximation, always labelled
+# source="approx_kill_minus_1.5s" so it is never passed
+# off as a measured cast time.
+SKILL_CAST_APPROX_LEAD_S = 1.5
+# A cast older than this before the kill is treated as an
+# unrelated earlier trade/poke, not this kill's cast.
+# Heuristic, unverified against real cast events (none seen).
+SKILL_CAST_EVENT_WINDOW_S = 4.0
+
 
 class ReplayApiError(Exception):
     """Replay API 通信エラー。connection=True は接続自体が失敗した場合。"""
@@ -238,6 +262,131 @@ def _normalize_raw_events(raw_events, length=None):
     skills.sort()
     objectives.sort(key=lambda o: o["time"])
     return {"kills": kills, "skills": skills, "objectives": objectives}
+
+
+def _is_skill_cast_event_name(name):
+    """True only for a cast-like name (CAST + SKILL/ABILITY/
+    SPELL). SKILL_LEVEL_UP is deliberately excluded: levelling
+    a skill is not casting it, and the old "skills" path
+    already handles that name separately."""
+    if not isinstance(name, str) or not name:
+        return False
+    upper = name.upper()
+    return "CAST" in upper and any(
+        tok in upper for tok in ("SKILL", "ABILITY", "SPELL"))
+
+
+def parse_skill_cast_events(raw_events, length=None):
+    """Parse cast-like rows from raw eventdata / dor
+    TotalEvents-shaped dicts. Returns a time-sorted list of
+    {"event_id", "time", "event_name", "actor"} dicts,
+    deduped by EventID when present. "actor" is KillerName
+    when that field is a non-empty string, else None (the
+    actor field of a cast event is unobserved, so no other
+    field name is guessed). Invalid rows are skipped, in
+    line with _normalize_raw_events."""
+    if length is not None and (not _is_finite_number(length)
+                                or float(length) <= 0):
+        return []
+    casts = []
+    seen = set()
+    for raw in raw_events or []:
+        if not isinstance(raw, dict):
+            continue
+        name = raw.get("EventName") or raw.get("type")
+        if not _is_skill_cast_event_name(name):
+            continue
+        t = raw.get("EventTime", raw.get("time"))
+        if not _is_finite_number(t) or float(t) < 0:
+            continue
+        t = float(t)
+        if length is not None and t > float(length) + 1.0:
+            continue
+        eid = raw.get("EventID", raw.get("event_id"))
+        if eid is not None and not (_is_int(eid) and eid >= 0):
+            continue
+        actor = raw.get("KillerName")
+        actor = actor.strip() if isinstance(actor, str) \
+            and actor.strip() else None
+        key = ("id", eid) if eid is not None \
+            else ("row", name, t, actor)
+        if key in seen:
+            continue
+        seen.add(key)
+        casts.append({"event_id": eid, "time": t,
+                      "event_name": name, "actor": actor})
+    casts.sort(key=lambda c: c["time"])
+    return casts
+
+
+def approx_skill_cast_time(kill_time,
+                           lead_s=SKILL_CAST_APPROX_LEAD_S):
+    """kill_time - lead_s, clamped at 0.
+
+    Basis for the default 1.5s: with no cast event available
+    (see the fix125 note at SKILL_CAST_APPROX_LEAD_S), the
+    cast that produced a kill must precede it by cast
+    animation plus projectile travel; 1.5s is the directed
+    heuristic covering that span while staying inside the
+    pre-kill lead-in. It is NOT measured from real cast
+    events (none observed) and must stay labelled as an
+    approximation by callers."""
+    if not _is_finite_number(kill_time) or float(kill_time) < 0:
+        raise ValueError(f"invalid kill_time: {kill_time!r}")
+    if not _is_finite_number(lead_s) or float(lead_s) < 0:
+        raise ValueError(f"invalid lead_s: {lead_s!r}")
+    return max(0.0, float(kill_time) - float(lead_s))
+
+
+def skill_cast_time_for_kill(kill_time, raw_events=None, *,
+                             skill_casts=None, killer_name=None,
+                             lead_s=SKILL_CAST_APPROX_LEAD_S,
+                             window_s=SKILL_CAST_EVENT_WINDOW_S):
+    """Skill-cast time for one kill.
+
+    Returns {"time", "source", "lead_s", "event_name",
+    "actor", "event_id"}. source="event" only when a parsed
+    cast event lies within [kill_time-window_s, kill_time]
+    (latest such cast wins; a cast after the kill cannot
+    have caused it; a known actor different from killer_name
+    is skipped, an unknown actor is accepted on time alone).
+    Otherwise source="approx_kill_minus_<lead>s" and time is
+    approx_skill_cast_time(kill_time, lead_s). Pass either
+    raw_events (parsed here) or pre-parsed skill_casts."""
+    approx = approx_skill_cast_time(kill_time, lead_s)
+    if not _is_finite_number(window_s) or float(window_s) < 0:
+        raise ValueError(f"invalid window_s: {window_s!r}")
+    kill_time = float(kill_time)
+    window_s = float(window_s)
+    casts = list(skill_casts) if skill_casts is not None \
+        else parse_skill_cast_events(raw_events)
+    best = None
+    for cast in casts:
+        if not isinstance(cast, dict):
+            continue
+        t = cast.get("time")
+        if not _is_finite_number(t):
+            continue
+        t = float(t)
+        if t > kill_time or kill_time - t > window_s:
+            continue
+        actor = cast.get("actor")
+        if killer_name and isinstance(actor, str) and actor \
+                and actor.strip().casefold() \
+                != str(killer_name).strip().casefold():
+            continue
+        if best is None or t > best["time"]:
+            best = {"time": t, "source": "event",
+                    "lead_s": kill_time - t,
+                    "event_name": cast.get("event_name"),
+                    "actor": actor,
+                    "event_id": cast.get("event_id")}
+    if best is not None:
+        return best
+    return {"time": approx,
+            "source": f"approx_kill_minus_{float(lead_s):g}s",
+            "lead_s": kill_time - approx,
+            "event_name": None, "actor": None, "event_id": None}
 
 
 def saved_scan_path(replay_path):

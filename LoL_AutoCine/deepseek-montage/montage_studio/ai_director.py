@@ -25,6 +25,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -652,6 +653,381 @@ def missing_required_ai_fields(result, n_shots=None):
     return missing
 
 
+# fix125: bias / energy / kill-order-reason / speed gates.
+# Existing diversity_problems() keeps its fix116 contract
+# (its varied-plan test rows share techniques/effect/colour);
+# the stricter system gates below are a separate function that
+# the per-shot retry path and the assembled-plan log both use,
+# so old and new checks coexist and neither is dead code.
+VALID_KILL_ROLES = ("intro", "build", "drop", "climax", "outro")
+DIVERSITY_LIMITS = {
+    "unique_systems_min": 4,
+    "system_consecutive_max": 2,
+    "light_ratio_max": 0.5,
+    "cam_orbit_sweep_ratio_max": 0.3,
+    "technique_id_ratio_max": 0.5,
+}
+
+# fix125 prompt shortening: per-shot calls are stateless, so the
+# full janetto doc + catalog (4415 chars of a ~9045-char shot
+# prompt) cannot simply be dropped on later shots.  The compact
+# forms keep every numeric rule and every technique id (the
+# catalog is generated from TECHNIQUE_SYSTEMS so no id can be
+# lost) and drop only repeated explanation.  Full forms stay in
+# the Phase-1 global / legacy master prompts.
+JANETTO_STYLE_DOC_COMPACT = """\
+# 参考スタイル: じゃねっとさん実測+lolnam撮影。派手な盛りでなく引いたワイドで
+# 位置関係を読ませ、スキル/キルの山場だけ寄るか色を転ばせ、すぐ引く。
+- 占有率(画面高比): ワイド4-8%(5-7割)/追走8-15%/スキル・キル寄り15-25%
+  (通常ピーク10-22%)/ヒーロー25-50%は1本1回。主人公だけのアップ禁止、2人と戦闘が読める画。
+- 俯角: ワイド50-65/ミディアム40-55/寄り25-40度。寄る=俯角を下げ、引く=上げる。
+  基準56度前後、山場20度級。FOV40固定、寄り引きはカメラ位置移動。
+- カット: 1戦闘ワンカット志向、場所・局面が変わる時だけ(16-55秒で0-2回)。
+  音ハメのカット/キルはビート・ダウンビート、戦闘を細切れにしない。
+- 動き: 常時緩く動く。回り込み中央値2.1度/秒、上限2.5度/秒・一方向、逆回転なし。
+  山場の寄り+20-35%/秒を1-2.5秒、引き-20--47%/秒。寄った後は引いて結果を見せる。
+- 山場: 寄りゼロ+放射ブラー/発光1発も主流。強調順 寄り>スキルVFX発光>周辺ブラー>白フラッシュ。
+  全面色転びは1ショット1支配色相。色は地面を低彩度に沈め川/空ティールとスキル光だけ高彩度。
+  黒を持ち上げ白霧で奥行き。紫一色は色転びの山場だけ。
+- 終わり: 決め画保持2-4秒/引きの余韻/霧・ブラーフェード0.5-1.5秒。ブツ切り禁止。
+  フィナーレはスロー+俯瞰+暖色。HUDなし、HPバーのみ、キル文字なし。
+- スピードランプ: 移動1.20-1.35x→キル0.55-0.65x→余韻1.0x(0.50未満の極端スロー禁止)。
+- 構成の型: 俯瞰導入→スキル/Rで急接近→ローアングル+スロー→俯瞰復帰→ドロップで急ズーム
+  →シェイク/回転ブラー近接→終盤ズーム引き+フラッシュ。音ハメは山場だけ強く連打しない。
+- 開始の型: 俯瞰遠距離ワンカット→緩やかに寄る→スキルで急push-in+ブラー→強拍カットで
+  ローアングル近接+強いスロー→着弾で俯瞰復帰+フラッシュ。
+- 却下済み: キル文字、フィルムグレイン、between()点滅、定数CA、過剰shake、mpdecimate、
+  チーズSFX、スマートカット、暗いビネット。
+"""
+
+
+def _compact_technique_catalog():
+    groups = {}
+    for _tid, _sys in TECHNIQUE_SYSTEMS.items():
+        groups.setdefault(_sys, []).append(_tid)
+    lines = [
+        "# 実行可能な技術カタログ(Premiere Pro/After Effects/"
+        "DaVinci Resolve/FCP/Blender/lolnam/映画/MV技法の実行可能"
+        "なものだけ。全部あなたが選ぶ。プログラムは勝手に付けない)",
+        "# 3段階で選ぶ: (1)系統を2-3個 (2)場面に合う候補 "
+        "(3)techniquesにidを2-4個。同じ系統ばかり・lightばかりは"
+        "単調で禁止に近い。cam_orbit_sweepは全体の3割まで。",
+        "[場面別] intro/outro=camera+color+audio "
+        "build=camera+transition+light "
+        "drop/climax=light+temporal+spatial+color "
+        "skillshot=lens+light+temporal "
+        "finale=camera+color+transition multi_kill=camera+spatial",
+    ]
+    for _sys in ("camera", "lens", "temporal", "color", "light",
+                 "spatial", "transition", "audio"):
+        lines.append(f"[{_sys}] " + ",".join(groups.get(_sys, [])))
+    lines += [
+        # kill_effect / skillshot_* vocabularies are already in
+        # the output format below; repeating them here was the
+        # duplication fix125 removes.
+        "[整合] 山場=close+低pitch+kill_effect強+emphasis高+"
+        "deepスロー。静か=far+high+effect控えめ。明るくなる系"
+        "(flash/bloom/light_streak)ばかり・全部盛り・全部同じは"
+        "単調。techniquesと詳細フィールドを整合させること",
+        "[実行不可・選択肢に無い] フィルムグレイン,ブロックノイズ,"
+        "キル文字,ダサいSFX,レンズフレア,スピン遷移,EQ/リバーブ",
+    ]
+    return "\n".join(lines)
+
+
+TECHNIQUE_CATALOG_COMPACT = _compact_technique_catalog()
+
+
+def pearson_corr(pairs):
+    """Pearson r for [(x, y), ...]; None when undefined."""
+    pts = [(float(a), float(b)) for a, b in (pairs or [])
+           if _is_number(a) and _is_number(b)]
+    if len(pts) < 3:
+        return None
+    mx = sum(a for a, _ in pts) / len(pts)
+    my = sum(b for _, b in pts) / len(pts)
+    den = (sum((a - mx) ** 2 for a, _ in pts)
+           * sum((b - my) ** 2 for _, b in pts)) ** 0.5
+    if not den:
+        return None
+    return round(sum((a - mx) * (b - my) for a, b in pts) / den, 3)
+
+
+def _shot_intensity(row):
+    tier = {"quiet": 0.0, "medium": 0.25, "hot": 0.5}.get(
+        row.get("tier"), 0.25)
+    return ((1.35 - _finite(row.get("camera_distance_mult"), 1.1))
+            + _finite(row.get("skillshot_emphasis"), 0.0) + tier)
+
+
+def energy_alignment_problems(shots, contexts):
+    """fix125: measured section/energy vs the AI's staging.
+
+    climax/drop staged quiet (or emphasis < 0.4), a quiet/intro
+    shot staged hot+max emphasis, a non-hot finale, and a
+    negative energy-vs-intensity correlation are named retry
+    targets.  The program never restages a shot itself."""
+    rows = [r for r in (shots or []) if isinstance(r, dict)]
+    ctxs = [c if isinstance(c, dict) else {}
+            for c in (contexts or [])]
+    problems = []
+    for i, row in enumerate(rows):
+        ctx = ctxs[i] if i < len(ctxs) else {}
+        key = ctx.get("section_key")
+        emph = _finite(row.get("skillshot_emphasis"), 0.0)
+        if key in ("climax", "drop") and (
+                row.get("tier") == "quiet" or emph < 0.4):
+            problems.append(
+                f"shot-{i + 1:03d}:energy_{key}_low"
+                f"(tier={row.get('tier')},emph={emph:.2f})")
+        elif key == "high" and row.get("tier") == "quiet":
+            problems.append(
+                f"shot-{i + 1:03d}:energy_high_quiet")
+        elif key in ("quiet", "intro") and (
+                row.get("tier") == "hot" and emph > 0.85):
+            problems.append(
+                f"shot-{i + 1:03d}:energy_{key}_overheated"
+                f"(emph={emph:.2f})")
+        elif key == "outro" and row.get("tier") != "hot":
+            problems.append(
+                f"shot-{i + 1:03d}:finale_not_hot"
+                f"(tier={row.get('tier')})")
+    pairs = [(c.get("energy_at", c.get("energy")),
+              _shot_intensity(r))
+             for r, c in zip(rows, ctxs)]
+    energies = [a for a, _ in pairs if _is_number(a)]
+    if len(energies) >= 4 and max(energies) - min(energies) > 0.1:
+        corr = pearson_corr(pairs)
+        if corr is not None and corr < 0:
+            problems.append(
+                f"energy_intensity_corr_negative({corr})")
+    return problems
+
+
+def kill_order_reason_problems(result, n_shots):
+    """fix125: every kill in kill_order needs an AI-stated role
+    (intro/build/drop/climax/outro) and reason, aligned with
+    kill_order.  First=intro, last=outro, >=4 kills need a
+    climax somewhere.  Program never invents a role/reason."""
+    if not isinstance(result, dict):
+        return ["kill_order_reasons"]
+    rows = result.get("kill_order_reasons")
+    if not isinstance(rows, list) or len(rows) < n_shots:
+        got = len(rows) if isinstance(rows, list) else 0
+        return [f"kill_order_reasons[{got}<{n_shots}]"]
+    order = result.get("kill_order")
+    order = order if isinstance(order, list) else []
+    problems = []
+    roles = []
+    for i, row in enumerate(rows[:n_shots]):
+        if not isinstance(row, dict):
+            problems.append(f"kill_order_reasons[{i}]")
+            roles.append(None)
+            continue
+        roles.append(row.get("role"))
+        if row.get("role") not in VALID_KILL_ROLES:
+            problems.append(f"kill_order_reasons[{i}].role")
+        reason = row.get("reason")
+        if not (isinstance(reason, str)
+                and len(reason.strip()) >= 2):
+            problems.append(f"kill_order_reasons[{i}].reason")
+        ki = row.get("kill_index")
+        if ki is not None and i < len(order) and (
+                isinstance(ki, bool)
+                or not isinstance(ki, (int, float))
+                or int(ki) != int(order[i])):
+            problems.append(
+                f"kill_order_reasons[{i}].kill_index")
+    if n_shots >= 2 and roles and roles[0] in VALID_KILL_ROLES \
+            and roles[0] != "intro":
+        problems.append("kill_order_reasons[0].role!=intro")
+    if n_shots >= 2 and roles and roles[-1] in VALID_KILL_ROLES \
+            and roles[-1] != "outro":
+        problems.append("kill_order_reasons[-1].role!=outro")
+    if n_shots >= 4 and "climax" not in roles:
+        problems.append("kill_order_reasons:no_climax")
+    return problems
+
+
+def _normalized_kill_order_reasons(result, order):
+    rows = (result.get("kill_order_reasons")
+            if isinstance(result, dict) else None)
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for i, idx in enumerate(order or []):
+        row = rows[i] if i < len(rows) else None
+        if isinstance(row, dict):
+            out.append({
+                "kill_index": int(idx),
+                "role": row.get("role"),
+                "reason": str(row.get("reason") or "")[:200],
+            })
+    return out
+
+
+def diversity_metrics(shots):
+    """fix125 measured bias numbers (log + gates share these)."""
+    rows = [r for r in (shots or []) if isinstance(r, dict)]
+    tech_rows = [[t for t in (r.get("techniques") or [])
+                  if t in TECHNIQUE_SYSTEMS] for r in rows]
+    systems = [TECHNIQUE_SYSTEMS[t] for row in tech_rows
+               for t in row]
+    consecutive = {}
+    for sys_name in set(systems):
+        run = best = 0
+        for row in tech_rows:
+            if sys_name in {TECHNIQUE_SYSTEMS[t] for t in row}:
+                run += 1
+                best = max(best, run)
+            else:
+                run = 0
+        consecutive[sys_name] = best
+    ke = [KILL_EFFECT_SYSTEMS.get(r.get("kill_effect"))
+          for r in rows]
+    ke = [v for v in ke if v and v != "none"]
+    fasts = [_finite(r.get("speed_ramp_fast"), 1.0) for r in rows
+             if _is_number(r.get("speed_ramp_fast"))]
+    slows = [_finite(r.get("speed_ramp_slow"), 1.0) for r in rows
+             if _is_number(r.get("speed_ramp_slow"))]
+    return {
+        "shots": len(rows),
+        "unique_systems": len(set(systems)),
+        "system_consecutive_max": max(consecutive.values(),
+                                      default=0),
+        "system_consecutive": consecutive,
+        "light_ratio": (round(ke.count("light") / len(ke), 3)
+                        if ke else None),
+        "cam_orbit_sweep_ratio": (
+            round(sum(1 for row in tech_rows
+                      if "cam_orbit_sweep" in row)
+                  / len(rows), 3) if rows else None),
+        "kill_effect_unique": len(
+            {r.get("kill_effect") for r in rows
+             if r.get("kill_effect")}),
+        "skillshot_color_unique": len(
+            {r.get("skillshot_color") for r in rows
+             if r.get("skillshot_color")}),
+        "speed_fast_range": (round(max(fasts) - min(fasts), 3)
+                             if fasts else None),
+        "speed_slow_range": (round(max(slows) - min(slows), 3)
+                             if slows else None),
+    }
+
+
+def system_diversity_problems(shots):
+    """fix125 stricter bias gates (retry targets, never a
+    program rewrite): unique_systems>=4,
+    system_consecutive_max<=2, light_ratio<=0.5,
+    cam_orbit_sweep_ratio<=0.3, no technique id on >50% of
+    shots, kill_effect>=3 kinds / colour>=2 kinds, and real
+    speed variation (all-fast within 1.0+-0.1 with range<=0.05,
+    or an unvarying slow ramp, is flat).  <4 shots exempt."""
+    rows = [r for r in (shots or []) if isinstance(r, dict)]
+    if len(rows) < 4:
+        return []
+    m = diversity_metrics(rows)
+    problems = []
+    if m["unique_systems"] and m["unique_systems"] < 4:
+        problems.append(
+            f"unique_systems<4({m['unique_systems']})")
+    for sys_name, run in sorted(
+            m["system_consecutive"].items()):
+        if run > DIVERSITY_LIMITS["system_consecutive_max"]:
+            problems.append(
+                f"system_consecutive_max>2:{sys_name}({run})")
+    if m["light_ratio"] is not None \
+            and m["light_ratio"] > DIVERSITY_LIMITS[
+                "light_ratio_max"]:
+        problems.append(f"light_ratio>0.5({m['light_ratio']:.2f})")
+    if m["cam_orbit_sweep_ratio"] is not None \
+            and m["cam_orbit_sweep_ratio"] > DIVERSITY_LIMITS[
+                "cam_orbit_sweep_ratio_max"]:
+        problems.append(
+            "cam_orbit_sweep_ratio>0.3"
+            f"({m['cam_orbit_sweep_ratio']:.2f})")
+    counts = {}
+    for r in rows:
+        for tid in {t for t in (r.get("techniques") or [])
+                    if t in TECHNIQUE_SYSTEMS}:
+            counts[tid] = counts.get(tid, 0) + 1
+    for tid, cnt in sorted(counts.items()):
+        if cnt / len(rows) > DIVERSITY_LIMITS[
+                "technique_id_ratio_max"]:
+            problems.append(
+                f"technique_id_dominant:{tid}"
+                f"({cnt}/{len(rows)})")
+    if len(rows) >= 6 and m["kill_effect_unique"] < 3:
+        problems.append(
+            f"kill_effect_unique<3({m['kill_effect_unique']})")
+    if len(rows) >= 6 and m["skillshot_color_unique"] < 2:
+        problems.append(
+            "skillshot_color_unique<2"
+            f"({m['skillshot_color_unique']})")
+    fasts = [_finite(r.get("speed_ramp_fast"), 1.0) for r in rows
+             if _is_number(r.get("speed_ramp_fast"))]
+    if len(fasts) == len(rows) and fasts \
+            and all(0.9 <= v <= 1.1 for v in fasts) \
+            and max(fasts) - min(fasts) <= 0.05:
+        problems.append(
+            "speed_fast_variation_low"
+            f"(range={max(fasts) - min(fasts):.2f},"
+            f"all within 1.0+-0.1)")
+    slows = [_finite(r.get("speed_ramp_slow"), 1.0) for r in rows
+             if _is_number(r.get("speed_ramp_slow"))]
+    if len(slows) == len(rows) and slows \
+            and max(slows) - min(slows) <= 0.05:
+        problems.append(
+            "speed_slow_variation_low"
+            f"(range={max(slows) - min(slows):.2f})")
+    return problems
+
+
+def prompt_stats(prompt):
+    """fix125: prompt size for the [AI-PROMPT] timing log."""
+    text = prompt or ""
+    return {"chars": len(text),
+            "lines": text.count("\n") + 1 if text else 0}
+
+
+def music_change_verification_steps():
+    """fix125 manual verification when the song changes.
+
+    1. Fix one replay + kill set; prepare two songs whose BPM,
+       energy curve and climax position clearly differ.
+    2. For each song, build_global_prompt + build_shot_prompt
+       for every shot (no Ollama needed): confirm section_key,
+       energy_at, energy_trend and climax_distance_beats in
+       each per-shot prompt differ between the songs and track
+       the new climax (sign flips around it).
+    3. Run the full AI plan per song (cache cleared / different
+       music): kill_order_reasons roles must move with the
+       climax (climax role on the kill nearest the new climax),
+       not copy the other song's roles.
+    4. Check the log: [AI-PROMPT] chars/elapsed per phase,
+       [DIVERSITY] metrics (unique_systems>=4,
+       system_consecutive_max<=2, light_ratio<=0.5,
+       cam_orbit_sweep_ratio<=0.3), [ENERGY-ARC]
+       corr(energy,intensity) >= 0, speed_fast/slow ranges
+       > 0.05.  Any shortfall must appear as a named retry or
+       WARN, never a silent program rewrite.
+    5. Watch both videos: climax shot is hot/close/emphasis
+       high, quiet/intro shots are wide/calm, finale is hot;
+       camera offset stays 8.3ms (unchanged by fix125)."""
+    return [
+        "same kills, two songs with different BPM/energy/climax",
+        "per-shot prompts: section_key/energy_at/energy_trend/"
+        "climax_distance_beats differ and track the new climax",
+        "kill_order_reasons climax role moves to the kill "
+        "nearest the new climax",
+        "log: [AI-PROMPT] chars+elapsed, [DIVERSITY] metrics "
+        "within limits, corr(energy,intensity)>=0, speed "
+        "ranges>0.05, shortfalls named retry/WARN",
+        "watch: climax hot/close, quiet wide/calm, finale hot; "
+        "camera offset still 8.3ms",
+    ]
+
+
 def diversity_problems(shots):
     """fix116 diversity gates over the assembled AI plan.
 
@@ -759,6 +1135,12 @@ def missing_master_fields(result, n_shots):
                 missing.append(f"edit_plan[{i}].transition_in")
             if row.get("source") not in VALID_SOURCES:
                 missing.append(f"edit_plan[{i}].source")
+    # fix125: kill_order alone is not enough; every kill needs
+    # the AI's role+reason.  A 1-kill plan has no intro/outro
+    # structure to state, so it is exempt here (the strict
+    # checker kill_order_reason_problems still validates it).
+    if n_shots >= 2:
+        missing += kill_order_reason_problems(result, n_shots)
     # fix116: AI allocates the total capture-pass budget first.
     _budget = result.get("total_pass_budget")
     if not (_is_number(_budget)
@@ -798,6 +1180,8 @@ def _correction_prompt(prompt, missing):
         "music_interpretation, "
         "edit_plan and output_plan when the format asks for them. "
         "Never use the same camera_preset three shots in a row. "
+        "Techniques must be catalog ids: "
+        + "/".join(sorted(VALID_TECHNIQUES)) + ". "
         "Do not omit any shot.")
 
 
@@ -1853,6 +2237,9 @@ def build_master_prompt(analysis, kills, cfg):
         '  "music_start": <開始秒>,',
         '  "music_duration": <区間秒>,',
         '  "kill_order": [<キル候補の番号>, ...],',
+        '  "kill_order_reasons": [{"kill_index": <kill_orderと'
+        '同じ順の番号>, "role": "intro|build|drop|climax|outro",'
+        ' "reason": "その位置に置く理由"}],',
         '  "music_interpretation": {"structure": "構成の解釈",'
         ' "climax_time": <秒>, "drop_time": <秒>,'
         ' "energy_arc": "エネルギーの弧", "reason": "理由"},',
@@ -2026,6 +2413,8 @@ def validate_master_plan(result, analysis, kills, cfg):
         "music_start": round(start, 3),
         "music_duration": round(duration, 3),
         "kill_order": order,
+        "kill_order_reasons": _normalized_kill_order_reasons(
+            result, order),
         "shots": shots,
         "mood": mood[:64] if isinstance(mood, str) else None,
         "reason": str(result.get("reason") or "")[:300],
@@ -2086,6 +2475,11 @@ def build_global_prompt(analysis, kills, cfg):
         f"0〜{max(0, n - 1)}の番号で重複なく並べること。"
         "1件でも落とすと訂正再質問の後、作成停止になる。"
         "順番はあなたの演出判断（最後がフィナーレ、一番強いキル）",
+        "- kill_order_reasons: kill_orderと同じ個数・同じ順で、"
+        "各キルのrole（intro/build/drop/climax/outro）とreasonを"
+        "必ず書くこと。最初はintro、最後はoutro、4件以上なら"
+        "climaxを1件以上置くこと。理由なし・roleなしは訂正再質問"
+        "の後、作成停止になる",
         f"- 音楽全長{total:.1f}秒、BPM"
         f"{_finite(analysis.get('bpm'), 120.0):.0f}。"
         f"使う区間は{lo:.0f}〜{hi:.0f}秒で決めること",
@@ -2128,6 +2522,9 @@ def build_global_prompt(analysis, kills, cfg):
         '  "music_start": <開始秒>,',
         '  "music_duration": <区間秒>,',
         f'  "kill_order": [<0〜{max(0, n - 1)}の全番号を演出順に>],',
+        f'  "kill_order_reasons": [{{"kill_index": <kill_orderと'
+        f'同じ順の番号>, "role": "intro|build|drop|climax|outro",'
+        f' "reason": "その位置に置く理由"}} x{n}件],',
         '  "music_interpretation": {"structure": "構成の解釈",'
         ' "climax_time": <秒>, "drop_time": <秒>,'
         ' "energy_arc": "エネルギーの弧", "reason": "理由"},',
@@ -2212,24 +2609,26 @@ def shot_music_context(analysis, global_plan, index, n):
     # Section label is a measurement summary (position + energy +
     # AI's own climax/drop marks from Phase 1); how to stage it
     # stays the AI's decision in Phase 2.
+    # fix125: section_key is the machine-readable twin of the
+    # Japanese label (energy gate + prompt token + log).
     if index == 0:
-        section = "intro（導入）"
+        section, section_key = "intro（導入）", "intro"
     elif index == n - 1:
-        section = "finale（終盤・余韻）"
+        section, section_key = "finale（終盤・余韻）", "outro"
     elif _is_number(climax) and abs(kill_abs - climax) <= dur:
-        section = "climax（山場）"
+        section, section_key = "climax（山場）", "climax"
     elif _is_number(drop) and abs(kill_abs - drop) <= dur:
-        section = "drop（ドロップ）"
+        section, section_key = "drop（ドロップ）", "drop"
     elif energy is not None and energy >= 0.70:
-        section = "high（高エネルギー）"
+        section, section_key = "high（高エネルギー）", "high"
     elif energy is not None and energy <= 0.35:
-        section = "quiet（静かな区間）"
+        section, section_key = "quiet（静かな区間）", "quiet"
     elif trend is not None and trend >= 0.08:
-        section = "build（盛り上がり中）"
+        section, section_key = "build（盛り上がり中）", "build"
     elif trend is not None and trend <= -0.08:
-        section = "afterglow（山場の後）"
+        section, section_key = "afterglow（山場の後）", "afterglow"
     else:
-        section = "mid（中盤）"
+        section, section_key = "mid（中盤）", "mid"
     downbeats = [float(d) for d in (analysis.get("downbeats") or [])
                  if _is_number(d)]
     in_shot = [round(d - abs_start, 2) for d in downbeats
@@ -2245,8 +2644,25 @@ def shot_music_context(analysis, global_plan, index, n):
         _med = round(_sorted[len(_sorted) // 2], 3)
     _climax_dist = (round(climax - kill_abs, 2)
                     if _is_number(climax) else None)
+    # fix125: climax distance also in beats (BPM is measured;
+    # fall back to the median downbeat interval / 4).
+    _bpm = _finite(analysis.get("bpm"), 0.0)
+    _beat_s = 60.0 / _bpm if _bpm > 0 else None
+    if _beat_s is None and len(downbeats) >= 2:
+        _diffs = sorted(b - a for a, b in
+                        zip(downbeats, downbeats[1:]) if b > a)
+        if _diffs:
+            _beat_s = _diffs[len(_diffs) // 2] / 4.0
+    _climax_beats = (round(_climax_dist / _beat_s, 2)
+                     if _climax_dist is not None and _beat_s
+                     else None)
     return {
         "rel_position": rel, "section": section,
+        "section_key": section_key,
+        # fix125 explicit names the per-shot prompt carries.
+        "energy_at": energy,
+        "climax_distance_beats": _climax_beats,
+        "bpm": round(_bpm, 1) if _bpm > 0 else None,
         "energy_median": _med,
         "energy_vs_median": (round(energy - _med, 3)
                              if energy is not None
@@ -2311,7 +2727,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
             "finale（最後。一番強いキル、hot必須、余韻長め）"
             if index == n - 1 else "中盤")
     lines = [
-        JANETTO_STYLE_DOC, "",
+        # fix125: compact forms (all rules/ids kept, repeated
+        # explanation dropped); full forms stay in Phase 1.
+        JANETTO_STYLE_DOC_COMPACT, "",
         "あなたはLoLモンタージュの演出家です。全演出をあなたが"
         "決め、プログラムは撮影・補間・安全クランプだけ行います。",
         f"# 対象: 全{n}ショット中 {index + 1}番目（{role}）",
@@ -2330,7 +2748,14 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         f"キルの最寄りダウンビート差={ctx['kill_downbeat_delta_s']}秒、"
         f"中央値比エネルギー={ctx['energy_vs_median']}、"
         f"山場まで={ctx['climax_distance_s']}秒、"
-        f"残り{ctx['remaining_shots']}ショット",
+        f"残り{ctx['remaining_shots']}ショット "
+        f"[section_key={ctx['section_key']} "
+        f"energy_at={ctx['energy_at']} "
+        f"energy_trend={ctx['energy_trend']} "
+        f"climax_distance_beats={ctx['climax_distance_beats']}]",
+        "- エネルギー整合必須: climax/dropでtier=quiet・"
+        "emphasis<0.4禁止、quiet/introでhot+emphasis>0.85禁止、"
+        "finaleはhot必須。energy_at高=寄る・強く、低=引く・控えめ",
         "- 緩急の付け方（目安、最終判断はあなた）: エネルギーが高い/"
         "山場/ドロップでは寄る（distance_mult小・pitch低）・回転・"
         "kill_effect強め・skillshot_emphasis高め・beat_effect=both。"
@@ -2357,11 +2782,14 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "決める（全体予算内）。山場/フィナーレは2件以上でうち"
         "1件はdistance_band=close。パターンごとにpresetと"
         "distance_band/pitch_bandを変え、criticが採用を選ぶ",
-        TECHNIQUE_CATALOG,
+        TECHNIQUE_CATALOG_COMPACT,
         "- 多様性: kill_effectとskillshot_colorは前ショットと"
         "同じものを続けない。全体でkill_effect3種以上・色2種以上"
         "になるよう、既出を見て選ぶこと。camera_presetを"
         "3ショット連続で同じにしない",
+        "- 系統多様性必須: 系統4種以上、同じ系統3連続禁止、"
+        "light系kill_effect半分以下、cam_orbit_sweep3割以下、"
+        "同じid半分超禁止、kill_effect3種・色2種以上",
         (f"- 使用禁止（前ショットと同じ値）: "
          f"camera_preset={prev_choices[-1].get('camera_preset')}, "
          f"kill_effect={prev_choices[-1].get('kill_effect')}, "
@@ -2375,6 +2803,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "speed_ramp_slowは shallow=0.75〜0.85 / deep=0.50〜0.65 "
         "から選ぶ。全ショット等速（fast約1.0・slow約0.85）に"
         "しない。キル前加速→キル瞬間スローの落差を作る",
+        "- 速度例(spd_ramp、コピー禁止): quiet=1.01/0.80+"
+        "spd_ramp_down、build=1.07/0.70+spd_ramp_up、climax="
+        "1.11/0.58+spd_slow_kill、outro=1.03/0.62+spd_ramp_down。"
+        "fast1.0±0.1横並び・slow横並びは訂正再質問",
         "- motion_blurはstrongでも実行側で上限がかかる。"
         "滑らかさ優先で、通常はnone/low、山場だけmedium/strong",
         "- shakeは0〜1.5。過剰なshakeはfps感を壊すので"
@@ -2533,14 +2965,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "\n\n# 訂正\n前回の全体計画の問題: "
                     + "; ".join(problems[:10])
                     + f"。kill_orderには0〜{n - 1}の全{n}件を"
-                    "重複なく並べ、edit_planも同じ個数・順番で返し、"
+                    "重複なく並べ、kill_order_reasonsも同じ個数・"
+                    "順番でrole(intro/build/drop/climax/outro)と"
+                    "reasonを全件付け、edit_planも同じ個数・順番で返し、"
                     "shot_duration_seconds合計がmusic_durationの"
                     "90〜102%に収まるよう区間長と配分を一致させて"
                     "ください。JSONのみ。")
             try:
+                _t0 = time.monotonic()
                 result = _ask_ollama(
                     ask_prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
                     num_predict=2200, keep_alive="5m")
+                progress(
+                    f"  [AI-PROMPT] phase=global attempt={attempt} "
+                    f"chars={prompt_stats(ask_prompt)['chars']} "
+                    f"elapsed_s={time.monotonic() - _t0:.1f}")
             except Exception as exc:
                 if attempt == 2:
                     raise
@@ -2609,6 +3048,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                  f"{_finite(result.get('music_start'), 0) + _finite(result.get('music_duration'), 0):.1f}s, "
                  f"kill_order={order} ({len(order)}/{n}), "
                  f"segment_fill={segment_fill(result)}")
+        progress(
+            "  [AI-MASTER] kill_order_roles="
+            + str([r.get("role") for r in
+                   _normalized_kill_order_reasons(
+                       global_result, order)]))
         # ---- Phase 2: per-shot detail ----
         shots = []
         prev_choices = []
@@ -2641,15 +3085,23 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "camera_pitch_degを範囲内"
                         "(low 25-35/mid 35-50/high 50-65)"
                         "に必ず合わせること。"
-                        "techniques: 2-4 ids from "
-                        + "/".join(sorted(VALID_TECHNIQUES))
-                        + ". ")
+                        # fix125: the full 114-id list used to
+                        # be re-appended here although the base
+                        # prompt already carries the catalog.
+                        "techniquesは上のカタログのidを2-4個、"
+                        "系統を散らして選ぶこと。")
                 try:
+                    _t0 = time.monotonic()
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,
                         AI_TIMEOUT, num_predict=800,
                         keep_alive="5m",
                         temperature=0.85 if attempt else None)
+                    progress(
+                        f"  [AI-PROMPT] phase=shot-{i + 1:03d} "
+                        f"attempt={attempt} "
+                        f"chars={prompt_stats(ask_prompt)['chars']} "
+                        f"elapsed_s={time.monotonic() - _t0:.1f}")
                 except Exception as exc:
                     shot_problems = [f"inference failed: {exc}"]
                     continue
@@ -2725,10 +3177,43 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     if i == n - 1:
                         _last_div = diversity_problems(
                             [dict(c) for c in prev_choices]
+                            + [cand]) + system_diversity_problems(
+                            [dict(c) for c in prev_choices]
                             + [cand])
+                    # fix125 early gates (fixing these only on
+                    # the last shot is too late): a technique
+                    # system present 3 shots in a row, the
+                    # cam_orbit_sweep share passing 30%, and
+                    # staging that contradicts the measured
+                    # section/energy each get the same one
+                    # named correction retry.
+                    _cand_sys = {
+                        TECHNIQUE_SYSTEMS[t]
+                        for t in (cand.get("techniques") or [])
+                        if t in TECHNIQUE_SYSTEMS}
+                    _sys3 = len(prev_choices) >= 2 and any(
+                        all(s in {TECHNIQUE_SYSTEMS[t]
+                                  for t in (c.get("techniques")
+                                            or [])
+                                  if t in TECHNIQUE_SYSTEMS}
+                            for c in prev_choices[-2:])
+                        for s in _cand_sys)
+                    _sweep_ct = sum(
+                        1 for c in prev_choices
+                        if "cam_orbit_sweep"
+                        in (c.get("techniques") or []))
+                    _sweep = (
+                        "cam_orbit_sweep"
+                        in (cand.get("techniques") or [])
+                        and (_sweep_ct + 1) / max(1, n) > 0.3)
+                    _energy_probs = energy_alignment_problems(
+                        [cand],
+                        [shot_music_context(
+                            analysis, global_result, i, n)])
                     if (_same_pe or _same_combo or _combo_used >= 2
                             or _eff3 or _col3 or _band3
-                            or _last_div):
+                            or _last_div or _sys3 or _sweep
+                            or _energy_probs):
                         shot_problems = [
                             "diversity: "
                             + ("camera_presetとkill_effectが"
@@ -2751,6 +3236,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             + ("全体多様性不足: "
                                + ",".join(_last_div) + "。"
                                if _last_div else "")
+                            + ("techniquesの系統が3連続。"
+                               "別の系統を入れること。"
+                               if _sys3 else "")
+                            + ("cam_orbit_sweepが全体の3割を"
+                               "超える。別のcamera技法にすること。"
+                               if _sweep else "")
+                            + ("エネルギー整合不足: "
+                               + ",".join(_energy_probs) + "。"
+                               "section_key/energy_atに合わせて"
+                               "tier/emphasis/距離を変えること。"
+                               if _energy_probs else "")
                             + "camera_preset・kill_effect・"
                             "viewpoint_sequence・バンドを別の"
                             "組み合わせに変えること（音楽"
@@ -2816,7 +3312,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         if repeat3:
             progress("  [AI-MASTER] WARN preset 3連続: "
                      + ", ".join(repeat3))
-        _div = diversity_problems(shots)
+        _div = diversity_problems(shots) \
+            + system_diversity_problems(shots)
         if _div:
             # fix116 measured: hard-failing here discarded a
             # complete 13-shot plan (692s) for band repeat3
@@ -2869,29 +3366,47 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 f"  [ENERGY-ARC] shot-{_i + 1:03d} "
                 f"rel={_c['rel_position']} "
                 f"section={_c['section']} "
-                f"energy={_c['energy']} tier={_r.get('tier')} "
+                f"section_key={_c['section_key']} "
+                f"energy={_c['energy']} "
+                f"energy_at={_c['energy_at']} "
+                f"energy_trend={_c['energy_trend']} "
+                f"climax_distance_beats="
+                f"{_c['climax_distance_beats']} "
+                f"tier={_r.get('tier')} "
                 f"dist={_r.get('camera_distance_mult')} "
                 f"pitch={_r.get('camera_pitch_deg')} "
                 f"effect={_r.get('kill_effect')} "
                 f"emph={_r.get('skillshot_emphasis')} "
                 f"beat={_r.get('beat_effect')}")
-        _pts = []
-        for _i, _r in enumerate(shots):
-            _c = shot_music_context(
-                analysis, global_result, _i, n)
-            if _c["energy"] is not None:
-                _inten = (1.35 - _finite(
-                    _r.get("camera_distance_mult"), 1.1)) \
-                    + _finite(_r.get("skillshot_emphasis"), 0.0)
-                _pts.append((_c["energy"], _inten))
-        if len(_pts) >= 3:
-            _me = sum(a for a, _ in _pts) / len(_pts)
-            _mi = sum(b for _, b in _pts) / len(_pts)
-            _num = sum((a - _me) * (b - _mi) for a, b in _pts)
-            _den = (sum((a - _me) ** 2 for a, _ in _pts)
-                    * sum((b - _mi) ** 2 for _, b in _pts)) ** 0.5
-            progress(f"  [ENERGY-ARC] corr(energy,intensity)="
-                     f"{(_num / _den) if _den else None}")
+        # fix125: corr logs share pearson_corr/_shot_intensity
+        # with the energy gate; metrics log shares
+        # diversity_metrics with the system gates.
+        _ctxs = [shot_music_context(analysis, global_result,
+                                    _i, n)
+                 for _i in range(len(shots))]
+        _eprobs = energy_alignment_problems(shots, _ctxs)
+        if _eprobs:
+            progress("  [ENERGY-ARC] WARN alignment: "
+                     + ", ".join(_eprobs))
+        progress(f"  [DIVERSITY] metrics="
+                 f"{diversity_metrics(shots)}")
+        for _label, _vals in (
+                ("intensity", [_shot_intensity(r) for r in shots]),
+                ("emphasis", [_finite(
+                    r.get("skillshot_emphasis"), 0.0)
+                    for r in shots]),
+                ("tier", [{"quiet": 0, "medium": 1,
+                           "hot": 2}.get(r.get("tier"), 1)
+                          for r in shots]),
+                ("speed_fast", [_finite(
+                    r.get("speed_ramp_fast"), 1.0)
+                    for r in shots])):
+            _corr = pearson_corr(
+                [(c["energy_at"], v)
+                 for c, v in zip(_ctxs, _vals)])
+            if _corr is not None:
+                progress(f"  [ENERGY-ARC] corr(energy,{_label})="
+                         f"{_corr}")
         effects = sorted({str(r.get("kill_effect"))
                           for r in shots})
         colors = sorted({str(r.get("skillshot_color"))
@@ -2936,6 +3451,7 @@ def apply_master_shots(shot_plan, master):
         "music_start": master.get("music_start"),
         "music_duration": master.get("music_duration"),
         "kill_order": master.get("kill_order"),
+        "kill_order_reasons": master.get("kill_order_reasons"),
         "reason": master.get("reason"),
         "music_interpretation": master.get("music_interpretation"),
         "music_analysis_summary": master.get(

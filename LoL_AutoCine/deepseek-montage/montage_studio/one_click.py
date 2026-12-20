@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -2586,17 +2587,20 @@ def _beat_params(beat_times, strength=0.5):
 
 
 
-def _skillshot_pulse(shot, kill_rel):
+def _skillshot_pulse(shot, kill_rel, cfg=None):
     """fix114: execute the AI skillshot emphasis/colour/timing.
 
-    Measured gap: ai_skillshot_emphasis and ai_skillshot_color
-    were stored on the shot but never reached the render filter
-    graph, so "make the skill flashier" had no execution layer.
     Returns (center_s, saturation_amp, ca_extra_px) or None when
-    the AI fields are absent (non-AI path).  Timing offsets are
-    execution constants; whether/how strong/what colour is the
-    AI's per-shot decision.  Amplitude caps are safety clamps
-    (saturation pulse <=0.18, CA extra <=4px; fix118 caps)."""
+    the AI fields are absent (non-AI path).  cfg=None keeps the
+    fix114 legacy offsets (pre_kill = kill-0.35s) for old callers
+    /tests; render paths pass cfg (fix125): pre_kill is the
+    skill cast itself, approx. 1.5s before the kill, an AI
+    beat index (ai_skillshot_beat_index / ai_beat_index) wins
+    when it lands inside the shot, and the centre is snapped
+    to the measured beat grid (cfg _beat_period/_beat_first +
+    shot output_start) so the flash lands on a beat.  Whether
+    /how strong/what colour stays the AI's per-shot decision;
+    amplitudes are safety clamps only."""
     if not isinstance(shot, dict):
         return None
     emph = _safe_float(shot.get("ai_skillshot_emphasis"))
@@ -2605,10 +2609,139 @@ def _skillshot_pulse(shot, kill_rel):
             "pre_kill", "kill", "post_kill"):
         return None
     emph = max(0.0, min(1.0, emph))
-    offset = {"pre_kill": -0.35, "kill": 0.0,
+    kill_rel = _safe_float(kill_rel, 0.0)
+    if cfg is None:
+        offset = {"pre_kill": -0.35, "kill": 0.0,
+                  "post_kill": 0.30}[timing]
+        center = max(0.0, kill_rel + offset)
+        return center, round(0.30 * emph, 4), int(round(6 * emph))
+    offset = {"pre_kill": -1.5, "kill": 0.0,
               "post_kill": 0.30}[timing]
-    center = max(0.0, _safe_float(kill_rel, 0.0) + offset)
-    return center, round(0.30 * emph, 4), int(round(6 * emph))
+    center = max(0.0, kill_rel + offset)
+    # fix125: a measured/approx skill-cast time (match time,
+    # replay_events.skill_cast_time_for_kill) beats the 1.5s
+    # approximation when present on the shot/its kill event.
+    _cast = None
+    for _k in ("ai_skill_cast_time", "skill_cast_time"):
+        _cast = _safe_float(shot.get(_k))
+        if _cast is not None:
+            break
+    if _cast is None:
+        for _ev in shot.get("events") or []:
+            if isinstance(_ev, dict):
+                _cast = _safe_float(_ev.get("skill_cast_time"))
+                if _cast is not None:
+                    break
+    _anchor = _safe_float(shot.get("anchor_time"))
+    if _cast is not None and _anchor is not None \
+            and timing == "pre_kill":
+        _delta = _anchor - _cast
+        if 0.0 <= _delta <= 3.0:
+            center = max(0.0, kill_rel - _delta)
+    period = _safe_float((cfg or {}).get("_beat_period"))
+    first = _safe_float((cfg or {}).get("_beat_first"))
+    out_start = _safe_float(shot.get("output_start"))
+    if period and period > 0 and first is not None \
+            and out_start is not None:
+        beat_idx = None
+        for _k in ("ai_skillshot_beat_index", "ai_beat_index",
+                   "skillshot_beat_index"):
+            beat_idx = _safe_float(shot.get(_k))
+            if beat_idx is not None:
+                break
+        if beat_idx is not None:
+            cand = first + beat_idx * period - out_start
+            if 0.0 <= cand <= kill_rel + 0.5:
+                center = cand
+        # snap centre to the nearest measured beat (output time)
+        snapped = first + round(
+            (out_start + center - first) / period) * period
+        center = max(0.0, snapped - out_start)
+    return (round(center, 3), round(0.30 * emph, 4),
+            int(round(6 * emph)))
+
+
+# fix125: ai_skillshot_color -> colorbalance wash (shadows/
+# highlights rgb offsets at emphasis=1; scaled by emphasis).
+_SKILLSHOT_WASH = {
+    "gold": (0.14, 0.05, -0.10),
+    "violet": (0.08, -0.05, 0.14),
+    "cyan": (-0.06, 0.06, 0.14),
+    "orange": (0.14, 0.02, -0.08),
+    "red": (0.16, -0.04, -0.06),
+}
+
+
+def _skillshot_fx(shot, kill_rel, cfg=None):
+    """fix125: fx_skill_glow / color_wash execution plan.
+
+    Audit: ai_skillshot_color never reached any filter, the
+    3D path (_build_shot_filters) ignored emphasis/timing/
+    colour entirely, and no glow was timed to the skill.
+    Returns dict(center, emphasis, color, glow_opacity) or
+    None.  Glow/wash fire when the AI emphasis is meaningful
+    (>0.05), when the AI named fx_skill_glow/color_wash in
+    ai_techniques, or on a legacy non-AI skillshot shot."""
+    if not isinstance(shot, dict):
+        return None
+    tech = shot.get("ai_techniques") or []
+    named = any(t in ("fx_skill_glow", "color_wash",
+                      "col_color_wash") for t in tech)
+    emph = _safe_float(shot.get("ai_skillshot_emphasis"))
+    if emph is None and (named or shot.get("skillshot")):
+        emph = 0.6  # execution constant; AI chose the effect
+    if emph is None:
+        return None
+    emph = max(0.0, min(1.0, emph))
+    if emph <= 0.05:
+        if not named:
+            return None
+        emph = 0.6  # AI named the effect; execution constant
+    probe = dict(shot)
+    probe["ai_skillshot_emphasis"] = emph
+    if probe.get("ai_skillshot_timing") not in (
+            "pre_kill", "kill", "post_kill"):
+        probe["ai_skillshot_timing"] = "pre_kill"
+    pulse = _skillshot_pulse(probe, kill_rel, cfg=cfg or {})
+    if pulse is None:
+        return None
+    color = shot.get("ai_skillshot_color")
+    if color not in _SKILLSHOT_WASH:
+        color = "cyan"
+    return {"center": pulse[0], "emphasis": emph,
+            "color": color,
+            "glow_opacity": round(min(0.32, 0.30 * emph), 3)}
+
+
+def _skillshot_wash_filter(fx):
+    """fix125 color_wash: AI-colour balance wash gated to a
+    +-0.40s window around the (beat-snapped) skill centre."""
+    if not fx:
+        return None
+    r, g, b = _SKILLSHOT_WASH[fx["color"]]
+    e = fx["emphasis"]
+    return (f"colorbalance=rs={r * e:.3f}:gs={g * e:.3f}:"
+            f"bs={b * e:.3f}:rh={r * e * 0.6:.3f}:"
+            f"gh={g * e * 0.6:.3f}:bh={b * e * 0.6:.3f}:"
+            f"enable='lt(abs(t-{fx['center']:.3f}),0.40)'")
+
+
+def _skillshot_glow_graph(fx, w, h, sigma, opacity=None):
+    """fix125 fx_skill_glow: half-res blurred copy, alpha
+    faded in/out around the skill centre (>=180ms fades, no
+    on/off step), capped alpha, overlaid on the base."""
+    op = fx["glow_opacity"] if opacity is None else opacity
+    op = max(0.0, min(0.40, op))
+    c = fx["center"]
+    fade_in_st = max(0.0, c - 0.18)
+    return (
+        "format=gbrp,split[ssrc][sbase];"
+        f"[ssrc]scale=iw/2:ih/2,gblur=sigma={sigma / 2:.2f},"
+        f"scale={w}:{h}:flags=bilinear,format=yuva420p,"
+        f"fade=t=in:st={fade_in_st:.3f}:d=0.18:alpha=1,"
+        f"fade=t=out:st={c + 0.12:.3f}:d=0.30:alpha=1,"
+        f"colorchannelmixer=aa={op:.3f}[sblur];"
+        "[sbase][sblur]overlay=format=auto,format=yuv420p")
 
 
 def _tmix_filter(motion_blur):
@@ -2829,7 +2962,10 @@ def _technique_extra_filters(shot, kill_rel):
     out = []
     kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'"
     for t in shot.get("ai_techniques") or []:
-        if t == "fx_vignette":
+        if t in ("fx_skill_glow", "color_wash",
+                 "col_color_wash"):
+            continue  # fix125: _skillshot_fx executes these
+        elif t == "fx_vignette":
             out.append("vignette=angle=0.55")
         elif t == "fx_sharpen_crisp":
             out.append(f"unsharp=luma_msize_x=3:luma_msize_y=3:luma_amount=1.2:{kw}")
@@ -2878,16 +3014,31 @@ def _render_shot_base(shot, source_video, cfg, out_path,
            else cfg["cinema_bar_fraction"])
     ss, dur, kill_rel, pad_before, total_dur = \
         _prepare_shot_timing(shot, source_duration, cfg)
+    # fix125: the measured scale winner now drives the main
+    # per-shot path too (was xfade normalisation only, which
+    # same-size clips skip).  GPU: NVDEC frames stay on GPU
+    # through scale_cuda, one hwdownload, then CPU filters.
+    _scale_gpu = _bench_block_choice()["scale"] == "gpu" \
+        and _gpu_state()["nvenc"]
     filters = []
+    if _scale_gpu:
+        filters += [
+            f"scale_cuda={w}:{h}:"
+            "force_original_aspect_ratio=decrease:"
+            "interp_algo=lanczos:force_divisible_by=2",
+            "hwdownload,format=nv12",
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+        ]
+    else:
+        filters += [
+            f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos"
+            ":force_divisible_by=2",
+            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
+        ]
     if pad_before > 0.1:
         filters.append(
             f"tpad=start_duration={pad_before:.3f}:"
             "start_mode=clone")
-    filters += [
-        f"scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos"
-        ":force_divisible_by=2",
-        f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
-    ]
     # fix105/fix110: colour is the AI's call.  Only the AI-chosen
     # cube LUT (regenerated neutral-safe in fix110) plus AI
     # saturation/contrast.  No program tint/colorbalance layer.
@@ -3010,7 +3161,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     eq_parts = [f"brightness='{bright_expr}'"]
     # fix110: AI saturation/contrast on every shot, exactly as
     # chosen (safety clamp only, no program ramp/boost).
-    _ss_pulse = _skillshot_pulse(shot, kill_rel)
+    _ss_pulse = _skillshot_pulse(shot, kill_rel, cfg=cfg)
+    _ss_fx = _skillshot_fx(shot, kill_rel, cfg=cfg)
     if _safe_float(shot.get("ai_saturation")) is not None:
         _sat = _clamp(shot.get("ai_saturation"), 0.80, 1.35, 1.0)
         _sat_expr = f"{_sat:.3f}"
@@ -3078,7 +3230,13 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     elif _ke == "rotate_tilt":
         filters.append(
             f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
-        filters.extend(_technique_extra_filters(shot, kill_rel))
+    # fix125: fx_/col_ techniques execute for every kill
+    # effect (was nested under rotate_tilt, so e.g. col_*
+    # silently did nothing on 13/14 effects).
+    filters.extend(_technique_extra_filters(shot, kill_rel))
+    _wash = _skillshot_wash_filter(_ss_fx)
+    if _wash:
+        filters.append(_wash)
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
@@ -3108,6 +3266,15 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             "alpha=1[inv];"
             "[ibase][inv]overlay=format=auto,"
             "format=yuv420p")
+    elif _ss_fx and cfg.get("bloom_enabled", True):
+        # fix125 fx_skill_glow timed to the skill centre;
+        # opacity honours the AI bloom choice when larger.
+        sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
+        _op = max(_ss_fx["glow_opacity"], _clamp(
+            shot.get("ai_bloom_opacity"), 0.0, 0.40, 0.0))
+        pre = ",".join(filters)
+        vf = f"{pre}," + _skillshot_glow_graph(
+            _ss_fx, w, h, sigma, opacity=_op)
     elif per_shot_bloom:
         opacity = _clamp(
             shot.get("ai_bloom_opacity"), 0.0, 0.40,
@@ -3126,7 +3293,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append("format=yuv420p")
         vf = ",".join(filters)
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
-           *_hwaccel_args(),
+           *_hwaccel_args(cuda_output=_scale_gpu),
            "-accurate_seek",
            "-ss", f"{ss:.3f}", "-t", f"{dur:.3f}",
            "-i", str(source_video)]
@@ -3393,12 +3560,20 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     # scale/pad (and the hwdownload round-trip) are pure waste
     # -- skip them.  Otherwise the scale block follows the
     # measured CPU/GPU bench winner.
+    _clip_infos = [_probe_video_info(_p)
+                   for _p, _ in clips_and_durations]
     _same_size = bool(_nw) and all(
-        (lambda _inf: bool(_inf)
-         and int(_inf.get("width") or 0) == _nw
-         and int(_inf.get("height") or 0) == _nh)(
-            _probe_video_info(_p))
-        for _p, _ in clips_and_durations)
+        bool(_inf)
+        and int(_inf.get("width") or 0) == _nw
+        and int(_inf.get("height") or 0) == _nh
+        for _inf in _clip_infos)
+    # fix125: aspect already matching -> exact scale, no pad
+    # pass after the hwdownload round trip.
+    _aspect_match = bool(_nw) and all(
+        bool(_inf) and _inf.get("width") and _inf.get("height")
+        and abs(int(_inf["width"]) / int(_inf["height"])
+                - _nw / _nh) < 0.01
+        for _inf in _clip_infos)
     _scale_gpu = (_gpu_state()["nvenc"] and not _same_size
                   and _bench_block_choice()["scale"] == "gpu")
     inputs = []
@@ -3421,6 +3596,11 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             _dur_i = clips_and_durations[i][1]
             if _same_size:
                 _gpu_norm = ""
+            elif _scale_gpu and _aspect_match:
+                _gpu_norm = (
+                    f"scale_cuda={_nw}:{_nh}:"
+                    "interp_algo=lanczos:force_divisible_by=2,"
+                    "hwdownload,format=nv12,")
             elif _scale_gpu:
                 _gpu_norm = (
                     f"scale_cuda={_nw}:{_nh}:"
@@ -3431,6 +3611,10 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                     # download, scale stays GPU.
                     "hwdownload,format=nv12,"
                     f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,")
+            elif _aspect_match:
+                _gpu_norm = (
+                    f"scale={_nw}:{_nh}:flags=lanczos"
+                    ":force_divisible_by=2,")
             else:
                 _gpu_norm = (
                     f"scale={_nw}:{_nh}:"
@@ -3746,6 +3930,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
 
 _NVENC_LISTED = None
 _GPU_STATE = None
+_GPU_LOCK = threading.RLock()  # fix125: parallel workers
+# (RLock: bench choice probes GPU state while holding it)
 
 
 def _gpu_state(progress=None):
@@ -3761,6 +3947,14 @@ def _gpu_state(progress=None):
     global _GPU_STATE
     if _GPU_STATE is not None:
         return _GPU_STATE
+    with _GPU_LOCK:
+        if _GPU_STATE is not None:
+            return _GPU_STATE
+        return _gpu_state_probe(progress)
+
+
+def _gpu_state_probe(progress=None):
+    global _GPU_STATE
     state = {"nvenc": False, "reason": "not probed"}
     if not _nvenc_encoder_listed():
         state["reason"] = "h264_nvenc not in ffmpeg encoders"
@@ -3809,6 +4003,14 @@ def _bench_block_choice(progress=None):
     global _BENCH_STATE
     if _BENCH_STATE is not None:
         return _BENCH_STATE
+    with _GPU_LOCK:
+        if _BENCH_STATE is not None:
+            return _BENCH_STATE
+        return _bench_block_choice_locked(progress)
+
+
+def _bench_block_choice_locked(progress=None):
+    global _BENCH_STATE
     default = {"encode": "gpu", "scale": "gpu",
                "encode_s": {}, "scale_s": {}, "source": "default"}
     if not _gpu_state()["nvenc"]:
@@ -3823,6 +4025,7 @@ def _bench_block_choice(progress=None):
     try:
         data = json.loads(cache.read_text(encoding="utf-8"))
         if (isinstance(data, dict)
+                and data.get("bench_version") == 2
                 and data.get("ffmpeg") == FFMPEG
                 and time.time() - float(data.get("ts") or 0)
                 < 30 * 86400
@@ -3856,11 +4059,16 @@ def _bench_block_choice(progress=None):
     enc_cpu = _timeit([FFMPEG, "-hide_banner", "-nostats", "-y",
                        *src, "-c:v", "libx264", "-crf", "12",
                        "-preset", "fast", "-f", "null", "-"])
+    # fix125: lavfi frames are CPU frames; scale_cuda on
+    # them always failed, so scale_gpu was None and "cpu"
+    # won by default (montage_18/19 scale=cpu).  Upload
+    # first: this measures upload+scale+download, the real
+    # round trip when the source is not NVDEC-resident.
     scale_gpu = _timeit(
         [FFMPEG, "-hide_banner", "-nostats", "-y",
-         "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
-         *src, "-vf", "scale_cuda=1920:1080,hwdownload,"
-         "format=nv12", "-f", "null", "-"])
+         *src, "-vf", "format=nv12,hwupload_cuda,"
+         "scale_cuda=1920:1080,hwdownload,format=nv12",
+         "-f", "null", "-"])
     scale_cpu = _timeit(
         [FFMPEG, "-hide_banner", "-nostats", "-y", *src,
          "-vf", "scale=1920:1080:flags=lanczos",
@@ -3878,7 +4086,7 @@ def _bench_block_choice(progress=None):
              "encode_s": {"gpu": enc_gpu, "cpu": enc_cpu},
              "scale_s": {"gpu": scale_gpu, "cpu": scale_cpu},
              "ffmpeg": FFMPEG, "ts": time.time(),
-             "source": "measured"}
+             "bench_version": 2, "source": "measured"}
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(state), encoding="utf-8")
@@ -3916,10 +4124,15 @@ def _enc_args(final=False, cfg=None):
     return ["-c:v", "libx264", "-crf", "12", "-preset", "fast"]
 
 
-def _hwaccel_args():
-    """NVDEC decode args (GPU) or [] for CPU decode fallback."""
+def _hwaccel_args(cuda_output=False):
+    """NVDEC decode args (GPU) or [] for CPU decode fallback.
+    cuda_output keeps frames on GPU for scale_cuda (fix125);
+    the caller must hwdownload before CPU filters."""
     if _gpu_state()["nvenc"]:
-        return ["-hwaccel", "cuda"]
+        args = ["-hwaccel", "cuda"]
+        if cuda_output:
+            args += ["-hwaccel_output_format", "cuda"]
+        return args
     return []
 
 
@@ -4137,6 +4350,10 @@ def repair_isolated_frames(path, glitches, progress=None):
     # rejects; filmed material is .webm, so the repaired
     # file becomes .mp4 on the GPU path.
     _suffix = ".mp4" if _gpu_state()["nvenc"] else src.suffix
+    # fix125: repair re-encode follows the measured encode
+    # winner like every other intermediate (was hard NVENC).
+    _repair_gpu = (_gpu_state()["nvenc"]
+                   and _bench_block_choice()["encode"] == "gpu")
     _key = hashlib.sha1(
         ",".join(str(g) for g in sorted(glitches))
         .encode()).hexdigest()[:8]
@@ -4170,9 +4387,12 @@ def repair_isolated_frames(path, glitches, progress=None):
     # intermediate when GPU is available, else VP9 lossless
     # with realtime/fast options; audio is stream-copied
     # from the source (video-only retry if copy fails).
-    if _gpu_state()["nvenc"]:
+    if _repair_gpu:
         venc = ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "11",
                 "-b:v", "0", "-preset", "p3"]
+    elif _gpu_state()["nvenc"]:
+        venc = ["-c:v", "libx264", "-crf", "11",
+                "-preset", "fast"]
     else:
         venc = ["-c:v", "libvpx-vp9", "-lossless", "1",
                 "-deadline", "realtime", "-cpu-used", "8",
@@ -4450,11 +4670,14 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"{len(shots)} shots, audio="
              f"{'yes' if has_audio else 'no'}")
     _gs = _gpu_state(progress)
+    _bench0 = _bench_block_choice(progress)
     progress(f"  [ENCODER] gpu_nvenc={_gs['nvenc']} "
              f"({_gs['reason']}), final="
-             f"{'h264_nvenc CQ16 p5' if _gs['nvenc'] else 'libx264 (CPU fallback)'}, "
-             f"intermediate="
-             f"{'h264_nvenc CQ12 p4' if _gs['nvenc'] else 'libx264 crf12'}, "
+             f"{'h264_nvenc CQ13 p5' if _gs['nvenc'] else 'libx264 (CPU fallback)'}, "
+             "intermediate="
+             f"{_bench0['encode']}"
+             f"({'h264_nvenc CQ12 p4' if _bench0['encode'] == 'gpu' else 'libx264 crf12 fast'}), "
+             f"shot_scale={_bench0['scale']}, "
              "decode=NVDEC(cuda) if gpu, CPU filters remain: "
              "zoompan/lut3d/xfade/tmix/eq (no CUDA equivalent)")
     # fix122: RAW-FLICKER is diagnostic only and no longer
@@ -4618,7 +4841,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"xfade_scale={_bench['scale']}"
              "(same-size skipped) "
              f"intermediate_encode={_bench['encode']} "
-             "final_encode=NVENC bloom=half-res per-shot "
+             f"shot_scale={_bench['scale']} "
+             "final_encode=NVENC(quality) bloom=half-res per-shot "
              "(global separation would drop per-shot AI "
              "bloom_opacity, not adopted)")
     try:
@@ -4843,6 +5067,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 shot_plan["flicker"] = _fl
                 break
             progress("  [CRITIC] evaluating rendered video...")
+            _t_critic = time.monotonic()
             try:
                 from . import video_critic
                 critic_result, changed = \
@@ -4889,6 +5114,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         f"(model={_vlm}): "
                         f"{_crit.get('error') or 'evaluated=0'}。"
                         f"Ollama/{_vlm}を確認してください。")
+            # fix125: critic AI inference was invisible
+            # inside render; record it (also on failure).
+            _render_timings["critic"] = round(
+                _render_timings.get("critic", 0.0)
+                + time.monotonic() - _t_critic, 2)
             shots = new_shots
             if changed == 0:
                 if isinstance(shot_plan.get("critic"), dict):
@@ -5396,7 +5626,43 @@ def _log_critic_summary(version_tag, critic, cfg, progress):
 
 
 _FILM_CACHE = {}
-def _film_3d_shots(vplan, version_name, target_path, progress):
+def _capture_pass_patterns(shot):
+    """fix125: AI capture_passes patterns, deduped.
+
+    Audit: identical (preset, distance, pitch) patterns were
+    filmed twice and sent to the critic as if different, and
+    pattern[0] was never actually filmed (the base clip used
+    the shot camera, then the winner label was overwritten
+    with pattern[0]).  Returns valid unique patterns in AI
+    order (max 3)."""
+    out, seen = [], set()
+    for pd in (shot.get("ai_capture_passes") or [])[:3]:
+        if not isinstance(pd, dict):
+            continue
+        key = (pd.get("preset"), pd.get("distance_band"),
+               pd.get("pitch_band"))
+        if key in seen or not pd.get("preset"):
+            continue
+        seen.add(key)
+        out.append(pd)
+    return out
+
+
+def _capture_pass_extra_budget(cfg=None):
+    """fix125: optional safety cap on extra pass filmings.
+
+    Default None = the AI's own allocation is the budget
+    (1-3 patterns/shot, decided by the director).  Only an
+    explicit cfg/env cap truncates, and it is logged."""
+    raw = (cfg or {}).get("capture_pass_max_extra")
+    if raw is None:
+        raw = os.environ.get("MONTAGE_CAPTURE_PASS_MAX_EXTRA")
+    val = _safe_float(raw)
+    return None if val is None else max(0, int(val))
+
+
+def _film_3d_shots(vplan, version_name, target_path, progress,
+                   cfg=None):
     """Film needed shots; set render_source/source_offset per shot.
     replayonly: all shots (failure raises, no recording fallback).
     multiangle: kill/skill/finale shots (failure keeps recording).
@@ -5405,7 +5671,8 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
     _state = {"actually_filmed": False}
     try:
         return _film_3d_shots_impl(
-            vplan, version_name, target_path, progress, _state)
+            vplan, version_name, target_path, progress, _state,
+            cfg=cfg)
     finally:
         if _state["actually_filmed"]:
             try:
@@ -5418,10 +5685,48 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
 
 
 def _film_3d_shots_impl(vplan, version_name, target_path,
-                        progress, _state):
+                        progress, _state, cfg=None):
     from .replay_film import film_shot
     shots = vplan.get("shots") or []
     out_dir = Path(str(target_path)).parent / ".montage_film_cache"
+    # fix125: capture-pass budget plan + timings visibility.
+    # Planned = AI allocation; executed = after dedupe/cap.
+    _need_idx = [i for i, sh in enumerate(shots)
+                 if isinstance(sh, dict) and (
+                     version_name == "replayonly"
+                     or _multiangle_use_replay(shots, i))]
+    _patterns = {i: _capture_pass_patterns(shots[i])
+                 for i in _need_idx}
+    _planned = sum(len(shots[i].get("ai_capture_passes") or [])
+                   for i in _need_idx)
+    _extra_budget = _capture_pass_extra_budget(cfg)
+    _allow = {i: len(_patterns[i]) for i in _need_idx}
+    if _extra_budget is not None:
+        _rank = {"finale": 0, "hot": 1, "warm": 2, "cold": 3}
+        _order = sorted(_need_idx, key=lambda i: (
+            0 if shots[i].get("is_finale") else 1,
+            0 if shots[i].get("skillshot") else 1,
+            _rank.get(shots[i].get("ai_tier"), 2), i))
+        _left = _extra_budget
+        for i in _order:
+            _extra = max(0, len(_patterns[i]) - 1)
+            _take = min(_extra, _left)
+            _allow[i] = 1 + _take if _patterns[i] else 0
+            _left -= _take
+    _executed_plan = sum(min(len(_patterns[i]), _allow[i])
+                         for i in _need_idx)
+    _film_timings = {
+        "capture_passes_planned": _planned,
+        "capture_passes_executed": 0,
+        "capture_pass_extra_budget": _extra_budget,
+        "film_base_s": 0.0, "capture_pass_film_s": 0.0,
+        "capture_pass_critic_s": 0.0, "winners": {}}
+    vplan["film_timings"] = _film_timings
+    progress(
+        f"  [FILM] capture_passes planned={_planned} "
+        f"unique={sum(len(v) for v in _patterns.values())} "
+        f"executed_plan={_executed_plan} "
+        f"extra_budget={_extra_budget}")
     filmed = 0
     for _i, shot in enumerate(shots):
         if not isinstance(shot, dict):
@@ -5443,27 +5748,22 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                shot.get("ai_camera_pitch_deg"),
                shot.get("ai_camera_distance_mult"),
                shot.get("ai_camera_track_target"))
-        clip = _FILM_CACHE.get(key)
-        if not clip or not Path(clip).is_file():
-            _state["actually_filmed"] = True
-            clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm", progress)
-            _FILM_CACHE[key] = clip
-        else:
-            progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
-        # fix116 capture_passes: AI allocated 1-3 filming
-        # patterns for this kill.  Extra patterns are filmed
-        # with band-representative values inside the AI band,
-        # the critic AI picks the winner, losers are deleted.
-        _passes = shot.get("ai_capture_passes")
-        if isinstance(_passes, list) and len(_passes) >= 2:
+        _passes = _patterns.get(_i, [])[:_allow.get(_i, 0)]
+        shot["ai_capture_pass_planned"] = len(
+            shot.get("ai_capture_passes") or [])
+        shot["ai_capture_pass_executed"] = len(_passes)
+        if len(_passes) >= 2:
+            # fix116/125: every AI pattern (incl. [0]) is
+            # filmed with its own preset/bands; the critic
+            # AI picks the winner, losers are deleted.  The
+            # program never picks a pattern itself.
             _band_dist = {"close": 0.88, "mid": 1.10,
                           "far": 1.27}
             _band_pitch = {"low": 30.0, "mid": 42.0,
                            "high": 57.0}
-            _pass_clips = [(_passes[0], clip)]
-            for _pi, _pd in enumerate(_passes[1:], start=1):
-                if not isinstance(_pd, dict):
-                    continue
+            _pass_clips = []
+            _t_pass = time.monotonic()
+            for _pi, _pd in enumerate(_passes):
                 _pshot = copy.deepcopy(shot)
                 _pshot.pop("_kill_context_cache", None)
                 if isinstance(shot.get("_kill_context_cache"),
@@ -5488,44 +5788,75 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                 _pclip = _FILM_CACHE.get(_pkey)
                 if not _pclip or not Path(_pclip).is_file():
                     _state["actually_filmed"] = True
+                    _tag = re.sub(
+                        r"[^A-Za-z0-9_-]", "_",
+                        f"{_pd.get('preset')}_"
+                        f"{_pd.get('distance_band')}_"
+                        f"{_pd.get('pitch_band')}")
                     _pclip = film_shot(
                         _pshot,
                         out_dir / f"{shot.get('shot_id','shot')}"
-                        f"_{key[0]:.0f}_pass{_pi}.webm", progress)
+                        f"_{key[0]:.0f}_pass{_pi}_{_tag}.webm",
+                        progress)
                     _FILM_CACHE[_pkey] = _pclip
                 _pass_clips.append((_pd, _pclip))
-            if len(_pass_clips) >= 2:
-                from . import video_critic as _vc
-                _winner = _vc.select_capture_pass(
-                    shot, _pass_clips, {}, progress)
-                if _winner is None:
-                    raise RuntimeError(
-                        f"{shot.get('shot_id')}: capture pass"
-                        "採用をcritic AIが決められなかったため"
-                        "停止（プログラムでは選ばない）")
-                shot["ai_capture_pass_winner"] = _winner
-                _wpd, clip = _pass_clips[_winner]
-                if isinstance(_wpd, dict):
-                    shot["ai_camera_preset"] = _wpd.get("preset")
-                    shot["ai_distance_band"] = \
-                        _wpd.get("distance_band")
-                    shot["ai_pitch_band"] = \
-                        _wpd.get("pitch_band")
-                for _li, (_lpd, _lclip) in enumerate(
-                        _pass_clips):
-                    if _li != _winner:
-                        try:
-                            Path(_lclip).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        for _ck in [k for k, v in
-                                    _FILM_CACHE.items()
-                                    if v == _lclip]:
-                            _FILM_CACHE.pop(_ck, None)
-                progress(
-                    f"  [FILM] {shot.get('shot_id')} capture "
-                    f"passes={len(_pass_clips)} "
-                    f"winner={_winner}")
+            _film_timings["capture_pass_film_s"] = round(
+                _film_timings["capture_pass_film_s"]
+                + time.monotonic() - _t_pass, 2)
+            _film_timings["capture_passes_executed"] += \
+                len(_pass_clips)
+            from . import video_critic as _vc
+            _critic_cfg = dict(cfg or {})
+            _critic_cfg.setdefault("ffmpeg", FFMPEG)
+            _t_critic = time.monotonic()
+            _winner = _vc.select_capture_pass(
+                shot, _pass_clips, _critic_cfg, progress)
+            _film_timings["capture_pass_critic_s"] = round(
+                _film_timings["capture_pass_critic_s"]
+                + time.monotonic() - _t_critic, 2)
+            if _winner is None:
+                raise RuntimeError(
+                    f"{shot.get('shot_id')}: capture pass"
+                    "採用をcritic AIが決められなかったため"
+                    "停止（プログラムでは選ばない）")
+            shot["ai_capture_pass_winner"] = _winner
+            _film_timings["winners"][
+                str(shot.get("shot_id"))] = _winner
+            _wpd, clip = _pass_clips[_winner]
+            if isinstance(_wpd, dict):
+                shot["ai_camera_preset"] = _wpd.get("preset")
+                shot["ai_distance_band"] = \
+                    _wpd.get("distance_band")
+                shot["ai_pitch_band"] = \
+                    _wpd.get("pitch_band")
+            for _li, (_lpd, _lclip) in enumerate(_pass_clips):
+                if _li != _winner:
+                    try:
+                        Path(_lclip).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    for _ck in [k for k, v in
+                                _FILM_CACHE.items()
+                                if v == _lclip]:
+                        _FILM_CACHE.pop(_ck, None)
+            progress(
+                f"  [FILM] {shot.get('shot_id')} capture "
+                f"passes={len(_pass_clips)} "
+                f"winner={_winner}")
+        else:
+            _t_base = time.monotonic()
+            clip = _FILM_CACHE.get(key)
+            if not clip or not Path(clip).is_file():
+                _state["actually_filmed"] = True
+                clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm", progress)
+                _FILM_CACHE[key] = clip
+            else:
+                progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
+            _film_timings["film_base_s"] = round(
+                _film_timings["film_base_s"]
+                + time.monotonic() - _t_base, 2)
+            _film_timings["capture_passes_executed"] += \
+                len(_passes)
         shot["render_source"] = clip
         shot["source_kind"] = "3d"
         shot["source_offset"] = float(shot.get("start") or 0.0)
@@ -5533,7 +5864,8 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         filmed += 1
     if version_name == "replayonly" and filmed == 0:
         raise RuntimeError("3D撮影できたショットがありません")
-    progress(f"  [FILM] {version_name}: {filmed} shots filmed")
+    progress(f"  [FILM] {version_name}: {filmed} shots filmed "
+             f"film_timings={_film_timings}")
     return filmed
 
 
@@ -5627,6 +5959,7 @@ def build_direction_record(plan, master, segment, outputs,
                 "ai_model": v.get("ai_model"),
                 "critic_model": v.get("critic_model"),
                 "critic": v.get("critic"),
+                "timings": v.get("timings"),
                 "ai_director": v.get("ai_director")}
             for k, v in (version_results or {}).items()
             if isinstance(v, dict)},
@@ -6204,7 +6537,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             # pre-recorded 3D video. Shared cache across versions.
             if rep_film_ok and not rep_ok and version_name in ("replayonly", "multiangle"):
                 try:
-                    _film_3d_shots(vplan, version_name, target_path, progress)
+                    _film_3d_shots(vplan, version_name, target_path, progress, cfg=vcfg)
                 except Exception as _fexc:
                     progress(f"  {tag}[WARN] [FILM] 撮影失敗: {_fexc}")
                     if version_name == "replayonly":
@@ -6242,6 +6575,17 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             # fix122: render breakdown sub-keys
             if isinstance(vplan.get("render_timings"), dict):
                 v_timings["render_detail"] =                     vplan["render_timings"]
+            # fix125: filming / capture-pass critic detail
+            if isinstance(vplan.get("film_timings"), dict):
+                v_timings["film_detail"] = \
+                    vplan["film_timings"]
+            v_timings["ai_critic"] = round(
+                _safe_float((v_timings.get("render_detail")
+                             or {}).get("critic"), 0.0)
+                + _safe_float((v_timings.get("film_detail")
+                               or {}).get(
+                                   "capture_pass_critic_s"),
+                              0.0), 2)
             _critic = vplan.get("critic")
             _unrated = _log_critic_summary(
                 version_name or "", _critic, vcfg, progress)
@@ -6302,6 +6646,20 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             + ", ".join(f"{k}={v}" for k, v in outputs.items()))
     timings["total"] = round(
         time.monotonic() - t0, 2)
+    # fix125: timings.update(v_timings) kept only the last
+    # version; keep every version and the AI inference total
+    # (master + per-version director + critic) explicit.
+    timings["versions"] = {
+        k: v.get("timings") for k, v in version_results.items()
+        if isinstance(v, dict)}
+    timings["ai_total"] = round(
+        _safe_float(timings.get("ai_master"), 0.0)
+        + sum(_safe_float((v.get("timings") or {}).get(
+                  "ai_director"), 0.0)
+              + _safe_float((v.get("timings") or {}).get(
+                  "ai_critic"), 0.0)
+              for v in version_results.values()
+              if isinstance(v, dict)), 2)
     progress(f"  Timings: {timings}")
     # fix100: save the AI direction record next to the outputs
     _direction_json = write_direction_json(
@@ -6420,29 +6778,33 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
         f"s={2*w}x{2*h}:fps={fps},"
         f"scale={w}:{h}:flags=lanczos")
     is_skill = shot.get("skillshot")
-    kfb = shot.get("ai_flash_brightness",
-                   cfg.get("kill_flash_brightness", 0.45))
-    bright = f"{kfb}*between(t,{kf_a:.3f},{kf_b:.3f})"
-    if is_skill:
-        if kill_rel > 0.5:
-            bright += (
-                f"-0.12*between(t,{kill_rel - 0.4:.3f},"
-                f"{kill_rel - 0.15:.3f})")
-        bright += (f"+0.20*between(t,"
-                   f"{kill_rel + 0.10:.3f},"
-                   f"{kill_rel + 0.18:.3f})")
+    # fix125: same smooth execution as _render_shot_base.
+    # Was: between() brightness/saturation steps (on/off =
+    # flicker shape), uncapped flash (default 0.45), and
+    # ai_skillshot_emphasis/timing/color ignored entirely.
+    kfb = _clamp(shot.get("ai_flash_brightness"), 0.0, 0.20,
+                 cfg.get("kill_flash_brightness", 0.18))
+    _ss_fx = _skillshot_fx(shot, kill_rel, cfg=cfg)
+    _ss_pulse = _skillshot_pulse(shot, kill_rel, cfg=cfg)
+    bright = (f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})"
+              f"/0.09,2))")
     eq_parts = [f"brightness='{bright}'"]
-    if is_skill:
-        sat_val = shot.get(
-            "ai_saturation",
-            cfg.get("skillshot_saturation", 1.35))
+    _sat = _safe_float(shot.get("ai_saturation"))
+    if _sat is None and is_skill:
+        _sat = cfg.get("skillshot_saturation", 1.35)
+    if _sat is not None:
+        _sat_expr = f"{_clamp(_sat, 0.80, 1.35, 1.0):.3f}"
+        if _ss_pulse and _ss_pulse[1] > 0:
+            _sat_expr += (
+                f"+{_ss_pulse[1]:.3f}*exp(-pow("
+                f"(t-{_ss_pulse[0]:.3f})/0.24,2))")
+        eq_parts.append(f"saturation='{_sat_expr}'")
+    _con = _safe_float(shot.get("ai_contrast"))
+    if _con is None and is_skill:
+        _con = cfg.get("skillshot_contrast", 1.08)
+    if _con is not None:
         eq_parts.append(
-            f"saturation='if(lt(t,"
-            f"{kill_rel - 0.05:.3f}),0.75,"
-            f"{sat_val:.3f})'")
-        eq_parts.append(
-            f"contrast="
-            f"{shot.get('ai_contrast', cfg.get('skillshot_contrast', 1.08))}")
+            f"contrast={_clamp(_con, 0.90, 1.30, 1.0):.3f}")
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     # fix119 kill effects beyond the bright family.  All are
     # kill-window gated; invert/mono use >=100ms envelopes.
@@ -6491,7 +6853,11 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     elif _ke == "rotate_tilt":
         filters.append(
             f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
-        filters.extend(_technique_extra_filters(shot, kill_rel))
+    # fix125: techniques + color_wash for every kill effect
+    filters.extend(_technique_extra_filters(shot, kill_rel))
+    _wash = _skillshot_wash_filter(_ss_fx)
+    if _wash:
+        filters.append(_wash)
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
@@ -6516,6 +6882,15 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
             "alpha=1[inv];"
             "[ibase][inv]overlay=format=auto,"
             "format=yuv420p")
+    elif _ss_fx and cfg.get("bloom_enabled", True) \
+            and _ke != "light_streak":
+        # fix125 fx_skill_glow (kill-effect light_streak and
+        # color_invert keep priority; wash still applied)
+        sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
+        _op = max(_ss_fx["glow_opacity"], _clamp(
+            shot.get("ai_bloom_opacity"), 0.0, 0.40, 0.0))
+        filters.append(_skillshot_glow_graph(
+            _ss_fx, w, h, sigma, opacity=_op))
     elif _ke == "light_streak":
         _op = _clamp(shot.get("ai_bloom_opacity"), 0.0, 0.40,
                      cfg.get("bloom_opacity", 0.26))
