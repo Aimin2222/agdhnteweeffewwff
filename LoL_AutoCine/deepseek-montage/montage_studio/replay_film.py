@@ -851,6 +851,14 @@ def build_sequence(shot, target, focus_track=None,
                  f" focus_y={min(_focus_ys):.0f}.."
                  f"{max(_focus_ys):.0f}"
                  f" kin_clamp={_kin_clamped}")
+    # fix121: hold keys just outside the recording window so
+    # interpolation at the first/last recorded frame has a
+    # same-pose neighbour (key-boundary foreign-frame guard).
+    for _seq in (pos, rot, fov):
+        if _seq:
+            _first = dict(_seq[0]); _first["time"] = round(start - 0.1, 6)
+            _last = dict(_seq[-1]); _last["time"] = round(end + 0.1, 6)
+            _seq.insert(0, _first); _seq.append(_last)
     return {"cameraPosition": pos, "cameraRotation": rot, "fieldOfView": fov,
             "playbackSpeed": [{"time": round(start, 6), "value": 1.0, "blend": "linear"},
                               {"time": round(end, 6), "value": 1.0, "blend": "linear"}]}
@@ -1035,46 +1043,60 @@ def film_shot(shot, out_path, progress=print, timeout=None):
         _restore_hud(saved_hud, progress)
 
 def _record_sequence(shot, out, seq, start, end, timeout, progress):
-    # Detach follow camera so it cannot fight the sequence (fix63).
+    # fix121: fixed order with timestamps so the sequence is
+    # fully applied before recording starts:
+    # detach follow camera -> verify cameraMode -> POST sequence
+    # -> settle -> verify cameraMode -> playback -> recording.
+    # The old easing GET between POST and settle is deleted:
+    # it made the interval variable and easing was never sent
+    # (blend=linear only; do not invent a schema).
+    _t0 = time.monotonic()
+    def _stamp(label):
+        progress(f"  [CAM_SEND] {shot.get('shot_id')} {label} "
+                 f"t={time.monotonic() - _t0:.3f}s")
     try:
         _http("POST", "/replay/render",
               {"selectionName": "", "cameraAttached": False,
                "cameraMode": "fps"}, timeout=3.0)
-    except Exception:
-        pass
-    _http("POST", "/replay/sequence", seq, timeout=5.0)
-    # fix119: easing discovery.  GET /replay/sequence is not
-    # a readable endpoint on the live client (404 measured
-    # 2026-12-20), so no easing field can be verified; keep
-    # proven linear blend + key LPF/kinematics instead of
-    # inventing an unproven schema.  Log once per shot.
+    except Exception as exc:
+        progress(f"  [CAM_SEND] {shot.get('shot_id')} "
+                 f"detach_failed={exc}")
+    _stamp("detach")
     try:
-        _seq_state = _http("GET", "/replay/sequence",
-                           timeout=2.0)
-        _easing = ("present" if isinstance(_seq_state, dict)
-                   and _seq_state else "unavailable")
-    except Exception:
-        _easing = "unavailable(404)"
-    progress(f"  [SEQUENCE] easing={_easing} blend=linear"
-             " settle=0.4s")
-    # fix119: let the sequence camera settle before the
-    # recording window starts (early jump frames).
+        _render_state = _http("GET", "/replay/render", timeout=2.0)
+        _mode = (_render_state.get("cameraMode")
+                 if isinstance(_render_state, dict) else None)
+    except Exception as exc:
+        _mode = f"error:{exc}"
+    progress(f"  [CAM_SEND] {shot.get('shot_id')} "
+             f"cameraMode_before={_mode}")
+    _http("POST", "/replay/sequence", seq, timeout=5.0)
+    _stamp("sequence_posted")
+    progress(f"  [SEQUENCE] {shot.get('shot_id')} "
+             "blend=linear easing=not_sent settle=0.4s")
     time.sleep(0.4)
-    # Playing, speed 1, NO seek: recording startTime drives window.
+    _stamp("settled")
+    try:
+        _render_state = _http("GET", "/replay/render", timeout=2.0)
+        _mode = (_render_state.get("cameraMode")
+                 if isinstance(_render_state, dict) else None)
+    except Exception as exc:
+        _mode = f"error:{exc}"
+    progress(f"  [CAM_SEND] {shot.get('shot_id')} "
+             f"cameraMode_after_settle={_mode}")
     _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
+    _stamp("playback_started")
     req = build_recording_request(str(out), start, end)
     try:
         _http("POST", "/replay/recording", req, timeout=5.0)
     except Exception:
-        # Safe fallback chain (execution only): lossless webm ->
-        # lossy webm -> h264.  Never invent an unproven schema.
         try:
             req = dict(req, lossless=False)
             _http("POST", "/replay/recording", req, timeout=5.0)
-            progress("  [FILM] lossless録画不可、lossy webmで撮影")
         except Exception:
             req = dict(req, codec="h264")
             _http("POST", "/replay/recording", req, timeout=5.0)
+    _stamp("recording_posted")
     progress(f"  [FILM] {shot.get('shot_id')} {start:.1f}..{end:.1f}s 撮影中...")
     deadline = time.monotonic() + timeout
     seen, last_size, stable = False, -1, 0

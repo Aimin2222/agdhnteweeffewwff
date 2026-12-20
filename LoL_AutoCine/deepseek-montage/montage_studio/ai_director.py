@@ -276,6 +276,37 @@ PITCH_BAND_RANGES = {"low": (25.0, 35.0), "mid": (35.0, 50.0),
 # fix116 (Aimin): the AI may not know the executable technique
 # vocabulary.  Present the catalog as AI choices at the first
 # decision; the program never attaches these on its own.
+
+# fix121: new catalog ids must actually be selected and executed.
+# Old ids/fields coexist (Aimin: new must work, old may stay);
+# render maps these technique ids to the kill-window effect.
+NEW_TECHNIQUE_PREFIXES = ("cam_", "fx_", "col_", "spd_", "tr_", "aud_")
+TECHNIQUE_KILL_EFFECT = {
+    "fx_lens_barrel": "lens_barrel",
+    "fx_lens_pincushion": "lens_pincushion",
+    "fx_edge_pop": "edge_pop",
+    "fx_monochrome_flash": "monochrome_flash",
+    "fx_color_invert": "color_invert",
+    "fx_light_streak": "light_streak",
+    "fx_afterimage": "afterimage",
+    "fx_radial_blur": "radial_blur",
+    "fx_perspective_tilt": "perspective_tilt",
+    "fx_rotate_tilt": "rotate_tilt",
+    "fx_chromatic_aberration": "ca_pulse",
+    "chromatic_aberration": "ca_pulse",
+    "fx_glow_soft": "bloom_burst",
+    "bloom_glow": "bloom_burst",
+    "flash_white": "flash",
+    "zoom_punch_fx": "zoom_punch",
+}
+
+def technique_kill_effect(techniques):
+    """First executable kill-window effect named by techniques."""
+    for t in techniques or []:
+        if t in TECHNIQUE_KILL_EFFECT:
+            return TECHNIQUE_KILL_EFFECT[t]
+    return None
+
 TECHNIQUE_CATALOG = """\
 # 実行可能な技術カタログ（全部あなたが最初に選ぶ。プログラムは勝手に付けない）
 # Premiere Pro/After Effects/DaVinci Resolve/FCP/Blender/lolnam/映画/MV技法のうち実行可能なものだけ。
@@ -395,7 +426,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 15  # fix119: expanded technique catalog + system diversity gates
+CACHE_VERSION = 16  # fix121: techniques execute in render; new-id gate
 
 
 def _cache_key(shot_plan):
@@ -482,7 +513,6 @@ def missing_required_ai_fields(result, n_shots=None):
         "cinema_bar_fraction")
     _presets_seq = []
     _colors_seq = []
-    _effects_seq = []
     for i, ai in enumerate(shots):
         if not isinstance(ai, dict):
             missing.append(f"shot-{i + 1:03d}:not_dict")
@@ -507,7 +537,6 @@ def missing_required_ai_fields(result, n_shots=None):
                 preset = None
         _presets_seq.append(preset)
         _colors_seq.append(ai.get("skillshot_color"))
-        _effects_seq.append(ai.get("kill_effect"))
         # fix111: viewpoint_sequence = AI-chosen 1-3 presets shown
         # in order inside one shot (multi-viewpoint, Aimin request).
         if ai.get("camera_mode") == "preset_sequence":
@@ -596,6 +625,12 @@ def missing_required_ai_fields(result, n_shots=None):
         if not (isinstance(_tech, list)
                 and 2 <= len(_tech) <= 4):
             missing.append(f"shot-{i + 1:03d}:techniques")
+        elif not any(str(t).startswith(NEW_TECHNIQUE_PREFIXES)
+                     for t in _tech):
+            # fix121: montage_16 selected 0 new catalog ids.
+            # Require >=1 new id so the catalog is really used;
+            # old ids may coexist in the remaining slots.
+            missing.append(f"shot-{i + 1:03d}:techniques_new")
         for _f, _valid in _enum_required.items():
             if ai.get(_f) not in _valid:
                 missing.append(f"shot-{i + 1:03d}:{_f}")
@@ -759,7 +794,8 @@ def _correction_prompt(prompt, missing):
         "skillshot_emphasis, saturation, contrast, "
         "bloom_opacity, shake, flash_brightness, "
         "cinema_bar_fraction, viewpoint_sequence (1-3 preset "
-        "names), kill_effect, beat_effect), plus "
+        "names), kill_effect, beat_effect, techniques "
+        "(2-4 catalog ids, at least one cam_/fx_/col_/spd_/tr_/aud_ id)), plus "
         "music_interpretation, "
         "edit_plan and output_plan when the format asks for them. "
         "Never use the same camera_preset three shots in a row. "
@@ -931,6 +967,7 @@ def _build_prompt(shot_plan):
         '      "cinema_bar_fraction": 0.06,',
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
         '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
+        '      "techniques": ["cam_orbit_sweep", "fx_edge_pop", "col_teal_orange"],',
         '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '      "camera_mode": "preset|free",',
         '      "camera_keyframes": [{"beat_offset": 0, "yaw": 0, "pitch": 48, "dist": 2100, "easing": "smoothstep"}],',
@@ -1857,6 +1894,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "cinema_bar_fraction": 0.06,',
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
         '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
+        '      "techniques": ["cam_orbit_sweep", "fx_edge_pop", "col_teal_orange"],',
         '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '      "camera_mode": "preset|free",',
         '      "camera_keyframes": [{"beat_offset": 0, "yaw": 0, "pitch": 48, "dist": 2100, "easing": "smoothstep"}],',
@@ -2246,6 +2284,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         f"shot{j + 1}: preset={c.get('camera_preset')},"
         f"view={'->'.join(c.get('viewpoint_sequence') or [])},"
         f"effect={c.get('kill_effect')},"
+        f"tech={c.get('techniques')},"
         f"color={c.get('skillshot_color')},"
         f"tier={c.get('tier')},beat={c.get('beat_effect')},"
         f"dist={c.get('camera_distance_mult')},"
@@ -2383,8 +2422,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "height_transition": "none|rising|falling",',
         '  "capture_passes": [{"preset": "push_in",'
         ' "distance_band": "close", "pitch_band": "low"}],',
-        '  "techniques": ["push_in_cam", "skill_glow",'
-        ' "slow_motion"],', 
+        '  "techniques": ["cam_orbit_sweep", "fx_edge_pop",'
+        ' "col_teal_orange"],', 
         '  "reason": "このショットの演出理由を日本語で"',
         "}]}",
         "- 全フィールド必須。欠けると訂正再質問の後、作成停止",
@@ -2603,28 +2642,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "camera_pitch_degを範囲内"
                         "(low 25-35/mid 35-50/high 50-65)"
                         "に必ず合わせること。"
-                        "techniquesはカタログid一覧から"
-                        "2〜4個の文字列配列"
-                        "(例[\"push_in_cam\",\"skill_glow\"])"
-                        "で必ず入れること。使えるidは"
-                        "orbit/push_in_cam/pull_back_cam/"
-                        "low_angle/high_crane_cam/"
-                        "close_quarter_cam/wide_establish_cam/"
-                        "viewpoint_switch/capture_passes/"
-                        "height_rising/height_falling/"
-                        "keyframe_camera/cross_dissolve/"
-                        "fade_black/fade_white/wipe/slide/"
-                        "zoom_transition/glitch_pixelize/"
-                        "circle_open/blur_transition/speed_up/"
-                        "slow_motion/hit_stop/punch_in/"
-                        "lut_warm/lut_greencut/lut_sun/"
-                        "saturation_boost/contrast_boost/"
-                        "cinema_bars/flash/"
-                        "chromatic_aberration/bloom_glow/"
-                        "zoom_punch_fx/shake_fx/motion_blur_fx/"
-                        "skill_glow/beat_pulse_fx/sfx_ducking/"
-                        "fade_in_out/bgm_balance のみ。"
-                        "orbit_cam等の造語は不可。")
+                        "techniques: 2-4 ids from "
+                        + "/".join(sorted(VALID_TECHNIQUES))
+                        + ". At least one cam_/fx_/col_/spd_/tr_/aud_ id. ")
                 try:
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,

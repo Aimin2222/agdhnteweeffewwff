@@ -2576,8 +2576,8 @@ def _beat_params(beat_times, strength=0.5):
     def _pulse(time_var):
         return _pulse_env_expr(time_var, first, period)
     _st = _clamp(strength, 0.0, 1.0, 0.5)
-    brightness = f"{0.008 * _st:.4f}*{_pulse('t')}"
-    breath = f"1.0+{0.006 * _st:.4f}*{_pulse('in_time')}"
+    brightness = f"{0.020 * _st:.4f}*{_pulse('t')}"
+    breath = f"1.0+{0.012 * _st:.4f}*{_pulse('in_time')}"
     return {
         "period": period, "first": first,
         "brightness_expr": brightness,
@@ -2608,7 +2608,7 @@ def _skillshot_pulse(shot, kill_rel):
     offset = {"pre_kill": -0.35, "kill": 0.0,
               "post_kill": 0.30}[timing]
     center = max(0.0, _safe_float(kill_rel, 0.0) + offset)
-    return center, round(0.18 * emph, 4), int(round(4 * emph))
+    return center, round(0.30 * emph, 4), int(round(6 * emph))
 
 
 def _tmix_filter(motion_blur):
@@ -2805,6 +2805,59 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
         f"period={bp['period']}")
 
 
+
+def _effective_kill_effect(shot):
+    """fix121: techniques named by the AI execute first.
+
+    Old ai_kill_effect coexists as fallback (Aimin: old may stay,
+    new must actually work).  Returns (effect, source_technique).
+    """
+    try:
+        from .ai_director import TECHNIQUE_KILL_EFFECT
+    except Exception:
+        TECHNIQUE_KILL_EFFECT = {}
+    for t in shot.get("ai_techniques") or []:
+        if t in TECHNIQUE_KILL_EFFECT:
+            return TECHNIQUE_KILL_EFFECT[t], t
+    return shot.get("ai_kill_effect"), None
+
+
+
+def _technique_extra_filters(shot, kill_rel):
+    """fix121: execute new fx_/col_ technique ids that have no
+    kill_effect equivalent, so selecting them changes pixels."""
+    out = []
+    kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'"
+    for t in shot.get("ai_techniques") or []:
+        if t == "fx_vignette":
+            out.append("vignette=angle=0.55")
+        elif t == "fx_sharpen_crisp":
+            out.append(f"unsharp=luma_msize_x=3:luma_msize_y=3:luma_amount=1.2:{kw}")
+        elif t == "fx_soft_focus":
+            out.append(f"gblur=sigma=1.2:{kw}")
+        elif t == "fx_shadow_lift":
+            out.append("eq=brightness=0.04:contrast=0.96")
+        elif t == "fx_directional_blur":
+            out.append(f"gblur=sigma=6:sigmaV=1:{kw}")
+        elif t == "fx_directional_shake":
+            out.append(f"rotate=angle=0.02*sin(t*70):ow=iw:oh=ih:{kw}")
+        elif t == "fx_freeze_frame":
+            out.append(f"tmix=frames=2:weights='1 1':{kw}")
+        elif t == "col_teal_orange":
+            out.append("colorbalance=rs=0.08:gs=-0.04:bs=-0.10:rh=-0.06:bh=0.10")
+        elif t == "col_cool_blue":
+            out.append("colorbalance=bs=0.12:bh=0.08:rs=-0.05")
+        elif t == "col_magenta_tint":
+            out.append("colorbalance=rs=0.10:bs=0.08:gs=-0.06")
+        elif t == "col_noir":
+            out.append("hue=s=0.25,eq=contrast=1.12")
+        elif t == "col_bleach_bypass":
+            out.append("hue=s=0.55,eq=contrast=1.15:brightness=0.02")
+        elif t == "col_selective_saturation":
+            out.append("hue=s=1.25")
+    return out
+
+
 def _render_shot_base(shot, source_video, cfg, out_path,
                       fps, source_duration, has_audio):
     cfg = _sanitize_cfg(cfg)
@@ -2872,7 +2925,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # effect_pulse produced the luma jump pairs).  AI value is
     # still honoured proportionally below the safety cap.
     kfb = _clamp(
-        shot.get("ai_flash_brightness"), 0.0, 0.10,
+        shot.get("ai_flash_brightness"), 0.0, 0.20,
         cfg.get("kill_flash_brightness", 0.18))
     shake_scale = _clamp(shot.get("ai_shake"), 0.0, 1.5, 1.0)
     shake_amp = min(14.0, cfg.get("shake_amplitude", 10.0)
@@ -2894,7 +2947,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                    - _safe_float(cfg.get("_beat_first"), 0.0))
         if _be in ("camera_pulse", "both") and _bper:
             # fix118: smooth raised-cosine pulse, cap halved
-            z_expr = (f"({z_expr})+0.006*"
+            z_expr = (f"({z_expr})+0.012*"
                       + _pulse_env_expr(
                           "in_time", -_bphase, _bper))
         if shake_amp > 0.5:
@@ -2924,7 +2977,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shake_x = shake_y = "0"
     # fix111: kill effect is the AI's per-shot choice; only the
     # chosen effect fires (was flash+CA on every shot).
-    _ke = shot.get("ai_kill_effect")
+    _ke, _ke_tech = _effective_kill_effect(shot)
     if cfg.get("ai_required") and _ke not in (
             "flash", "ca_pulse", "bloom_burst", "zoom_punch",
             "lens_barrel", "lens_pincushion", "edge_pop",
@@ -2944,7 +2997,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     if _mb_filter and source_kind != "recording":
         filters.append(_mb_filter)
     bright_terms = []
-    flash_width = 0.16 if is_skill else 0.14  # fix118 wider, softer
+    flash_width = 0.11 if is_skill else 0.09  # fix121 restored
     if _ke in (None, "flash", "bloom_burst"):
         bright_terms.append(
             f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
@@ -2967,7 +3020,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             _bph2 = (_safe_float(shot.get("output_start"), 0.0)
                      - _safe_float(cfg.get("_beat_first"), 0.0))
             _sat_expr += (
-                "+0.03*" + _pulse_env_expr(
+                "+0.07*" + _pulse_env_expr(
                     "t", -_bph2, _bper2))
         if _ke == "monochrome_flash":
             # fix119: >=100ms gaussian envelope (no on/off step)
@@ -3025,6 +3078,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     elif _ke == "rotate_tilt":
         filters.append(
             f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
+        filters.extend(_technique_extra_filters(shot, kill_rel))
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
@@ -3740,6 +3794,92 @@ def _hwaccel_args():
     return []
 
 
+
+def _small_gray_frames(path, w=160, h=90):
+    """Decode small gray frames for isolated-frame detection."""
+    proc = subprocess.run(
+        [FFMPEG, "-hide_banner", "-nostats", "-i", str(path),
+         "-vf", f"scale={w}:{h},format=gray",
+         "-f", "rawvideo", "-"],
+        capture_output=True, timeout=600)
+    raw = proc.stdout or b""
+    size = w * h
+    return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+
+
+def detect_isolated_frames(frames):
+    """fix121: frame i differs strongly from both neighbours
+    while neighbours resemble each other = foreign-scene frame
+    (Aimin's flicker definition, not brightness)."""
+    def diff(a, b):
+        return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
+    out = []
+    for i in range(1, len(frames) - 1):
+        d1 = diff(frames[i - 1], frames[i])
+        d2 = diff(frames[i], frames[i + 1])
+        dskip = diff(frames[i - 1], frames[i + 1])
+        if d1 > 12.0 and d2 > 12.0 and dskip < 0.45 * min(d1, d2):
+            out.append(i)
+    return out
+
+
+def repair_isolated_frames(path, glitches, progress=None):
+    """Replace isolated frames with the previous frame (safety
+    net only; count is reported so root cause stays visible)."""
+    if not glitches:
+        return str(path), 0
+    src = Path(str(path))
+    dst = src.with_name(src.stem + "_glitchfixed" + src.suffix)
+    # probe size/fps
+    probe = subprocess.run(
+        [FFPROBE, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,r_frame_rate",
+         "-of", "csv=p=0", str(src)],
+        capture_output=True, text=True, timeout=60)
+    parts = (probe.stdout or "").strip().split(",")
+    if len(parts) < 3:
+        return str(path), 0
+    w, h = int(parts[0]), int(parts[1])
+    fps = parts[2] if "/" in parts[2] else "60/1"
+    size = w * h * 3
+    dec = subprocess.Popen(
+        [FFMPEG, "-hide_banner", "-nostats", "-i", str(src),
+         "-vf", "format=rgb24", "-f", "rawvideo", "-"],
+        stdout=subprocess.PIPE)
+    enc = subprocess.Popen(
+        [FFMPEG, "-y", "-hide_banner", "-nostats",
+         "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{w}x{h}", "-r", fps, "-i", "-",
+         "-c:v", "libvpx-vp9", "-lossless", "1",
+         "-pix_fmt", "yuv420p", str(dst)],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL)
+    bad = set(glitches)
+    prev = None
+    idx = 0
+    repaired = 0
+    try:
+        while True:
+            frame = dec.stdout.read(size)
+            if len(frame) < size:
+                break
+            if idx in bad and prev is not None:
+                enc.stdin.write(prev)
+                repaired += 1
+            else:
+                enc.stdin.write(frame)
+                prev = frame
+            idx += 1
+    finally:
+        dec.stdout.close()
+        enc.stdin.close()
+        dec.wait(timeout=120)
+        enc.wait(timeout=600)
+    if repaired and dst.exists() and dst.stat().st_size > 0:
+        return str(dst), repaired
+    return str(path), 0
+
+
 def measure_flicker(path):
     """fix116 flicker measurement: per-frame luma (signalstats
     YAVG) jumps + consecutive-frame SSIM at 320x180.
@@ -3975,6 +4115,34 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     f"ssim_min={_m.get('ssim_min')} "
                     f"frames={_m.get('frames')}")
             shot_plan["raw_flicker"] = _raw
+            # fix121: isolated foreign-scene frames in raw
+            # material: detect, repair residual, report counts.
+            _glitch_total = 0
+            _repaired_total = 0
+            for _src in list(_raw_srcs):
+                _frames = _small_gray_frames(_src)
+                _bad = detect_isolated_frames(_frames)
+                _new_src, _rep = repair_isolated_frames(
+                    _src, _bad, progress)
+                _remain = (len(detect_isolated_frames(
+                    _small_gray_frames(_new_src)))
+                    if _rep else len(_bad))
+                progress(
+                    f"  [RAW-GLITCH] {Path(_src).name} "
+                    f"detected={len(_bad)} repaired={_rep} "
+                    f"remaining={_remain} frames={len(_frames)}")
+                _glitch_total += len(_bad)
+                _repaired_total += _rep
+                if _rep and _new_src != _src:
+                    for _sh in shots:
+                        if str(_sh.get("render_source")) == _src:
+                            _sh["render_source"] = _new_src
+            shot_plan["raw_glitch"] = {
+                "detected": _glitch_total,
+                "repaired": _repaired_total}
+            progress(
+                f"  [RAW-GLITCH] total detected={_glitch_total} "
+                f"repaired={_repaired_total}")
     except Exception as _exc:
         progress(f"  [RAW-FLICKER] failed: {_exc}")
     progress("  [GPU-PATH] decode=NVDEC(-hwaccel cuda) "
@@ -5769,7 +5937,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     # fix120: _ke was never defined in this function (NameError
     # on the render_3d replayonly path); define + validate it
     # exactly like _render_shot_base.
-    _ke = shot.get("ai_kill_effect")
+    _ke, _ke_tech = _effective_kill_effect(shot)
     if cfg.get("ai_required") and _ke not in (
             "flash", "ca_pulse", "bloom_burst", "zoom_punch",
             "lens_barrel", "lens_pincushion", "edge_pop",
@@ -5811,6 +5979,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     elif _ke == "rotate_tilt":
         filters.append(
             f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
+        filters.extend(_technique_extra_filters(shot, kill_rel))
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")

@@ -392,8 +392,13 @@ def detect_current_replay(playback=None, recent=None, game_id=None):
         playback = _https_json(f"{REPLAY_API_BASE}/replay/playback")
     length = playback_length(playback)
     if length is None:
+        # fix121: say why, not just "not detected".
+        _reason = ("playback_no_response" if playback is None
+                   else "playback_bad_length")
         return {"running": False, "rofl_path": None,
-                "basis": None, "length": None}
+                "basis": None, "length": None,
+                "reason": _reason, "game_id": None,
+                "candidate_count": 0}
     # 再生中であること自体は確定しているので、候補取得や
     # gameId 取得が失敗しても running=True は維持する。
     if recent is None:
@@ -410,5 +415,18 @@ def detect_current_replay(playback=None, recent=None, game_id=None):
         rofl_path, basis = match_rofl(recent, game_id)
     except Exception:
         rofl_path, basis = None, None
+    if basis == "lcu_game_id":
+        _reason = "matched"
+    elif basis == "game_id_no_match":
+        _reason = "game_id_no_match"
+    elif basis == "latest_rofl":
+        _reason = ("latest_unverified" if game_id is None
+                   else "latest_unverified")
+    elif not recent:
+        _reason = "no_candidates"
+    else:
+        _reason = "match_failed"
     return {"running": True, "rofl_path": rofl_path,
-            "basis": basis, "length": length}
+            "basis": basis, "length": length,
+            "reason": _reason, "game_id": game_id,
+            "candidate_count": len(recent or [])}

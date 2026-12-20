@@ -593,8 +593,9 @@ class ReplayDetectWorker(QObject):
             found = detect()
             if isinstance(found, dict):
                 result = found
-        except Exception:
-            pass
+        except Exception as exc:
+            # fix121: import/detect failure is not "not playing".
+            result = dict(result, reason=f"worker_error:{type(exc).__name__}")
         try:
             self.detected.emit(result)
         except Exception:
@@ -788,6 +789,19 @@ class SimpleWindow(QMainWindow):
         try:
             if self._closing or self.replay_slot.manual:
                 return
+            _reason = (result.get("reason")
+                       if isinstance(result, dict) else None)
+            _reason_suffix = f" [{_reason}]" if _reason else ""
+            if _reason and _reason != getattr(
+                    self, "_last_replay_reason", None):
+                self._last_replay_reason = _reason
+                try:
+                    self._append_log(
+                        f"[REPLAY-DETECT] reason={_reason} "
+                        f"game_id={result.get('game_id')} "
+                        f"candidates={result.get('candidate_count')}")
+                except Exception:
+                    pass
             if not isinstance(result, dict) or not result.get("running"):
                 # 再生が終わったら「再生中」表示だけ元に戻す
                 # (自動検出済みパスは生成に使うので残す)。
