@@ -57,6 +57,36 @@ def is_api_alive():
     except Exception:
         return False
 
+# fix123 separated experiment: recording-start offset (e.g.
+# 25ms = half the 50ms key interval) for exactly ONE shot,
+# to measure phase/count change without mixing it into the
+# detection fix.  Default (env unset) = current behaviour,
+# offset 0 for every shot.  Enable with
+# MONTAGE_RECORD_OFFSET_MS=25 and optionally
+# MONTAGE_RECORD_OFFSET_SHOT=<shot_id> (default: first shot
+# filmed in this process).  Sequence keys stay on absolute
+# time; only the recording window shifts, so the capture
+# sampling phase against the key boundary is what changes.
+_record_offset_used = False
+
+def _record_offset_s(shot):
+    global _record_offset_used
+    raw = os.environ.get("MONTAGE_RECORD_OFFSET_MS")
+    if raw is None or _record_offset_used:
+        return 0.0
+    try:
+        ms = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(ms) or ms == 0.0:
+        return 0.0
+    ms = max(-50.0, min(50.0, ms))
+    want = os.environ.get("MONTAGE_RECORD_OFFSET_SHOT")
+    if want and str(shot.get("shot_id")) != want:
+        return 0.0
+    _record_offset_used = True
+    return ms / 1000.0
+
 def build_recording_request(path, start, end, fps=60):
     start, end = float(start), float(end)
     if not (math.isfinite(start) and math.isfinite(end)) or start < 0 or end <= start:
@@ -1086,7 +1116,15 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
              f"cameraMode_after_settle={_mode}")
     _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
     _stamp("playback_started")
-    req = build_recording_request(str(out), start, end)
+    _offset_s = _record_offset_s(shot)
+    if _offset_s:
+        progress(f"  [RECORD-OFFSET] {shot.get('shot_id')} "
+                 f"offset_ms={_offset_s * 1000:.0f} "
+                 f"experiment=1shot "
+                 f"window={start + _offset_s:.3f}.."
+                 f"{end + _offset_s:.3f}")
+    req = build_recording_request(str(out), start + _offset_s,
+                                  end + _offset_s)
     try:
         _http("POST", "/replay/recording", req, timeout=5.0)
     except Exception:

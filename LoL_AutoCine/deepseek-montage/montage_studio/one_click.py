@@ -3936,33 +3936,53 @@ def _small_gray_frames(path, w=160, h=90):
     return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
 
 
-def classify_isolated_frames(frames):
-    """fix122 two-tier isolated-frame classification.
+GLITCH_REPAIR_CAP = 100          # fix123 target: <=100 repairs
+GLITCH_REPAIR_TIME_TARGET_S = 150.0
 
-    fix121 repaired every d>12/ratio<0.45 hit: montage_17
-    detected/repaired 660/3475 raw frames (19%) and the repair
-    encode took 1487s.  Only the strong tier (d>30 and
-    ratio<0.35: unmistakably a foreign scene) is repaired;
-    the weak tier (old threshold, not strong) is logged with
-    a d-histogram so the threshold stays auditable.
-    Returns {"strong": [...], "weak": [...], "hist": {...}}.
+
+def classify_isolated_frames(frames):
+    """fix123 span-ratio recalibration (fix122 tiers kept).
+
+    montage_18: strong-only repair (d>30, ratio<0.35) let 39
+    strong isolated frames back into the final video; verified
+    foreign frames sit at d~=18-34 with span~=1-3, i.e. most
+    fall in the weak tier.  Offline sweep: d>=12 and
+    span<0.15*dmin separated real/foreign far better than
+    raising d (span ratio 0.35 -> 97 hits, 0.15 -> 38 hits,
+    matching the 39 reported).  So: legacy strong/weak tiers
+    are unchanged (coexistence, fix122 tests/audit), and weak
+    candidates whose span ratio is tight (<0.15) are promoted
+    into the repair set.  Every candidate carries d / span /
+    span_ratio / phase (frame % 3 within this source=shot) so
+    the next calibration is numeric; the dominant phase is
+    estimated per source from its own candidate mod-3
+    distribution, never by absolute frame number (montage_18
+    phases were spread 28/21/13 across shots).
+    Returns {"strong", "weak", "promoted", "repair",
+    "candidates", "phase_counts", "dominant_phase", "hist"}.
     """
     def diff(a, b):
         return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
-    strong, weak = [], []
+    strong, weak, promoted, candidates = [], [], [], []
     hist = {"12-20": 0, "20-30": 0, "30-50": 0, "50+": 0}
+    phase_counts = {"0": 0, "1": 0, "2": 0}
     if len(frames) < 3:
-        return {"strong": strong, "weak": weak, "hist": hist}
+        return {"strong": strong, "weak": weak,
+                "promoted": promoted, "repair": [],
+                "candidates": candidates,
+                "phase_counts": phase_counts,
+                "dominant_phase": None, "hist": hist}
     # Consecutive diffs computed once (fix121 recomputed 3x).
     consec = [diff(frames[i], frames[i + 1])
               for i in range(len(frames) - 1)]
     for i in range(1, len(frames) - 1):
         d1, d2 = consec[i - 1], consec[i]
-        if d1 <= 12.0 or d2 <= 12.0:
+        if d1 < 12.0 or d2 < 12.0:
             continue
         dmin = min(d1, d2)
-        ratio = diff(frames[i - 1], frames[i + 1]) / dmin
-        if ratio >= 0.45:
+        span = diff(frames[i - 1], frames[i + 1])
+        span_ratio = span / dmin if dmin > 0 else 1.0
+        if span_ratio >= 0.45:
             continue
         if dmin < 20:
             hist["12-20"] += 1
@@ -3972,19 +3992,83 @@ def classify_isolated_frames(frames):
             hist["30-50"] += 1
         else:
             hist["50+"] += 1
-        if dmin > 30.0 and ratio < 0.35:
+        phase = i % 3
+        phase_counts[str(phase)] += 1
+        if dmin > 30.0 and span_ratio < 0.35:
+            tier = "strong"
             strong.append(i)
-        else:
+        elif span < 0.15 * dmin:
+            # fix123 promotion: weak tier, tight span ratio.
+            tier = "promoted"
             weak.append(i)
-    return {"strong": strong, "weak": weak, "hist": hist}
+            promoted.append(i)
+        else:
+            tier = "weak"
+            weak.append(i)
+        candidates.append({
+            "frame": i, "d": round(dmin, 3),
+            "d1": round(d1, 3), "d2": round(d2, 3),
+            "span": round(span, 3),
+            "span_ratio": round(span_ratio, 4),
+            "phase": phase, "tier": tier})
+    # Dominant phase per source/shot; a tie means no dominant
+    # phase (do not invent one from absolute numbering).
+    _top = max(phase_counts.values())
+    _winners = [int(k) for k, v in phase_counts.items()
+                if v == _top and _top > 0]
+    dominant = _winners[0] if len(_winners) == 1 else None
+    return {"strong": strong, "weak": weak,
+            "promoted": promoted,
+            "repair": sorted(strong + promoted),
+            "candidates": candidates,
+            "phase_counts": phase_counts,
+            "dominant_phase": dominant, "hist": hist}
 
 
-def detect_isolated_frames(frames):
-    """Strong-tier isolated frames only (fix122; see
-    classify_isolated_frames).  fix121: frame i differs from
-    both neighbours while neighbours resemble each other =
-    foreign-scene frame (Aimin's flicker definition)."""
-    return classify_isolated_frames(frames)["strong"]
+def select_glitch_repair(classifications, cap=GLITCH_REPAIR_CAP):
+    """fix123 global repair selection under the count target.
+
+    Strong frames are always repaired (fix122 tier survives,
+    even if strong alone exceeds the cap).  Promoted frames
+    fill the remaining budget, prioritised by (1) the shot's
+    own dominant phase, (2) tighter span_ratio, (3) larger d.
+    Phase only prioritises; it never filters by absolute
+    frame number.  Returns (per-source repair lists, dropped
+    promoted count).
+    """
+    strong_total = sum(len(c["strong"])
+                         for c in classifications)
+    budget = max(0, cap - strong_total)
+    pool = []
+    for si, cls in enumerate(classifications):
+        cand = {c["frame"]: c for c in cls["candidates"]}
+        for frame in cls["promoted"]:
+            c = cand.get(frame, {})
+            pool.append((
+                0 if (cls.get("dominant_phase") is not None
+                      and c.get("phase")
+                      == cls["dominant_phase"]) else 1,
+                c.get("span_ratio", 1.0), -c.get("d", 0.0),
+                si, frame))
+    pool.sort()
+    keep = {(si, frame) for *_k, si, frame in pool[:budget]}
+    dropped = len(pool) - len(keep)
+    selected = []
+    for si, cls in enumerate(classifications):
+        selected.append(sorted(
+            list(cls["strong"])
+            + [f for f in cls["promoted"]
+               if (si, f) in keep]))
+    return selected, dropped
+
+
+def detect_isolated_frames(frames, tier="strong"):
+    """Isolated frames for one tier (default legacy strong,
+    fix122; tier="repair" = strong + span-promoted, fix123).
+    Frame i differs from both neighbours while neighbours
+    resemble each other = foreign-scene frame (Aimin's
+    flicker definition)."""
+    return classify_isolated_frames(frames)[tier]
 
 
 def repair_isolated_frames(path, glitches, progress=None):
@@ -3999,8 +4083,12 @@ def repair_isolated_frames(path, glitches, progress=None):
     # rejects; filmed material is .webm, so the repaired
     # file becomes .mp4 on the GPU path.
     _suffix = ".mp4" if _gpu_state()["nvenc"] else src.suffix
+    _key = hashlib.sha1(
+        ",".join(str(g) for g in sorted(glitches))
+        .encode()).hexdigest()[:8]
     dst = src.with_name(
-        src.stem + f"_glitchfixed_s{len(glitches)}" + _suffix)
+        src.stem + f"_glitchfixed_s{len(glitches)}_{_key}"
+        + _suffix)
     try:
         if (dst.is_file() and dst.stat().st_size > 0
                 and dst.stat().st_mtime >= src.stat().st_mtime):
@@ -4351,29 +4439,79 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                  "(MONTAGE_RAW_FLICKER=1で有効)")
     try:
         _t_glitch = time.monotonic()
-        # fix122: two-tier (strong repaired, weak logged),
-        # sources in parallel (4), no post-repair re-detection.
-        def _glitch_one(_src):
+        # fix123: classify all sources first (parallel), then
+        # select the global repair set under the <=100 target
+        # (strong always, promoted by dominant phase / span
+        # ratio), log every candidate, then repair in
+        # parallel with the NVENC intermediate (fix122).
+        def _classify_one(_src):
             _frames = _small_gray_frames(_src)
-            _cls = classify_isolated_frames(_frames)
-            _new_src, _rep = repair_isolated_frames(
-                _src, _cls["strong"], progress)
-            return _src, _new_src, _rep, _cls, len(_frames)
-        _glitch_total = 0
-        _weak_total = 0
-        _repaired_total = 0
+            return _src, classify_isolated_frames(_frames), \
+                len(_frames)
+        _classified = []
         if _raw_srcs:
             with ThreadPoolExecutor(max_workers=4) as _ex:
-                _results = list(_ex.map(_glitch_one, _raw_srcs))
-            for _src, _new_src, _rep, _cls, _nfr in _results:
+                _classified = list(_ex.map(_classify_one,
+                                           _raw_srcs))
+        _selected, _dropped = select_glitch_repair(
+            [_cls for _s, _cls, _n in _classified])
+        def _glitch_one(_item):
+            _src, _cls, _nfr = _item[0], _item[1], _item[2]
+            _new_src, _rep = repair_isolated_frames(
+                _src, _item[3], progress)
+            return _src, _new_src, _rep, _cls, _nfr, _item[3]
+        _glitch_total = 0
+        _weak_total = 0
+        _promoted_total = 0
+        _selected_total = 0
+        _repaired_total = 0
+        _per_source = []
+        if _classified:
+            _items = [(_src, _cls, _nfr, _sel)
+                      for (_src, _cls, _nfr), _sel
+                      in zip(_classified, _selected)]
+            with ThreadPoolExecutor(max_workers=4) as _ex:
+                _results = list(_ex.map(_glitch_one, _items))
+            for _src, _new_src, _rep, _cls, _nfr, _sel \
+                    in _results:
+                _sel_set = set(_sel)
+                for _c in _cls["candidates"]:
+                    progress(
+                        f"  [RAW-GLITCH-CAND] "
+                        f"{Path(_src).name} "
+                        f"frame={_c['frame']} d={_c['d']} "
+                        f"span={_c['span']} "
+                        f"span_ratio={_c['span_ratio']} "
+                        f"phase={_c['phase']} "
+                        f"dominant_phase="
+                        f"{_cls['dominant_phase']} "
+                        f"tier={_c['tier']} "
+                        f"repair="
+                        f"{'yes' if _c['frame'] in _sel_set else 'no'}")
                 progress(
                     f"  [RAW-GLITCH] {Path(_src).name} "
                     f"strong={len(_cls['strong'])} "
                     f"weak={len(_cls['weak'])} "
+                    f"promoted={len(_cls['promoted'])} "
+                    f"selected={len(_sel)} "
+                    f"phase_counts={_cls['phase_counts']} "
+                    f"dominant_phase={_cls['dominant_phase']} "
                     f"hist={_cls['hist']} repaired={_rep} "
                     f"frames={_nfr}")
+                _per_source.append({
+                    "source": Path(_src).name,
+                    "strong": len(_cls["strong"]),
+                    "weak": len(_cls["weak"]),
+                    "promoted": len(_cls["promoted"]),
+                    "selected": len(_sel),
+                    "repaired": _rep, "frames": _nfr,
+                    "phase_counts": _cls["phase_counts"],
+                    "dominant_phase": _cls["dominant_phase"],
+                    "hist": _cls["hist"]})
                 _glitch_total += len(_cls["strong"])
                 _weak_total += len(_cls["weak"])
+                _promoted_total += len(_cls["promoted"])
+                _selected_total += len(_sel)
                 _repaired_total += _rep
                 if _rep and _new_src != _src:
                     for _sh in shots:
@@ -4381,12 +4519,25 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                             _sh["render_source"] = _new_src
         shot_plan["raw_glitch"] = {
             "detected": _glitch_total, "weak": _weak_total,
-            "repaired": _repaired_total}
+            "promoted": _promoted_total,
+            "selected": _selected_total,
+            "dropped_by_cap": _dropped,
+            "repair_cap": GLITCH_REPAIR_CAP,
+            "repair_time_target_s":
+                GLITCH_REPAIR_TIME_TARGET_S,
+            "repaired": _repaired_total,
+            "per_source": _per_source}
         _render_timings["glitch_detect_repair"] = round(
             time.monotonic() - _t_glitch, 2)
         progress(
             f"  [RAW-GLITCH] total strong={_glitch_total} "
-            f"weak={_weak_total} repaired={_repaired_total} "
+            f"weak={_weak_total} "
+            f"promoted={_promoted_total} "
+            f"selected={_selected_total} "
+            f"dropped_by_cap={_dropped} "
+            f"repaired={_repaired_total} "
+            f"target<={GLITCH_REPAIR_CAP}件/"
+            f"{GLITCH_REPAIR_TIME_TARGET_S:.0f}s "
             f"({_render_timings['glitch_detect_repair']}s)")
     except Exception as _exc:
         progress(f"  [RAW-GLITCH] failed: {_exc}")
