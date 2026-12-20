@@ -197,6 +197,34 @@ VALID_TECHNIQUES = (
     "tr_pixelize", "tr_hblur", "tr_cut",
     "aud_impact_duck", "aud_beat_pulse",
     "aud_fade_out_finale", "aud_crossfade_cut",
+    # fix127 (Aimin 2026-12-20: 全部いれよ): character-ROI /
+    # skill-emphasis techniques.  Every id below has a real
+    # execution path in one_click (both render paths) or, for
+    # fx_skill_slow / fx_time_dilation, in the speed-ramp
+    # segments applied here; aud_skill_* ride the BGM mix.
+    "fx_mosaic_character", "fx_pixel_dissolve",
+    "fx_skill_aura", "fx_skill_outline",
+    "fx_skill_color_wash", "fx_background_desat",
+    "fx_depth_blur", "fx_skill_impact_ring",
+    "fx_speed_lines", "fx_chromatic_burst",
+    "fx_impact_frame", "fx_skill_slow", "fx_skill_push",
+    "fx_pre_skill_darken", "fx_skill_anticipation_zoom",
+    "fx_target_lock_reticle", "fx_time_dilation",
+    "fx_skill_release", "fx_ground_ripple",
+    "aud_skill_duck", "aud_skill_accent",
+)
+# fix127 ids, for metrics / tests / catalog completeness.
+FIX127_TECHNIQUES = (
+    "fx_mosaic_character", "fx_pixel_dissolve",
+    "fx_skill_aura", "fx_skill_outline",
+    "fx_skill_color_wash", "fx_background_desat",
+    "fx_depth_blur", "fx_skill_impact_ring",
+    "fx_speed_lines", "fx_chromatic_burst",
+    "fx_impact_frame", "fx_skill_slow", "fx_skill_push",
+    "fx_pre_skill_darken", "fx_skill_anticipation_zoom",
+    "fx_target_lock_reticle", "fx_time_dilation",
+    "fx_skill_release", "fx_ground_ripple",
+    "aud_skill_duck", "aud_skill_accent",
 )
 # fix119 technique system tags for diversity gates.
 TECHNIQUE_SYSTEMS = {}
@@ -214,7 +242,8 @@ for _sys, _ids in {
                "cam_crane_down", "cam_whip_pan",
                "cam_dolly_zoom", "cam_orbit_sweep",
                "cam_push_quick", "cam_focus_pull",
-               "cam_focus_push"),
+               "cam_focus_push", "fx_skill_push",
+               "fx_skill_anticipation_zoom"),
     "lens": ("fx_chromatic_aberration", "fx_lens_barrel",
              "fx_lens_pincushion", "fx_perspective_tilt",
              "fx_rotate_tilt", "chromatic_aberration"),
@@ -223,7 +252,8 @@ for _sys, _ids in {
                  "spd_ramp_down", "spd_slow_kill",
                  "speed_up", "slow_motion", "hit_stop",
                  "speed_ramp_fast", "speed_ramp_slow",
-                 "motion_blur_fx"),
+                 "motion_blur_fx", "fx_skill_slow",
+                 "fx_time_dilation"),
     "color": ("lut_warm", "lut_greencut", "lut_sun",
               "saturation_boost", "contrast_boost",
               "cinema_bars", "col_teal_orange",
@@ -253,12 +283,41 @@ for _sys, _ids in {
                    "tr_cut"),
     "audio": ("sfx_ducking", "fade_in_out", "bgm_balance",
               "aud_impact_duck", "aud_beat_pulse",
-              "aud_fade_out_finale", "aud_crossfade_cut"),
+              "aud_fade_out_finale", "aud_crossfade_cut",
+              "aud_skill_duck", "aud_skill_accent"),
+    # fix127 systems: character-ROI follow, masking and
+    # skill emphasis are their own diversity axes, so picking
+    # e.g. aura+mosaic+speed_lines counts as 3 systems, not 1.
+    "masking": ("fx_mosaic_character", "fx_pixel_dissolve"),
+    "character_follow": ("fx_skill_aura", "fx_skill_outline",
+                         "fx_skill_color_wash",
+                         "fx_background_desat",
+                         "fx_depth_blur",
+                         "fx_target_lock_reticle"),
+    "skill_emphasis": ("fx_skill_impact_ring",
+                       "fx_speed_lines",
+                       "fx_chromatic_burst",
+                       "fx_impact_frame",
+                       "fx_pre_skill_darken",
+                       "fx_skill_release",
+                       "fx_ground_ripple"),
 }.items():
     for _tid in _ids:
         TECHNIQUE_SYSTEMS[_tid] = _sys
 HIGH_RISK_TECHNIQUES = ("fx_color_invert",
-                        "fx_monochrome_flash")
+                        "fx_monochrome_flash",
+                        # fix127: near-single-frame impact;
+                        # consecutive use reads as flicker.
+                        "fx_impact_frame")
+# fix127: pairs that cancel each other out on one shot.
+# Naming both is a named retry target, never a program
+# rewrite.  fx_mosaic_character has NO count cap: how often
+# it appears is the AI's call (Aimin 2026-12-20).
+TECHNIQUE_CONFLICTS = (
+    ("aud_skill_duck", "aud_skill_accent"),
+    ("fx_mosaic_character", "fx_pixel_dissolve"),
+    ("fx_background_desat", "fx_skill_color_wash"),
+)
 KILL_EFFECT_SYSTEMS = {
     "flash": "light", "bloom_burst": "light",
     "light_streak": "light", "ca_pulse": "lens",
@@ -312,7 +371,8 @@ TECHNIQUE_CATALOG = """\
 # 実行可能な技術カタログ（全部あなたが最初に選ぶ。プログラムは勝手に付けない）
 # Premiere Pro/After Effects/DaVinci Resolve/FCP/Blender/lolnam/映画/MV技法のうち実行可能なものだけ。
 # 3段階で選ぶ: (1)系統を2-3個 (2)場面に合う候補 (3)techniquesにidを2-4個。
-# 系統: camera/lens/temporal/color/light/spatial/transition/audio。
+# 系統: camera/lens/temporal/color/light/spatial/transition/audio/
+# masking/character_follow/skill_emphasis。
 # 同じ系統ばかり・明るくなる系(light)ばかりは単調で禁止に近い。
 [場面別候補] intro/outro=camera+color+audio(wide_establish_cam,col_cool_blue,
   aud_fade_out_finale) build=camera+transition+light(push_in_cam,tr_dissolve,
@@ -353,6 +413,26 @@ TECHNIQUE_CATALOG = """\
   明るくなる系(flash/bloom/light_streak)ばかりにしない。系統を散らす
 [スキル強調] skillshot_emphasis 0-1,skillshot_color gold/violet/cyan/orange/red,
   skillshot_timing pre_kill/kill/post_kill
+[masking] fx_mosaic_character(対象キャラ周囲だけモザイク。画面全体ではない。
+  回数上限なし、使うかどうか・何回かはあなたの判断),fx_pixel_dissolve
+  (キャラ周囲がピクセル化して溶ける)
+[character_follow] fx_skill_aura(キャラ周囲が発光),fx_skill_outline(輪郭発光),
+  fx_skill_color_wash(キャラ周囲だけ色が広がる。色はskillshot_color),
+  fx_background_desat(背景だけモノクロ、キャラは彩度維持),
+  fx_depth_blur(背景だけぼかす被写界深度風),
+  fx_target_lock_reticle(対象に照準マーク。文字なし図形のみ)
+[skill_emphasis] fx_skill_impact_ring(着弾点から光の輪が広がる),
+  fx_speed_lines(集中線),fx_chromatic_burst(スキルで色収差が割れる),
+  fx_impact_frame(着弾の瞬間だけ高コントラスト反転・高リスク連続禁止),
+  fx_pre_skill_darken(発動前の溜め暗転),fx_skill_release(発動で一気に開放),
+  fx_ground_ripple(着弾で地面が波打つ)
+[スキル時間/カメラ] fx_skill_slow(スキル発動を深いスロー),
+  fx_time_dilation(キル瞬間だけ時間が伸びる),
+  fx_skill_push(スキルで一瞬寄る),
+  fx_skill_anticipation_zoom(発動前にじわっと寄る)
+[スキル音] aud_skill_duck(スキル拍でBGMを下げる),
+  aud_skill_accent(スキル拍でBGMを一瞬強調)。
+  duckとaccentを同じショットに両方入れない
 [使い分け] 山場=close+low or high+kill_effect強+emphasis高+deepスロー。
   静か=far+high+effect控えめ。全部盛り・全部同じは単調。
   techniquesと詳細フィールド（kill_effect等）を整合させること
@@ -428,6 +508,11 @@ def _cache_dir():
 
 
 CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
+# fix127: catalog fingerprint in the cache key, so adding
+# techniques re-asks the AI instead of replaying a cached
+# plan that could never have chosen the new ids.
+_TECHNIQUE_CATALOG_FINGERPRINT = hashlib.sha256(
+    ",".join(VALID_TECHNIQUES).encode("utf-8")).hexdigest()[:12]
 
 
 def _cache_key(shot_plan):
@@ -439,6 +524,7 @@ def _cache_key(shot_plan):
     try:
         payload = json.dumps(
             {"cache_version": CACHE_VERSION, "model": AI_MODEL,
+             "catalog": _TECHNIQUE_CATALOG_FINGERPRINT,
              "plan": shot_plan},
             sort_keys=True, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
@@ -715,11 +801,17 @@ def _compact_technique_catalog():
         "[場面別] intro/outro=camera+color+audio "
         "build=camera+transition+light "
         "drop/climax=light+temporal+spatial+color "
-        "skillshot=lens+light+temporal "
+        "skillshot=lens+light+temporal+character_follow+"
+        "skill_emphasis "
         "finale=camera+color+transition multi_kill=camera+spatial",
+        "[masking] fx_mosaic_characterは対象キャラ周囲だけ"
+        "(画面全体ではない)。回数上限なし、使うか・何回かは"
+        "あなたの判断。aud_skill_duckとaud_skill_accentは"
+        "同じショットに両方入れない",
     ]
     for _sys in ("camera", "lens", "temporal", "color", "light",
-                 "spatial", "transition", "audio"):
+                 "spatial", "transition", "audio", "masking",
+                 "character_follow", "skill_emphasis"):
         lines.append(f"[{_sys}] " + ",".join(groups.get(_sys, [])))
     lines += [
         # kill_effect / skillshot_* vocabularies are already in
@@ -920,6 +1012,19 @@ def diversity_metrics(shots):
                              if fasts else None),
         "speed_slow_range": (round(max(slows) - min(slows), 3)
                              if slows else None),
+        # fix127: are the new character/skill ids actually
+        # being picked?  Measured only; no minimum is forced
+        # (new-id minimum-1 is not mandatory, Aimin 2026-12-20)
+        # and fx_mosaic_character has no count cap.
+        "fix127_technique_count": sum(
+            1 for row in tech_rows for t in row
+            if t in FIX127_TECHNIQUES),
+        "fix127_technique_unique": len(
+            {t for row in tech_rows for t in row
+             if t in FIX127_TECHNIQUES}),
+        "mosaic_character_count": sum(
+            1 for row in tech_rows
+            if "fx_mosaic_character" in row),
     }
 
 
@@ -932,10 +1037,21 @@ def system_diversity_problems(shots):
     speed variation (all-fast within 1.0+-0.1 with range<=0.05,
     or an unvarying slow ramp, is flat).  <4 shots exempt."""
     rows = [r for r in (shots or []) if isinstance(r, dict)]
+    # fix127: mutually cancelling pairs are wrong at any
+    # plan size, so they gate even below the <4 exemption.
+    conflicts = []
+    for i, r in enumerate(rows):
+        _tech = {t for t in (r.get("techniques") or [])
+                 if t in TECHNIQUE_SYSTEMS}
+        for _a, _b in TECHNIQUE_CONFLICTS:
+            if _a in _tech and _b in _tech:
+                conflicts.append(
+                    f"shot-{i + 1:03d}:technique_conflict:"
+                    f"{_a}+{_b}")
     if len(rows) < 4:
-        return []
+        return conflicts
     m = diversity_metrics(rows)
-    problems = []
+    problems = list(conflicts)
     if m["unique_systems"] and m["unique_systems"] < 4:
         problems.append(
             f"unique_systems<4({m['unique_systems']})")
@@ -1657,6 +1773,73 @@ def _ask_ollama(prompt, model, url, timeout, num_predict=None,
             raise
 
 
+def _apply_skill_speed_techniques(shot, techniques):
+    """fix127: fx_skill_slow / fx_time_dilation execution.
+
+    Splits the existing AI speed-ramp segments so a deep-slow
+    window lands on the skill cast (fx_skill_slow: 0.50x for
+    +-0.30s around pre_kill-1.5s, the fix125 cast approx) or
+    on the kill itself (fx_time_dilation: 0.50x for +-0.20s,
+    deeper than the usual AI kill slow so it still bites).
+    The AI chose the technique; window/speed are execution
+    constants inside the standing 0.50 floor.  Segment total
+    coverage is preserved (contiguous split), so duration
+    handling downstream is unchanged.  Returns True when a
+    segment was actually split/slowed."""
+    tech = set(techniques or [])
+    windows = []
+    pre = shot.get("pre_kill_seconds")
+    if not _is_number(pre):
+        pre = shot.get("pre_duration")
+    if not _is_number(pre):
+        return False
+    pre = float(pre)
+    if "fx_skill_slow" in tech:
+        center = max(0.0, pre - 1.5)
+        windows.append((center - 0.30, center + 0.30, 0.50))
+    if "fx_time_dilation" in tech:
+        windows.append((pre - 0.20, pre + 0.20, 0.50))
+    if not windows:
+        return False
+    ramp = shot.get("speed_ramp")
+    segs = ramp.get("segments") if isinstance(ramp, dict) \
+        else None
+    if not isinstance(segs, list) or not segs:
+        return False
+    changed = False
+    for w0, w1, speed in windows:
+        out = []
+        for seg in segs:
+            if not isinstance(seg, dict) \
+                    or not _is_number(seg.get("start")) \
+                    or not _is_number(seg.get("end")):
+                out.append(seg)
+                continue
+            s, e = float(seg["start"]), float(seg["end"])
+            cur = seg.get("speed")
+            cur = float(cur) if _is_number(cur) else 1.0
+            lo, hi = max(s, w0), min(e, w1)
+            if hi - lo < 0.05 or cur <= speed:
+                out.append(seg)
+                continue
+            changed = True
+            if lo - s >= 0.01:
+                out.append({"start": round(s, 3),
+                            "end": round(lo, 3),
+                            "speed": cur})
+            out.append({"start": round(max(s, lo), 3),
+                        "end": round(min(e, hi), 3),
+                        "speed": speed})
+            if e - hi >= 0.01:
+                out.append({"start": round(hi, 3),
+                            "end": round(e, 3),
+                            "speed": cur})
+        segs = out
+    if changed:
+        ramp["segments"] = segs
+    return changed
+
+
 def _validate_and_apply(shot_plan, ai_result):
     if not isinstance(shot_plan, dict):
         return shot_plan
@@ -1857,6 +2040,12 @@ def _validate_and_apply(shot_plan, ai_result):
                 t for t in ai["techniques"]
                 if t in VALID_TECHNIQUES][:4]
             applied += 1
+            # fix127: fx_skill_slow / fx_time_dilation are
+            # real speed changes, not filter cosmetics: split
+            # the ramp segment around the skill/kill moment.
+            if _apply_skill_speed_techniques(
+                    shot, shot["ai_techniques"]):
+                applied += 1
         if isinstance(ai.get("capture_passes"), list):
             shot["ai_capture_passes"] = ai["capture_passes"][:3]
             applied += 1

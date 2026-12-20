@@ -2512,7 +2512,33 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     u_post = f"clip((in-{kill_f})/{post_f},0,1)"
     post = (f"({z_settle - z_base:.4f})*"
             f"({u_post}*{u_post}*(3-2*{u_post}))")
-    return f"{buildup}+{punch_expr}+{post}"
+    expr = f"{buildup}+{punch_expr}+{post}"
+    # fix127: skill-timed camera techniques.  Gaussian /
+    # smoothstep envelopes only (no zoom step = no judder).
+    # Recording shots never reach here (framing untouched).
+    _tech = shot.get("ai_techniques") or []
+    if "fx_skill_push" in _tech \
+            or "fx_skill_anticipation_zoom" in _tech \
+            or "fx_skill_release" in _tech:
+        _cf = max(1.0, _skill_center(shot, kill_rel, cfg=cfg)
+                  * fps)
+        if "fx_skill_push" in _tech:
+            _w = max(2.0, 0.12 * fps)
+            expr += (f"+0.08*exp(-pow((in-{_cf:.1f})"
+                     f"/{_w:.1f},2))")
+        if "fx_skill_anticipation_zoom" in _tech:
+            _pre_f = max(2.0, 0.50 * fps)
+            _rel_f = max(2.0, 0.20 * fps)
+            expr += (
+                f"+0.035*clip((in-{_cf - _pre_f:.1f})"
+                f"/{_pre_f:.1f},0,1)"
+                f"*exp(-pow(clip(in-{_cf:.1f},0,9999)"
+                f"/{_rel_f:.1f},2))")
+        if "fx_skill_release" in _tech:
+            _w = max(2.0, 0.18 * fps)
+            expr += (f"-0.04*exp(-pow((in-{_cf + _w:.1f})"
+                     f"/{_w:.1f},2))")
+    return expr
 
 
 def _build_lut_curves(lut_name):
@@ -2956,7 +2982,299 @@ def _effective_kill_effect(shot):
 
 
 
-def _technique_extra_filters(shot, kill_rel):
+# fix127: character-ROI / skill-emphasis technique execution.
+# The camera tracks the target, so the character sits near
+# frame centre; ROI effects crop that region only (Aimin:
+# mosaic is around the character, never the whole frame).
+_FIX127_VIDEO_TECHNIQUES = (
+    "fx_mosaic_character", "fx_pixel_dissolve",
+    "fx_skill_aura", "fx_skill_outline",
+    "fx_skill_color_wash", "fx_background_desat",
+    "fx_depth_blur", "fx_skill_impact_ring",
+    "fx_speed_lines", "fx_chromatic_burst",
+    "fx_impact_frame", "fx_pre_skill_darken",
+    "fx_target_lock_reticle", "fx_skill_release",
+    "fx_ground_ripple",
+)
+# fx_skill_push / fx_skill_anticipation_zoom execute in
+# _build_zoom_expr; fx_skill_slow / fx_time_dilation in the
+# speed-ramp segments (ai_director); aud_skill_* in the BGM
+# mix (_skill_audio_events / _skill_audio_volume_filter).
+_RETICLE_COLORS = {
+    "gold": "0xFFD700", "violet": "0xB26BFF",
+    "cyan": "0x35E0FF", "orange": "0xFF8C35",
+    "red": "0xFF4545",
+}
+
+
+def _skill_center(shot, kill_rel, cfg=None):
+    """Skill-cast centre (shot-local seconds) for fix127.
+
+    Reuses the fix125 pulse timing (measured cast time /
+    kill-1.5s approx / AI beat index / beat snap) even when
+    the AI emphasis is low: the AI naming a skill technique
+    is itself the decision to emphasise the cast."""
+    probe = dict(shot or {})
+    if _safe_float(probe.get("ai_skillshot_emphasis")) is None:
+        probe["ai_skillshot_emphasis"] = 0.6
+    if probe.get("ai_skillshot_timing") not in (
+            "pre_kill", "kill", "post_kill"):
+        probe["ai_skillshot_timing"] = "pre_kill"
+    pulse = _skillshot_pulse(probe, kill_rel, cfg=cfg or {})
+    if pulse is not None:
+        return pulse[0]
+    return max(0.0, _safe_float(kill_rel, 0.0) - 1.5)
+
+
+def _alpha_window(center, opacity, fade_in=0.18, hold=0.12,
+                  fade_out=0.30):
+    """Alpha envelope filters (>=100ms fades, no on/off step;
+    a hard step is the flicker shape fix118/119 removed)."""
+    st = max(0.0, center - fade_in)
+    return (f"format=yuva420p,"
+            f"fade=t=in:st={st:.3f}:d={fade_in:.3f}:alpha=1,"
+            f"fade=t=out:st={center + hold:.3f}:"
+            f"d={fade_out:.3f}:alpha=1,"
+            f"colorchannelmixer=aa={opacity:.3f}")
+
+
+def _roi_graph(tag, roi, branch, center, opacity,
+               fade_in=0.18, hold=0.12, fade_out=0.30):
+    """Crop the character ROI, run branch filters on it and
+    alpha-overlay it back at the same position."""
+    x, y, rw, rh = roi
+    return (
+        f"split[{tag}base][{tag}roi];"
+        f"[{tag}roi]crop={rw}:{rh}:{x}:{y},{branch},"
+        f"{_alpha_window(center, opacity, fade_in, hold, fade_out)}"
+        f"[{tag}fx];"
+        f"[{tag}base][{tag}fx]overlay={x}:{y}:format=auto,"
+        f"format=yuv420p")
+
+
+def _selective_graph(tag, roi, bg_branch, center, opacity,
+                     fade_in=0.25, hold=0.35, fade_out=0.40):
+    """Background treated, character ROI kept original, the
+    composite crossfaded over the untouched frame so the
+    effect window has no step at either end."""
+    x, y, rw, rh = roi
+    return (
+        f"split=3[{tag}orig][{tag}bg][{tag}roi];"
+        f"[{tag}bg]{bg_branch}[{tag}bgt];"
+        f"[{tag}roi]crop={rw}:{rh}:{x}:{y}[{tag}fg];"
+        f"[{tag}bgt][{tag}fg]overlay={x}:{y}:format=auto"
+        f"[{tag}comp];"
+        f"[{tag}comp]"
+        f"{_alpha_window(center, opacity, fade_in, hold, fade_out)}"
+        f"[{tag}compa];"
+        f"[{tag}orig][{tag}compa]overlay=format=auto,"
+        f"format=yuv420p")
+
+
+def _technique127_filters(shot, kill_rel, cfg=None,
+                          w=1920, h=1080):
+    """fix127 video techniques -> ffmpeg filter strings.
+
+    One graph per named technique, in AI order; labels are
+    unique per technique so several can chain in one shot.
+    Skill-timed effects centre on _skill_center, kill-timed
+    ones on kill_rel.  Amplitudes are execution constants
+    (safety caps); whether/when is the AI's choice."""
+    tech = [t for t in (shot.get("ai_techniques") or [])
+            if t in _FIX127_VIDEO_TECHNIQUES]
+    if not tech:
+        return []
+    w = max(64, int(w or 1920))
+    h = max(64, int(h or 1080))
+    kill_rel = _safe_float(kill_rel, 0.0)
+    center = _skill_center(shot, kill_rel, cfg=cfg)
+    # Character ROI: centre column, slightly low (camera
+    # tracking keeps the target there).  Even sizes for
+    # yuv420 chroma.
+    rw = max(32, int(w * 0.24) // 2 * 2)
+    rh = max(32, int(h * 0.44) // 2 * 2)
+    roi = ((w - rw) // 2, min(h - rh, int(h * 0.30)), rw, rh)
+    aw = max(32, int(w * 0.38) // 2 * 2)
+    ah = max(32, int(h * 0.62) // 2 * 2)
+    aura_roi = ((w - aw) // 2, min(h - ah, int(h * 0.20)),
+                aw, ah)
+    color = shot.get("ai_skillshot_color")
+    if color not in _SKILLSHOT_WASH:
+        color = "cyan"
+    out = []
+    for i, t in enumerate(tech):
+        tag = f"q127{chr(97 + i)}"
+        if t == "fx_mosaic_character":
+            # Character surroundings ONLY (Aimin 2026-12-20);
+            # no count cap anywhere -- AI judgment.
+            out.append(_roi_graph(
+                tag, roi, "pixelize=w=20:h=20:mode=avg",
+                kill_rel, 1.0, fade_in=0.10, hold=0.15,
+                fade_out=0.20))
+        elif t == "fx_pixel_dissolve":
+            out.append(_roi_graph(
+                tag, roi,
+                f"scale={max(8, rw // 14)}:{max(8, rh // 14)}"
+                f":flags=neighbor,scale={rw}:{rh}"
+                f":flags=neighbor",
+                center, 0.9, fade_in=0.30, hold=0.10,
+                fade_out=0.45))
+        elif t == "fx_skill_aura":
+            out.append(_roi_graph(
+                tag, aura_roi,
+                "gblur=sigma=18,eq=saturation=1.45"
+                ":brightness=0.06",
+                center, 0.38))
+        elif t == "fx_skill_outline":
+            out.append(_roi_graph(
+                tag, roi,
+                "edgedetect=mode=colormix:low=0.08:high=0.28,"
+                "eq=saturation=1.60:brightness=0.05",
+                center, 0.65))
+        elif t == "fx_skill_color_wash":
+            r, g, b = _SKILLSHOT_WASH[color]
+            out.append(_roi_graph(
+                tag, aura_roi,
+                f"colorbalance=rs={r * 1.6:.3f}:"
+                f"gs={g * 1.6:.3f}:bs={b * 1.6:.3f}:"
+                f"rh={r:.3f}:gh={g:.3f}:bh={b:.3f}",
+                center, 0.60))
+        elif t == "fx_background_desat":
+            out.append(_selective_graph(
+                tag, roi, "hue=s=0.12,eq=contrast=1.05",
+                center, 1.0))
+        elif t == "fx_depth_blur":
+            out.append(_selective_graph(
+                tag, roi, "gblur=sigma=9", center, 1.0))
+        elif t == "fx_skill_impact_ring":
+            # Expanding ring from the character centre at
+            # the skill centre; size is a per-frame expr.
+            u = f"clip((t-{center:.3f})/0.28,0,1)"
+            out.append(
+                f"drawbox=x='iw/2-(60+{int(w * 0.42)}*{u})/2'"
+                f":y='ih*0.52-(44+{int(h * 0.42)}*{u})/2'"
+                f":w='60+{int(w * 0.42)}*{u}'"
+                f":h='44+{int(h * 0.42)}*{u}'"
+                f":color={_RETICLE_COLORS[color]}@0.75:t=4"
+                f":enable='between(t,{center:.3f},"
+                f"{center + 0.28:.3f})'")
+        elif t == "fx_speed_lines":
+            out.append(_selective_graph(
+                tag, roi, "gblur=sigma=22:sigmaV=2",
+                center, 0.9, fade_in=0.15, hold=0.10,
+                fade_out=0.25))
+        elif t == "fx_chromatic_burst":
+            out.append(
+                f"rgbashift=rh=14:bh=-14:"
+                f"enable='lt(abs(t-{center:.3f}),0.18)'")
+        elif t == "fx_impact_frame":
+            # High-contrast inverted flash at the kill, but
+            # with >=60ms alpha fades (never a 1-frame step;
+            # consecutive use is gated in ai_director).
+            out.append(
+                f"split[{tag}base][{tag}src];"
+                f"[{tag}src]negate,eq=contrast=1.45,"
+                f"{_alpha_window(kill_rel, 0.85, 0.06, 0.02, 0.12)}"
+                f"[{tag}fx];"
+                f"[{tag}base][{tag}fx]overlay=format=auto,"
+                f"format=yuv420p")
+        elif t == "fx_pre_skill_darken":
+            c0 = max(0.0, center - 0.30)
+            out.append(
+                f"eq=brightness='-0.12*exp(-pow("
+                f"(t-{c0:.3f})/0.25,2))'"
+                f":saturation='1-0.25*exp(-pow("
+                f"(t-{c0:.3f})/0.25,2))':eval=frame")
+        elif t == "fx_target_lock_reticle":
+            x, y, rw2, rh2 = roi
+            col = _RETICLE_COLORS[color]
+            win = (f"enable='between(t,{max(0.0, center - 0.2):.3f},"
+                   f"{kill_rel + 0.30:.3f})'")
+            tick = max(14, rw2 // 6)
+            out.append(
+                f"drawbox=x={x}:y={y}:w={rw2}:h={rh2}"
+                f":color={col}@0.55:t=2:{win},"
+                f"drawbox=x={x}:y={y}:w={tick}:h=5"
+                f":color={col}@0.9:t=fill:{win},"
+                f"drawbox=x={x + rw2 - tick}:y={y}:w={tick}:h=5"
+                f":color={col}@0.9:t=fill:{win},"
+                f"drawbox=x={x}:y={y + rh2 - 5}:w={tick}:h=5"
+                f":color={col}@0.9:t=fill:{win},"
+                f"drawbox=x={x + rw2 - tick}:y={y + rh2 - 5}"
+                f":w={tick}:h=5:color={col}@0.9:t=fill:{win}")
+        elif t == "fx_skill_release":
+            out.append(
+                f"eq=brightness='0.10*exp(-pow("
+                f"(t-{center:.3f})/0.18,2))'"
+                f":contrast='1+0.16*exp(-pow("
+                f"(t-{center:.3f})/0.18,2))'"
+                f":saturation='1+0.20*exp(-pow("
+                f"(t-{center:.3f})/0.18,2))':eval=frame")
+        elif t == "fx_ground_ripple":
+            gy = int(h * 0.55)
+            ground = (0, gy, w - w % 2, h - gy - (h - gy) % 2)
+            out.append(_roi_graph(
+                tag, ground,
+                "lenscorrection=cx=0.5:cy=0.5:k1=0.28"
+                ":k2=0.28:i=bilinear",
+                kill_rel, 0.85, fade_in=0.12, hold=0.08,
+                fade_out=0.30))
+    return out
+
+
+def _skill_audio_events(shots):
+    """fix127 aud_skill_duck / aud_skill_accent events.
+
+    Returns [(output_time, kind), ...] from each shot's
+    AI techniques: skill centre (output_start + cast approx)
+    on the finished timeline.  Program only measures where
+    the AI-placed shots land; it never adds an event."""
+    events = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        tech = shot.get("ai_techniques") or []
+        kinds = [k for k in ("aud_skill_duck",
+                             "aud_skill_accent") if k in tech]
+        if not kinds:
+            continue
+        start = _safe_float(shot.get("output_start"))
+        if start is None:
+            continue
+        pre = _safe_float(shot.get("pre_kill_seconds"))
+        if pre is None:
+            pre = _safe_float(shot.get("pre_duration"), 0.0)
+        center = start + _skill_center(shot, pre)
+        for kind in kinds:
+            events.append((round(center, 3), kind))
+    return events
+
+
+def _skill_audio_volume_filter(cfg, base_vol):
+    """fix127 BGM volume filter with skill duck/accent.
+
+    Duck: -45% gaussian at the skill centre; accent: +35%.
+    Smooth envelopes only (no volume step).  Without events
+    this is the plain constant volume, unchanged."""
+    events = (cfg or {}).get("ai_skill_audio_events") or []
+    terms = []
+    for ev in events:
+        try:
+            t_ev, kind = ev
+            t_ev = float(t_ev)
+        except (TypeError, ValueError):
+            continue
+        amp = -0.45 if kind == "aud_skill_duck" else 0.35
+        terms.append(
+            f"{amp:+.2f}*exp(-pow((t-{t_ev:.3f})/0.22,2))")
+    if not terms:
+        return f"volume={base_vol}"
+    expr = f"{base_vol}*(1{''.join(terms)})"
+    return f"volume='{expr}':eval=frame"
+
+
+def _technique_extra_filters(shot, kill_rel, cfg=None,
+                             w=1920, h=1080):
     """fix121: execute new fx_/col_ technique ids that have no
     kill_effect equivalent, so selecting them changes pixels."""
     out = []
@@ -2991,6 +3309,10 @@ def _technique_extra_filters(shot, kill_rel):
             out.append("hue=s=0.55,eq=contrast=1.15:brightness=0.02")
         elif t == "col_selective_saturation":
             out.append("hue=s=1.25")
+    # fix127: character-ROI / skill-emphasis techniques
+    # execute in both render paths through here.
+    out.extend(_technique127_filters(shot, kill_rel, cfg=cfg,
+                                     w=w, h=h))
     return out
 
 
@@ -3233,7 +3555,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # fix125: fx_/col_ techniques execute for every kill
     # effect (was nested under rotate_tilt, so e.g. col_*
     # silently did nothing on 13/14 effects).
-    filters.extend(_technique_extra_filters(shot, kill_rel))
+    filters.extend(_technique_extra_filters(
+        shot, kill_rel, cfg=cfg, w=w, h=h))
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)
@@ -3847,7 +4170,7 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"asetpts=PTS-STARTPTS,{_anorm},"
             f"afade=t=in:st=0:d={_fade_in:.3f},"
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
-            f"volume={bgm_vol}[bgm];"
+            f"{_skill_audio_volume_filter(cfg, bgm_vol)}[bgm];"
             f"[0:a]{_anorm},volume={game_vol}[game];"
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
@@ -3867,7 +4190,7 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"asetpts=PTS-STARTPTS,{_anorm},"
             f"afade=t=in:st=0:d={_fade_in:.3f},"
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
-            f"volume={bgm_vol}[aout]"
+            f"{_skill_audio_volume_filter(cfg, bgm_vol)}[aout]"
         )
     out_path = Path(str(out_mp4)) if out_mp4 else Path(
         "montage.mp4")
@@ -5022,6 +5345,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                                "fade_out_seconds"):
                         if _safe_float(_op.get(_k)) is not None:
                             cfg[_k] = _op[_k]
+                # fix127: aud_skill_duck/accent events from
+                # the AI techniques on each shot.
+                cfg = dict(cfg)
+                cfg["ai_skill_audio_events"] = \
+                    _skill_audio_events(shots)
                 # ロック時の代替保存先を最終パスとして受け取る
                 final_path = _mix_bgm_with_game_audio(
                     graded, audio_file, round_out, cfg, music,
@@ -6854,7 +7182,8 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
         filters.append(
             f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
     # fix125: techniques + color_wash for every kill effect
-    filters.extend(_technique_extra_filters(shot, kill_rel))
+    filters.extend(_technique_extra_filters(
+        shot, kill_rel, cfg=cfg, w=w, h=h))
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)

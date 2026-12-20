@@ -181,6 +181,12 @@ def render_version_3d(plan, out_3d, cfg, progress=print):
             beat_times=music.get("beats") or [],
             fps=fps, progress=progress)
 
+        # fix127: aud_skill_duck/accent events (same helper
+        # as the main path; both render paths execute them).
+        from .one_click import _skill_audio_events
+        cfg = dict(cfg)
+        cfg["ai_skill_audio_events"] = _skill_audio_events(
+            remaining_shots)
         final = _mix_bgm_only(
             graded, plan.get("_audio_file"), out_3d, cfg,
             music, progress)
@@ -382,12 +388,13 @@ def _mix_bgm_only(video, audio_file, out_mp4, cfg,
     m_dur = music["duration"]
     bgm_vol = cfg["bgm_volume"]
     fo_st = max(0.5, m_dur - 1.0)
+    from .one_click import _skill_audio_volume_filter
     af = (
         f"atrim=start={m_start:.3f}:duration={m_dur:.3f},"
         f"asetpts=PTS-STARTPTS,"
         f"afade=t=in:st=0:d=0.5,"
         f"afade=t=out:st={fo_st:.3f}:d=1.0,"
-        f"volume={bgm_vol}")
+        f"{_skill_audio_volume_filter(cfg, bgm_vol)}")
     out_path = Path(out_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([
