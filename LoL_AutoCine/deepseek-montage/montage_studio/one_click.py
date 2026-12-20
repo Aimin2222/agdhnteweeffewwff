@@ -5766,8 +5766,27 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     # fix119 kill effects beyond the bright family.  All are
     # kill-window gated; invert/mono use >=100ms envelopes.
+    # fix120: _ke was never defined in this function (NameError
+    # on the render_3d replayonly path); define + validate it
+    # exactly like _render_shot_base.
+    _ke = shot.get("ai_kill_effect")
+    if cfg.get("ai_required") and _ke not in (
+            "flash", "ca_pulse", "bloom_burst", "zoom_punch",
+            "lens_barrel", "lens_pincushion", "edge_pop",
+            "monochrome_flash", "color_invert",
+            "light_streak", "afterimage", "radial_blur",
+            "perspective_tilt", "rotate_tilt", "none"):
+        raise RuntimeError(
+            f"{shot.get('shot_id')}: ai_kill_effect missing/invalid"
+            " (AI required, not rendering)")
     _kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.25)'"
-    if _ke == "lens_barrel":
+    if _ke == "monochrome_flash":
+        # fix120: same >=100ms gaussian envelope as the main
+        # path (saturation -> ~0 at the kill, no on/off step).
+        filters.append(
+            "eq=saturation='1-0.92*exp(-pow("
+            f"(t-{kill_rel:.3f})/0.11,2))':eval=frame")
+    elif _ke == "lens_barrel":
         filters.append(
             f"lenscorrection=cx=0.5:cy=0.5:k1=-0.18:k2=-0.18:"
             f"i=bilinear:{_kw}")
@@ -5803,5 +5822,29 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     if cfg.get("film_grain", 0) > 0:
         filters.append(
             f"noise=alls={cfg['film_grain']}:allf=t+u")
-    filters.append("format=yuv420p")
+    # fix120: color_invert / light_streak need a split graph,
+    # same as _render_shot_base.  The caller joins the list
+    # with commas, so the graph rides as one element.
+    if _ke == "color_invert":
+        _st = max(0.0, kill_rel - 0.12)
+        filters.append(
+            "format=gbrp,split[isrc][ibase];"
+            "[isrc]negate,format=yuva420p,"
+            f"fade=t=in:st={_st:.3f}:d=0.12:alpha=1,"
+            f"fade=t=out:st={kill_rel + 0.02:.3f}:d=0.12:"
+            "alpha=1[inv];"
+            "[ibase][inv]overlay=format=auto,"
+            "format=yuv420p")
+    elif _ke == "light_streak":
+        _op = _clamp(shot.get("ai_bloom_opacity"), 0.0, 0.40,
+                     cfg.get("bloom_opacity", 0.26))
+        filters.append(
+            "format=gbrp,split[lsrc][lbase];"
+            "[lsrc]scale=iw/2:ih/2,"
+            "gblur=sigma=2:sigmaV=15,"
+            f"scale={w}:{h}:flags=bilinear[streak];"
+            "[lbase][streak]blend=all_mode=screen:"
+            f"all_opacity={_op:.3f},format=yuv420p")
+    else:
+        filters.append("format=yuv420p")
     return filters
