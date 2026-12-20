@@ -19,6 +19,7 @@ disabled/unreachable/returns an unusable plan.
 # angular rate 2.5deg/s, distance floor 950, HUD always hidden).
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import math
@@ -304,6 +305,21 @@ for _sys, _ids in {
 }.items():
     for _tid in _ids:
         TECHNIQUE_SYSTEMS[_tid] = _sys
+# fix128 metric split: camera/colour are the foundation every
+# shot stands on (a camera system repeating is not by itself
+# monotony and must never force dropping camera work); the
+# appearance systems are what the eye reads as "the same trick
+# again", so only their 3-in-a-row runs are scored.  Every
+# TECHNIQUE_SYSTEMS value is classified explicitly below.
+FOUNDATION_SYSTEMS = ("camera", "color")
+APPEARANCE_SYSTEMS = ("light", "temporal", "spatial", "lens",
+                      "transition", "masking",
+                      "character_follow", "skill_emphasis",
+                      "audio")
+SYSTEM_CLASSIFICATION = {
+    **{s: "foundation" for s in FOUNDATION_SYSTEMS},
+    **{s: "appearance" for s in APPEARANCE_SYSTEMS},
+}
 HIGH_RISK_TECHNIQUES = ("fx_color_invert",
                         "fx_monochrome_flash",
                         # fix127: near-single-frame impact;
@@ -513,6 +529,11 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # plan that could never have chosen the new ids.
 _TECHNIQUE_CATALOG_FINGERPRINT = hashlib.sha256(
     ",".join(VALID_TECHNIQUES).encode("utf-8")).hexdigest()[:12]
+# fix128: best-of-N diversity selection changes which AI answer
+# is kept, so it is part of the cache key (CACHE_VERSION itself
+# stays 17; see test_fix122).  Cached plans written before this
+# key component existed simply miss and the AI is re-asked.
+DIVERSITY_SELECTION_POLICY = "fix128-best-of-3-v1"
 
 
 def _cache_key(shot_plan):
@@ -525,11 +546,14 @@ def _cache_key(shot_plan):
         payload = json.dumps(
             {"cache_version": CACHE_VERSION, "model": AI_MODEL,
              "catalog": _TECHNIQUE_CATALOG_FINGERPRINT,
+             "diversity_selection": DIVERSITY_SELECTION_POLICY,
              "plan": shot_plan},
             sort_keys=True, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
         # Circular refs / exotic keys: cache simply misses.
-        payload = repr((CACHE_VERSION, AI_MODEL, type(shot_plan)))
+        payload = repr((CACHE_VERSION, AI_MODEL,
+                        DIVERSITY_SELECTION_POLICY,
+                        type(shot_plan)))
     return hashlib.sha256(
         payload.encode("utf-8", "replace")).hexdigest()[:16]
 
@@ -983,6 +1007,13 @@ def diversity_metrics(shots):
             else:
                 run = 0
         consecutive[sys_name] = best
+    # fix128: foundation (camera/color) and appearance systems
+    # are reported separately; every classified system appears
+    # (0 when unused) so logs show the whole split.
+    foundation_consecutive = {
+        s: consecutive.get(s, 0) for s in FOUNDATION_SYSTEMS}
+    appearance_consecutive = {
+        s: consecutive.get(s, 0) for s in APPEARANCE_SYSTEMS}
     ke = [KILL_EFFECT_SYSTEMS.get(r.get("kill_effect"))
           for r in rows]
     ke = [v for v in ke if v and v != "none"]
@@ -996,6 +1027,18 @@ def diversity_metrics(shots):
         "system_consecutive_max": max(consecutive.values(),
                                       default=0),
         "system_consecutive": consecutive,
+        "foundation_systems": list(FOUNDATION_SYSTEMS),
+        "appearance_systems": list(APPEARANCE_SYSTEMS),
+        "foundation_unique_systems": len(
+            set(systems) & set(FOUNDATION_SYSTEMS)),
+        "appearance_unique_systems": len(
+            set(systems) & set(APPEARANCE_SYSTEMS)),
+        "foundation_system_consecutive": foundation_consecutive,
+        "appearance_system_consecutive": appearance_consecutive,
+        "foundation_consecutive_max": max(
+            foundation_consecutive.values(), default=0),
+        "appearance_consecutive_max": max(
+            appearance_consecutive.values(), default=0),
         "light_ratio": (round(ke.count("light") / len(ke), 3)
                         if ke else None),
         "cam_orbit_sweep_ratio": (
@@ -1105,6 +1148,465 @@ def system_diversity_problems(shots):
             "speed_slow_variation_low"
             f"(range={max(slows) - min(slows):.2f})")
     return problems
+
+
+# fix128 (Aimin: completion-first best candidate): the per-shot
+# diversity/energy check used to run only on attempt 0, so a
+# correction answer was accepted unchecked and the assembled
+# plan was WARN-only.  Now EVERY required-field-valid AI
+# candidate inside the existing range(3) attempt budget is
+# scored; a zero-violation candidate is accepted immediately,
+# otherwise the least-violating AI candidate is kept.  The
+# program only validates/selects among AI-produced candidates:
+# it never invents, swaps or edits a field or technique id.
+#
+# Violation weights (score = sum(weight * units); raw_count =
+# sum(units); shortfalls count one unit per missing kind):
+#   technique_conflict 10 (cancelling pair on one shot)
+#   energy_misalignment 8, cam_orbit_sweep_quota 8
+#   technique_id_dominance 6, high_risk_technique_repeat2 6,
+#   projected_unique_systems_shortfall 6/unit
+#   appearance_system_3inrow 5, kill_effect_3inrow 5,
+#   skillshot_color_3inrow 5, same_preset_effect 5,
+#   viewpoint_same_as_prev 5,
+#   projected_kill_effect_shortfall 5/unit,
+#   projected_color_shortfall 5/unit
+#   band_3inrow 4, single_system_repeat2 4,
+#   light_ratio_projected 4,
+#   projected_viewpoint_shortfall 4/unit,
+#   projected_band_shortfall 4/unit
+#   viewpoint_repeated 3/extra use, technique_id_repeat3 3,
+#   projected_height_shortfall 3, speed_fast_flat 3,
+#   speed_slow_flat 3
+# Quotas/shortfalls are projected onto the FINAL shot count
+# (cam_orbit_sweep >30%, technique id >50%, light >50%) or
+# onto what the remaining slots can still add (unique
+# systems/kill_effect kinds/colour kinds/viewpoint combos/
+# bands), so an early shot is only charged when the target
+# has become unreachable, and the final shot is charged the
+# actual shortfall.  Plans of <4 shots keep the existing
+# system_diversity_problems exemption for quota/shortfall
+# terms (conflicts, energy, repeats still score).
+# Tie-break is deterministic: lower score, then earlier
+# attempt, then lower raw_count.
+VIOLATION_WEIGHTS = {
+    "technique_conflict": 10,
+    "energy_misalignment": 8,
+    "cam_orbit_sweep_quota": 8,
+    "technique_id_dominance": 6,
+    "high_risk_technique_repeat2": 6,
+    "projected_unique_systems_shortfall": 6,
+    "appearance_system_3inrow": 5,
+    "kill_effect_3inrow": 5,
+    "skillshot_color_3inrow": 5,
+    "same_preset_effect": 5,
+    "viewpoint_same_as_prev": 5,
+    "projected_kill_effect_shortfall": 5,
+    "projected_color_shortfall": 5,
+    "band_3inrow": 4,
+    "single_system_repeat2": 4,
+    "light_ratio_projected": 4,
+    "projected_viewpoint_shortfall": 4,
+    "projected_band_shortfall": 4,
+    "viewpoint_repeated": 3,
+    "technique_id_repeat3": 3,
+    "projected_height_shortfall": 3,
+    "speed_fast_flat": 3,
+    "speed_slow_flat": 3,
+}
+
+
+def _technique_ids(row):
+    if not isinstance(row, dict):
+        return []
+    return [t for t in (row.get("techniques") or [])
+            if t in TECHNIQUE_SYSTEMS]
+
+
+def _technique_systems_of(row):
+    return {TECHNIQUE_SYSTEMS[t] for t in _technique_ids(row)}
+
+
+def candidate_violation_score(prev_choices, cand,
+                              total_shots=None, shot_index=None,
+                              energy_context=None):
+    """fix128 weighted violation score for one AI candidate.
+
+    Pure measurement: neither prev_choices nor cand is mutated,
+    and no replacement value is proposed here (the correction
+    prompt names bans/quotas; the AI chooses replacements).
+    Returns {"score", "raw_count", "violations" (list of
+    {"name", "kind", "weight", "units"}), "violation_names"}.
+    """
+    prev = [r for r in (prev_choices or [])
+            if isinstance(r, dict)]
+    cand = cand if isinstance(cand, dict) else {}
+    total = (int(total_shots)
+             if _is_number(total_shots) and int(total_shots) > 0
+             else len(prev) + 1)
+    index = (int(shot_index) if _is_number(shot_index)
+             else len(prev))
+    remaining = max(0, total - index - 1)
+    rows = prev + [cand]
+    violations = []
+
+    def add(kind, detail="", units=1):
+        violations.append({
+            "name": kind + (f":{detail}" if detail else ""),
+            "kind": kind,
+            "weight": VIOLATION_WEIGHTS[kind],
+            "units": int(units),
+        })
+
+    cand_tech = _technique_ids(cand)
+    cand_sys = _technique_systems_of(cand)
+    for _a, _b in TECHNIQUE_CONFLICTS:
+        if _a in cand_tech and _b in cand_tech:
+            add("technique_conflict", f"{_a}+{_b}")
+    if isinstance(energy_context, dict):
+        for _p in energy_alignment_problems(
+                [cand], [energy_context]):
+            add("energy_misalignment", _p)
+    if prev:
+        last = prev[-1]
+        if cand.get("camera_preset") \
+                and cand.get("camera_preset") \
+                == last.get("camera_preset") \
+                and cand.get("kill_effect") \
+                and cand.get("kill_effect") \
+                == last.get("kill_effect"):
+            add("same_preset_effect",
+                f"{cand.get('camera_preset')}/"
+                f"{cand.get('kill_effect')}")
+        _combo = tuple(cand.get("viewpoint_sequence") or [])
+        if _combo:
+            _combo_used = sum(
+                1 for c in prev
+                if tuple(c.get("viewpoint_sequence") or [])
+                == _combo)
+            if _combo == tuple(
+                    last.get("viewpoint_sequence") or []):
+                add("viewpoint_same_as_prev",
+                    "->".join(_combo))
+            if _combo_used >= 2:
+                add("viewpoint_repeated",
+                    f"{'->'.join(_combo)}x{_combo_used}",
+                    units=_combo_used - 1)
+        if (any(t in HIGH_RISK_TECHNIQUES for t in cand_tech)
+                and any(t in HIGH_RISK_TECHNIQUES
+                        for t in _technique_ids(last))):
+            add("high_risk_technique_repeat2")
+        _last_sys = _technique_systems_of(last)
+        if len(cand_sys) == 1 and cand_sys == _last_sys:
+            add("single_system_repeat2",
+                next(iter(cand_sys)))
+    if len(prev) >= 2:
+        for _field, _kind in (
+                ("kill_effect", "kill_effect_3inrow"),
+                ("skillshot_color", "skillshot_color_3inrow")):
+            _v = cand.get(_field)
+            if _v and _v == prev[-1].get(_field) \
+                    == prev[-2].get(_field):
+                add(_kind, str(_v))
+        for _field in ("distance_band", "pitch_band"):
+            _v = cand.get(_field)
+            if _v and _v == prev[-1].get(_field) \
+                    == prev[-2].get(_field):
+                add("band_3inrow", f"{_field}={_v}")
+        # appearance systems only: foundation (camera/color)
+        # running 3-in-a-row is logged, never scored, so the
+        # selection never forces dropping camera work.
+        _app3 = (cand_sys & _technique_systems_of(prev[-1])
+                 & _technique_systems_of(prev[-2])
+                 & set(APPEARANCE_SYSTEMS))
+        for _s in sorted(_app3):
+            add("appearance_system_3inrow", _s)
+        _id3 = (set(cand_tech)
+                & set(_technique_ids(prev[-1]))
+                & set(_technique_ids(prev[-2])))
+        for _tid in sorted(_id3):
+            add("technique_id_repeat3", _tid)
+    if total >= 4:
+        if "cam_orbit_sweep" in cand_tech:
+            _ct = sum(1 for r in rows
+                      if "cam_orbit_sweep"
+                      in _technique_ids(r))
+            if _ct / total > DIVERSITY_LIMITS[
+                    "cam_orbit_sweep_ratio_max"]:
+                add("cam_orbit_sweep_quota", f"{_ct}/{total}")
+        _counts = {}
+        for r in rows:
+            for _tid in set(_technique_ids(r)):
+                _counts[_tid] = _counts.get(_tid, 0) + 1
+        for _tid in sorted(set(cand_tech)):
+            if _counts.get(_tid, 0) / total > DIVERSITY_LIMITS[
+                    "technique_id_ratio_max"]:
+                add("technique_id_dominance",
+                    f"{_tid}({_counts[_tid]}/{total})")
+        if KILL_EFFECT_SYSTEMS.get(
+                cand.get("kill_effect")) == "light":
+            _light = sum(
+                1 for r in rows
+                if KILL_EFFECT_SYSTEMS.get(
+                    r.get("kill_effect")) == "light")
+            if _light / total > DIVERSITY_LIMITS[
+                    "light_ratio_max"]:
+                add("light_ratio_projected",
+                    f"{_light}/{total}")
+
+    def _shortfall(kind, label, current, target, max_add):
+        deficit = target - (current + max_add)
+        if deficit > 0:
+            add(kind,
+                f"{label}={current}<{target}"
+                f"(remaining={remaining})",
+                units=deficit)
+
+    _systems_union = set()
+    for r in rows:
+        _systems_union |= _technique_systems_of(r)
+    if total >= 4:
+        _unseen = len(set(TECHNIQUE_SYSTEMS.values())
+                      - _systems_union)
+        _shortfall(
+            "projected_unique_systems_shortfall",
+            "unique_systems", len(_systems_union),
+            DIVERSITY_LIMITS["unique_systems_min"],
+            min(_unseen, remaining * 4))
+        for _field in ("distance_band", "pitch_band"):
+            _vals = {r.get(_field) for r in rows
+                     if r.get(_field)}
+            _shortfall("projected_band_shortfall", _field,
+                       len(_vals), 2,
+                       min(remaining, 3 - len(_vals)))
+        _height = 1 if any(
+            r.get("height_transition") not in (None, "none")
+            for r in rows) else 0
+        _shortfall("projected_height_shortfall",
+                   "height_transition_non_none", _height, 1,
+                   remaining)
+    if total >= 6:
+        _ke = {r.get("kill_effect") for r in rows
+               if r.get("kill_effect")}
+        _shortfall("projected_kill_effect_shortfall",
+                   "kill_effect_unique", len(_ke), 3,
+                   min(remaining,
+                       len(VALID_KILL_EFFECTS) - len(_ke)))
+        _col = {r.get("skillshot_color") for r in rows
+                if r.get("skillshot_color")}
+        _shortfall("projected_color_shortfall",
+                   "skillshot_color_unique", len(_col), 2,
+                   min(remaining,
+                       len(VALID_SS_COLORS) - len(_col)))
+        _combos = {tuple(r.get("viewpoint_sequence") or [])
+                   for r in rows
+                   if r.get("viewpoint_sequence")}
+        _shortfall("projected_viewpoint_shortfall",
+                   "viewpoint_combo_unique", len(_combos), 3,
+                   remaining)
+    if total >= 4 and remaining == 0:
+        _fasts = [_finite(r.get("speed_ramp_fast"), 1.0)
+                  for r in rows
+                  if _is_number(r.get("speed_ramp_fast"))]
+        if len(_fasts) == len(rows) and _fasts \
+                and all(0.9 <= v <= 1.1 for v in _fasts) \
+                and max(_fasts) - min(_fasts) <= 0.05:
+            add("speed_fast_flat")
+        _slows = [_finite(r.get("speed_ramp_slow"), 1.0)
+                  for r in rows
+                  if _is_number(r.get("speed_ramp_slow"))]
+        if len(_slows) == len(rows) and _slows \
+                and max(_slows) - min(_slows) <= 0.05:
+            add("speed_slow_flat")
+    return {
+        "score": sum(v["weight"] * v["units"]
+                     for v in violations),
+        "raw_count": sum(v["units"] for v in violations),
+        "violations": violations,
+        "violation_names": [v["name"] for v in violations],
+    }
+
+
+def choose_best_candidate(candidates):
+    """fix128 deterministic selection among AI candidates.
+
+    Lowest score wins; ties break to the earlier attempt, then
+    to the lower raw violation count.  Returns the candidate
+    record unchanged (selection metadata lives beside the AI
+    row, never inside it), or None for an empty list."""
+    cands = [c for c in (candidates or [])
+             if isinstance(c, dict)]
+    if not cands:
+        return None
+    return min(cands, key=lambda c: (
+        _finite(c.get("score"), 0.0),
+        int(_finite(c.get("attempt"), 0)),
+        int(_finite(c.get("raw_count"), 0))))
+
+
+def diversity_correction_hint(prev_choices, cand, score_info,
+                              total_shots, shot_index):
+    """fix128 concrete bans/quotas for the correction prompt.
+
+    Names exactly what must not repeat (sweep quota, previous
+    systems/technique ids, repeated preset/effect/colour/
+    viewpoint/bands, remaining diversity needs) and leaves
+    every replacement choice to the AI."""
+    prev = [r for r in (prev_choices or [])
+            if isinstance(r, dict)]
+    cand = cand if isinstance(cand, dict) else {}
+    total = int(total_shots) if _is_number(total_shots) \
+        else len(prev) + 1
+    index = int(shot_index) if _is_number(shot_index) \
+        else len(prev)
+    remaining = max(0, total - index - 1)
+    rows = prev + [cand]
+    kinds = {v.get("kind") for v in
+             (score_info or {}).get("violations") or []}
+    lines = []
+    _sweep_prev = sum(1 for r in prev
+                      if "cam_orbit_sweep"
+                      in _technique_ids(r))
+    _sweep_max = int(total * DIVERSITY_LIMITS[
+        "cam_orbit_sweep_ratio_max"])
+    if total >= 4 and ("cam_orbit_sweep_quota" in kinds
+                       or _sweep_prev >= _sweep_max):
+        lines.append(
+            f"cam_orbit_sweepは使用禁止（全体{total}ショットの"
+            f"3割上限={_sweep_max}回まで、既に{_sweep_prev}回"
+            "使用）。別のcamera技法をあなたが選ぶこと")
+    if prev:
+        _last = prev[-1]
+        lines.append(
+            "前ショットのtechniques"
+            f"{_technique_ids(_last)}（系統"
+            f"{sorted(_technique_systems_of(_last))}）と同じ"
+            "組み合わせは避け、appearance系統は別の系統を"
+            "入れること（camera/colorのfoundation系統は"
+            "継続してよい）")
+        if "same_preset_effect" in kinds:
+            lines.append(
+                f"camera_preset={cand.get('camera_preset')}と"
+                f"kill_effect={cand.get('kill_effect')}の"
+                "組み合わせは前ショットと同じため禁止")
+        _combo = list(cand.get("viewpoint_sequence") or [])
+        if _combo and kinds & {"viewpoint_same_as_prev",
+                               "viewpoint_repeated"}:
+            _used = sum(
+                1 for c in prev
+                if list(c.get("viewpoint_sequence") or [])
+                == _combo)
+            lines.append(
+                f"viewpoint_sequence={_combo}は禁止"
+                f"（既に{_used}回使用）")
+    for _field, _kind in (
+            ("kill_effect", "kill_effect_3inrow"),
+            ("skillshot_color", "skillshot_color_3inrow")):
+        if _kind in kinds:
+            lines.append(
+                f"{_field}={cand.get(_field)}は3連続になる"
+                "ため禁止、別の値をあなたが選ぶこと")
+    if "band_3inrow" in kinds:
+        for _field in ("distance_band", "pitch_band"):
+            if len(prev) >= 2 and cand.get(_field) \
+                    and cand.get(_field) \
+                    == prev[-1].get(_field) \
+                    == prev[-2].get(_field):
+                lines.append(
+                    f"{_field}={cand.get(_field)}は3連続に"
+                    "なるため禁止")
+    if "appearance_system_3inrow" in kinds and len(prev) >= 2:
+        _app3 = sorted(
+            _technique_systems_of(cand)
+            & _technique_systems_of(prev[-1])
+            & _technique_systems_of(prev[-2])
+            & set(APPEARANCE_SYSTEMS))
+        lines.append(
+            f"appearance系統{_app3}は3連続になるため避け、"
+            "別のappearance系統をあなたが選ぶこと")
+    for _a, _b in TECHNIQUE_CONFLICTS:
+        if _a in _technique_ids(cand) \
+                and _b in _technique_ids(cand):
+            lines.append(
+                f"{_a}と{_b}は同じショットに入れないこと")
+    _counts = {}
+    for r in rows:
+        for _tid in set(_technique_ids(r)):
+            _counts[_tid] = _counts.get(_tid, 0) + 1
+    for _tid in sorted(set(_technique_ids(cand))):
+        if total >= 4 and _counts.get(_tid, 0) / total \
+                > DIVERSITY_LIMITS["technique_id_ratio_max"]:
+            lines.append(
+                f"technique {_tid}は全体の半分を超える"
+                f"（{_counts[_tid]}/{total}）ため禁止")
+    # remaining diversity needs, by name
+    _systems_union = set()
+    for r in rows:
+        _systems_union |= _technique_systems_of(r)
+    _need_sys = DIVERSITY_LIMITS["unique_systems_min"] \
+        - len(_systems_union)
+    if total >= 4 and _need_sys > 0:
+        _unused = sorted(set(TECHNIQUE_SYSTEMS.values())
+                         - _systems_union)
+        lines.append(
+            f"残り{remaining}ショットでunique_systemsを"
+            f"{len(_systems_union)}→"
+            f"{DIVERSITY_LIMITS['unique_systems_min']}以上に"
+            f"する必要があり、未使用系統{_unused}から"
+            "あなたが選ぶこと")
+    if total >= 6:
+        _ke = sorted({r.get("kill_effect") for r in rows
+                      if r.get("kill_effect")})
+        if len(_ke) < 3:
+            lines.append(
+                f"kill_effectは現在{len(_ke)}種{_ke}、残り"
+                f"{remaining}ショットで3種以上にすること"
+                "（未使用のkill_effectをあなたが選ぶ）")
+        _col = sorted({r.get("skillshot_color") for r in rows
+                       if r.get("skillshot_color")})
+        if len(_col) < 2:
+            lines.append(
+                f"skillshot_colorは現在{len(_col)}種{_col}、"
+                f"残り{remaining}ショットで2種以上にする"
+                "こと")
+    if "energy_misalignment" in kinds:
+        lines.append(
+            "エネルギー整合不足: section_key/energy_atに"
+            "合わせてtier/skillshot_emphasis/距離をあなたが"
+            "変えること")
+    if lines:
+        lines.append(
+            "代替の選択はすべてあなた（AI）が決めること。"
+            "プログラムは差し替えない")
+    return "。".join(lines)
+
+
+def _sanitized_diversity_selection(value):
+    """fix128 additive direction-JSON metadata, defensively
+    copied (absent/garbled cached values become None)."""
+    if not isinstance(value, list):
+        return None
+    out = []
+    for row in value:
+        if not isinstance(row, dict):
+            continue
+        out.append({
+            "shot_id": str(row.get("shot_id") or ""),
+            "shot_index": int(_finite(
+                row.get("shot_index"), 0)),
+            "candidates": int(_finite(
+                row.get("candidates"), 0)),
+            "chosen_attempt": int(_finite(
+                row.get("chosen_attempt"), 0)),
+            "score": _finite(row.get("score"), 0.0),
+            "raw_count": int(_finite(
+                row.get("raw_count"), 0)),
+            "mode": str(row.get("mode") or ""),
+            "violations": [str(v) for v in
+                           (row.get("violations") or [])
+                           if isinstance(v, str)],
+        })
+    return out or None
 
 
 def prompt_stats(prompt):
@@ -2616,6 +3118,10 @@ def validate_master_plan(result, analysis, kills, cfg):
         "kill_order": order,
         "kill_order_reasons": _normalized_kill_order_reasons(
             result, order),
+        # fix128 additive: which AI candidate was kept per shot
+        # (absent on pre-fix128 cached plans -> None).
+        "diversity_selection": _sanitized_diversity_selection(
+            result.get("diversity_selection")),
         "shots": shots,
         "mood": mood[:64] if isinstance(mood, str) else None,
         "reason": str(result.get("reason") or "")[:300],
@@ -3318,12 +3824,30 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         # ---- Phase 2: per-shot detail ----
         shots = []
         prev_choices = []
+        diversity_selection = []
         for i in range(n):
             shot_prompt = build_shot_prompt(
                 global_result, kills, i, prev_choices,
                 analysis=analysis)
-            row = None
+            _energy_ctx = shot_music_context(
+                analysis, global_result, i, n)
             shot_problems = []
+            _correction_hint = ""
+            _candidates = []
+            # fix113: montage_11 still came out orbit_right
+            # 11/13 + zoom_punch 13/13 because the retry needed
+            # camera_presetとkill_effect+color ALL same and
+            # color alternated; preset+effect same alone is
+            # scored (same_preset_effect) ever since.
+            # fix128: same range(3) attempt budget as before (no
+            # extra inference), but diversity/energy is scored
+            # on EVERY required-field-valid candidate, not only
+            # attempt 0.  Zero violations accept immediately;
+            # otherwise correction retries run and finally the
+            # least-violating AI candidate is kept
+            # (completion-first, Aimin).  Candidate rows are
+            # deep-copied into selection records and never
+            # mutated by scoring/selection.
             for attempt in range(3):
                 ask_prompt = shot_prompt
                 if attempt:
@@ -3347,11 +3871,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "camera_pitch_degを範囲内"
                         "(low 25-35/mid 35-50/high 50-65)"
                         "に必ず合わせること。"
-                        # fix125: the full 114-id list used to
-                        # be re-appended here although the base
-                        # prompt already carries the catalog.
                         "techniquesは上のカタログのidを2-4個、"
-                        "系統を散らして選ぶこと。")
+                        "系統を散らして選ぶこと。"
+                        + (("。" + _correction_hint)
+                           if _correction_hint else ""))
                 try:
                     _t0 = time.monotonic()
                     res = _ask_ollama(
@@ -3390,140 +3913,72 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         f"{cand.get('camera_distance_mult')} "
                         f"{cand.get('pitch_band')}/"
                         f"{cand.get('camera_pitch_deg')}")
-                # fix112 measured: prompt-only diversity failed
-                # (13/13 orbit_right/zoom_punch/cyan).  Same
-                # preset+effect+color as previous shot gets one
-                # named correction retry; program never swaps
-                # values itself.  Second identical answer is
-                # accepted and logged (completion over gate).
-                # fix113: montage_11 still came out orbit_right
-                # 11/13 + zoom_punch 13/13 because the retry
-                # needed preset+effect+color ALL same and color
-                # alternated.  Preset+effect same as previous
-                # now retries once; second answer is accepted
-                # (completion over gate, program never swaps).
-                if not shot_problems and prev_choices and attempt == 0:
-                    _prev = prev_choices[-1]
-                    _combo = tuple(
-                        cand.get("viewpoint_sequence") or [])
-                    _combo_used = sum(
-                        1 for c in prev_choices
-                        if tuple(c.get("viewpoint_sequence")
-                                 or []) == _combo)
-                    _same_pe = (
-                        cand.get("camera_preset")
-                        == _prev.get("camera_preset")
-                        and cand.get("kill_effect")
-                        == _prev.get("kill_effect"))
-                    _same_combo = bool(_combo) and _combo == tuple(
-                        _prev.get("viewpoint_sequence") or [])
-                    # fix114: montage_11 viewpoint combo was
-                    # wide->push on 11/13 while preset+effect
-                    # retry never saw it.  Same combo as previous
-                    # shot, or a combo already used twice, gets
-                    # one named correction retry; second answer
-                    # accepted (completion over gate).
-                    _eff3 = len(prev_choices) >= 2 and all(
-                        c.get("kill_effect")
-                        == cand.get("kill_effect")
-                        for c in prev_choices[-2:])
-                    _col3 = len(prev_choices) >= 2 and all(
-                        c.get("skillshot_color")
-                        == cand.get("skillshot_color")
-                        for c in prev_choices[-2:])
-                    _band3 = len(prev_choices) >= 2 and any(
-                        all(c.get(_bf) == cand.get(_bf)
-                            for c in prev_choices[-2:])
-                        for _bf in ("distance_band", "pitch_band"))
-                    _last_div = []
-                    if i == n - 1:
-                        _last_div = diversity_problems(
-                            [dict(c) for c in prev_choices]
-                            + [cand]) + system_diversity_problems(
-                            [dict(c) for c in prev_choices]
-                            + [cand])
-                    # fix125 early gates (fixing these only on
-                    # the last shot is too late): a technique
-                    # system present 3 shots in a row, the
-                    # cam_orbit_sweep share passing 30%, and
-                    # staging that contradicts the measured
-                    # section/energy each get the same one
-                    # named correction retry.
-                    _cand_sys = {
-                        TECHNIQUE_SYSTEMS[t]
-                        for t in (cand.get("techniques") or [])
-                        if t in TECHNIQUE_SYSTEMS}
-                    _sys3 = len(prev_choices) >= 2 and any(
-                        all(s in {TECHNIQUE_SYSTEMS[t]
-                                  for t in (c.get("techniques")
-                                            or [])
-                                  if t in TECHNIQUE_SYSTEMS}
-                            for c in prev_choices[-2:])
-                        for s in _cand_sys)
-                    _sweep_ct = sum(
-                        1 for c in prev_choices
-                        if "cam_orbit_sweep"
-                        in (c.get("techniques") or []))
-                    _sweep = (
-                        "cam_orbit_sweep"
-                        in (cand.get("techniques") or [])
-                        and (_sweep_ct + 1) / max(1, n) > 0.3)
-                    _energy_probs = energy_alignment_problems(
-                        [cand],
-                        [shot_music_context(
-                            analysis, global_result, i, n)])
-                    if (_same_pe or _same_combo or _combo_used >= 2
-                            or _eff3 or _col3 or _band3
-                            or _last_div or _sys3 or _sweep
-                            or _energy_probs):
-                        shot_problems = [
-                            "diversity: "
-                            + ("camera_presetとkill_effectが"
-                               "前ショットと同じ "
-                               f"({cand.get('camera_preset')}/"
-                               f"{cand.get('kill_effect')})。"
-                               if _same_pe else "")
-                            + ("viewpoint_sequenceの組み合わせ"
-                               f"{list(_combo)}が"
-                               + ("前ショットと同じ。"
-                                  if _same_combo else
-                                  f"既に{_combo_used}回使用済み。"))
-                            + ("kill_effectが3連続。"
-                               if _eff3 else "")
-                            + ("skillshot_colorが3連続。"
-                               if _col3 else "")
-                            + ("distance_band/pitch_bandが"
-                               "3連続。別のバンドにすること。"
-                               if _band3 else "")
-                            + ("全体多様性不足: "
-                               + ",".join(_last_div) + "。"
-                               if _last_div else "")
-                            + ("techniquesの系統が3連続。"
-                               "別の系統を入れること。"
-                               if _sys3 else "")
-                            + ("cam_orbit_sweepが全体の3割を"
-                               "超える。別のcamera技法にすること。"
-                               if _sweep else "")
-                            + ("エネルギー整合不足: "
-                               + ",".join(_energy_probs) + "。"
-                               "section_key/energy_atに合わせて"
-                               "tier/emphasis/距離を変えること。"
-                               if _energy_probs else "")
-                            + "camera_preset・kill_effect・"
-                            "viewpoint_sequence・バンドを別の"
-                            "組み合わせに変えること（音楽"
-                            "セクションに合わせた視点で）"]
-                        continue
-                if not shot_problems:
-                    row = cand
+                    continue
+                _combo = tuple(
+                    cand.get("viewpoint_sequence") or [])
+                _combo_used = sum(
+                    1 for c in prev_choices
+                    if tuple(c.get("viewpoint_sequence") or [])
+                    == _combo)
+                _same_combo = bool(_combo) and bool(
+                    prev_choices) and _combo == tuple(
+                        prev_choices[-1].get(
+                            "viewpoint_sequence") or [])
+                _score = candidate_violation_score(
+                    prev_choices, cand, total_shots=n,
+                    shot_index=i, energy_context=_energy_ctx)
+                _candidates.append({
+                    "attempt": attempt,
+                    "row": copy.deepcopy(cand),
+                    "score": _score["score"],
+                    "raw_count": _score["raw_count"],
+                    "violations": list(
+                        _score["violation_names"]),
+                })
+                progress(
+                    f"  [DIVERSITY] shot-{i + 1:03d} "
+                    f"attempt={attempt} score={_score['score']} "
+                    f"raw={_score['raw_count']} "
+                    f"violations={_score['violation_names']} "
+                    f"same_combo={_same_combo} "
+                    f"combo_used={_combo_used}"
+                    + (" combo_repeated"
+                       if _combo_used >= 2 else ""))
+                if _score["score"] == 0:
                     break
-            if row is None:
+                shot_problems = [
+                    "diversity: "
+                    + ",".join(_score["violation_names"])]
+                _correction_hint = diversity_correction_hint(
+                    prev_choices, cand, _score, n, i)
+            _chosen = choose_best_candidate(_candidates)
+            if _chosen is None:
                 progress(f"  [AI-MASTER] shot-{i + 1:03d} detail "
                          "invalid after retry: "
                          + ", ".join(shot_problems[:10])
                          + _fallback_note)
                 _unload_ollama(AI_MODEL, OLLAMA_URL)
                 return None
+            row = copy.deepcopy(_chosen["row"])
+            _mode = ("zero" if _chosen["score"] == 0
+                     else "best-of-N")
+            diversity_selection.append({
+                "shot_id": f"shot-{i + 1:03d}",
+                "shot_index": i,
+                "candidates": len(_candidates),
+                "chosen_attempt": _chosen["attempt"],
+                "score": _chosen["score"],
+                "raw_count": _chosen["raw_count"],
+                "mode": _mode,
+                "violations": list(_chosen["violations"]),
+            })
+            progress(
+                f"  [DIVERSITY-SELECT] shot-{i + 1:03d} "
+                f"candidates={len(_candidates)} "
+                f"chosen_attempt={_chosen['attempt']} "
+                f"score={_chosen['score']} "
+                f"raw={_chosen['raw_count']} mode={_mode} "
+                f"violations={_chosen['violations']}")
             shots.append(row)
             prev_choices.append({
                 "camera_preset": row.get("camera_preset"),
@@ -3543,7 +3998,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "pitch_band": row.get("pitch_band"),
                 "height_transition": row.get(
                     "height_transition"),
-                # fix119: system diversity gate needs these
+                # fix119/fix128: diversity scoring needs these
                 "techniques": row.get("techniques"),
                 "viewpoint_sequence_full": row.get(
                     "viewpoint_sequence"),
@@ -3557,6 +4012,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         _unload_ollama(AI_MODEL, OLLAMA_URL)
         result = dict(global_result)
         result["shots"] = shots
+        result["diversity_selection"] = diversity_selection
         plan = validate_master_plan(result, analysis, kills, cfg)
         if not plan or sorted(plan["kill_order"]) != list(range(n)):
             progress("  [AI-MASTER] assembled plan invalid"
@@ -3586,6 +4042,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # AI choices itself).
             progress("  [AI-MASTER] WARN diversity shortfall: "
                      + ", ".join(_div))
+        _metrics = diversity_metrics(shots)
+        progress(
+            f"  [DIVERSITY] assembled metrics={_metrics} "
+            "foundation_consecutive="
+            f"{_metrics['foundation_system_consecutive']} "
+            "appearance_consecutive="
+            f"{_metrics['appearance_system_consecutive']} "
+            "selection=" + str([
+                (s["shot_id"], s["chosen_attempt"], s["score"],
+                 s["mode"]) for s in diversity_selection]))
         if missing:
             progress("  [AI-MASTER] assembled plan missing: "
                      + ", ".join(missing[:12]) + _fallback_note)
@@ -3721,6 +4187,9 @@ def apply_master_shots(shot_plan, master):
         "edit_plan": master.get("edit_plan"),
         "output_plan": master.get("output_plan"),
         "total_pass_budget": master.get("total_pass_budget"),
+        # fix128 additive; None on pre-fix128 cached plans.
+        "diversity_selection": master.get(
+            "diversity_selection"),
         "model": master.get("model") or AI_MODEL,
     }
     if master.get("output_plan"):

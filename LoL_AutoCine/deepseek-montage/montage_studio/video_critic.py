@@ -177,13 +177,18 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
 
 
 def _ask_vlm(prompt, image_paths, model, url, timeout,
-             progress=print, keep_alive=0):
+             progress=print, keep_alive=0, schema=None,
+             num_ctx=None, num_predict=None):
     """fix94: HTTP400 multi-attempt fallback (DeepSeek web) + error
     body logging.  Attempts: format+think, format, think, plain.
 
     fix96: keep_alive は呼び出し側指定。既定0 (即アンロード)。
     critic ラウンド内では常駐させ、毎ショットのコールドロード
     (実機 timeout の主因) を避け、ラウンド終了時にアンロードする。
+
+    fix128: schema/num_ctx/num_predict は任意指定。既定は従来の
+    評価スキーマ・4096/600 のまま (既存呼び出し不変)。再選出など
+    別形式の回答が要る呼び出しだけが上書きする。
     """
     images = [_encode_image(p) for p in image_paths]
     low = str(model).lower()
@@ -199,21 +204,24 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
     if think_ok:
         _msgs = _msgs + [{"role": "assistant",
                           "content": "<think>\n\n</think>\n\n"}]
+    _ctx = int(num_ctx) if num_ctx else 4096
+    _predict = int(num_predict) if num_predict else 600
     base = {"model": model, "stream": False, "keep_alive": keep_alive,
             "messages": _msgs,
-            "options": {"temperature": 0.2, "num_ctx": 4096,
-                        "num_predict": 600}}
-    schema = {
-        "type": "object",
-        "properties": {
-            "vividness": {"type": "integer"},
-            "color_harmony": {"type": "integer"},
-            "motion_energy": {"type": "integer"},
-            "adjustments": {"type": "array",
-                            "items": {"type": "string"}},
-            "reason": {"type": "string"}},
-        "required": ["vividness", "color_harmony",
-                     "motion_energy", "adjustments", "reason"]}
+            "options": {"temperature": 0.2, "num_ctx": _ctx,
+                        "num_predict": _predict}}
+    if not (isinstance(schema, dict) and schema):
+        schema = {
+            "type": "object",
+            "properties": {
+                "vividness": {"type": "integer"},
+                "color_harmony": {"type": "integer"},
+                "motion_energy": {"type": "integer"},
+                "adjustments": {"type": "array",
+                                "items": {"type": "string"}},
+                "reason": {"type": "string"}},
+            "required": ["vividness", "color_harmony",
+                         "motion_energy", "adjustments", "reason"]}
     attempts = []
     if think_ok:
         attempts.append({**base, "format": schema, "think": False})
@@ -221,8 +229,9 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
         # prefill を受け付けない環境向け最終fallback: thinking
         # 分の predict を確保する (遅いが空応答にはならない)。
         _slow = {**base, "messages": _msgs[:1],
-                 "options": {"temperature": 0.2, "num_ctx": 8192,
-                             "num_predict": 3200}}
+                 "options": {"temperature": 0.2,
+                             "num_ctx": max(8192, _ctx),
+                             "num_predict": max(3200, _predict)}}
         attempts.append({**_slow, "format": schema,
                          "think": False})
     attempts.append({**base, "format": "json"})
@@ -807,6 +816,10 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
                       else "RUNNING",
             "evaluated": 0, "changed": 0, "rerender": False,
             "evaluations": {}, "boosted_shots": [], "error": "",
+            # fix128: critic AI technique reselect diagnostics
+            # (additive; evaluated gate above is unchanged).
+            "reselect_attempted": 0, "reselect_succeeded": 0,
+            "reselect_failed": 0, "reselected_shots": [],
             "reason": "", "quiet_shots": 0,
             "quiet_in_plan": sum(1 for s in shots
                                  if s.get("ai_tier") == "quiet")}
@@ -821,12 +834,17 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
     progress(f"  [CRITIC] model={diag['model']}")
     ffmpeg = cfg.get("ffmpeg", "ffmpeg")
     evaluations, reasons = {}, []
+    frames_by_shot = {}
     for shot in shots:
         sid = shot.get("shot_id")
         frames = extract_shot_frames(video_path, shot, tmp_dir, ffmpeg)
         if not frames:
             reasons.append(f"{sid}: no_frames")
             continue
+        # fix128: keep the kill frame so a low-vividness reselect
+        # call in this same round can show the critic AI the shot
+        # again while the VLM is still resident.
+        frames_by_shot[sid] = frames
         try:
             ev = evaluate_shot(shot, frames, cfg, progress)
         except TimeoutError as exc:
@@ -890,19 +908,375 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
         if isinstance(diagnostics, dict):
             diagnostics.update(diag)
         return shot_plan, 0
-    shot_plan, changed = apply_critic_feedback(
+    # fix128: snapshot the render-relevant fields so `changed`
+    # counts each shot once whether the boost, the technique
+    # reselect, or both touched it (one_click re-renders when
+    # changed > 0 and reuses shots whose render hash is intact;
+    # the hash covers the whole shot dict, ai_techniques and the
+    # critic markers included).
+    _before = {s.get("shot_id"): _critic_change_snapshot(s)
+               for s in shots}
+    shot_plan, boost_changed = apply_critic_feedback(
         shot_plan, evaluations, cfg, progress)
+    # fix128: vividness <= 3 shots get a second critic-AI call
+    # (same round, VLM still resident; the wrapper unloads it
+    # afterwards) to reselect/add techniques from a different
+    # system.  Completion-first: any reselect failure keeps the
+    # original shot and never discards the video.  The existing
+    # avg-score boost above and the evaluated=0 gate are intact.
+    shot_plan, reselect_diag = apply_critic_reselect(
+        shot_plan, evaluations, cfg, frames_by_shot, progress)
+    diag.update(reselect_diag)
+    changed = sum(
+        1 for s in shots
+        if _critic_change_snapshot(s)
+        != _before.get(s.get("shot_id")))
     diag["status"] = "USED"
     diag["changed"] = changed
+    diag["boost_changed"] = boost_changed
     diag["rerender"] = changed > 0
     diag["boosted_shots"] = [s.get("shot_id") for s in shots
                              if s.get("critic_boosted")]
+    diag["evaluations"] = evaluations
     shot_plan["critic"] = diag
     if isinstance(diagnostics, dict):
         diagnostics.update(diag)
     progress(f"  [CRITIC] {len(evaluations)} evaluated, "
-             f"{changed} boosted")
+             f"{changed} changed (boost={boost_changed}, "
+             f"reselect ok={diag['reselect_succeeded']}/"
+             f"attempted={diag['reselect_attempted']})")
     return shot_plan, changed
+
+
+# --- fix128: critic AI technique reselect for low vividness ---
+# Premise (unchanged): the local AI decides ALL presentation; the
+# program only validates.  When vividness <= 3 (even if the average
+# score is fine, so the existing boost does not fire), the critic
+# AI itself picks additional technique id(s) from a system the
+# shot does not already use.  The program never invents, drops, or
+# substitutes ids: an invalid answer is rejected whole and the
+# original shot is kept (completion-first; the video is never
+# discarded over a reselect failure).  Validated ids are appended
+# to ai_techniques -- director choices are never removed.
+RESELECT_MAX_ADDED = 3
+_RESELECT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "techniques": {"type": "array",
+                       "items": {"type": "string"},
+                       "maxItems": RESELECT_MAX_ADDED},
+        "reason": {"type": "string"}},
+    "required": ["techniques", "reason"]}
+
+
+def _critic_change_snapshot(shot):
+    tech = shot.get("ai_techniques")
+    return (
+        shot.get("ai_bloom_opacity"), shot.get("ai_contrast"),
+        shot.get("ai_saturation"), shot.get("ai_shake"),
+        shot.get("ai_punch"),
+        tuple(tech) if isinstance(tech, (list, tuple)) else tech,
+        bool(shot.get("critic_boosted")),
+        bool(shot.get("critic_reselected")))
+
+
+def _technique_catalog():
+    """(id -> system, conflict pairs) from ai_director.
+
+    Local import: ai_director is heavy and concurrently edited;
+    importing inside the function avoids any circular-import risk
+    at module load and always reads the current catalog.
+    """
+    from .ai_director import TECHNIQUE_CONFLICTS, TECHNIQUE_SYSTEMS
+    systems = {}
+    for tid, system in (TECHNIQUE_SYSTEMS or {}).items():
+        # Tolerate a richer catalog value shape without depending
+        # on any new ai_director helper.
+        if isinstance(system, dict):
+            system = system.get("system")
+        elif isinstance(system, (list, tuple)) and system:
+            system = system[0]
+        if isinstance(tid, str) and isinstance(system, str) \
+                and system:
+            systems[tid] = system
+    conflicts = tuple(
+        (str(pair[0]), str(pair[1]))
+        for pair in (TECHNIQUE_CONFLICTS or ())
+        if isinstance(pair, (list, tuple)) and len(pair) >= 2
+        and pair[0] and pair[1])
+    return systems, conflicts
+
+
+def build_reselect_prompt(shot, evaluation, systems_map, conflicts):
+    current = [t for t in (shot.get("ai_techniques") or [])
+               if isinstance(t, str)]
+    current_systems = sorted(
+        {systems_map[t] for t in current if t in systems_map})
+    by_system = {}
+    for tid, system in systems_map.items():
+        by_system.setdefault(system, []).append(tid)
+    catalog_lines = []
+    for system in sorted(by_system):
+        mark = "【禁止: 現在使用中】" \
+            if system in current_systems else ""
+        catalog_lines.append(
+            f"- {system}{mark}: "
+            + ",".join(sorted(by_system[system])))
+    current_desc = ", ".join(
+        f"{t}({systems_map.get(t, '不明')})" for t in current) \
+        or "なし"
+    conflict_desc = "; ".join(
+        f"{a} と {b} は同時使用不可" for a, b in conflicts) or "なし"
+    ev = evaluation if isinstance(evaluation, dict) else {}
+    return (
+        "League of Legendsモンタージュの1ショット（キル瞬間フレーム"
+        "添付）を評価した結果、vividness（鮮やかさ・派手さ）が低く"
+        "地味でした。演出は全部あなた（AI）が決めます。プログラムは"
+        "検証だけして、勝手に技法を選びません。\n"
+        f"評価: vividness={ev.get('vividness')}/5 "
+        f"color_harmony={ev.get('color_harmony')}/5 "
+        f"motion_energy={ev.get('motion_energy')}/5 "
+        f"理由={ev.get('reason', '')}\n"
+        f"shot tier={shot.get('ai_tier')} "
+        f"skillshot={bool(shot.get('skillshot'))} "
+        f"finale={bool(shot.get('is_finale'))}\n"
+        f"現在のtechniques: {current_desc}\n"
+        f"現在の系統: {', '.join(current_systems) or 'なし'}\n"
+        "ルール:\n"
+        "- vividnessを上げるため、追加するtechnique idを1-2個"
+        "選んでください（最大3個）。既存のidは消さず、追加だけです。\n"
+        "- 追加するidは全て、現在の系統とは違う系統から選んで"
+        "ください。現在の系統のidは禁止です。\n"
+        "- カタログにあるidだけを使ってください。重複・既存idの"
+        "再指定は禁止です。\n"
+        f"- 競合: {conflict_desc}。既存id・追加id同士とも競合させ"
+        "ないでください。\n"
+        "- fx_mosaic_character はキャラクターROI（対象キャラの"
+        "範囲）だけに適用されるモザイクで、使用回数の上限は"
+        "ありません（使うかどうか・何回使うかはAIの判断）。\n"
+        "- このショットは撮影済みで、再描画で画素を変える系統"
+        "（light/temporal/spatial/lens/masking/character_follow/"
+        "skill_emphasis/color）を優先してください。camera/"
+        "transition/audio系統は撮影後では見た目が変わらない"
+        "場合があります。\n"
+        "技術カタログ（系統別）:\n"
+        + "\n".join(catalog_lines) + "\n"
+        "JSONのみで答えてください: "
+        "{\"techniques\": [\"追加するid\", ...], "
+        "\"reason\": \"日本語で理由\"}")
+
+
+def _validate_reselect_ids(raw_ids, current_ids, systems_map,
+                           conflicts):
+    """Validate AI-chosen ids only; never pick/drop/substitute.
+
+    Returns (added_ids, "") or (None, error).  Every added id must
+    exist, not duplicate current/added ids, belong to a system
+    different from every current system, and not conflict with
+    existing or added ids.  Any violation rejects the whole
+    answer (the caller keeps the original shot unchanged).
+    """
+    if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+        return None, "empty_techniques"
+    if len(raw_ids) > RESELECT_MAX_ADDED:
+        return None, f"too_many_techniques:{len(raw_ids)}"
+    current = [t for t in (current_ids or [])
+               if isinstance(t, str)]
+    current_systems = {systems_map[t] for t in current
+                       if t in systems_map}
+    added = []
+    for tid in raw_ids:
+        if not isinstance(tid, str) or not tid.strip():
+            return None, f"invalid_technique_id:{tid!r}"
+        tid = tid.strip()
+        if tid not in systems_map:
+            return None, f"unknown_technique:{tid}"
+        if tid in current or tid in added:
+            return None, f"duplicate_technique:{tid}"
+        if systems_map[tid] in current_systems:
+            return None, (
+                f"same_system:{tid}({systems_map[tid]})")
+        added.append(tid)
+    combined = set(current) | set(added)
+    for a, b in conflicts:
+        if a in combined and b in combined and (
+                a in added or b in added):
+            return None, f"conflict:{a}+{b}"
+    return added, ""
+
+
+def reselect_shot_techniques(shot, evaluation, cfg, frames=None,
+                             progress=print):
+    """One extra critic-AI call for a vividness<=3 shot.
+
+    Mutates the shot only on a fully validated AI answer
+    (append ids, set critic_boosted/critic_reselected markers and
+    record the AI reason).  Every failure -- invalid ids, timeout,
+    VLM error, no usable frame -- leaves the shot untouched and
+    returns {"attempted": True, "succeeded": False, ...} so the
+    round completes with the original presentation.
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    sid = shot.get("shot_id")
+    result = {"attempted": True, "succeeded": False,
+              "added": [], "reason": "", "error": ""}
+    try:
+        systems_map, conflicts = _technique_catalog()
+        if not systems_map:
+            result["error"] = "empty_technique_catalog"
+            progress(f"  [CRITIC] {sid} reselect skipped: "
+                     f"{result['error']}")
+            return result
+        image_paths = []
+        if frames is not None:
+            # Frames were extracted for evaluation; reuse the kill
+            # frame.  No usable file -> do not call the VLM blind
+            # (and never fall back to a program-chosen id).
+            usable = [Path(p) for _lbl, p in frames
+                      if Path(str(p)).is_file()]
+            if not usable:
+                result["error"] = "no_frame_image"
+                progress(f"  [CRITIC] {sid} reselect skipped: "
+                         f"{result['error']}")
+                return result
+            ffmpeg = cfg.get("ffmpeg", "ffmpeg")
+            with tempfile.TemporaryDirectory(
+                    prefix="critic-reselect-") as td:
+                dst = Path(td) / "kill.jpg"
+                if _scale_for_vlm(usable[0], dst, ffmpeg):
+                    image_paths = [dst]
+                else:
+                    image_paths = [usable[0]]
+                return _reselect_ask(
+                    shot, evaluation, cfg, image_paths,
+                    systems_map, conflicts, progress, result)
+        return _reselect_ask(
+            shot, evaluation, cfg, image_paths,
+            systems_map, conflicts, progress, result)
+    except Exception as exc:
+        # Completion-first: timeout/error keeps the original shot.
+        result["error"] = f"{type(exc).__name__}: {exc}"[:200]
+        progress(f"  [CRITIC] {sid} reselect failed, keeping "
+                 f"original: {result['error']}")
+        return result
+
+
+def _reselect_ask(shot, evaluation, cfg, image_paths,
+                  systems_map, conflicts, progress, result):
+    sid = shot.get("shot_id")
+    prompt = build_reselect_prompt(
+        shot, evaluation, systems_map, conflicts)
+    answer = _ask_vlm(
+        prompt, image_paths,
+        cfg.get("vlm_model", VLM_MODEL),
+        cfg.get("vlm_url", VLM_URL),
+        cfg.get("vlm_timeout", VLM_TIMEOUT),
+        progress=progress,
+        # Same residency as evaluation; critic_round's wrapper
+        # unloads the VLM after the whole round (never director
+        # and critic loaded together).
+        keep_alive=cfg.get("vlm_keep_alive", "180s"),
+        schema=_RESELECT_SCHEMA, num_ctx=8192)
+    if not isinstance(answer, dict):
+        result["error"] = "non_dict_answer"
+        progress(f"  [CRITIC] {sid} reselect rejected: "
+                 f"{result['error']}, keeping original")
+        return result
+    raw_ids = None
+    for key in ("techniques", "technique_ids",
+                "added_techniques", "reselected_techniques",
+                "ids"):
+        if isinstance(answer.get(key), (list, tuple)):
+            raw_ids = answer[key]
+            break
+    added, error = _validate_reselect_ids(
+        raw_ids, shot.get("ai_techniques"),
+        systems_map, conflicts)
+    if error:
+        result["error"] = error
+        progress(f"  [CRITIC] {sid} reselect rejected: {error}, "
+                 f"keeping original")
+        return result
+    reason = str(answer.get("reason", ""))[:200]
+    current = [t for t in (shot.get("ai_techniques") or [])
+               if isinstance(t, str)]
+    shot["ai_techniques"] = current + added
+    # Markers change the whole-shot render hash in one_click, so
+    # exactly this shot is re-rendered; other shots are reused.
+    shot["critic_boosted"] = True
+    shot["critic_reselected"] = True
+    shot["critic_reselect"] = {
+        "added": list(added),
+        "systems": [systems_map[t] for t in added],
+        "vividness": (evaluation or {}).get("vividness"),
+        "reason": reason}
+    shot.setdefault("ai_reasons", []).append(
+        f"VLM再選出(vividness="
+        f"{(evaluation or {}).get('vividness')}): "
+        f"{', '.join(added)} ({reason})")
+    result.update({"succeeded": True, "added": list(added),
+                   "reason": reason})
+    progress(f"  [CRITIC] {sid} reselected techniques: "
+             f"+{added} ({reason})")
+    return result
+
+
+def apply_critic_reselect(shot_plan, evaluations, cfg,
+                          frames_by_shot=None, progress=print):
+    """Reselect for every evaluated shot with vividness <= 3.
+
+    Independent of the average-score boost: a shot can be vividness
+    <= 3 while its average is > 3 and still gets a reselect call.
+    A shot already reselected in an earlier round is not reselected
+    again (no technique pile-up across critic rounds); a failed
+    reselect may be retried next round.  After a reselect timeout
+    the remaining reselects this round are skipped -- the VLM is
+    presumably stuck, and each extra call would burn a full
+    timeout -- but the round still completes with originals kept.
+    Returns (shot_plan, reselect diagnostics dict).
+    """
+    cfg = cfg if isinstance(cfg, dict) else {}
+    diag = {"reselect_attempted": 0, "reselect_succeeded": 0,
+            "reselect_failed": 0, "reselected_shots": []}
+    if not cfg.get("critic_reselect_enabled", True):
+        return shot_plan, diag
+    frames_by_shot = frames_by_shot or {}
+    timed_out = False
+    for shot in (shot_plan.get("shots") or []):
+        sid = shot.get("shot_id")
+        ev = (evaluations or {}).get(sid)
+        if not isinstance(ev, dict):
+            continue
+        vivid = ev.get("vividness")
+        if not isinstance(vivid, (int, float)) \
+                or isinstance(vivid, bool) or vivid > 3:
+            continue
+        if shot.get("critic_reselected"):
+            ev["reselect"] = {"attempted": False,
+                              "succeeded": False, "added": [],
+                              "error": "already_reselected"}
+            continue
+        if timed_out:
+            ev["reselect"] = {"attempted": False,
+                              "succeeded": False, "added": [],
+                              "error": "skipped_after_timeout"}
+            progress(f"  [CRITIC] {sid} reselect skipped "
+                     f"(earlier reselect timed out)")
+            continue
+        diag["reselect_attempted"] += 1
+        outcome = reselect_shot_techniques(
+            shot, ev, cfg,
+            frames=frames_by_shot.get(sid), progress=progress)
+        ev["reselect"] = outcome
+        if outcome.get("succeeded"):
+            diag["reselect_succeeded"] += 1
+            diag["reselected_shots"].append(sid)
+        else:
+            diag["reselect_failed"] += 1
+            if str(outcome.get("error", "")).startswith(
+                    "TimeoutError"):
+                timed_out = True
+    return shot_plan, diag
 
 
 def select_capture_pass(shot, pass_clips, cfg, progress=print):
@@ -955,12 +1329,21 @@ def select_capture_pass(shot, pass_clips, cfg, progress=print):
                 "パターンを1つ選んでください。"
                 "JSONのみ: {\"winner_pass_index\": 整数, "
                 "\"reason\": \"日本語で理由\"}")
+            # fix128: pass this call's own schema; the default
+            # evaluation schema would force vividness-shaped JSON
+            # and the winner index could never come back.
             result = _ask_vlm(
                 prompt, paths,
                 cfg.get("vlm_model", VLM_MODEL),
                 cfg.get("vlm_url", VLM_URL),
                 cfg.get("vlm_timeout", VLM_TIMEOUT),
-                progress=progress, keep_alive=0)
+                progress=progress, keep_alive=0,
+                schema={
+                    "type": "object",
+                    "properties": {
+                        "winner_pass_index": {"type": "integer"},
+                        "reason": {"type": "string"}},
+                    "required": ["winner_pass_index", "reason"]})
         if not isinstance(result, dict):
             return None
         idx = result.get("winner_pass_index")
