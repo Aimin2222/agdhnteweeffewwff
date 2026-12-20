@@ -347,9 +347,47 @@ def _apply_filter_3d(clip_path, shot, cfg, tmp_dir, idx,
             vf_parts.append(f"vignette={cfg['vignette']}")
         vf_parts.append("format=yuv420p")
     else:
-        from .one_click import _build_shot_filters
+        from .one_click import (
+            _build_shot_filters, _lut_bench_choice,
+            _lut_filter_segment, _select_lut,
+            _vulkan_device_args)
+        from .one_click import FFMPEG as _OC_FFMPEG
+        # fix129: measured GPU libplacebo LUT when the bench
+        # picked it (resolved ffmpeg 8.1, not PATH ffmpeg);
+        # CPU lut3d segment is the fallback retry below.
+        _lut = _select_lut(shot, cfg)
+        _lut_gpu = bool(_lut) \
+            and _lut_bench_choice()["lut"] == "gpu"
         vf_parts = _build_shot_filters(
-            shot, cfg, kill_rel, fps)
+            shot, cfg, kill_rel, fps,
+            use_gpu_lut=_lut_gpu)
+        vf = ",".join(vf_parts)
+        out_path = tmp_dir / f"filtered-{idx:03d}.mp4"
+        _cmd = [
+            _OC_FFMPEG if _lut_gpu else FFMPEG,
+            "-y", "-hide_banner", "-nostats",
+            *(_vulkan_device_args() if _lut_gpu else []),
+            "-i", clip_path, "-vf", vf, "-an",
+            "-c:v", "libx264", "-crf", str(cfg["crf"]),
+            "-preset", cfg["preset"], str(out_path)]
+        try:
+            subprocess.run(
+                _cmd, check=True, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError:
+            if not _lut_gpu:
+                raise
+            _vf_cpu = vf.replace(
+                _lut_filter_segment(_lut, True),
+                _lut_filter_segment(_lut, False))
+            _drop = set(_vulkan_device_args())
+            _cmd = [c for c in _cmd if c not in _drop]
+            _cmd[0] = FFMPEG
+            _cmd[_cmd.index("-vf") + 1] = _vf_cpu
+            subprocess.run(
+                _cmd, check=True, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE)
+        return out_path
     vf = ",".join(vf_parts)
     out_path = tmp_dir / f"filtered-{idx:03d}.mp4"
     subprocess.run([

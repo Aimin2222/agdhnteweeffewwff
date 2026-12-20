@@ -3370,13 +3370,14 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             f"{shot.get('shot_id')}: ai_lutが無い/不正なため"
             "描画しません（演出判断はAI必須）")
     lut = _select_lut(shot, cfg) if shot.get("ai_lut") else None
+    # fix129: GPU libplacebo LUT only when the measured bench
+    # picked it; CPU lut3d remains the coexisting fallback.
+    _lut_gpu = bool(lut) and _gpu_state()["nvenc"] \
+        and _lut_bench_choice()["lut"] == "gpu"
+    _lut_seg_gpu = _lut_filter_segment(lut, True) if lut else None
+    _lut_seg_cpu = _lut_filter_segment(lut, False) if lut else None
     if lut:
-        # fix110 LUT order: bt709 -> gbrp -> lut3d -> yuv420p.
-        filters.append(
-            "scale=in_color_matrix=bt709:out_color_matrix=bt709,"
-            "format=gbrp,"
-            f"lut3d=file={_escape_filter_path(lut)}"
-            ":interp=tetrahedral,format=yuv420p")
+        filters.append(_lut_seg_gpu if _lut_gpu else _lut_seg_cpu)
     filters.append(f"fps={fps}")
     is_skill = bool(shot.get("skillshot"))
     source_kind = str(shot.get("source_kind") or "3d")
@@ -3616,6 +3617,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append("format=yuv420p")
         vf = ",".join(filters)
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
+           *(_vulkan_device_args() if _lut_gpu else []),
            *_hwaccel_args(cuda_output=_scale_gpu),
            "-accurate_seek",
            "-ss", f"{ss:.3f}", "-t", f"{dur:.3f}",
@@ -3663,7 +3665,20 @@ def _render_shot_base(shot, source_video, cfg, out_path,
           f"trim=0:{total_dur:.3f},setpts=PTS-STARTPTS")
     cmd += ["-vf", vf] + audio_args + _enc_args() + [
         str(out_path)]
-    _run(cmd)
+    try:
+        _run(cmd)
+    except RuntimeError as exc:
+        if not _lut_gpu:
+            raise
+        # fix129: GPU LUT failure never fails the render;
+        # retry the same shot on the CPU lut3d segment.
+        _safe_print(f"  [GPU-LUT] libplacebo failed ({exc}); "
+                    "CPU lut3d fallback")
+        _vf_cpu = vf.replace(_lut_seg_gpu, _lut_seg_cpu)
+        _drop = set(_vulkan_device_args())
+        cmd = [c for c in cmd if c not in _drop]
+        cmd[cmd.index("-vf") + 1] = _vf_cpu
+        _run(cmd)
 
 
 def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
@@ -4424,6 +4439,153 @@ def _bench_block_choice_locked(progress=None):
     return state
 
 
+
+def _vulkan_device_args():
+    """fix129: Vulkan device for libplacebo (LUT) filters."""
+    return ["-init_hw_device", "vulkan=vk",
+            "-filter_hw_device", "vk"]
+
+
+def _lut_filter_segment(lut, use_gpu):
+    """fix129: per-shot LUT segment, CPU lut3d or GPU libplacebo.
+
+    Measured 2026-12-20 on GTX 1070 Ti (1080p60, warm.cube,
+    360 frames, NVDEC in / null out): CPU lut3d median 3.979s,
+    libplacebo lut_type=normalized median 2.178s (-45% incl.
+    hwupload/hwdownload), SSIM 0.9946 / PSNR 47.5 vs CPU.
+    lut_type=native/auto gave SSIM 0.9838 (look change) and
+    conversion 0.6537, so normalized is the only GPU mode used.
+    xfade_vulkan was measured slower than CPU xfade (+33-35%)
+    and covers only 10/15 AI transitions, so xfade stays CPU.
+    """
+    esc = _escape_filter_path(lut)
+    if use_gpu:
+        return ("format=yuv420p,hwupload,"
+                f"libplacebo=lut={esc}:lut_type=normalized"
+                ":format=yuv420p,hwdownload,format=yuv420p")
+    # fix110 LUT order: bt709 -> gbrp -> lut3d -> yuv420p.
+    return ("scale=in_color_matrix=bt709:out_color_matrix=bt709,"
+            "format=gbrp,"
+            f"lut3d=file={esc}:interp=tetrahedral,format=yuv420p")
+
+
+_LUT_BENCH_STATE = None
+
+
+def _lut_bench_cache_path():
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "montage_studio" / "gpu_bench_lut.json"
+
+
+def _lut_bench_choice(progress=None):
+    """fix129: measured CPU lut3d vs GPU libplacebo choice.
+
+    Separate cache from the encode/scale bench (bench_version 2
+    contract untouched).  GPU is picked only when measured at
+    least 10% faster including transfers; any probe/bench
+    failure keeps the CPU path.  MONTAGE_GPU_BENCH=0 or
+    MONTAGE_GPU_LUT=0 forces CPU (unmeasured GPU LUT is never
+    used).  Returns {"lut": "gpu"|"cpu", "lut_s": {...},
+    "source": str}.
+    """
+    global _LUT_BENCH_STATE
+    if _LUT_BENCH_STATE is not None:
+        return _LUT_BENCH_STATE
+    with _GPU_LOCK:
+        if _LUT_BENCH_STATE is not None:
+            return _LUT_BENCH_STATE
+        return _lut_bench_choice_locked(progress)
+
+
+def _lut_bench_choice_locked(progress=None):
+    global _LUT_BENCH_STATE
+    state = {"lut": "cpu", "lut_s": {}, "source": "default"}
+    if (not _gpu_state()["nvenc"]
+            or os.environ.get("MONTAGE_GPU_BENCH", "1") == "0"
+            or os.environ.get("MONTAGE_GPU_LUT", "1") == "0"):
+        state["source"] = "disabled-or-no-nvenc"
+        _LUT_BENCH_STATE = state
+        return state
+    cache = _lut_bench_cache_path()
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if (isinstance(data, dict)
+                and data.get("lut_bench_version") == 2
+                and data.get("ffmpeg") == FFMPEG
+                and time.time() - float(data.get("ts") or 0)
+                < 30 * 86400
+                and data.get("lut") in ("gpu", "cpu")):
+            data["source"] = "cache"
+            _LUT_BENCH_STATE = data
+            if progress:
+                progress(f"  [GPU-BENCH] cached lut={data['lut']} "
+                         f"lut_s={data.get('lut_s')}")
+            return data
+    except Exception:
+        pass
+
+    def _timeit(cmd):
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(cmd, capture_output=True,
+                                  timeout=120)
+        except Exception:
+            return None
+        if proc.returncode != 0:
+            return None
+        return round(time.monotonic() - t0, 3)
+
+    # Identity 17^3 cube: same size/interp cost as the app LUTs.
+    cube = None
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cube = cache.parent / "bench_identity.cube"
+        n = 17
+        lines = ['TITLE "bench identity"', f"LUT_3D_SIZE {n}"]
+        for b in range(n):
+            for g in range(n):
+                for r in range(n):
+                    lines.append(
+                        f"{r/(n-1):.6f} {g/(n-1):.6f} "
+                        f"{b/(n-1):.6f}")
+        cube.write_text("\n".join(lines) + "\n",
+                        encoding="utf-8")
+    except OSError:
+        cube = None
+    if cube is None:
+        state["source"] = "bench-cube-failed"
+        _LUT_BENCH_STATE = state
+        return state
+    # 4s at 1080p60: per-shot clip scale.  A 1s bench is
+    # Vulkan-init dominated and wrongly picks CPU (measured
+    # 1s: cpu 0.58s vs gpu 0.78s; 4s: cpu 2.14s vs gpu 1.41s).
+    src = ["-f", "lavfi", "-i",
+           "testsrc2=s=1920x1080:r=60:d=4"]
+    cpu_s = _timeit([FFMPEG, "-hide_banner", "-nostats", "-y",
+                     *src, "-vf",
+                     _lut_filter_segment(str(cube), False),
+                     "-an", "-f", "null", "-"])
+    gpu_s = _timeit([FFMPEG, "-hide_banner", "-nostats", "-y",
+                     *_vulkan_device_args(), *src, "-vf",
+                     _lut_filter_segment(str(cube), True),
+                     "-an", "-f", "null", "-"])
+    pick = "gpu" if (cpu_s is not None and gpu_s is not None
+                     and gpu_s <= cpu_s * 0.9) else "cpu"
+    state = {"lut": pick,
+             "lut_s": {"gpu": gpu_s, "cpu": cpu_s},
+             "ffmpeg": FFMPEG, "ts": time.time(),
+             "lut_bench_version": 2, "source": "measured"}
+    try:
+        cache.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+    _LUT_BENCH_STATE = state
+    if progress:
+        progress(f"  [GPU-BENCH] measured lut={state['lut']} "
+                 f"lut_s={state['lut_s']} (cached 30d)")
+    return state
+
+
 def _enc_args(final=False, cfg=None):
     """Encoder args: NVENC (GPU) adopted fix116, libx264 only
     as logged fallback.  Final CQ16/p5/tune hq keeps quality at
@@ -5001,8 +5163,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"{_bench0['encode']}"
              f"({'h264_nvenc CQ12 p4' if _bench0['encode'] == 'gpu' else 'libx264 crf12 fast'}), "
              f"shot_scale={_bench0['scale']}, "
+             f"lut={_lut_bench_choice(progress)['lut']}, "
              "decode=NVDEC(cuda) if gpu, CPU filters remain: "
-             "zoompan/lut3d/xfade/tmix/eq (no CUDA equivalent)")
+             "zoompan/xfade/tmix/eq (xfade_vulkan measured "
+             "slower, not adopted)")
     # fix122: RAW-FLICKER is diagnostic only and no longer
     # runs on normal runs (MONTAGE_RAW_FLICKER=1 enables).
     # Glitch detect/repair always runs, separately guarded so
@@ -5160,7 +5324,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         progress(f"  [RAW-GLITCH] failed: {_exc}")
     _bench = _bench_block_choice(progress)
     progress("  [GPU-PATH] decode=NVDEC(-hwaccel cuda) "
-             "shot_filters=CPU(zoompan/lut3d/eq/tmix) "
+             "shot_filters=CPU(zoompan/eq/tmix) "
+             f"lut={_lut_bench_choice(progress)['lut']} "
              f"xfade_scale={_bench['scale']}"
              "(same-size skipped) "
              f"intermediate_encode={_bench['encode']} "
@@ -7060,8 +7225,15 @@ if __name__ == "__main__":
 
 
 # --- DeepSeek web fix92 diff (verbatim) ---
-def _build_shot_filters(shot, cfg, kill_rel, fps):
-    """fix92: per-shot フィルタ式リスト（3D版から再利用）。"""
+def _build_shot_filters(shot, cfg, kill_rel, fps,
+                        use_gpu_lut=False):
+    """fix92: per-shot フィルタ式リスト（3D版から再利用）。
+
+    fix129: use_gpu_lut=True swaps the CPU lut3d segment for
+    the measured libplacebo segment; the caller must add
+    _vulkan_device_args() to the ffmpeg command and keep a
+    CPU-segment fallback retry.
+    """
     _bar = shot.get("ai_cinema_bar_fraction")
     bar = (max(0.0, min(0.15, float(_bar)))
            if isinstance(_bar, (int, float))
@@ -7072,10 +7244,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
     if lut:
         # fix110: cube only; the extra program curves double-
         # graded colour on top of the LUT.
-        filters.append(
-            "scale=in_color_matrix=bt709:out_color_matrix=bt709,"
-            "format=gbrp,"
-            f"lut3d=file={lut}:interp=tetrahedral,format=yuv420p")
+        filters.append(_lut_filter_segment(lut, use_gpu_lut))
     filters.append(f"fps={fps}")
     z_expr = _build_zoom_expr(
         shot, kill_rel, kill_rel + 1.2, fps, cfg)
