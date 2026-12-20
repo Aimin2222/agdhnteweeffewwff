@@ -24,7 +24,8 @@ no invented /replay/play or {enable:..} recording schema (DeepSeek
 web draft had those; not adopted).
 """
 from __future__ import annotations
-import hashlib, json, math, os, ssl, time, urllib.request
+import copy, hashlib, json, math, os, re, ssl, time
+import urllib.error, urllib.request
 from pathlib import Path
 
 REPLAY_API = os.environ.get("MONTAGE_REPLAY_API", "https://127.0.0.1:2999")
@@ -32,7 +33,14 @@ REPLAY_API = os.environ.get("MONTAGE_REPLAY_API", "https://127.0.0.1:2999")
 class ReplayFilmError(RuntimeError):
     pass
 
-def _http(method, path, payload=None, timeout=3.0):
+def _http_raw(method, path, payload=None, timeout=3.0):
+    """fix124: like _http but returns (status, body_text).
+
+    The sequence POST response must be logged verbatim: an
+    unrecognised blend spelling may be silently ignored or
+    rejected, and only the response + candidate-count change
+    can tell which.  HTTP error statuses are returned, not
+    raised, so the caller can log and fall back."""
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -41,8 +49,22 @@ def _http(method, path, payload=None, timeout=3.0):
         headers={"Content-Type": "application/json"}, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
         urllib.request.HTTPSHandler(context=ctx))
-    with opener.open(req, timeout=timeout) as r:
-        raw = r.read(4_000_000)
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.status, r.read(4_000_000).decode(
+                "utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read(4_000_000).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return exc.code, body
+
+def _http(method, path, payload=None, timeout=3.0):
+    _status, raw = _http_raw(method, path, payload, timeout)
+    if _status >= 400:
+        raise urllib.error.HTTPError(
+            f"{REPLAY_API}{path}", _status, raw[:200], None, None)
     if not raw:
         return {}
     try:
@@ -57,17 +79,33 @@ def is_api_alive():
     except Exception:
         return False
 
-# fix123 separated experiment: recording-start offset (e.g.
-# 25ms = half the 50ms key interval) for exactly ONE shot,
-# to measure phase/count change without mixing it into the
-# detection fix.  Default (env unset) = current behaviour,
-# offset 0 for every shot.  Enable with
-# MONTAGE_RECORD_OFFSET_MS=25 and optionally
-# MONTAGE_RECORD_OFFSET_SHOT=<shot_id> (default: first shot
-# filmed in this process).  Sequence keys stay on absolute
-# time; only the recording window shifts, so the capture
-# sampling phase against the key boundary is what changes.
+# fix123 separated experiment: recording-start offset for
+# exactly ONE shot.  fix124 measured it on the live replay
+# (montage_19 shot-004 window, 140 keys, 419 frames):
+# offset 0 -> 87 candidates (all phase=1), diff_20hz_ratio
+# 0.745; offset 8.3ms (half a 60fps frame) -> 0 candidates,
+# ratio 0.041, reproduced on a second take (0 / 0.042) and
+# on shot-001 (2 -> 0 candidates, ratio 0.540 -> 0.066).
+# The foreign frame sits exactly on the key-boundary tick;
+# sampling half a frame later misses it.  So 8.3ms is now
+# the DEFAULT for every shot (env unset).  Setting
+# MONTAGE_RECORD_OFFSET_MS restores the fix123 1-shot
+# experiment semantics (that shot gets the env value --
+# e.g. 25 or 0 -- other shots get 0), optionally with
+# MONTAGE_RECORD_OFFSET_SHOT=<shot_id>.  Sequence keys stay
+# on absolute time; only the recording window shifts.
 _record_offset_used = False
+DEFAULT_RECORD_OFFSET_S = 0.0083  # fix124 measured, see above
+
+def _effective_record_offset_s(shot):
+    """(offset_s, source) actually used for filming.
+
+    Env unset -> fix124 default 8.3ms for every shot.
+    Env set -> fix123 1-shot experiment (env value on the
+    selected shot, 0 elsewhere), so A/B stays possible."""
+    if os.environ.get("MONTAGE_RECORD_OFFSET_MS") is None:
+        return DEFAULT_RECORD_OFFSET_S, "default_fix124"
+    return _record_offset_s(shot), "experiment_env"
 
 def _record_offset_s(shot):
     global _record_offset_used
@@ -86,6 +124,121 @@ def _record_offset_s(shot):
         return 0.0
     _record_offset_used = True
     return ms / 1000.0
+
+# fix124 separated experiment: sequence blend for exactly
+# ONE shot.  Current behaviour sends "blend": "linear" on
+# every camera key.  The smoothstep spelling is unverified
+# ("smoothStep" camelCase is used in another code path,
+# "SmoothStep" was suggested externally); a wrong spelling
+# may be silently ignored, so the POST response is logged
+# (see _post_sequence) and the verdict is the candidate
+# count / phase distribution / 20Hz diff component change,
+# never the POST alone.  Dense 0.05s keys with smoothstep
+# would stop at every key boundary (20Hz pulsation risk),
+# which is why this stays env-gated until measured.
+# Enable: MONTAGE_BLEND=smoothStep (exact spelling is sent
+# as given) and optionally MONTAGE_BLEND_SHOT=<shot_id>
+# (default: first shot filmed in this process).  Default
+# (env unset) = "linear" for every shot, unchanged.
+# fix124 measured verdict (shot-004 window): "smoothStep"
+# is a valid EasingType (POST 200, echoed) but candidates
+# stayed 87/87 all phase=1 and diff_20hz_ratio worsened
+# 0.745 -> 0.787; "SmoothStep" is rejected (POST 400,
+# "not a valid EasingType enumeration value") and the
+# linear retry filmed normally.  Blend is NOT the fix;
+# the 8.3ms phase offset above is.  Env stays for A/B.
+_blend_used = False
+_BLEND_TOKEN = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
+
+def _blend_for_shot(shot, progress=None):
+    global _blend_used
+    raw = os.environ.get("MONTAGE_BLEND")
+    if raw is None or _blend_used:
+        return "linear"
+    blend = raw.strip()
+    if not _BLEND_TOKEN.match(blend):
+        if progress is not None:
+            progress(f"  [BLEND-EXPERIMENT] "
+                     f"{shot.get('shot_id')} "
+                     f"invalid MONTAGE_BLEND={raw!r}; "
+                     "using linear")
+        return "linear"
+    want = os.environ.get("MONTAGE_BLEND_SHOT")
+    if want and str(shot.get("shot_id")) != want:
+        return "linear"
+    _blend_used = True
+    if progress is not None:
+        progress(f"  [BLEND-EXPERIMENT] {shot.get('shot_id')} "
+                 f"blend={blend} experiment=1shot "
+                 "(other shots stay linear; compare "
+                 "candidates/phase/diff_20hz in "
+                 "[RAW-GLITCH] log)")
+    return blend
+
+# fix124 separated experiment: static-camera diagnostic for
+# exactly ONE shot (key/interpolation side vs recording/
+# evaluation side).  All camera keys carry the middle key's
+# pose, so the camera does not move while the scene does.
+# Candidates disappearing => key/interpolation side;
+# candidates remaining => recording/evaluation side.
+# Enable: MONTAGE_STATIC_CAMERA=1 and optionally
+# MONTAGE_STATIC_CAMERA_SHOT=<shot_id>.  Default off.
+# fix124 measured: static shot-004 -> 0 candidates,
+# diff_20hz_ratio 0.101 (vs 87 / 0.745 moving), so the
+# foreign frame needs camera motion across key boundaries;
+# recording alone does not produce it.
+_static_camera_used = False
+
+def _static_camera_for_shot(shot, progress=None):
+    global _static_camera_used
+    if os.environ.get("MONTAGE_STATIC_CAMERA") != "1" \
+            or _static_camera_used:
+        return False
+    want = os.environ.get("MONTAGE_STATIC_CAMERA_SHOT")
+    if want and str(shot.get("shot_id")) != want:
+        return False
+    _static_camera_used = True
+    if progress is not None:
+        progress(f"  [STATIC-CAMERA] {shot.get('shot_id')} "
+                 "static=1 experiment=1shot (middle-key pose "
+                 "on every key; compare candidates/phase/"
+                 "diff_20hz in [RAW-GLITCH] log)")
+    return True
+
+def _post_sequence(seq, shot, progress=print):
+    """POST /replay/sequence, logging status + response body.
+
+    fix124: if the POST is rejected (HTTP >= 400, e.g. an
+    unrecognised blend spelling), retry once with every
+    blend forced to "linear" so filming still happens; the
+    log records both responses, so the experiment verdict
+    (accepted / rejected / silently ignored) stays numeric.
+    Returns (status, body, blend_used)."""
+    blend = "linear"
+    try:
+        blend = seq["cameraPosition"][0].get("blend", "linear")
+    except Exception:
+        pass
+    status, body = _http_raw("POST", "/replay/sequence", seq,
+                             timeout=5.0)
+    progress(f"  [SEQUENCE] {shot.get('shot_id')} "
+             f"blend={blend} post_status={status} "
+             f"post_response={body.strip()[:500]!r}")
+    if status >= 400 and blend != "linear":
+        retry = copy.deepcopy(seq)
+        for _track in retry.values():
+            if isinstance(_track, list):
+                for _key in _track:
+                    if isinstance(_key, dict) and "blend" in _key:
+                        _key["blend"] = "linear"
+        status, body = _http_raw("POST", "/replay/sequence",
+                                 retry, timeout=5.0)
+        progress(f"  [SEQUENCE] {shot.get('shot_id')} "
+                 f"blend={blend} rejected; linear retry "
+                 f"post_status={status} "
+                 f"post_response={body.strip()[:500]!r}")
+        return status, body, "linear"
+    return status, body, blend
 
 def build_recording_request(path, start, end, fps=60):
     start, end = float(start), float(end)
@@ -781,6 +934,10 @@ def build_sequence(shot, target, focus_track=None,
         picked.append(keys[-1])
     pos, rot, fov = [], [], []
     _height_clamps = []
+    # fix124: env-gated 1-shot blend experiment (default
+    # "linear", unchanged).  playbackSpeed keeps "linear"
+    # below so only the camera keys are the variable.
+    _blend = _blend_for_shot(shot, progress)
     # fix97: focus follows the sampled protagonist/victim track
     # (smoothed, zero-phase); static kill point only as fallback.
     focuses = []
@@ -826,13 +983,13 @@ def build_sequence(shot, target, focus_track=None,
         # offset south of target, rotated by yaw (preset yaw is small orbit)
         dx = horiz * math.sin(yaw)
         dz = -horiz * math.cos(yaw)
-        pos.append({"time": round(t, 6), "blend": "linear",
+        pos.append({"time": round(t, 6), "blend": _blend,
                     "value": {"x": tx + dx, "y": ty + dy, "z": tz + dz}})
-        rot.append({"time": round(t, 6), "blend": "linear", "value": {
+        rot.append({"time": round(t, 6), "blend": _blend, "value": {
             "x": math.degrees(math.atan2(-dx, -dz)),
             "y": max(25.0, min(65.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
             "z": 0.0}})
-        fov.append({"time": round(t, 6), "blend": "linear", "value": 40.0})
+        fov.append({"time": round(t, 6), "blend": _blend, "value": 40.0})
     # fix118: smooth dense keys (count unchanged) + deadband so
     # sub-unit jitter is not sent as motion; then re-derive
     # rotation pitch from the smoothed geometry for consistency.
@@ -881,6 +1038,15 @@ def build_sequence(shot, target, focus_track=None,
                  f" focus_y={min(_focus_ys):.0f}.."
                  f"{max(_focus_ys):.0f}"
                  f" kin_clamp={_kin_clamped}")
+    # fix124: env-gated 1-shot static-camera diagnostic
+    # (default off).  Middle-key pose on every key; times and
+    # blend are untouched so only camera motion is removed.
+    if _static_camera_for_shot(shot, progress) and pos:
+        _mid = len(pos) // 2
+        for _seq in (pos, rot, fov):
+            _pose = copy.deepcopy(_seq[_mid]["value"])
+            for _entry in _seq:
+                _entry["value"] = copy.deepcopy(_pose)
     # fix121: hold keys just outside the recording window so
     # interpolation at the first/last recorded frame has a
     # same-pose neighbour (key-boundary foreign-frame guard).
@@ -1100,10 +1266,12 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         _mode = f"error:{exc}"
     progress(f"  [CAM_SEND] {shot.get('shot_id')} "
              f"cameraMode_before={_mode}")
-    _http("POST", "/replay/sequence", seq, timeout=5.0)
+    # fix124: POST response logged (blend spelling verdict);
+    # a rejected experiment blend retries once as linear.
+    _post_sequence(seq, shot, progress)
     _stamp("sequence_posted")
     progress(f"  [SEQUENCE] {shot.get('shot_id')} "
-             "blend=linear easing=not_sent settle=0.4s")
+             "easing=not_sent settle=0.4s")
     time.sleep(0.4)
     _stamp("settled")
     try:
@@ -1116,11 +1284,11 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
              f"cameraMode_after_settle={_mode}")
     _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
     _stamp("playback_started")
-    _offset_s = _record_offset_s(shot)
+    _offset_s, _offset_src = _effective_record_offset_s(shot)
     if _offset_s:
         progress(f"  [RECORD-OFFSET] {shot.get('shot_id')} "
-                 f"offset_ms={_offset_s * 1000:.0f} "
-                 f"experiment=1shot "
+                 f"offset_ms={_offset_s * 1000:.1f} "
+                 f"source={_offset_src} "
                  f"window={start + _offset_s:.3f}.."
                  f"{end + _offset_s:.3f}")
     req = build_recording_request(str(out), start + _offset_s,

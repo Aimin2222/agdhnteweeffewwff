@@ -3937,7 +3937,21 @@ def _small_gray_frames(path, w=160, h=90):
 
 
 GLITCH_REPAIR_CAP = 100          # fix123 target: <=100 repairs
+# fix124: montage_19 had 311 candidates (strong36 +
+# promoted139 + weak136); the fix123 cap=100 dropped 75
+# promoted frames and left 211 unrepaired, and 38 strong
+# isolated frames reached the final video.  Measured repair
+# speed is ~0.45s/frame (100 frames in 44.91s), so repairing
+# every candidate (311) estimates ~140s, inside the 150s
+# target.  The effective cap is therefore 400: strong and
+# promoted are always repaired first, remaining budget is
+# filled with weak candidates.  GLITCH_REPAIR_CAP keeps its
+# fix123 value (existing tests/audit contract, coexistence);
+# select_glitch_repair() with no explicit cap uses the
+# fix124 effective cap.
+GLITCH_REPAIR_CAP_EFFECTIVE = 400
 GLITCH_REPAIR_TIME_TARGET_S = 150.0
+GLITCH_REPAIR_SECONDS_PER_FRAME = 0.45  # montage_19 measured
 
 
 def classify_isolated_frames(frames):
@@ -3959,7 +3973,13 @@ def classify_isolated_frames(frames):
     distribution, never by absolute frame number (montage_18
     phases were spread 28/21/13 across shots).
     Returns {"strong", "weak", "promoted", "repair",
-    "candidates", "phase_counts", "dominant_phase", "hist"}.
+    "candidates", "phase_counts", "dominant_phase", "hist",
+    "diff_mean", "diff_20hz_amp", "diff_20hz_ratio"}.
+    fix124: diff_20hz_* measures the 20Hz (period-3-frame at
+    60fps, the 0.05s key interval) component of the
+    consecutive-frame diff series, so a blend/phase/static
+    experiment can be judged on candidate count + phase
+    distribution + 20Hz pulsation together, not count alone.
     """
     def diff(a, b):
         return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
@@ -3971,7 +3991,9 @@ def classify_isolated_frames(frames):
                 "promoted": promoted, "repair": [],
                 "candidates": candidates,
                 "phase_counts": phase_counts,
-                "dominant_phase": None, "hist": hist}
+                "dominant_phase": None, "hist": hist,
+                "diff_mean": 0.0, "diff_20hz_amp": 0.0,
+                "diff_20hz_ratio": 0.0}
     # Consecutive diffs computed once (fix121 recomputed 3x).
     consec = [diff(frames[i], frames[i + 1])
               for i in range(len(frames) - 1)]
@@ -4017,34 +4039,66 @@ def classify_isolated_frames(frames):
     _winners = [int(k) for k, v in phase_counts.items()
                 if v == _top and _top > 0]
     dominant = _winners[0] if len(_winners) == 1 else None
+    # fix124 20Hz component of the diff series (Goertzel at
+    # 1/3 cycle/sample = 20Hz at 60fps).  Amplitude is
+    # normalised per sample; ratio is amplitude / mean diff.
+    _diff_mean = (sum(consec) / len(consec)) if consec else 0.0
+    _re = _im = 0.0
+    for _i, _d in enumerate(consec):
+        _ang = -2.0 * math.pi * _i / 3.0
+        _re += (_d - _diff_mean) * math.cos(_ang)
+        _im += (_d - _diff_mean) * math.sin(_ang)
+    _amp = (2.0 * math.hypot(_re, _im) / len(consec)
+            if consec else 0.0)
     return {"strong": strong, "weak": weak,
             "promoted": promoted,
             "repair": sorted(strong + promoted),
             "candidates": candidates,
             "phase_counts": phase_counts,
-            "dominant_phase": dominant, "hist": hist}
+            "dominant_phase": dominant, "hist": hist,
+            "diff_mean": round(_diff_mean, 4),
+            "diff_20hz_amp": round(_amp, 4),
+            "diff_20hz_ratio": round(
+                _amp / _diff_mean, 4) if _diff_mean > 0 else 0.0}
 
 
-def select_glitch_repair(classifications, cap=GLITCH_REPAIR_CAP):
-    """fix123 global repair selection under the count target.
+def select_glitch_repair(classifications, cap=None):
+    """Global repair selection (fix123 tiers, fix124 cap).
 
     Strong frames are always repaired (fix122 tier survives,
     even if strong alone exceeds the cap).  Promoted frames
-    fill the remaining budget, prioritised by (1) the shot's
-    own dominant phase, (2) tighter span_ratio, (3) larger d.
-    Phase only prioritises; it never filters by absolute
-    frame number.  Returns (per-source repair lists, dropped
-    promoted count).
+    come next, then weak (non-promoted) candidates fill any
+    remaining budget (fix124: montage_19's 311 candidates all
+    fit the effective cap of 400 at ~0.45s/frame ~= 140s).
+    Within a tier, priority is (1) the shot's own dominant
+    phase, (2) tighter span_ratio, (3) larger d.  Phase only
+    prioritises; it never filters by absolute frame number.
+    An explicit cap keeps the fix123 behaviour for callers
+    and tests that pass one.  Returns (per-source repair
+    lists, dropped candidate count).
     """
+    if cap is None:
+        cap = GLITCH_REPAIR_CAP_EFFECTIVE
     strong_total = sum(len(c["strong"])
                          for c in classifications)
     budget = max(0, cap - strong_total)
     pool = []
     for si, cls in enumerate(classifications):
         cand = {c["frame"]: c for c in cls["candidates"]}
+        promoted = set(cls["promoted"])
         for frame in cls["promoted"]:
             c = cand.get(frame, {})
-            pool.append((
+            pool.append((0,
+                0 if (cls.get("dominant_phase") is not None
+                      and c.get("phase")
+                      == cls["dominant_phase"]) else 1,
+                c.get("span_ratio", 1.0), -c.get("d", 0.0),
+                si, frame))
+        for frame in cls["weak"]:
+            if frame in promoted:
+                continue  # promoted already pooled above
+            c = cand.get(frame, {})
+            pool.append((1,
                 0 if (cls.get("dominant_phase") is not None
                       and c.get("phase")
                       == cls["dominant_phase"]) else 1,
@@ -4057,7 +4111,7 @@ def select_glitch_repair(classifications, cap=GLITCH_REPAIR_CAP):
     for si, cls in enumerate(classifications):
         selected.append(sorted(
             list(cls["strong"])
-            + [f for f in cls["promoted"]
+            + [f for f in cls["weak"]
                if (si, f) in keep]))
     return selected, dropped
 
@@ -4440,10 +4494,12 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     try:
         _t_glitch = time.monotonic()
         # fix123: classify all sources first (parallel), then
-        # select the global repair set under the <=100 target
-        # (strong always, promoted by dominant phase / span
-        # ratio), log every candidate, then repair in
-        # parallel with the NVENC intermediate (fix122).
+        # select the global repair set (strong always,
+        # promoted by dominant phase / span ratio), log every
+        # candidate, then repair in parallel with the NVENC
+        # intermediate (fix122).  fix124: effective cap 400
+        # (strong+promoted first, weak fills the rest;
+        # montage_19's 311 candidates ~= 140s at 0.45s/frame).
         def _classify_one(_src):
             _frames = _small_gray_frames(_src)
             return _src, classify_isolated_frames(_frames), \
@@ -4497,6 +4553,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     f"phase_counts={_cls['phase_counts']} "
                     f"dominant_phase={_cls['dominant_phase']} "
                     f"hist={_cls['hist']} repaired={_rep} "
+                    f"diff_mean={_cls.get('diff_mean')} "
+                    f"diff_20hz_amp="
+                    f"{_cls.get('diff_20hz_amp')} "
+                    f"diff_20hz_ratio="
+                    f"{_cls.get('diff_20hz_ratio')} "
                     f"frames={_nfr}")
                 _per_source.append({
                     "source": Path(_src).name,
@@ -4507,7 +4568,12 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     "repaired": _rep, "frames": _nfr,
                     "phase_counts": _cls["phase_counts"],
                     "dominant_phase": _cls["dominant_phase"],
-                    "hist": _cls["hist"]})
+                    "hist": _cls["hist"],
+                    "diff_mean": _cls.get("diff_mean"),
+                    "diff_20hz_amp":
+                        _cls.get("diff_20hz_amp"),
+                    "diff_20hz_ratio":
+                        _cls.get("diff_20hz_ratio")})
                 _glitch_total += len(_cls["strong"])
                 _weak_total += len(_cls["weak"])
                 _promoted_total += len(_cls["promoted"])
@@ -4522,7 +4588,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             "promoted": _promoted_total,
             "selected": _selected_total,
             "dropped_by_cap": _dropped,
-            "repair_cap": GLITCH_REPAIR_CAP,
+            "repair_cap": GLITCH_REPAIR_CAP_EFFECTIVE,
+            "repair_cap_fix123": GLITCH_REPAIR_CAP,
+            "repair_est_s": round(
+                _selected_total
+                * GLITCH_REPAIR_SECONDS_PER_FRAME, 1),
             "repair_time_target_s":
                 GLITCH_REPAIR_TIME_TARGET_S,
             "repaired": _repaired_total,
@@ -4536,8 +4606,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             f"selected={_selected_total} "
             f"dropped_by_cap={_dropped} "
             f"repaired={_repaired_total} "
-            f"target<={GLITCH_REPAIR_CAP}件/"
+            f"target<={GLITCH_REPAIR_CAP_EFFECTIVE}件/"
             f"{GLITCH_REPAIR_TIME_TARGET_S:.0f}s "
+            f"est={_selected_total * GLITCH_REPAIR_SECONDS_PER_FRAME:.0f}s "
             f"({_render_timings['glitch_detect_repair']}s)")
     except Exception as _exc:
         progress(f"  [RAW-GLITCH] failed: {_exc}")
