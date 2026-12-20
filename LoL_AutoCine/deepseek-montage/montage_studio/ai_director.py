@@ -426,7 +426,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 16  # fix121: techniques execute in render; new-id gate
+CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 
 
 def _cache_key(shot_plan):
@@ -625,12 +625,11 @@ def missing_required_ai_fields(result, n_shots=None):
         if not (isinstance(_tech, list)
                 and 2 <= len(_tech) <= 4):
             missing.append(f"shot-{i + 1:03d}:techniques")
-        elif not any(str(t).startswith(NEW_TECHNIQUE_PREFIXES)
-                     for t in _tech):
-            # fix121: montage_16 selected 0 new catalog ids.
-            # Require >=1 new id so the catalog is really used;
-            # old ids may coexist in the remaining slots.
-            missing.append(f"shot-{i + 1:03d}:techniques_new")
+        # fix122: the fix121 techniques_new gate (>=1 new-prefix
+        # id per shot) is removed at Aimin's direction
+        # (2026-12-20: new-id minimum-1 is not mandatory).
+        # Old and new catalog ids coexist freely; only the
+        # 2-4 valid-id count above still gates.
         for _f, _valid in _enum_required.items():
             if ai.get(_f) not in _valid:
                 missing.append(f"shot-{i + 1:03d}:{_f}")
@@ -795,7 +794,7 @@ def _correction_prompt(prompt, missing):
         "bloom_opacity, shake, flash_brightness, "
         "cinema_bar_fraction, viewpoint_sequence (1-3 preset "
         "names), kill_effect, beat_effect, techniques "
-        "(2-4 catalog ids, at least one cam_/fx_/col_/spd_/tr_/aud_ id)), plus "
+        "(2-4 catalog ids)), plus "
         "music_interpretation, "
         "edit_plan and output_plan when the format asks for them. "
         "Never use the same camera_preset three shots in a row. "
@@ -2644,7 +2643,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "に必ず合わせること。"
                         "techniques: 2-4 ids from "
                         + "/".join(sorted(VALID_TECHNIQUES))
-                        + ". At least one cam_/fx_/col_/spd_/tr_/aud_ id. ")
+                        + ". ")
                 try:
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,

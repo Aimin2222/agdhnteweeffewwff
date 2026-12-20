@@ -3381,14 +3381,6 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
                    "-pix_fmt", "yuv420p", str(out_path)]
         _run(cmd)
         return
-    inputs = []
-    for path, _ in clips_and_durations:
-        # fix116 GPU: NVDEC decode keeping frames on GPU for
-        # scale_cuda/pad_cuda normalization below.
-        inputs += ([*_hwaccel_args(),
-                    "-hwaccel_output_format", "cuda"]
-                   if _gpu_state()["nvenc"] else []) \
-            + ["-i", str(path)]
     # xfade は解像度/fps/timebase/形式が全入力で一致しないと
     # 即エラーになるため、先頭クリップ基準に正規化する
     _first = _probe_video_info(clips_and_durations[0][0])
@@ -3397,6 +3389,29 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         _nw = max(16, int(_first["width"]) // 2 * 2)
         _nh = max(16, int(_first["height"]) // 2 * 2)
         _nfps = _clamp(_first.get("fps"), 1, 240, FPS)
+    # fix122: when every clip already matches the target size,
+    # scale/pad (and the hwdownload round-trip) are pure waste
+    # -- skip them.  Otherwise the scale block follows the
+    # measured CPU/GPU bench winner.
+    _same_size = bool(_nw) and all(
+        (lambda _inf: bool(_inf)
+         and int(_inf.get("width") or 0) == _nw
+         and int(_inf.get("height") or 0) == _nh)(
+            _probe_video_info(_p))
+        for _p, _ in clips_and_durations)
+    _scale_gpu = (_gpu_state()["nvenc"] and not _same_size
+                  and _bench_block_choice()["scale"] == "gpu")
+    inputs = []
+    for path, _ in clips_and_durations:
+        # fix116 GPU: NVDEC decode keeping frames on GPU for
+        # scale_cuda normalization below (only when scaling
+        # on GPU; otherwise plain NVDEC with auto-download).
+        if _scale_gpu:
+            inputs += [*_hwaccel_args(),
+                       "-hwaccel_output_format", "cuda"]
+        elif _gpu_state()["nvenc"]:
+            inputs += _hwaccel_args()
+        inputs += ["-i", str(path)]
     shortest = min(d for _, d in clips_and_durations)
     fade = max(0.01, min(fade_duration, shortest * 0.4))
     n = len(clips_and_durations)
@@ -3404,20 +3419,24 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     if _nw:
         for i in range(n):
             _dur_i = clips_and_durations[i][1]
-            _gpu_norm = (
-                f"scale_cuda={_nw}:{_nh}:"
-                "force_original_aspect_ratio=decrease:"
-                "interp_algo=lanczos:force_divisible_by=2,"
-                # pad_cuda broken in BtbN 8.1 (measured
-                # hwdownload context error); CPU pad after
-                # download, scale stays GPU.
-                "hwdownload,format=nv12,"
-                f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
-                if _gpu_state()["nvenc"] else
-                f"scale={_nw}:{_nh}:"
-                "force_original_aspect_ratio=decrease:flags=lanczos"
-                ":force_divisible_by=2,"
-                f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,")
+            if _same_size:
+                _gpu_norm = ""
+            elif _scale_gpu:
+                _gpu_norm = (
+                    f"scale_cuda={_nw}:{_nh}:"
+                    "force_original_aspect_ratio=decrease:"
+                    "interp_algo=lanczos:force_divisible_by=2,"
+                    # pad_cuda broken in BtbN 8.1 (measured
+                    # hwdownload context error); CPU pad after
+                    # download, scale stays GPU.
+                    "hwdownload,format=nv12,"
+                    f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,")
+            else:
+                _gpu_norm = (
+                    f"scale={_nw}:{_nh}:"
+                    "force_original_aspect_ratio=decrease:"
+                    "flags=lanczos:force_divisible_by=2,"
+                    f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,")
             vparts.append(
                 f"[{i}:v]" + _gpu_norm +
                 # fix95: webm-derived clips carry ms-timebase PTS;
@@ -3769,15 +3788,125 @@ def _gpu_state(progress=None):
     return state
 
 
+_BENCH_STATE = None
+
+
+def _bench_cache_path():
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "montage_studio" / "gpu_bench.json"
+
+
+def _bench_block_choice(progress=None):
+    """fix122: measured CPU/GPU choice per block (encode, scale).
+
+    Aimin 2026-12-20: auto-pick whichever is faster for this PC.
+    Tiny 1s 720p benches, result cached on disk for 30 days so
+    normal runs never re-bench.  MONTAGE_GPU_BENCH=0 disables
+    (GPU preferred when available, the fix116 behaviour).
+    Returns {"encode": "gpu"|"cpu", "scale": "gpu"|"cpu",
+             "encode_s": {...}, "scale_s": {...}, "source": str}.
+    """
+    global _BENCH_STATE
+    if _BENCH_STATE is not None:
+        return _BENCH_STATE
+    default = {"encode": "gpu", "scale": "gpu",
+               "encode_s": {}, "scale_s": {}, "source": "default"}
+    if not _gpu_state()["nvenc"]:
+        default.update(encode="cpu", scale="cpu",
+                       source="no-nvenc")
+        _BENCH_STATE = default
+        return default
+    if os.environ.get("MONTAGE_GPU_BENCH", "1") == "0":
+        _BENCH_STATE = default
+        return default
+    cache = _bench_cache_path()
+    try:
+        data = json.loads(cache.read_text(encoding="utf-8"))
+        if (isinstance(data, dict)
+                and data.get("ffmpeg") == FFMPEG
+                and time.time() - float(data.get("ts") or 0)
+                < 30 * 86400
+                and data.get("encode") in ("gpu", "cpu")
+                and data.get("scale") in ("gpu", "cpu")):
+            data["source"] = "cache"
+            _BENCH_STATE = data
+            if progress:
+                progress(f"  [GPU-BENCH] cached encode="
+                         f"{data['encode']} scale={data['scale']} "
+                         f"encode_s={data.get('encode_s')} "
+                         f"scale_s={data.get('scale_s')}")
+            return data
+    except Exception:
+        pass
+
+    def _timeit(cmd):
+        t0 = time.monotonic()
+        proc = subprocess.run(cmd, capture_output=True,
+                              timeout=120)
+        if proc.returncode != 0:
+            return None
+        return round(time.monotonic() - t0, 3)
+
+    src = ["-f", "lavfi", "-i",
+           "testsrc2=s=1280x720:r=60:d=1"]
+    enc_gpu = _timeit([FFMPEG, "-hide_banner", "-nostats", "-y",
+                       *src, "-c:v", "h264_nvenc", "-rc", "vbr",
+                       "-cq", "12", "-b:v", "0", "-preset", "p4",
+                       "-f", "null", "-"])
+    enc_cpu = _timeit([FFMPEG, "-hide_banner", "-nostats", "-y",
+                       *src, "-c:v", "libx264", "-crf", "12",
+                       "-preset", "fast", "-f", "null", "-"])
+    scale_gpu = _timeit(
+        [FFMPEG, "-hide_banner", "-nostats", "-y",
+         "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+         *src, "-vf", "scale_cuda=1920:1080,hwdownload,"
+         "format=nv12", "-f", "null", "-"])
+    scale_cpu = _timeit(
+        [FFMPEG, "-hide_banner", "-nostats", "-y", *src,
+         "-vf", "scale=1920:1080:flags=lanczos",
+         "-f", "null", "-"])
+
+    def _pick(gpu_s, cpu_s):
+        if gpu_s is None:
+            return "cpu"
+        if cpu_s is None:
+            return "gpu"
+        return "gpu" if gpu_s <= cpu_s else "cpu"
+
+    state = {"encode": _pick(enc_gpu, enc_cpu),
+             "scale": _pick(scale_gpu, scale_cpu),
+             "encode_s": {"gpu": enc_gpu, "cpu": enc_cpu},
+             "scale_s": {"gpu": scale_gpu, "cpu": scale_cpu},
+             "ffmpeg": FFMPEG, "ts": time.time(),
+             "source": "measured"}
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+    _BENCH_STATE = state
+    if progress:
+        progress(f"  [GPU-BENCH] measured encode={state['encode']} "
+                 f"scale={state['scale']} "
+                 f"encode_s={state['encode_s']} "
+                 f"scale_s={state['scale_s']} (cached 30d)")
+    return state
+
+
 def _enc_args(final=False, cfg=None):
     """Encoder args: NVENC (GPU) adopted fix116, libx264 only
     as logged fallback.  Final CQ16/p5/tune hq keeps quality at
-    or above the old crf14/medium; intermediate CQ12/p4."""
+    or above the old crf14/medium; intermediate CQ12/p4.
+    fix122: intermediate encode follows the measured bench
+    winner; final stays NVENC for quality when available."""
     if _gpu_state()["nvenc"]:
         if final:
             return ["-c:v", "h264_nvenc", "-rc", "vbr",
                     "-cq", "13", "-b:v", "0", "-preset", "p5",
                     "-tune", "hq"]
+        if _bench_block_choice()["encode"] == "cpu":
+            return ["-c:v", "libx264", "-crf", "12",
+                    "-preset", "fast"]
         return ["-c:v", "h264_nvenc", "-rc", "vbr",
                 "-cq", "12", "-b:v", "0", "-preset", "p4",
                 "-tune", "hq"]
@@ -3807,20 +3936,55 @@ def _small_gray_frames(path, w=160, h=90):
     return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
 
 
-def detect_isolated_frames(frames):
-    """fix121: frame i differs strongly from both neighbours
-    while neighbours resemble each other = foreign-scene frame
-    (Aimin's flicker definition, not brightness)."""
+def classify_isolated_frames(frames):
+    """fix122 two-tier isolated-frame classification.
+
+    fix121 repaired every d>12/ratio<0.45 hit: montage_17
+    detected/repaired 660/3475 raw frames (19%) and the repair
+    encode took 1487s.  Only the strong tier (d>30 and
+    ratio<0.35: unmistakably a foreign scene) is repaired;
+    the weak tier (old threshold, not strong) is logged with
+    a d-histogram so the threshold stays auditable.
+    Returns {"strong": [...], "weak": [...], "hist": {...}}.
+    """
     def diff(a, b):
         return sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
-    out = []
+    strong, weak = [], []
+    hist = {"12-20": 0, "20-30": 0, "30-50": 0, "50+": 0}
+    if len(frames) < 3:
+        return {"strong": strong, "weak": weak, "hist": hist}
+    # Consecutive diffs computed once (fix121 recomputed 3x).
+    consec = [diff(frames[i], frames[i + 1])
+              for i in range(len(frames) - 1)]
     for i in range(1, len(frames) - 1):
-        d1 = diff(frames[i - 1], frames[i])
-        d2 = diff(frames[i], frames[i + 1])
-        dskip = diff(frames[i - 1], frames[i + 1])
-        if d1 > 12.0 and d2 > 12.0 and dskip < 0.45 * min(d1, d2):
-            out.append(i)
-    return out
+        d1, d2 = consec[i - 1], consec[i]
+        if d1 <= 12.0 or d2 <= 12.0:
+            continue
+        dmin = min(d1, d2)
+        ratio = diff(frames[i - 1], frames[i + 1]) / dmin
+        if ratio >= 0.45:
+            continue
+        if dmin < 20:
+            hist["12-20"] += 1
+        elif dmin < 30:
+            hist["20-30"] += 1
+        elif dmin < 50:
+            hist["30-50"] += 1
+        else:
+            hist["50+"] += 1
+        if dmin > 30.0 and ratio < 0.35:
+            strong.append(i)
+        else:
+            weak.append(i)
+    return {"strong": strong, "weak": weak, "hist": hist}
+
+
+def detect_isolated_frames(frames):
+    """Strong-tier isolated frames only (fix122; see
+    classify_isolated_frames).  fix121: frame i differs from
+    both neighbours while neighbours resemble each other =
+    foreign-scene frame (Aimin's flicker definition)."""
+    return classify_isolated_frames(frames)["strong"]
 
 
 def repair_isolated_frames(path, glitches, progress=None):
@@ -3829,7 +3993,23 @@ def repair_isolated_frames(path, glitches, progress=None):
     if not glitches:
         return str(path), 0
     src = Path(str(path))
-    dst = src.with_name(src.stem + "_glitchfixed" + src.suffix)
+    # fix122: cache key carries the strong count; a repaired
+    # file newer than the source is reused as-is.
+    # NVENC intermediate is h264, which the webm muxer
+    # rejects; filmed material is .webm, so the repaired
+    # file becomes .mp4 on the GPU path.
+    _suffix = ".mp4" if _gpu_state()["nvenc"] else src.suffix
+    dst = src.with_name(
+        src.stem + f"_glitchfixed_s{len(glitches)}" + _suffix)
+    try:
+        if (dst.is_file() and dst.stat().st_size > 0
+                and dst.stat().st_mtime >= src.stat().st_mtime):
+            if progress:
+                progress(f"  [RAW-GLITCH] {src.name} "
+                         f"repair cache hit: {dst.name}")
+            return str(dst), len(glitches)
+    except OSError:
+        pass
     # probe size/fps
     probe = subprocess.run(
         [FFPROBE, "-v", "error", "-select_streams", "v:0",
@@ -3842,40 +4022,82 @@ def repair_isolated_frames(path, glitches, progress=None):
     w, h = int(parts[0]), int(parts[1])
     fps = parts[2] if "/" in parts[2] else "60/1"
     size = w * h * 3
-    dec = subprocess.Popen(
-        [FFMPEG, "-hide_banner", "-nostats", "-i", str(src),
-         "-vf", "format=rgb24", "-f", "rawvideo", "-"],
-        stdout=subprocess.PIPE)
-    enc = subprocess.Popen(
-        [FFMPEG, "-y", "-hide_banner", "-nostats",
-         "-f", "rawvideo", "-pix_fmt", "rgb24",
-         "-s", f"{w}x{h}", "-r", fps, "-i", "-",
-         "-c:v", "libvpx-vp9", "-lossless", "1",
-         "-pix_fmt", "yuv420p", str(dst)],
-        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+    # fix122: montage_17 repair was a serial CPU libvpx-vp9
+    # lossless encode of the whole material (1487s) and it
+    # silently dropped the audio track.  Now: NVENC
+    # intermediate when GPU is available, else VP9 lossless
+    # with realtime/fast options; audio is stream-copied
+    # from the source (video-only retry if copy fails).
+    if _gpu_state()["nvenc"]:
+        venc = ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "11",
+                "-b:v", "0", "-preset", "p3"]
+    else:
+        venc = ["-c:v", "libvpx-vp9", "-lossless", "1",
+                "-deadline", "realtime", "-cpu-used", "8",
+                "-row-mt", "1", "-threads", "8"]
     bad = set(glitches)
-    prev = None
-    idx = 0
-    repaired = 0
-    try:
-        while True:
-            frame = dec.stdout.read(size)
-            if len(frame) < size:
-                break
-            if idx in bad and prev is not None:
-                enc.stdin.write(prev)
-                repaired += 1
+
+    def _run_repair(audio_mode):  # "copy" | "encode" | "none"
+        dec = subprocess.Popen(
+            [FFMPEG, "-hide_banner", "-nostats", "-i", str(src),
+             "-vf", "format=rgb24", "-f", "rawvideo", "-"],
+            stdout=subprocess.PIPE)
+        cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
+               "-f", "rawvideo", "-pix_fmt", "rgb24",
+               "-s", f"{w}x{h}", "-r", fps, "-i", "-"]
+        if audio_mode != "none":
+            cmd += ["-i", str(src), "-map", "0:v",
+                    "-map", "1:a?"]
+            if audio_mode == "copy":
+                cmd += ["-c:a", "copy"]
+            elif dst.suffix.lower() == ".webm":
+                cmd += ["-c:a", "libopus", "-b:a", "160k"]
             else:
-                enc.stdin.write(frame)
-                prev = frame
-            idx += 1
-    finally:
-        dec.stdout.close()
-        enc.stdin.close()
-        dec.wait(timeout=120)
-        enc.wait(timeout=600)
-    if repaired and dst.exists() and dst.stat().st_size > 0:
+                cmd += ["-c:a", "aac", "-b:a", "192k"]
+        cmd += venc + ["-pix_fmt", "yuv420p", str(dst)]
+        enc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        prev = None
+        idx = 0
+        repaired = 0
+        try:
+            while True:
+                frame = dec.stdout.read(size)
+                if len(frame) < size:
+                    break
+                if idx in bad and prev is not None:
+                    enc.stdin.write(prev)
+                    repaired += 1
+                else:
+                    enc.stdin.write(frame)
+                    prev = frame
+                idx += 1
+        finally:
+            dec.stdout.close()
+            try:
+                enc.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+            dec.wait(timeout=120)
+            enc.wait(timeout=600)
+        return repaired, enc.returncode
+
+    repaired, rc = _run_repair("copy")
+    if rc != 0 or not (dst.exists() and dst.stat().st_size > 0):
+        if progress:
+            progress(f"  [RAW-GLITCH] {src.name} audio-copy "
+                     f"repair failed (rc={rc}), retrying "
+                     "with audio re-encode")
+        repaired, rc = _run_repair("encode")
+    if rc != 0 or not (dst.exists() and dst.stat().st_size > 0):
+        if progress:
+            progress(f"  [RAW-GLITCH] {src.name} audio "
+                     f"repair failed (rc={rc}), retrying "
+                     "video-only")
+        repaired, rc = _run_repair("none")
+    if repaired and rc == 0 and dst.exists() \
+            and dst.stat().st_size > 0:
         return str(dst), repaired
     return str(path), 0
 
@@ -4093,62 +4315,88 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"{'h264_nvenc CQ12 p4' if _gs['nvenc'] else 'libx264 crf12'}, "
              "decode=NVDEC(cuda) if gpu, CPU filters remain: "
              "zoompan/lut3d/xfade/tmix/eq (no CUDA equivalent)")
-    # fix119 raw-source flicker split: if filmed material
-    # already jumps, camera keys/game blending dominate;
-    # if clean, post-process does.  Parallel, diagnostic only.
+    # fix122: RAW-FLICKER is diagnostic only and no longer
+    # runs on normal runs (MONTAGE_RAW_FLICKER=1 enables).
+    # Glitch detect/repair always runs, separately guarded so
+    # a diagnostic failure can never skip the repair.
+    _render_timings = {}
+    shot_plan["render_timings"] = _render_timings
+    _raw_srcs = []
+    for _sh in shots:
+        _src = _sh.get("render_source") or source_video
+        if _src and str(_src) not in _raw_srcs \
+                and Path(str(_src)).exists():
+            _raw_srcs.append(str(_src))
+    if os.environ.get("MONTAGE_RAW_FLICKER") == "1":
+        try:
+            _t_diag = time.monotonic()
+            if _raw_srcs:
+                with ThreadPoolExecutor(max_workers=4) as _ex:
+                    _raw = list(_ex.map(measure_flicker,
+                                        _raw_srcs))
+                for _src, _m in zip(_raw_srcs, _raw):
+                    progress(
+                        f"  [RAW-FLICKER] {Path(_src).name} "
+                        f"p95={_m.get('luma_jump_p95')} "
+                        f"max={_m.get('luma_jump_max')} "
+                        f"ssim_min={_m.get('ssim_min')} "
+                        f"frames={_m.get('frames')}")
+                shot_plan["raw_flicker"] = _raw
+            _render_timings["raw_flicker_diag"] = round(
+                time.monotonic() - _t_diag, 2)
+        except Exception as _exc:
+            progress(f"  [RAW-FLICKER] failed: {_exc}")
+    else:
+        progress("  [RAW-FLICKER] skipped "
+                 "(MONTAGE_RAW_FLICKER=1で有効)")
     try:
-        _raw_srcs = []
-        for _sh in shots:
-            _src = _sh.get("render_source") or source_video
-            if _src and str(_src) not in _raw_srcs \
-                    and Path(str(_src)).exists():
-                _raw_srcs.append(str(_src))
+        _t_glitch = time.monotonic()
+        # fix122: two-tier (strong repaired, weak logged),
+        # sources in parallel (4), no post-repair re-detection.
+        def _glitch_one(_src):
+            _frames = _small_gray_frames(_src)
+            _cls = classify_isolated_frames(_frames)
+            _new_src, _rep = repair_isolated_frames(
+                _src, _cls["strong"], progress)
+            return _src, _new_src, _rep, _cls, len(_frames)
+        _glitch_total = 0
+        _weak_total = 0
+        _repaired_total = 0
         if _raw_srcs:
             with ThreadPoolExecutor(max_workers=4) as _ex:
-                _raw = list(_ex.map(measure_flicker,
-                                    _raw_srcs))
-            for _src, _m in zip(_raw_srcs, _raw):
-                progress(
-                    f"  [RAW-FLICKER] {Path(_src).name} "
-                    f"p95={_m.get('luma_jump_p95')} "
-                    f"max={_m.get('luma_jump_max')} "
-                    f"ssim_min={_m.get('ssim_min')} "
-                    f"frames={_m.get('frames')}")
-            shot_plan["raw_flicker"] = _raw
-            # fix121: isolated foreign-scene frames in raw
-            # material: detect, repair residual, report counts.
-            _glitch_total = 0
-            _repaired_total = 0
-            for _src in list(_raw_srcs):
-                _frames = _small_gray_frames(_src)
-                _bad = detect_isolated_frames(_frames)
-                _new_src, _rep = repair_isolated_frames(
-                    _src, _bad, progress)
-                _remain = (len(detect_isolated_frames(
-                    _small_gray_frames(_new_src)))
-                    if _rep else len(_bad))
+                _results = list(_ex.map(_glitch_one, _raw_srcs))
+            for _src, _new_src, _rep, _cls, _nfr in _results:
                 progress(
                     f"  [RAW-GLITCH] {Path(_src).name} "
-                    f"detected={len(_bad)} repaired={_rep} "
-                    f"remaining={_remain} frames={len(_frames)}")
-                _glitch_total += len(_bad)
+                    f"strong={len(_cls['strong'])} "
+                    f"weak={len(_cls['weak'])} "
+                    f"hist={_cls['hist']} repaired={_rep} "
+                    f"frames={_nfr}")
+                _glitch_total += len(_cls["strong"])
+                _weak_total += len(_cls["weak"])
                 _repaired_total += _rep
                 if _rep and _new_src != _src:
                     for _sh in shots:
                         if str(_sh.get("render_source")) == _src:
                             _sh["render_source"] = _new_src
-            shot_plan["raw_glitch"] = {
-                "detected": _glitch_total,
-                "repaired": _repaired_total}
-            progress(
-                f"  [RAW-GLITCH] total detected={_glitch_total} "
-                f"repaired={_repaired_total}")
+        shot_plan["raw_glitch"] = {
+            "detected": _glitch_total, "weak": _weak_total,
+            "repaired": _repaired_total}
+        _render_timings["glitch_detect_repair"] = round(
+            time.monotonic() - _t_glitch, 2)
+        progress(
+            f"  [RAW-GLITCH] total strong={_glitch_total} "
+            f"weak={_weak_total} repaired={_repaired_total} "
+            f"({_render_timings['glitch_detect_repair']}s)")
     except Exception as _exc:
-        progress(f"  [RAW-FLICKER] failed: {_exc}")
+        progress(f"  [RAW-GLITCH] failed: {_exc}")
+    _bench = _bench_block_choice(progress)
     progress("  [GPU-PATH] decode=NVDEC(-hwaccel cuda) "
              "shot_filters=CPU(zoompan/lut3d/eq/tmix) "
-             "xfade=scale_cuda+hwdownload x1/input "
-             "encode=NVENC bloom=half-res per-shot "
+             f"xfade_scale={_bench['scale']}"
+             "(same-size skipped) "
+             f"intermediate_encode={_bench['encode']} "
+             "final_encode=NVENC bloom=half-res per-shot "
              "(global separation would drop per-shot AI "
              "bloom_opacity, not adopted)")
     try:
@@ -4254,6 +4502,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             if not rendered:
                 raise RuntimeError("全ショットが失敗しました。")
             _t_shots = time.monotonic() - _t_round
+            _render_timings["shots"] = round(
+                _render_timings.get("shots", 0.0) + _t_shots, 2)
             video_only = tmp / f"video_only_r{round_idx}.mp4"
             progress("  xfade transitions + fades + grading "
                      "(fix113: 1 encode)...")
@@ -4293,6 +4543,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 has_audio=has_audio,
                 transitions=_transitions,
                 grade=(cfg, music.get("beats") or [], fps))
+            _render_timings["xfade_grade"] = round(
+                _render_timings.get("xfade_grade", 0.0)
+                + time.monotonic() - _t_xfade, 2)
             graded = video_only
             _joined = _probe_video_info(graded)
             _shots_sum = sum(d for _, d in rendered)
@@ -4307,6 +4560,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             round_out = (
                 out_mp4 if round_idx == max_rounds
                 else str(tmp / f"critic_r{round_idx}.mp4"))
+            _t_mix = time.monotonic()
             if audio_file:
                 progress("  mixing BGM + game audio...")
                 _op = shot_plan.get("ai_output_plan") \
@@ -4330,6 +4584,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 if not _is_same_path(graded, round_out):
                     shutil.copyfile(str(graded), round_out)
                 final_path = round_out
+            _render_timings["bgm_mix"] = round(
+                _render_timings.get("bgm_mix", 0.0)
+                + time.monotonic() - _t_mix, 2)
             _prev_rendered = {
                 i: (rendered_by_idx[i][0], rendered_by_idx[i][1],
                     _shot_render_hash(shots[i], cfg))
@@ -4340,8 +4597,12 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"total={time.monotonic() - _t_round:.1f}s "
                 f"final_dur="
                 f"{(_final_info or {}).get('duration')}s")
-            if round_idx >= max_rounds:
+            if round_idx >= max_rounds and os.environ.get(
+                    "MONTAGE_RAW_FLICKER") == "1":
+                _t_diag = time.monotonic()
                 _fl = measure_flicker(final_path)
+                _render_timings["flicker_diag"] = round(
+                    time.monotonic() - _t_diag, 2)
                 # fix118: map jump frames to shots (fps grid) so
                 # the next run splits pulse/flash shots from
                 # filming-source flicker without re-measurement.
@@ -4916,7 +5177,26 @@ _FILM_CACHE = {}
 def _film_3d_shots(vplan, version_name, target_path, progress):
     """Film needed shots; set render_source/source_offset per shot.
     replayonly: all shots (failure raises, no recording fallback).
-    multiangle: kill/skill/finale shots (failure keeps recording)."""
+    multiangle: kill/skill/finale shots (failure keeps recording).
+    fix122 (Aimin): after real filming, stop replay playback
+    (finally; cache-only runs never touched playback)."""
+    _state = {"actually_filmed": False}
+    try:
+        return _film_3d_shots_impl(
+            vplan, version_name, target_path, progress, _state)
+    finally:
+        if _state["actually_filmed"]:
+            try:
+                from .replay_film import _http
+                _http("POST", "/replay/playback",
+                      {"paused": True}, timeout=3.0)
+                progress("  [FILM] 撮影後リプレイ再生を停止")
+            except Exception as _exc:
+                progress(f"  [FILM] 再生停止失敗（続行）: {_exc}")
+
+
+def _film_3d_shots_impl(vplan, version_name, target_path,
+                        progress, _state):
     from .replay_film import film_shot
     shots = vplan.get("shots") or []
     out_dir = Path(str(target_path)).parent / ".montage_film_cache"
@@ -4943,6 +5223,7 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
                shot.get("ai_camera_track_target"))
         clip = _FILM_CACHE.get(key)
         if not clip or not Path(clip).is_file():
+            _state["actually_filmed"] = True
             clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm", progress)
             _FILM_CACHE[key] = clip
         else:
@@ -4984,6 +5265,7 @@ def _film_3d_shots(vplan, version_name, target_path, progress):
                                _pd.get("pitch_band"), "pass")
                 _pclip = _FILM_CACHE.get(_pkey)
                 if not _pclip or not Path(_pclip).is_file():
+                    _state["actually_filmed"] = True
                     _pclip = film_shot(
                         _pshot,
                         out_dir / f"{shot.get('shot_id','shot')}"
@@ -5475,6 +5757,9 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     # skillshot emphasis).  Rules below are fallback only.
     _default_ai_model = _configured_ai_model()
     master = None
+    # fix122: AI master inference was outside Timings
+    # (montage_17: 622s invisible).  Always record it.
+    _t_ai_master = time.monotonic()
     if kills:
         try:
             from .ai_director import ask_ai_master_plan
@@ -5484,6 +5769,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             progress(f"  [AI-MASTER] skipped: "
                      f"{type(exc).__name__}: {exc}")
             master = None
+    timings["ai_master"] = round(
+        time.monotonic() - _t_ai_master, 2)
     # fix105 (Aimin): AIで作成できないときはクリップを作成しない。
     # ルールfallbackで完成扱い禁止。production (UI/CLI) は
     # ai_required=True でここでエラー停止する (撮影/描画前)。
@@ -5730,6 +6017,9 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 target_path, vcfg, progress)
             v_timings["render"] = round(
                 time.monotonic() - t1, 2)
+            # fix122: render breakdown sub-keys
+            if isinstance(vplan.get("render_timings"), dict):
+                v_timings["render_detail"] =                     vplan["render_timings"]
             _critic = vplan.get("critic")
             _unrated = _log_critic_summary(
                 version_name or "", _critic, vcfg, progress)

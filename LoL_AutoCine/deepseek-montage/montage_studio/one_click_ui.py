@@ -477,7 +477,8 @@ class PipelineWorker(QObject):
     finished = Signal(dict)
     failed = Signal(str)
 
-    def __init__(self, replay, recording, music, output, config):
+    def __init__(self, replay, recording, music, output, config,
+                 pre_log_lines=None):
         super().__init__()
         self.replay = replay
         self.recording = recording
@@ -491,6 +492,10 @@ class PipelineWorker(QObject):
             self.log_path = str(Path(output).parent / "montage.log")
         except Exception:
             self.log_path = None
+        # fix122: REPLAY-DETECT lines buffered in the UI before
+        # generation (montage_17 log had zero of them because
+        # they only went to the widget, which clear() wipes).
+        self.pre_log_lines = list(pre_log_lines or [])
 
     def _write_log(self, msg):
         if not self.log_path:
@@ -525,6 +530,8 @@ class PipelineWorker(QObject):
                         return
 
             self._write_log("=== RUN START ===")
+            for _line in self.pre_log_lines:
+                self._write_log(_line)
             self._write_log(f"replay={self.replay} recording={self.recording} "
                             f"music={self.music} out={self.output}")
             result = one_click_pipeline(
@@ -649,6 +656,9 @@ class SimpleWindow(QMainWindow):
         self._roster_seq = 0
         self._roster_loading = False
         self._initial_log = ""
+        # fix122: buffered [REPLAY-DETECT] lines, flushed to
+        # montage.log at generation start.
+        self._replay_detect_buffer = []
         self._build()
         self._refresh_ai()
         self._log_janetto_refs()
@@ -768,11 +778,41 @@ class SimpleWindow(QMainWindow):
             sb.setValue(sb.maximum())
 
     # --- リプレイ自動検出 ---------------------------------------------
+    def _buffer_replay_detect(self, line):
+        # fix122: keep the line for montage.log (flushed at
+        # generation start) as well as the on-screen log.
+        try:
+            buf = getattr(self, "_replay_detect_buffer", None)
+            if buf is None:
+                buf = self._replay_detect_buffer = []
+            if not buf or buf[-1] != line:
+                buf.append(line)
+            del buf[:-50]
+        except Exception:
+            pass
+        try:
+            self._append_log(line)
+        except Exception:
+            pass
+
     def _detect_replay(self):
         # 手動で選んだリプレイは上書きしない。生成中も触らない。
         try:
             if (self._closing or self.replay_slot.manual
                     or self._detecting_replay or self._generating()):
+                # fix122: record why detection is not running
+                # (manual selection was invisible in montage.log).
+                _guard = ("closing" if self._closing else
+                          "manual_selection"
+                          if self.replay_slot.manual else
+                          "generating" if self._generating()
+                          else "already_detecting")
+                if _guard != getattr(
+                        self, "_last_replay_guard", None):
+                    self._last_replay_guard = _guard
+                    self._buffer_replay_detect(
+                        f"[REPLAY-DETECT] guard={_guard} "
+                        "(auto-detect skipped)")
                 return
             self._detecting_replay = True
             worker = ReplayDetectWorker()
@@ -788,6 +828,11 @@ class SimpleWindow(QMainWindow):
         self._detecting_replay = False
         try:
             if self._closing or self.replay_slot.manual:
+                self._buffer_replay_detect(
+                    "[REPLAY-DETECT] guard="
+                    + ("closing" if self._closing
+                       else "manual_selection")
+                    + " (detect result discarded)")
                 return
             _reason = (result.get("reason")
                        if isinstance(result, dict) else None)
@@ -795,13 +840,10 @@ class SimpleWindow(QMainWindow):
             if _reason and _reason != getattr(
                     self, "_last_replay_reason", None):
                 self._last_replay_reason = _reason
-                try:
-                    self._append_log(
-                        f"[REPLAY-DETECT] reason={_reason} "
-                        f"game_id={result.get('game_id')} "
-                        f"candidates={result.get('candidate_count')}")
-                except Exception:
-                    pass
+                self._buffer_replay_detect(
+                    f"[REPLAY-DETECT] reason={_reason} "
+                    f"game_id={result.get('game_id')} "
+                    f"candidates={result.get('candidate_count')}")
             if not isinstance(result, dict) or not result.get("running"):
                 # 再生が終わったら「再生中」表示だけ元に戻す
                 # (自動検出済みパスは生成に使うので残す)。
@@ -1163,8 +1205,15 @@ class SimpleWindow(QMainWindow):
         self.log.clear()
         if self._initial_log:
             self._append_log(self._initial_log)
+        # fix122: hand buffered REPLAY-DETECT lines to the
+        # worker so they land in montage.log at RUN START.
+        _pre_log = list(getattr(
+            self, "_replay_detect_buffer", []) or [])
+        self._replay_detect_buffer = []
+        self._last_replay_guard = None
         self._worker = PipelineWorker(
-            replay, recording, music, output, config)
+            replay, recording, music, output, config,
+            pre_log_lines=_pre_log)
         self._worker.progress.connect(self._on_progress)
         self._worker.phase.connect(self._on_phase)
         self._worker.finished.connect(self._on_finished)
