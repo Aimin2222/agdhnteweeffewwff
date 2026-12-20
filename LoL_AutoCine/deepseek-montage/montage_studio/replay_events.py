@@ -345,6 +345,40 @@ def _load_saved_scan_file(path, expected_length=None):
             "length": length}, None
 
 
+def _save_scan_file(replay_path, kills, length):
+    """fix118: persist a complete scan beside the .rofl.
+
+    The saved-scan reuse path existed but nothing in this app
+    ever wrote the file, so every run paid the full 8x scan
+    (montage_14 replay_parse=293.08s).  Writing the same
+    EXPORT_SCHEMA format _load_saved_scan_file validates makes
+    the next run of the same replay skip the scan; length is
+    re-checked against the live replay before reuse, so a
+    same-name different match is still rejected.  Best-effort:
+    a read-only replay folder must not fail collection."""
+    try:
+        path = saved_scan_path(replay_path)
+        if path.name.lower().endswith(".scan-events.json") \
+                and Path(replay_path).name.lower().endswith(
+                    ".scan-events.json"):
+            return None
+        events = [{"event_id": k["event_id"], "time": k["time"],
+                   "killer": k["killer"], "victim": k["victim"],
+                   "assisters": list(k.get("assisters") or [])}
+                  for k in kills]
+        if not events or _dedupe_normalized_kills(events) is None:
+            return None
+        payload = {"schema": EXPORT_SCHEMA, "complete": True,
+                   "length": float(length), "events": events}
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+        return path
+    except Exception:
+        return None
+
+
 def _playback_length(playback):
     if not isinstance(playback, dict):
         return None
@@ -997,6 +1031,8 @@ def _collect_replay_events_impl(replay_path, *, api=None, progress=None, log=Non
                 and live_length - playback_time <= 2.0 \
                 and isinstance(live_raw, list) and live_raw:
             attempts.append("replay_api_end")
+            _save_scan_file(path, live_parsed["kills"],
+                            live_length)
             reason = None
             if not live_parsed["kills"]:
                 reason = ("この試合に ChampionKill イベントは"
@@ -1042,6 +1078,13 @@ def _collect_replay_events_impl(replay_path, *, api=None, progress=None, log=Non
                 elif not parsed_scan["kills"]:
                     reason = ("この試合に ChampionKill イベントは"
                               "ありませんでした (全編スキャン完了)")
+                if not interrupted:
+                    _saved = _save_scan_file(
+                        path, parsed_scan["kills"], live_length)
+                    if _saved is not None:
+                        warnings.append(
+                            f"スキャン結果を保存しました ({_saved.name})"
+                            "。次回は全編スキャンを省略します")
                 return _result(
                     source, kills=parsed_scan["kills"],
                     skills=parsed_scan["skills"],

@@ -24,7 +24,7 @@ no invented /replay/play or {enable:..} recording schema (DeepSeek
 web draft had those; not adopted).
 """
 from __future__ import annotations
-import json, math, os, ssl, time, urllib.request
+import hashlib, json, math, os, ssl, time, urllib.request
 from pathlib import Path
 
 REPLAY_API = os.environ.get("MONTAGE_REPLAY_API", "https://127.0.0.1:2999")
@@ -317,6 +317,75 @@ def _vec3(value):
         return None
     return xyz if all(math.isfinite(v) for v in xyz) else None
 
+# fix118: trajectory cache.  Sampling plays the window at 1x
+# (~12s/shot); the same replay+name+window always yields the
+# same track, so reuse across shots and runs.  Disk key includes
+# the live replay length so a different match cannot collide;
+# without a length only the in-process cache is used.
+_TRAJ_CACHE = {}
+_TRAJ_LENGTH = [None]
+
+def _traj_cache_key(name, start, end):
+    if os.environ.get("MONTAGE_DISABLE_TRAJ_CACHE"):
+        return None
+    try:
+        pb = _http("GET", "/replay/playback", timeout=2.0)
+        length = pb.get("length") if isinstance(pb, dict) else None
+        length = (round(float(length), 3)
+                  if isinstance(length, (int, float))
+                  and length > 0 else False)
+    except Exception:
+        length = False
+    if length != _TRAJ_LENGTH[0]:
+        _TRAJ_CACHE.clear()  # different replay opened
+        _TRAJ_LENGTH[0] = length
+    if not _TRAJ_LENGTH[0]:
+        return None
+    payload = json.dumps(
+        {"v": 1, "length": _TRAJ_LENGTH[0],
+         "name": _norm_name(name),
+         "start": round(float(start), 3),
+         "end": round(float(end), 3)}, sort_keys=True)
+    return hashlib.sha256(payload.encode()).hexdigest()[:24]
+
+def _traj_disk_path(key):
+    return (Path.home() / ".cache" / "montage_studio"
+            / "trajectory_v1" / f"{key}.json")
+
+def _traj_load(key, start, end):
+    if key is None:
+        return None
+    hit = _TRAJ_CACHE.get(key)
+    if hit is not None:
+        return list(hit)
+    try:
+        data = json.loads(
+            _traj_disk_path(key).read_text(encoding="utf-8"))
+        samples = [(float(t), (float(x), float(y), float(z)))
+                   for t, x, y, z in data["samples"]]
+    except Exception:
+        return None
+    if len(samples) < 2 or samples[0][0] > start + 0.5 \
+            or samples[-1][0] < end - 0.5:
+        return None
+    _TRAJ_CACHE[key] = samples
+    return list(samples)
+
+def _traj_store(key, samples):
+    if key is None or len(samples) < 2:
+        return
+    _TRAJ_CACHE[key] = list(samples)
+    try:
+        path = _traj_disk_path(key)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"samples": [
+            [t, pos[0], pos[1], pos[2]] for t, pos in samples]}),
+            encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
 def sample_trajectory(name, start, end, progress=print):
     """2-pass sampling: fps-attach to `name`, play start..end at 1x,
     record target = cameraPosition - selectionOffset (main-app
@@ -324,6 +393,12 @@ def sample_trajectory(name, start, end, progress=print):
     start, end = float(start), float(end)
     if end <= start:
         raise ReplayFilmError(f"軌道サンプリング区間が不正です: {start}..{end}")
+    _ckey = _traj_cache_key(name, start, end)
+    _cached = _traj_load(_ckey, start, end)
+    if _cached is not None:
+        progress(f"  [FILM] {name} 軌道キャッシュ再利用"
+                 f"（{len(_cached)}点）")
+        return _cached
     candidates = _selection_candidates(name)
     if not candidates:
         raise ReplayFilmError(f"追従対象名がありません: {name!r}")
@@ -338,8 +413,10 @@ def sample_trajectory(name, start, end, progress=print):
         # execution, not a presentation decision.
         for attempt in range(3):
             try:
-                return _sample_with_selection(selection, name,
-                                              start, end)
+                _samples = _sample_with_selection(
+                    selection, name, start, end)
+                _traj_store(_ckey, _samples)
+                return _samples
             except Exception as exc:
                 last_err = exc
                 if not _is_transient_http_error(exc) or attempt == 2:
@@ -544,8 +621,50 @@ def two_shot_distance(separation, preset_dist):
     return max(float(preset_dist or 0.0),
                min(2300.0, max(1400.0, required)))
 
+MIN_CAMERA_HEIGHT = 700.0  # fix118 units above focus
+
+def _clamp_min_height(horiz, dy):
+    """fix118 ground-burial safety clamp (Aimin: keep the low
+    camera, guarantee only the minimum height).  Height is the
+    real dy=dist*sin(pitch), not pitch alone (montage_14
+    shot-003 dist1125/pitch34 -> dy629 grazed terrain;
+    shot-006 pitch35/dist1400 -> dy803 still showed horizon).
+    Extend along the AI-chosen ray first so the low angle is
+    preserved; only if the distance cap binds, raise dy."""
+    if dy >= MIN_CAMERA_HEIGHT:
+        return horiz, dy, False
+    scale = MIN_CAMERA_HEIGHT / max(1.0, dy)
+    dist = math.hypot(horiz, dy) * scale
+    if dist <= 2600.0:
+        return horiz * scale, MIN_CAMERA_HEIGHT, True
+    return horiz, MIN_CAMERA_HEIGHT, True
+
+def _smooth_key_values(values, radius=1, passes=2):
+    """fix118 zero-phase smoothing of dense (0.05s) key values.
+
+    Keys stay dense (Aimin: fine keys, no coarsening); only the
+    high-frequency component that linear game-side blending
+    turns into velocity steps is removed.  Endpoints are kept
+    exact so shot framing at cut/kill does not drift."""
+    pts = [tuple(v) for v in values]
+    if len(pts) < 5:
+        return pts
+    first, last = pts[0], pts[-1]
+    for _ in range(passes):
+        out = []
+        for i in range(len(pts)):
+            lo = max(0, i - radius)
+            hi = min(len(pts), i + radius + 1)
+            out.append(tuple(
+                sum(q[a] for q in pts[lo:hi]) / (hi - lo)
+                for a in range(len(pts[0]))))
+        pts = out
+    pts[0], pts[-1] = first, last
+    return pts
+
 def build_sequence(shot, target, focus_track=None,
-                   killer_track=None, victim_track=None):
+                   killer_track=None, victim_track=None,
+                   progress=None):
     """Preset keys (t,yaw,pitch,dist) + target -> sequence payload."""
     start, end = float(shot["start"]), float(shot["end"])
     keys = (shot.get("camera") or {}).get("scene_keyframes") or []
@@ -559,6 +678,7 @@ def build_sequence(shot, target, focus_track=None,
     if picked[-1] is not keys[-1]:
         picked.append(keys[-1])
     pos, rot, fov = [], [], []
+    _height_clamps = []
     # fix97: focus follows the sampled protagonist/victim track
     # (smoothed, zero-phase); static kill point only as fallback.
     focuses = []
@@ -596,10 +716,13 @@ def build_sequence(shot, target, focus_track=None,
         pitch = math.radians(max(25.0, min(65.0, float(k.get("pitch") or 40.0))))
         dist = max(950.0, dist_floor, float(k.get("dist") or 1100.0))
         horiz = dist * math.cos(pitch)
+        dy = dist * math.sin(pitch)
+        horiz, dy, _raised = _clamp_min_height(horiz, dy)
+        if _raised:
+            _height_clamps.append(round(dy))
         # offset south of target, rotated by yaw (preset yaw is small orbit)
         dx = horiz * math.sin(yaw)
         dz = -horiz * math.cos(yaw)
-        dy = dist * math.sin(pitch)
         pos.append({"time": round(t, 6), "blend": "linear",
                     "value": {"x": tx + dx, "y": ty + dy, "z": tz + dz}})
         rot.append({"time": round(t, 6), "blend": "linear", "value": {
@@ -607,6 +730,39 @@ def build_sequence(shot, target, focus_track=None,
             "y": max(25.0, min(65.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
             "z": 0.0}})
         fov.append({"time": round(t, 6), "blend": "linear", "value": 40.0})
+    # fix118: smooth dense keys (count unchanged) + deadband so
+    # sub-unit jitter is not sent as motion; then re-derive
+    # rotation pitch from the smoothed geometry for consistency.
+    _pos_vals = _smooth_key_values(
+        [(e["value"]["x"], e["value"]["y"], e["value"]["z"])
+         for e in pos])
+    for i in range(1, len(_pos_vals)):
+        if math.dist(_pos_vals[i], _pos_vals[i - 1]) < 0.5:
+            _pos_vals[i] = _pos_vals[i - 1]
+    for entry, (x, y, z), (_fx, _fy, _fz) in zip(
+            pos, _pos_vals, focuses):
+        # smoothing must not undo the height guarantee
+        y = max(y, _fy + MIN_CAMERA_HEIGHT)
+        entry["value"] = {"x": x, "y": y, "z": z}
+    _rot_vals = []
+    for e in rot:
+        v = e["value"]
+        yaw_deg = v["x"]
+        if _rot_vals:  # unwrap yaw across +-180
+            prev = _rot_vals[-1][0]
+            while yaw_deg - prev > 180.0:
+                yaw_deg -= 360.0
+            while yaw_deg - prev < -180.0:
+                yaw_deg += 360.0
+        _rot_vals.append((yaw_deg, v["y"], v["z"]))
+    _rot_vals = _smooth_key_values(_rot_vals)
+    for entry, (x, y, z) in zip(rot, _rot_vals):
+        entry["value"] = {"x": x, "y": max(25.0, min(65.0, y)),
+                          "z": z}
+    if progress is not None:
+        progress(f"  [FILM] {shot.get('shot_id')} keys={len(pos)}"
+                 f" height_clamp={len(_height_clamps)}/{len(pos)}"
+                 f" min_height={MIN_CAMERA_HEIGHT:.0f}")
     return {"cameraPosition": pos, "cameraRotation": rot, "fieldOfView": fov,
             "playbackSpeed": [{"time": round(start, 6), "value": 1.0, "blend": "linear"},
                               {"time": round(end, 6), "value": 1.0, "blend": "linear"}]}
@@ -776,7 +932,8 @@ def film_shot(shot, out_path, progress=print, timeout=None):
         out.unlink()
     seq = build_sequence(shot, target, focus_track=focus_track,
                          killer_track=killer_track,
-                         victim_track=victim_track)
+                         victim_track=victim_track,
+                         progress=progress)
     try:
         saved_hud = _hide_hud(progress)
     except ReplayFilmError as exc:

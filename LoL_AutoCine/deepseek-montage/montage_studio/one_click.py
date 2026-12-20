@@ -2536,6 +2536,17 @@ def _build_lut_curves(lut_name):
     return None
 
 
+def _pulse_env_expr(time_var, phase, period):
+    """fix118 smooth beat-pulse envelope for ffmpeg expressions.
+
+    ((cos(2pi*(t-phase)/period)+1)/2)^2: peaks 1.0 on the beat,
+    0 at the midpoint, derivative continuous everywhere.  Shared
+    by global grade, camera_pulse and effect_pulse so every beat
+    effect uses the same flicker-safe envelope."""
+    return (f"pow((cos(2*PI*({time_var}-{phase:.3f})"
+            f"/{period:.3f})+1)/2,2)")
+
+
 def _beat_params(beat_times, strength=0.5):
     # fix101: strength is the AI output-plan beat_pulse (0-1);
     # 0.5 reproduces the previous fixed amplitude.
@@ -2554,17 +2565,19 @@ def _beat_params(beat_times, strength=0.5):
     if not (0.15 < period < 2.0):
         return empty
     first = bt[0]
-    # Smooth periodic pulse: cos starts at the beat and decays through
-    # zero at the midpoint of the interval.  No if(lt(mod(...))) step and
-    # no beat-triggered chromatic aberration.
+    # fix118: raised-cosine-squared envelope.  The old half-wave
+    # rectified cos^8 had a 39ms half-width at BPM200 and an abs()
+    # kink, producing ON/OFF jump pairs every beat (montage_14:
+    # jump_frames in pairs ~18 frames apart, all in shot-001
+    # effect_pulse/flash).  ((cos+1)/2)^2 is C1-smooth over the
+    # whole period (half-width ~109ms at 0.3s) with no kink.
+    # AI strength still scales the effect; caps below are the
+    # execution-layer flicker safety limit only.
     def _pulse(time_var):
-        c = f"cos(2*PI*({time_var}-{first:.3f})/{period:.3f})"
-        half = f"(({c}+abs({c}))/2)"
-        return f"pow({half},8)"
+        return _pulse_env_expr(time_var, first, period)
     _st = _clamp(strength, 0.0, 1.0, 0.5)
-    # fix116 flicker clamp: pulse amplitude cap
-    brightness = f"{0.020 * _st:.4f}*{_pulse('t')}"
-    breath = f"1.0+{0.012 * _st:.4f}*{_pulse('in_time')}"
+    brightness = f"{0.008 * _st:.4f}*{_pulse('t')}"
+    breath = f"1.0+{0.006 * _st:.4f}*{_pulse('in_time')}"
     return {
         "period": period, "first": first,
         "brightness_expr": brightness,
@@ -2583,7 +2596,7 @@ def _skillshot_pulse(shot, kill_rel):
     the AI fields are absent (non-AI path).  Timing offsets are
     execution constants; whether/how strong/what colour is the
     AI's per-shot decision.  Amplitude caps are safety clamps
-    (saturation pulse <=0.45, CA extra <=8px)."""
+    (saturation pulse <=0.18, CA extra <=4px; fix118 caps)."""
     if not isinstance(shot, dict):
         return None
     emph = _safe_float(shot.get("ai_skillshot_emphasis"))
@@ -2595,7 +2608,7 @@ def _skillshot_pulse(shot, kill_rel):
     offset = {"pre_kill": -0.35, "kill": 0.0,
               "post_kill": 0.30}[timing]
     center = max(0.0, _safe_float(kill_rel, 0.0) + offset)
-    return center, round(0.30 * emph, 4), int(round(6 * emph))
+    return center, round(0.18 * emph, 4), int(round(4 * emph))
 
 
 def _tmix_filter(motion_blur):
@@ -2621,12 +2634,12 @@ def _shake_freq_rad(cfg):
 
 
 def _pulse_width_ms(period):
-    """Half-max width of the cos^8 beat pulse (fix112 log)."""
+    """Half-max width of the fix118 pulse envelope (log)."""
     if not period or period <= 0:
         return None
     import math as _math
-    # cos^8(x)=0.5 -> x=acos(0.5**(1/8)); width=2x/(2pi)*period
-    return round(2 * _math.acos(0.5 ** 0.125)
+    # ((cos x+1)/2)^2=0.5 -> cos x=2*sqrt(0.5)-1
+    return round(2 * _math.acos(2 * _math.sqrt(0.5) - 1)
                  / (2 * _math.pi) * period * 1000)
 
 
@@ -2855,8 +2868,11 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             raise RuntimeError(
                 f"{shot.get('shot_id')}: AIフィールド欠落 "
                 f"{_missing} のため描画しません（演出判断はAI必須）")
+    # fix118: flash cap 0.20->0.10 (montage_14 shot-001 flash+
+    # effect_pulse produced the luma jump pairs).  AI value is
+    # still honoured proportionally below the safety cap.
     kfb = _clamp(
-        shot.get("ai_flash_brightness"), 0.0, 0.20,
+        shot.get("ai_flash_brightness"), 0.0, 0.10,
         cfg.get("kill_flash_brightness", 0.18))
     shake_scale = _clamp(shot.get("ai_shake"), 0.0, 1.5, 1.0)
     shake_amp = min(14.0, cfg.get("shake_amplitude", 10.0)
@@ -2877,11 +2893,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         _bphase = (_safe_float(shot.get("output_start"), 0.0)
                    - _safe_float(cfg.get("_beat_first"), 0.0))
         if _be in ("camera_pulse", "both") and _bper:
-            # smooth beat pulse (cos^8, no step/flicker)
-            z_expr = (f"({z_expr})+0.012*pow((cos(2*PI*"
-                      f"(in_time+{_bphase:.3f})/{_bper:.3f})"
-                      f"+abs(cos(2*PI*(in_time+{_bphase:.3f})"
-                      f"/{_bper:.3f})))/2,8)")
+            # fix118: smooth raised-cosine pulse, cap halved
+            z_expr = (f"({z_expr})+0.006*"
+                      + _pulse_env_expr(
+                          "in_time", -_bphase, _bper))
         if shake_amp > 0.5:
             env = f"exp(-pow((in_time-{kill_rel:.3f})/0.14,2))"
             shake_x = (
@@ -2926,7 +2941,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     if _mb_filter and source_kind != "recording":
         filters.append(_mb_filter)
     bright_terms = []
-    flash_width = 0.11 if is_skill else 0.09
+    flash_width = 0.16 if is_skill else 0.14  # fix118 wider, softer
     if _ke in (None, "flash", "bloom_burst"):
         bright_terms.append(
             f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
@@ -2949,15 +2964,14 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             _bph2 = (_safe_float(shot.get("output_start"), 0.0)
                      - _safe_float(cfg.get("_beat_first"), 0.0))
             _sat_expr += (
-                f"+0.07*pow((cos(2*PI*"
-                f"(t+{_bph2:.3f})/{_bper2:.3f})+abs(cos(2*PI*"
-                f"(t+{_bph2:.3f})/{_bper2:.3f})))/2,8)")
+                "+0.03*" + _pulse_env_expr(
+                    "t", -_bph2, _bper2))
         if _ss_pulse and _ss_pulse[1] > 0:
             # fix114: AI skillshot emphasis as a smooth
             # saturation pulse at the AI-chosen moment.
             _sat_expr += (
                 f"+{_ss_pulse[1]:.3f}*exp(-pow("
-                f"(t-{_ss_pulse[0]:.3f})/0.18,2))")
+                f"(t-{_ss_pulse[0]:.3f})/0.24,2))")
         eq_parts.append(f"saturation='{_sat_expr}'")
     if _safe_float(shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
@@ -3816,6 +3830,13 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     _emph = [_safe_float(sh.get("ai_skillshot_emphasis"))
              for sh in shots]
     _emph = [e for e in _emph if e is not None]
+    # fix118 diagnostic: which shots carry pulse/flash so a
+    # [FLICKER] jump can be split post-process vs filming.
+    progress("  [PULSE] " + " ".join(
+        f"{sh.get('shot_id')}:beat={sh.get('ai_beat_effect')}"
+        f"/kill={sh.get('ai_kill_effect')}"
+        f"/flash={_safe_float(sh.get('ai_flash_brightness'))}"
+        for sh in shots))
     progress(f"  [DIVERSITY] kill_effect={_eff} color={_col} "
              f"speed_fast_range="
              f"{(min(_fast), max(_fast)) if _fast else None} "
@@ -4074,6 +4095,19 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"{(_final_info or {}).get('duration')}s")
             if round_idx >= max_rounds:
                 _fl = measure_flicker(final_path)
+                # fix118: map jump frames to shots (fps grid) so
+                # the next run splits pulse/flash shots from
+                # filming-source flicker without re-measurement.
+                _jump_shots = []
+                for _jf in _fl.get("jump_frames") or []:
+                    _jt = _jf / max(1, fps)
+                    _owner = next(
+                        (sh.get("shot_id") for sh in shots
+                         if _safe_float(sh.get("output_start"), 0.0)
+                         <= _jt < _safe_float(
+                             sh.get("output_end"), 0.0)), None)
+                    _jump_shots.append((_jf, _owner))
+                _fl["jump_shots"] = _jump_shots
                 progress(f"  [FLICKER] {_fl} "
                          "(target luma_jump_p95<=0.05)")
                 shot_plan["flicker"] = _fl
