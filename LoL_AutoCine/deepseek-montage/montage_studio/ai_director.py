@@ -116,8 +116,17 @@ VALID_TRACK_TARGETS = ("protagonist", "victim", "midpoint")
 VALID_CUT_ON = ("downbeat", "beat", "energy_peak", "free")
 VALID_KILL_ON = ("downbeat", "beat", "free")
 VALID_SOURCES = ("recording", "replay", "auto")
+# fix119: kill effects beyond the bright family (montage_15
+# used only bloom/flash/zoom_punch/none, bright_ratio ~0.75).
+# All executable in one_click._render_shot_base; invert/mono
+# carry >=100ms envelopes there.
 VALID_KILL_EFFECTS = ("flash", "ca_pulse", "bloom_burst",
-                      "zoom_punch", "none")
+                      "zoom_punch", "lens_barrel",
+                      "lens_pincushion", "edge_pop",
+                      "monochrome_flash", "color_invert",
+                      "light_streak", "afterimage",
+                      "radial_blur", "perspective_tilt",
+                      "rotate_tilt", "none")
 VALID_BEAT_EFFECTS = ("none", "camera_pulse", "effect_pulse",
                       "both")
 VALID_CAMERA_MODES = ("preset", "preset_sequence", "free")
@@ -162,7 +171,103 @@ VALID_TECHNIQUES = (
     "skill_glow", "beat_pulse_fx",
     # audio
     "sfx_ducking", "fade_in_out", "bgm_balance",
+    # fix119 catalog expansion (DeepSeek survey of Premiere/
+    # AE/Resolve/FCP/Blender/lolnam/film/MV techniques,
+    # executable subset only; ~80-100 ids total)
+    "cam_crane_up", "cam_crane_down", "cam_whip_pan",
+    "cam_dolly_zoom", "cam_orbit_sweep", "cam_push_quick",
+    "cam_focus_pull", "cam_focus_push",
+    "fx_chromatic_aberration", "fx_lens_barrel",
+    "fx_lens_pincushion", "fx_perspective_tilt",
+    "fx_rotate_tilt", "fx_edge_pop", "fx_afterimage",
+    "fx_freeze_frame", "fx_color_invert",
+    "fx_monochrome_flash", "fx_light_streak",
+    "fx_radial_blur", "fx_directional_shake",
+    "fx_glow_soft", "fx_vignette", "fx_shadow_lift",
+    "fx_directional_blur", "fx_sharpen_crisp",
+    "fx_soft_focus",
+    "col_teal_orange", "col_bleach_bypass", "col_cool_blue",
+    "col_magenta_tint", "col_noir",
+    "col_selective_saturation",
+    "spd_hit_stop", "spd_ramp_up", "spd_ramp_down",
+    "spd_slow_kill",
+    "tr_radial", "tr_zoomin", "tr_circleopen",
+    "tr_smoothleft", "tr_fadewhite", "tr_dissolve",
+    "tr_pixelize", "tr_hblur", "tr_cut",
+    "aud_impact_duck", "aud_beat_pulse",
+    "aud_fade_out_finale", "aud_crossfade_cut",
 )
+# fix119 technique system tags for diversity gates.
+TECHNIQUE_SYSTEMS = {}
+for _sys, _ids in {
+    "camera": ("orbit", "push_in_cam", "pull_back_cam",
+               "low_angle", "high_crane_cam",
+               "close_quarter_cam", "wide_establish_cam",
+               "viewpoint_switch", "capture_passes",
+               "height_rising", "height_falling",
+               "keyframe_camera", "orbit_left",
+               "orbit_right", "wide_establish", "push_in",
+               "pull_back", "high_crane", "low_hero",
+               "orbit_cam", "push_cam", "crane_cam",
+               "close_cam", "wide_cam", "cam_crane_up",
+               "cam_crane_down", "cam_whip_pan",
+               "cam_dolly_zoom", "cam_orbit_sweep",
+               "cam_push_quick", "cam_focus_pull",
+               "cam_focus_push"),
+    "lens": ("fx_chromatic_aberration", "fx_lens_barrel",
+             "fx_lens_pincushion", "fx_perspective_tilt",
+             "fx_rotate_tilt", "chromatic_aberration"),
+    "temporal": ("fx_afterimage", "fx_freeze_frame",
+                 "spd_hit_stop", "spd_ramp_up",
+                 "spd_ramp_down", "spd_slow_kill",
+                 "speed_up", "slow_motion", "hit_stop",
+                 "speed_ramp_fast", "speed_ramp_slow",
+                 "motion_blur_fx"),
+    "color": ("lut_warm", "lut_greencut", "lut_sun",
+              "saturation_boost", "contrast_boost",
+              "cinema_bars", "col_teal_orange",
+              "col_bleach_bypass", "col_cool_blue",
+              "col_magenta_tint", "col_noir",
+              "col_selective_saturation",
+              "fx_color_invert", "fx_monochrome_flash",
+              "skillshot_emphasis", "skill_glow"),
+    "light": ("bloom", "flash", "flash_white",
+              "bloom_glow", "fx_light_streak",
+              "fx_glow_soft", "fx_vignette",
+              "fx_shadow_lift", "beat_pulse",
+              "beat_pulse_fx"),
+    "spatial": ("fx_edge_pop", "fx_radial_blur",
+                "fx_directional_shake",
+                "fx_directional_blur", "fx_sharpen_crisp",
+                "fx_soft_focus", "shake", "shake_fx",
+                "zoom_punch", "zoom_punch_fx", "punch_in"),
+    "transition": ("cross_dissolve", "fade_black",
+                   "fade_white", "wipe", "slide",
+                   "zoom_transition", "glitch_pixelize",
+                   "circle_open", "blur_transition",
+                   "fade_out", "fade_in", "tr_radial",
+                   "tr_zoomin", "tr_circleopen",
+                   "tr_smoothleft", "tr_fadewhite",
+                   "tr_dissolve", "tr_pixelize", "tr_hblur",
+                   "tr_cut"),
+    "audio": ("sfx_ducking", "fade_in_out", "bgm_balance",
+              "aud_impact_duck", "aud_beat_pulse",
+              "aud_fade_out_finale", "aud_crossfade_cut"),
+}.items():
+    for _tid in _ids:
+        TECHNIQUE_SYSTEMS[_tid] = _sys
+HIGH_RISK_TECHNIQUES = ("fx_color_invert",
+                        "fx_monochrome_flash")
+KILL_EFFECT_SYSTEMS = {
+    "flash": "light", "bloom_burst": "light",
+    "light_streak": "light", "ca_pulse": "lens",
+    "lens_barrel": "lens", "lens_pincushion": "lens",
+    "perspective_tilt": "lens", "rotate_tilt": "lens",
+    "edge_pop": "spatial", "radial_blur": "spatial",
+    "zoom_punch": "spatial", "afterimage": "temporal",
+    "monochrome_flash": "color", "color_invert": "color",
+    "none": "none",
+}
 DISTANCE_BAND_RANGES = {"close": (0.75, 1.0), "mid": (1.0, 1.2),
                         "far": (1.2, 1.35)}
 PITCH_BAND_RANGES = {"low": (25.0, 35.0), "mid": (35.0, 50.0),
@@ -173,55 +278,54 @@ PITCH_BAND_RANGES = {"low": (25.0, 35.0), "mid": (35.0, 50.0),
 # decision; the program never attaches these on its own.
 TECHNIQUE_CATALOG = """\
 # 実行可能な技術カタログ（全部あなたが最初に選ぶ。プログラムは勝手に付けない）
-# Premiere Pro / After Effects / DaVinci Resolve / lolnam の技術のうち
-# このアプリで実行可能なものだけを載せている。実行不可のものは末尾に明記。
-[カメラ/lolnam] orbit_left/right（回り込み）, push_in（寄り）, pull_back（引き）,
-  low_hero（ローアングル）, high_crane（俯瞰クレーン）, close_quarter（密着寄り）,
-  wide_establish（引きで状況）, viewpoint_sequence（1ショット内視点切替）,
-  capture_passes（同じキルを複数パターン別撮り→criticが採用を選ぶ）,
-  height_transition rising/falling（高さ遷移）, camera_keyframes+easing
-  （lolnamグラフエディタ式キーフレーム）, nearClipオブジェクト消し（撮影時自動）
-[距離/高さバンド] distance_band close(0.75-1.0)/mid(1.0-1.2)/far(1.2-1.35),
-  pitch_band low(25-35)/mid(35-50)/high(50-65)。バンド内の数値もあなたが決める
-[カラー/Resolve] lut warm/greencut/sun（LUT）, saturation（彩度。色相vs彩度の
-  代替としてskillshot_colorで支配色相を選ぶ）, contrast（コントラスト。
-  Lift/Gamma/Gainの代替）, bloom_opacity（グロー/ブルーム）,
-  flash_brightness（フラッシュ）, cinema_bar_fraction（上下黒帯）
-[キル演出/AE] kill_effect: flash（白フラッシュ）, ca_pulse（色収差パルス）,
-  bloom_burst（発光バースト）, zoom_punch（急ズーム）, none。
-  shake（シェイク/ウィグル）, motion_blur none/low/medium/strong（モーションブラー。
-  強いほどfps感は落ちる）, punch_strength（キル寄りパンチ）
-[スキル強調] skillshot_emphasis 0-1（彩度パルス+色収差）, skillshot_color
-  gold/violet/cyan/orange/red, skillshot_timing pre_kill/kill/post_kill
-[速度/タイムリマップ] speed_ramp_fast（キル前加速）, speed_ramp_slow
-  （キル瞬間スロー。深いスローがヒットストップ感）
-[トランジション/Premiere・Resolve] transition_in: fade（クロスディゾルブ）,
-  fadeblack/fadewhite（黒/白フェード）, wipeleft/right/up/down（ワイプ）,
-  slideleft/right（スライド）, dissolve, zoomin（ズーム）, pixelize（グリッチ風）,
-  circleopen（円形）, radial, hblur（ブラー遷移）
-[音ハメ/音声] beat_effect none/camera_pulse/effect_pulse/both,
-  output_plan: fade_in/out（音声・映像フェード）, bgm/game音量,
-  beat_pulse, sfx_ducking（ダッキング）
+# Premiere Pro/After Effects/DaVinci Resolve/FCP/Blender/lolnam/映画/MV技法のうち実行可能なものだけ。
+# 3段階で選ぶ: (1)系統を2-3個 (2)場面に合う候補 (3)techniquesにidを2-4個。
+# 系統: camera/lens/temporal/color/light/spatial/transition/audio。
+# 同じ系統ばかり・明るくなる系(light)ばかりは単調で禁止に近い。
+[場面別候補] intro/outro=camera+color+audio(wide_establish_cam,col_cool_blue,
+  aud_fade_out_finale) build=camera+transition+light(push_in_cam,tr_dissolve,
+  bloom_glow) drop/climax=light+temporal+spatial+color(flash,spd_slow_kill,
+  fx_radial_blur,col_teal_orange) skillshot=lens+light+temporal(
+  fx_chromatic_aberration,skill_glow,fx_afterimage)
+  finale=camera+color+transition(high_crane_cam,lut_warm,fade_black)
+  multi_kill=camera+spatial(cam_orbit_sweep,fx_directional_shake)
+[camera] orbit_left/right,push_in,pull_back,low_hero,high_crane,close_quarter,
+  wide_establish,viewpoint_switch,capture_passes,height_rising/falling,
+  keyframe_camera,cam_crane_up/down(昇り/降り),cam_whip_pan(高速パン),
+  cam_dolly_zoom(背景が伸びる),cam_orbit_sweep(大回り),cam_push_quick,
+  cam_focus_pull/push(ピント移動)。distance_band close/mid/far,
+  pitch_band low/mid/high。バンド内の数値もあなたが決める
+[lens/歪み] fx_chromatic_aberration(色収差の割れ),fx_lens_barrel(樽型=空間歪み),
+  fx_lens_pincushion(糸巻き=集中),fx_perspective_tilt(遠近歪み),
+  fx_rotate_tilt(傾き)
+[temporal/時間] spd_hit_stop(キルの間),spd_slow_kill(深いスロー),
+  spd_ramp_up/down(加速/余韻),fx_afterimage(残像),fx_freeze_frame(時間停止風),
+  motion_blur_fx
+[color] lut_warm/greencut/sun,saturation_boost,contrast_boost,cinema_bars,
+  col_teal_orange,col_bleach_bypass(低彩度高コントラスト),col_cool_blue,
+  col_magenta_tint,col_noir(白黒締め),col_selective_saturation,
+  fx_color_invert(色反転・高リスク連続禁止),fx_monochrome_flash(同)
+[light] bloom_glow,flash,fx_light_streak(光線),fx_glow_soft,fx_vignette,
+  fx_shadow_lift,beat_pulse_fx。light偏重は単調
+[spatial] fx_edge_pop(輪郭強調),fx_radial_blur(放射ブラー),
+  fx_directional_shake(斬撃方向シェイク),fx_directional_blur,
+  fx_sharpen_crisp,fx_soft_focus,shake_fx,zoom_punch_fx
+[transition] cross_dissolve,fade_black/white,wipe,slide,zoom_transition,
+  glitch_pixelize,circle_open,blur_transition,tr_radial,tr_zoomin,
+  tr_circleopen,tr_smoothleft,tr_fadewhite,tr_dissolve,tr_pixelize,tr_hblur,tr_cut
+[audio] sfx_ducking,fade_in_out,bgm_balance,aud_impact_duck(キルでBGM下げ),
+  aud_beat_pulse,aud_fade_out_finale,aud_crossfade_cut
+[kill_effect] flash,ca_pulse,bloom_burst,zoom_punch,lens_barrel,
+  lens_pincushion,edge_pop,monochrome_flash,color_invert,light_streak,
+  afterimage,radial_blur,perspective_tilt,rotate_tilt,none。
+  明るくなる系(flash/bloom/light_streak)ばかりにしない。系統を散らす
+[スキル強調] skillshot_emphasis 0-1,skillshot_color gold/violet/cyan/orange/red,
+  skillshot_timing pre_kill/kill/post_kill
 [使い分け] 山場=close+low or high+kill_effect強+emphasis高+deepスロー。
   静か=far+high+effect控えめ。全部盛り・全部同じは単調。
-[techniques選択] 上記から2〜4個をtechniquesにidで入れる。id一覧:
-  camera: orbit/push_in_cam/pull_back_cam/low_angle/high_crane_cam/
-  close_quarter_cam/wide_establish_cam/viewpoint_switch/capture_passes/
-  height_rising/height_falling/keyframe_camera
-  transition: cross_dissolve/fade_black/fade_white/wipe/slide/
-  zoom_transition/glitch_pixelize/circle_open/blur_transition
-  speed: speed_up/slow_motion/hit_stop/punch_in
-  color: lut_warm/lut_greencut/lut_sun/saturation_boost/contrast_boost/cinema_bars
-  effect: flash/chromatic_aberration/bloom_glow/zoom_punch_fx/shake_fx/
-  motion_blur_fx/skill_glow/beat_pulse_fx
-  audio: sfx_ducking/fade_in_out/bgm_balance
-  例: 山場スキルキル=[push_in_cam,skill_glow,hit_stop,zoom_punch_fx]、
-  導入=[wide_establish_cam,cross_dissolve,lut_warm]、
-  フィナーレ=[high_crane_cam,slow_motion,fade_in_out,flash]。
   techniquesと詳細フィールド（kill_effect等）を整合させること
-[実行不可・選択肢に無い] フィルムグレイン（Aimin不採用）, レンズフレア,
-  ビネット, スピン遷移, EQ/リバーブ, 色相vs彩度カーブ/Lift-Gamma-Gainの
-  個別調整（上記代替で表現すること）
+[実行不可・選択肢に無い] フィルムグレイン,ブロックノイズ,キル文字,ダサいSFX,
+  レンズフレア,スピン遷移,EQ/リバーブ
 """
 
 _STYLE_TO_PRESET = {
@@ -291,7 +395,7 @@ def _cache_dir():
     return p
 
 
-CACHE_VERSION = 14  # fix117: target_focus_fallback judgment material in prompt
+CACHE_VERSION = 15  # fix119: expanded technique catalog + system diversity gates
 
 
 def _cache_key(shot_plan):
@@ -541,6 +645,48 @@ def diversity_problems(shots):
                     == rows[i - 2].get(field):
                 problems.append(f"{field}_repeat3")
                 break
+    # fix119 system diversity gates (montage_15: kill effects
+    # were bright-family only).  Caller retries once, then
+    # stops; program never rewrites an AI choice.
+    _tech_rows = [[t for t in (r.get("techniques") or [])
+                   if t in TECHNIQUE_SYSTEMS] for r in rows]
+    _systems = [TECHNIQUE_SYSTEMS[t] for row in _tech_rows
+                for t in row]
+    if _systems and len(set(_systems)) < 4:
+        problems.append(
+            f"technique_system_unique<4({len(set(_systems))})")
+    for i in range(1, len(_tech_rows)):
+        _prev = {TECHNIQUE_SYSTEMS[t] for t in _tech_rows[i - 1]}
+        _cur = {TECHNIQUE_SYSTEMS[t] for t in _tech_rows[i]}
+        # same single system dominating two shots in a row
+        if len(_prev) == 1 and _prev == _cur:
+            problems.append(
+                f"technique_system_repeat2:{next(iter(_cur))}")
+            break
+    for i in range(2, len(_tech_rows)):
+        _common = (set(_tech_rows[i]) & set(_tech_rows[i - 1])
+                   & set(_tech_rows[i - 2]))
+        if _common:
+            problems.append(
+                f"technique_id_repeat3:{sorted(_common)[0]}")
+            break
+    for i in range(1, len(_tech_rows)):
+        if (any(t in HIGH_RISK_TECHNIQUES
+                for t in _tech_rows[i])
+                and any(t in HIGH_RISK_TECHNIQUES
+                        for t in _tech_rows[i - 1])):
+            problems.append("high_risk_technique_repeat2")
+            break
+    _ke_systems = [KILL_EFFECT_SYSTEMS.get(
+        r.get("kill_effect")) for r in rows]
+    _ke_systems = [v for v in _ke_systems if v and v != "none"]
+    if _ke_systems:
+        _light_ratio = (_ke_systems.count("light")
+                        / len(_ke_systems))
+        if (_light_ratio > 0.5
+                and len(set(_ke_systems)) < 3):
+            problems.append(
+                f"kill_effect_light_heavy({_light_ratio:.2f})")
     return problems
 
 
@@ -784,7 +930,7 @@ def _build_prompt(shot_plan):
         '      "skillshot_timing": "pre_kill|kill|post_kill",',
         '      "cinema_bar_fraction": 0.06,',
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
-        '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
+        '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
         '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '      "camera_mode": "preset|free",',
         '      "camera_keyframes": [{"beat_offset": 0, "yaw": 0, "pitch": 48, "dist": 2100, "easing": "smoothstep"}],',
@@ -1710,7 +1856,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "flash_brightness": 0.15,',
         '      "cinema_bar_fraction": 0.06,',
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
-        '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
+        '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
         '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '      "camera_mode": "preset|free",',
         '      "camera_keyframes": [{"beat_offset": 0, "yaw": 0, "pitch": 48, "dist": 2100, "easing": "smoothstep"}],',
@@ -2224,7 +2370,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "flash_brightness": 0.15,',
         '  "cinema_bar_fraction": 0.06,',
         '  "viewpoint_sequence": ["wide_establish", "push_in"],',
-        '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|none",',
+        '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
         '  "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '  "camera_mode": "preset|free",',
         '  "camera_keyframes": [{"beat_offset": 0, "yaw": 0,'
@@ -2620,6 +2766,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "pitch_band": row.get("pitch_band"),
                 "height_transition": row.get(
                     "height_transition"),
+                # fix119: system diversity gate needs these
+                "techniques": row.get("techniques"),
                 "viewpoint_sequence_full": row.get(
                     "viewpoint_sequence"),
             })

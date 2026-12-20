@@ -622,22 +622,94 @@ def two_shot_distance(separation, preset_dist):
                min(2300.0, max(1400.0, required)))
 
 MIN_CAMERA_HEIGHT = 700.0  # fix118 units above focus
+# fix119: absolute-Y floor.  Ground is ~0 in LoL world units
+# (Aimin: ground 0 -> camera 1-2 above it); +250 keeps the
+# camera itself out of terrain even when the focus sits low.
+GROUND_Y = 0.0
+MIN_CAMERA_ABS_Y = GROUND_Y + 250.0
+PITCH_FLOOR_DEG = 25.0
 
-def _clamp_min_height(horiz, dy):
-    """fix118 ground-burial safety clamp (Aimin: keep the low
-    camera, guarantee only the minimum height).  Height is the
-    real dy=dist*sin(pitch), not pitch alone (montage_14
-    shot-003 dist1125/pitch34 -> dy629 grazed terrain;
-    shot-006 pitch35/dist1400 -> dy803 still showed horizon).
-    Extend along the AI-chosen ray first so the low angle is
-    preserved; only if the distance cap binds, raise dy."""
+def _clamp_min_height(horiz, dy, pitch_deg=None):
+    """fix118/119 ground safety clamp (Aimin: keep the low
+    camera, guarantee only the minimum height; looking up
+    from below, move CLOSER instead of extending distance).
+    Height is the real dy=dist*sin(pitch).  Low pitch (<32deg,
+    looking-up structure): keep the AI distance and raise dy
+    to the floor, which shortens horiz (camera moves closer
+    and pitch rises) -- extending distance at low pitch only
+    drives the camera into foreground terrain (montage_15).
+    Higher pitch: extend along the AI ray first."""
     if dy >= MIN_CAMERA_HEIGHT:
         return horiz, dy, False
+    dist = math.hypot(horiz, dy)
+    if pitch_deg is not None and pitch_deg < 32.0 \
+            and dist > MIN_CAMERA_HEIGHT:
+        return (math.sqrt(dist * dist
+                          - MIN_CAMERA_HEIGHT ** 2),
+                MIN_CAMERA_HEIGHT, True)
     scale = MIN_CAMERA_HEIGHT / max(1.0, dy)
-    dist = math.hypot(horiz, dy) * scale
-    if dist <= 2600.0:
+    if dist * scale <= 2600.0:
         return horiz * scale, MIN_CAMERA_HEIGHT, True
     return horiz, MIN_CAMERA_HEIGHT, True
+
+def _lpf_zero_phase(values, dt, cutoff_hz=6.0):
+    """fix119: forward-backward one-pole LPF (5-8Hz band).
+
+    Dense keys stay dense (Aimin); only the high-frequency
+    component that linear game-side blending turns into
+    velocity steps / flicker is removed.  Zero phase: no lag,
+    endpoints preserved by the two passes."""
+    pts = [tuple(v) for v in values]
+    if len(pts) < 5 or dt <= 0:
+        return pts
+    alpha = 1.0 - math.exp(-2.0 * math.pi * cutoff_hz * dt)
+    def _pass(seq):
+        out = [seq[0]]
+        for v in seq[1:]:
+            prev = out[-1]
+            out.append(tuple(
+                prev[a] + alpha * (v[a] - prev[a])
+                for a in range(len(v))))
+        return out
+    out = pts
+    for _ in range(2):  # two zero-phase passes, still 6Hz
+        out = list(reversed(_pass(list(reversed(_pass(out))))))
+    return out
+
+# fix119 kinematics safety caps (janetto measured orbit
+# median 2.1deg/s, cap 2.5deg/s).  Execution-layer physical
+# limits only; the AI still chooses direction/framing.
+YAW_RATE_MAX = 2.5       # deg/s
+PITCH_RATE_MAX = 2.5     # deg/s
+ANGULAR_ACCEL_MAX = 20.0  # deg/s^2
+
+def _limit_kinematics(rot_vals, times):
+    """Clamp yaw/pitch velocity+acceleration of dense keys.
+
+    montage_15 shot-004 (no pulse effects) carried 28/50
+    flicker jumps and shot-002 the largest frame diff:
+    camera angular velocity steps, not pulse, dominate.
+    Values are never rounded (quantisation steps flicker)."""
+    if len(rot_vals) < 2:
+        return list(rot_vals), 0
+    out = [tuple(rot_vals[0])]
+    vel = [0.0, 0.0]
+    clamped = 0
+    for i in range(1, len(rot_vals)):
+        dt = max(1e-4, times[i] - times[i - 1])
+        row = list(rot_vals[i])
+        for a, rate_max in ((0, YAW_RATE_MAX),
+                            (1, PITCH_RATE_MAX)):
+            want = (row[a] - out[-1][a]) / dt
+            dv = ANGULAR_ACCEL_MAX * dt
+            v = max(vel[a] - dv, min(vel[a] + dv, want))
+            v = max(-rate_max, min(rate_max, v))
+            if abs(v - want) > 1e-9:
+                clamped += 1
+            vel[a] = v
+            row[a] = out[-1][a] + v * dt
+        out.append(tuple(row))
+    return out, clamped
 
 def _smooth_key_values(values, radius=1, passes=2):
     """fix118 zero-phase smoothing of dense (0.05s) key values.
@@ -717,7 +789,8 @@ def build_sequence(shot, target, focus_track=None,
         dist = max(950.0, dist_floor, float(k.get("dist") or 1100.0))
         horiz = dist * math.cos(pitch)
         dy = dist * math.sin(pitch)
-        horiz, dy, _raised = _clamp_min_height(horiz, dy)
+        horiz, dy, _raised = _clamp_min_height(
+            horiz, dy, pitch_deg=math.degrees(pitch))
         if _raised:
             _height_clamps.append(round(dy))
         # offset south of target, rotated by yaw (preset yaw is small orbit)
@@ -742,7 +815,8 @@ def build_sequence(shot, target, focus_track=None,
     for entry, (x, y, z), (_fx, _fy, _fz) in zip(
             pos, _pos_vals, focuses):
         # smoothing must not undo the height guarantee
-        y = max(y, _fy + MIN_CAMERA_HEIGHT)
+        # fix119: absolute-Y floor as well as focus-relative
+        y = max(y, _fy + MIN_CAMERA_HEIGHT, MIN_CAMERA_ABS_Y)
         entry["value"] = {"x": x, "y": y, "z": z}
     _rot_vals = []
     for e in rot:
@@ -756,13 +830,27 @@ def build_sequence(shot, target, focus_track=None,
                 yaw_deg += 360.0
         _rot_vals.append((yaw_deg, v["y"], v["z"]))
     _rot_vals = _smooth_key_values(_rot_vals)
+    # fix119: LPF 6Hz + velocity/acceleration caps on the
+    # dense rotation keys (count unchanged, no rounding).
+    _times = [e["time"] for e in rot]
+    _dt = ((_times[1] - _times[0])
+           if len(_times) > 1 else 0.05)
+    _rot_vals = _lpf_zero_phase(_rot_vals, _dt, 6.0)
+    _rot_vals, _kin_clamped = _limit_kinematics(
+        _rot_vals, _times)
     for entry, (x, y, z) in zip(rot, _rot_vals):
         entry["value"] = {"x": x, "y": max(25.0, min(65.0, y)),
                           "z": z}
     if progress is not None:
+        _abs_ys = [e["value"]["y"] for e in pos]
+        _focus_ys = [f[1] for f in focuses]
         progress(f"  [FILM] {shot.get('shot_id')} keys={len(pos)}"
                  f" height_clamp={len(_height_clamps)}/{len(pos)}"
-                 f" min_height={MIN_CAMERA_HEIGHT:.0f}")
+                 f" min_height={MIN_CAMERA_HEIGHT:.0f}"
+                 f" abs_y_min={min(_abs_ys):.0f}"
+                 f" focus_y={min(_focus_ys):.0f}.."
+                 f"{max(_focus_ys):.0f}"
+                 f" kin_clamp={_kin_clamped}")
     return {"cameraPosition": pos, "cameraRotation": rot, "fieldOfView": fov,
             "playbackSpeed": [{"time": round(start, 6), "value": 1.0, "blend": "linear"},
                               {"time": round(end, 6), "value": 1.0, "blend": "linear"}]}
@@ -955,6 +1043,23 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     except Exception:
         pass
     _http("POST", "/replay/sequence", seq, timeout=5.0)
+    # fix119: easing discovery.  GET /replay/sequence is not
+    # a readable endpoint on the live client (404 measured
+    # 2026-12-20), so no easing field can be verified; keep
+    # proven linear blend + key LPF/kinematics instead of
+    # inventing an unproven schema.  Log once per shot.
+    try:
+        _seq_state = _http("GET", "/replay/sequence",
+                           timeout=2.0)
+        _easing = ("present" if isinstance(_seq_state, dict)
+                   and _seq_state else "unavailable")
+    except Exception:
+        _easing = "unavailable(404)"
+    progress(f"  [SEQUENCE] easing={_easing} blend=linear"
+             " settle=0.4s")
+    # fix119: let the sequence camera settle before the
+    # recording window starts (early jump frames).
+    time.sleep(0.4)
     # Playing, speed 1, NO seek: recording startTime drives window.
     _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
     req = build_recording_request(str(out), start, end)

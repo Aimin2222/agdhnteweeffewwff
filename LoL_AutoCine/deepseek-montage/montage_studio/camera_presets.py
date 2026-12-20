@@ -31,9 +31,13 @@ CAMERA_PRESETS = {
         "offset_end": (0.0, 52.0, 2150.0),
     },
     "low_hero": {
+        # fix119: end pitch 26deg/dist1350 gave dy=592 and
+        # foreground-terrain occlusion in 9/13 montage_15
+        # shots (AI pitch looked fine; preset end was low).
+        # 31deg/1400 -> dy=721, still a low hero angle.
         "description": "ローアングル（低い位置から見上げる）",
         "offset_start": (5.0, 32.0, 1750.0),
-        "offset_end": (8.0, 26.0, 1350.0),
+        "offset_end": (8.0, 31.0, 1400.0),
     },
     "high_crane": {
         "description": "俯瞰（高い位置から見下ろす）",

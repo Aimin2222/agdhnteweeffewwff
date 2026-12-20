@@ -2927,7 +2927,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     _ke = shot.get("ai_kill_effect")
     if cfg.get("ai_required") and _ke not in (
             "flash", "ca_pulse", "bloom_burst", "zoom_punch",
-            "none"):
+            "lens_barrel", "lens_pincushion", "edge_pop",
+            "monochrome_flash", "color_invert",
+            "light_streak", "afterimage", "radial_blur",
+            "perspective_tilt", "rotate_tilt", "none"):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_kill_effectが無い/不正な"
             "ため描画しません（演出判断はAI必須）")
@@ -2966,6 +2969,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             _sat_expr += (
                 "+0.03*" + _pulse_env_expr(
                     "t", -_bph2, _bper2))
+        if _ke == "monochrome_flash":
+            # fix119: >=100ms gaussian envelope (no on/off step)
+            _sat_expr = (f"({_sat_expr})*(1-0.92*exp(-pow("
+                         f"(t-{kill_rel:.3f})/0.11,2)))")
         if _ss_pulse and _ss_pulse[1] > 0:
             # fix114: AI skillshot emphasis as a smooth
             # saturation pulse at the AI-chosen moment.
@@ -2990,6 +2997,34 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append(
             f"rgbashift=rh={ca_val}:bh=-{ca_val}:"
             f"enable='lt(abs(t-{kill_rel:.3f}),{ca_width:.2f})'")
+    # fix119 kill effects beyond the bright family.  All are
+    # kill-window gated; invert/mono use >=100ms envelopes.
+    _kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.25)'"
+    if _ke == "lens_barrel":
+        filters.append(
+            f"lenscorrection=cx=0.5:cy=0.5:k1=-0.18:k2=-0.18:"
+            f"i=bilinear:{_kw}")
+    elif _ke == "lens_pincushion":
+        filters.append(
+            f"lenscorrection=cx=0.5:cy=0.5:k1=0.18:k2=0.18:"
+            f"i=bilinear:{_kw}")
+    elif _ke == "edge_pop":
+        filters.append(
+            "unsharp=luma_msize_x=5:luma_msize_y=5:"
+            f"luma_amount=1.6:{_kw}")
+    elif _ke == "afterimage":
+        filters.append(
+            f"tmix=frames=3:weights='1 2 1':"
+            f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'")
+    elif _ke == "radial_blur":
+        filters.append(f"gblur=sigma=4:{_kw}")
+    elif _ke == "perspective_tilt":
+        filters.append(
+            "perspective=x0=0:y0=0:x1=W:y1=H*0.06:"
+            f"x2=0:y2=H:x3=W:y3=H*0.94:{_kw}")
+    elif _ke == "rotate_tilt":
+        filters.append(
+            f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
@@ -3004,8 +3039,22 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         cfg.get("bloom_enabled", True)
         and ((_safe_float(shot.get("ai_bloom_opacity")) is not None
               and float(shot["ai_bloom_opacity"]) > 0)
+             or _ke == "light_streak"
              or (is_skill and not cfg.get("ai_required"))))
-    if per_shot_bloom:
+    if _ke == "color_invert":
+        # fix119: negate overlay with 120ms alpha fades
+        # (>=100ms envelope; a hard negate step flickers).
+        _pre = ",".join(filters)
+        _st = max(0.0, kill_rel - 0.12)
+        vf = (
+            f"{_pre},format=gbrp,split[isrc][ibase];"
+            "[isrc]negate,format=yuva420p,"
+            f"fade=t=in:st={_st:.3f}:d=0.12:alpha=1,"
+            f"fade=t=out:st={kill_rel + 0.02:.3f}:d=0.12:"
+            "alpha=1[inv];"
+            "[ibase][inv]overlay=format=auto,"
+            "format=yuv420p")
+    elif per_shot_bloom:
         opacity = _clamp(
             shot.get("ai_bloom_opacity"), 0.0, 0.40,
             cfg.get("bloom_opacity", 0.26))
@@ -3904,6 +3953,36 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"{'h264_nvenc CQ12 p4' if _gs['nvenc'] else 'libx264 crf12'}, "
              "decode=NVDEC(cuda) if gpu, CPU filters remain: "
              "zoompan/lut3d/xfade/tmix/eq (no CUDA equivalent)")
+    # fix119 raw-source flicker split: if filmed material
+    # already jumps, camera keys/game blending dominate;
+    # if clean, post-process does.  Parallel, diagnostic only.
+    try:
+        _raw_srcs = []
+        for _sh in shots:
+            _src = _sh.get("render_source") or source_video
+            if _src and str(_src) not in _raw_srcs \
+                    and Path(str(_src)).exists():
+                _raw_srcs.append(str(_src))
+        if _raw_srcs:
+            with ThreadPoolExecutor(max_workers=4) as _ex:
+                _raw = list(_ex.map(measure_flicker,
+                                    _raw_srcs))
+            for _src, _m in zip(_raw_srcs, _raw):
+                progress(
+                    f"  [RAW-FLICKER] {Path(_src).name} "
+                    f"p95={_m.get('luma_jump_p95')} "
+                    f"max={_m.get('luma_jump_max')} "
+                    f"ssim_min={_m.get('ssim_min')} "
+                    f"frames={_m.get('frames')}")
+            shot_plan["raw_flicker"] = _raw
+    except Exception as _exc:
+        progress(f"  [RAW-FLICKER] failed: {_exc}")
+    progress("  [GPU-PATH] decode=NVDEC(-hwaccel cuda) "
+             "shot_filters=CPU(zoompan/lut3d/eq/tmix) "
+             "xfade=scale_cuda+hwdownload x1/input "
+             "encode=NVENC bloom=half-res per-shot "
+             "(global separation would drop per-shot AI "
+             "bloom_opacity, not adopted)")
     try:
         shot_plan["lut_audit"] = audit_luts(cfg, progress)
     except Exception as exc:
@@ -5685,6 +5764,34 @@ def _build_shot_filters(shot, cfg, kill_rel, fps):
             f"contrast="
             f"{shot.get('ai_contrast', cfg.get('skillshot_contrast', 1.08))}")
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
+    # fix119 kill effects beyond the bright family.  All are
+    # kill-window gated; invert/mono use >=100ms envelopes.
+    _kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.25)'"
+    if _ke == "lens_barrel":
+        filters.append(
+            f"lenscorrection=cx=0.5:cy=0.5:k1=-0.18:k2=-0.18:"
+            f"i=bilinear:{_kw}")
+    elif _ke == "lens_pincushion":
+        filters.append(
+            f"lenscorrection=cx=0.5:cy=0.5:k1=0.18:k2=0.18:"
+            f"i=bilinear:{_kw}")
+    elif _ke == "edge_pop":
+        filters.append(
+            "unsharp=luma_msize_x=5:luma_msize_y=5:"
+            f"luma_amount=1.6:{_kw}")
+    elif _ke == "afterimage":
+        filters.append(
+            f"tmix=frames=3:weights='1 2 1':"
+            f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'")
+    elif _ke == "radial_blur":
+        filters.append(f"gblur=sigma=4:{_kw}")
+    elif _ke == "perspective_tilt":
+        filters.append(
+            "perspective=x0=0:y0=0:x1=W:y1=H*0.06:"
+            f"x2=0:y2=H:x3=W:y3=H*0.94:{_kw}")
+    elif _ke == "rotate_tilt":
+        filters.append(
+            f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
