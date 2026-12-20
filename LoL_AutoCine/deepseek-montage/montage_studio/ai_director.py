@@ -804,7 +804,8 @@ def energy_alignment_problems(shots, contexts):
     return problems
 
 
-def kill_order_reason_problems(result, n_shots):
+def kill_order_reason_problems(result, n_shots,
+                               strict_kill_index=True):
     """fix125: every kill in kill_order needs an AI-stated role
     (intro/build/drop/climax/outro) and reason, aligned with
     kill_order.  First=intro, last=outro, >=4 kills need a
@@ -831,11 +832,18 @@ def kill_order_reason_problems(result, n_shots):
         if not (isinstance(reason, str)
                 and len(reason.strip()) >= 2):
             problems.append(f"kill_order_reasons[{i}].reason")
+        # fix126: kill_index is a redundant copy of kill_order[i];
+        # a mismatch is normalized from kill_order on output, so
+        # the master gate (strict_kill_index=False) must not
+        # reject an otherwise valid AI plan over it
+        # (montage_22 died on this alone).  Role+reason aligned
+        # by position remain AI-required.
         ki = row.get("kill_index")
-        if ki is not None and i < len(order) and (
-                isinstance(ki, bool)
-                or not isinstance(ki, (int, float))
-                or int(ki) != int(order[i])):
+        if strict_kill_index and ki is not None \
+                and i < len(order) and (
+                    isinstance(ki, bool)
+                    or not isinstance(ki, (int, float))
+                    or int(ki) != int(order[i])):
             problems.append(
                 f"kill_order_reasons[{i}].kill_index")
     if n_shots >= 2 and roles and roles[0] in VALID_KILL_ROLES \
@@ -1140,7 +1148,8 @@ def missing_master_fields(result, n_shots):
     # structure to state, so it is exempt here (the strict
     # checker kill_order_reason_problems still validates it).
     if n_shots >= 2:
-        missing += kill_order_reason_problems(result, n_shots)
+        missing += kill_order_reason_problems(
+            result, n_shots, strict_kill_index=False)
     # fix116: AI allocates the total capture-pass budget first.
     _budget = result.get("total_pass_budget")
     if not (_is_number(_budget)
@@ -2212,7 +2221,10 @@ def build_master_prompt(analysis, kills, cfg):
         "- music_interpretationのclimax_time/drop_timeとreasonに"
         "書く時刻は、選んだ区間（music_start〜music_start+"
         "music_duration）の中に収めること。区間外の盛り上がりを"
-        "理由に書かない（区間と理由のずれ禁止）",
+        "理由に書かない（区間と理由のずれ禁止）。"
+        "climax_timeは曲全体の山ではなく区間の中の山で、"
+        "music_start <= climax_time <= music_start+music_duration"
+        "を必ず満たすこと",
         "- 音ハメ: カットとキル瞬間をダウンビート/ビートに置く"
         "かショットごとに決める。ただし1戦闘ワンカットが核で、"
         "戦闘をビートごとに細切れにしないこと",
@@ -2480,6 +2492,16 @@ def build_global_prompt(analysis, kills, cfg):
         "必ず書くこと。最初はintro、最後はoutro、4件以上なら"
         "climaxを1件以上置くこと。理由なし・roleなしは訂正再質問"
         "の後、作成停止になる",
+        f"- kill_order_reasonsの形（{n}件の例）: "
+        '[{"kill_index": kill_order[0]と同じ番号, "role": "intro",'
+        ' "reason": "理由"}, {"kill_index": kill_order[1]と同じ番号,'
+        ' "role": "build", "reason": "理由"}, ... '
+        '{"kill_index": kill_orderの最後と同じ番号,'
+        ' "role": "outro", "reason": "理由"}]。'
+        "途中の1件以上をclimaxにすること（4件なら"
+        "intro/build/climax/outro等）。kill_indexは"
+        "kill_orderの同じ位置の番号をそのまま写すこと"
+        "（0,1,2...と振り直さない）",
         f"- 音楽全長{total:.1f}秒、BPM"
         f"{_finite(analysis.get('bpm'), 120.0):.0f}。"
         f"使う区間は{lo:.0f}〜{hi:.0f}秒で決めること",
@@ -2504,6 +2526,12 @@ def build_global_prompt(analysis, kills, cfg):
         "- music_interpretationのclimax_time/drop_timeは選んだ"
         "区間の中に収めること。盛り上がりに一番強いキルが来るよう"
         "区間開始とキル順を組むこと。数値プレースホルダのコピー禁止",
+        "- climax_timeは曲全体の山ではなく、選んだ区間の中の山。"
+        "必ず music_start <= climax_time <= "
+        "music_start+music_duration を満たすこと（drop_timeも同じ）。"
+        "曲全体の山（energy_peaks_at/climax_candidate_at）を"
+        "使うなら、その時刻を含むようmusic_start/music_durationを"
+        "選ぶこと。区間外のclimax_timeは訂正再質問になる",
         "",
         "# キル候補（番号で全件並べる）",
     ]
@@ -2901,6 +2929,49 @@ def _unload_ollama(model, url):
         pass
 
 
+def _global_correction_hint(result, n):
+    """fix126: concrete, copyable correction for the global plan.
+
+    montage_22 failed 3 retries on kill_order_reasons structure
+    and a climax_time outside the chosen segment: abstract
+    instructions were not enough for the local model.  Hand back
+    the AI's own previous kill_order as a skeleton (kill_index
+    prefilled by position, role slots labelled) and the numeric
+    segment bounds its climax/drop must fall inside.  Roles,
+    reasons and the exact times stay the AI's decision."""
+    result = result if isinstance(result, dict) else {}
+    order = [int(i) for i in (result.get("kill_order") or [])
+             if isinstance(i, (int, float))
+             and not isinstance(i, bool)]
+    if len(order) != n:
+        order = list(range(n))
+    slots = []
+    for i, ki in enumerate(order):
+        if i == 0:
+            role = "intro"
+        elif i == n - 1:
+            role = "outro"
+        else:
+            role = "build|drop|climaxのどれか"
+        slots.append(
+            f'{{"kill_index": {ki}, "role": "{role}", '
+            f'"reason": "理由を書く"}}')
+    hint = ("\nkill_order_reasonsは次の骨格のrole/reasonを"
+            "埋めて返すこと（kill_indexはこのまま、"
+            "途中の1件以上はclimax）: ["
+            + ", ".join(slots) + "]。")
+    start = result.get("music_start")
+    dur = result.get("music_duration")
+    if _is_number(start) and _is_number(dur) and dur > 0:
+        hint += (f"前回の区間は{start:.1f}〜{start + dur:.1f}秒。"
+                 "climax_timeとdrop_timeはこの区間の中の時刻に"
+                 "すること。区間を変えるなら、新しい区間の中に"
+                 "climax_time/drop_timeが入るよう両方を"
+                 "合わせて決めること（曲全体の山の時刻を"
+                 "区間外のまま書かない）。")
+    return hint
+
+
 def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     """Ask the AI to direct everything (fix112 split inference).
 
@@ -2958,7 +3029,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                  f"(all {n} kills, music segment, edit plan)...")
         result = None
         problems = []
-        for attempt in range(3):
+        for attempt in range(5):
             ask_prompt = prompt
             if attempt:
                 ask_prompt = prompt + (
@@ -2970,18 +3041,20 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "reasonを全件付け、edit_planも同じ個数・順番で返し、"
                     "shot_duration_seconds合計がmusic_durationの"
                     "90〜102%に収まるよう区間長と配分を一致させて"
-                    "ください。JSONのみ。")
+                    "ください。JSONのみ。"
+                    + _global_correction_hint(result, n))
             try:
                 _t0 = time.monotonic()
                 result = _ask_ollama(
                     ask_prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
-                    num_predict=2200, keep_alive="5m")
+                    num_predict=2200, keep_alive="5m",
+                    temperature=0.85 if attempt >= 2 else None)
                 progress(
                     f"  [AI-PROMPT] phase=global attempt={attempt} "
                     f"chars={prompt_stats(ask_prompt)['chars']} "
                     f"elapsed_s={time.monotonic() - _t0:.1f}")
             except Exception as exc:
-                if attempt == 2:
+                if attempt == 4:
                     raise
                 progress(f"  [AI-MASTER] global失敗 "
                          f"({type(exc).__name__}: {exc})、リトライ")
@@ -3035,7 +3108,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 break
             progress("  [AI-MASTER] global plan rejected: "
                      + "; ".join(problems[:6])
-                     + (", correction retry" if attempt < 2 else ""))
+                     + (", correction retry" if attempt < 4 else ""))
         if problems:
             progress("  [AI-MASTER] global plan still invalid "
                      f"after retries{_fallback_note}")
