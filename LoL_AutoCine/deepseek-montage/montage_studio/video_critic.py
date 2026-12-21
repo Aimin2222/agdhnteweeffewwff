@@ -178,7 +178,7 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
 
 def _ask_vlm(prompt, image_paths, model, url, timeout,
              progress=print, keep_alive=0, schema=None,
-             num_ctx=None, num_predict=None):
+             num_ctx=None, num_predict=None, temperature=None):
     """fix94: HTTP400 multi-attempt fallback (DeepSeek web) + error
     body logging.  Attempts: format+think, format, think, plain.
 
@@ -189,6 +189,9 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
     fix128: schema/num_ctx/num_predict は任意指定。既定は従来の
     評価スキーマ・4096/600 のまま (既存呼び出し不変)。再選出など
     別形式の回答が要る呼び出しだけが上書きする。
+
+    fix130: temperature も任意指定。既定は従来の0.2 (評価呼び出し
+    不変)。再選出だけが0.6を渡し、空配列の再発を避ける。
     """
     images = [_encode_image(p) for p in image_paths]
     low = str(model).lower()
@@ -206,9 +209,14 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
                           "content": "<think>\n\n</think>\n\n"}]
     _ctx = int(num_ctx) if num_ctx else 4096
     _predict = int(num_predict) if num_predict else 600
+    try:
+        _temp = 0.2 if temperature is None else max(
+            0.0, min(2.0, float(temperature)))
+    except (TypeError, ValueError):
+        _temp = 0.2
     base = {"model": model, "stream": False, "keep_alive": keep_alive,
             "messages": _msgs,
-            "options": {"temperature": 0.2, "num_ctx": _ctx,
+            "options": {"temperature": _temp, "num_ctx": _ctx,
                         "num_predict": _predict}}
     if not (isinstance(schema, dict) and schema):
         schema = {
@@ -217,11 +225,16 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
                 "vividness": {"type": "integer"},
                 "color_harmony": {"type": "integer"},
                 "motion_energy": {"type": "integer"},
+                # fix130 readability: can the character /
+                # fight actually be read (occupancy, sharp
+                # centre), separate from vividness.
+                "readability": {"type": "integer"},
                 "adjustments": {"type": "array",
                                 "items": {"type": "string"}},
                 "reason": {"type": "string"}},
             "required": ["vividness", "color_harmony",
-                         "motion_energy", "adjustments", "reason"]}
+                         "motion_energy", "readability",
+                         "adjustments", "reason"]}
     attempts = []
     if think_ok:
         attempts.append({**base, "format": schema, "think": False})
@@ -229,7 +242,7 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
         # prefill を受け付けない環境向け最終fallback: thinking
         # 分の predict を確保する (遅いが空応答にはならない)。
         _slow = {**base, "messages": _msgs[:1],
-                 "options": {"temperature": 0.2,
+                 "options": {"temperature": _temp,
                              "num_ctx": max(8192, _ctx),
                              "num_predict": max(3200, _predict)}}
         attempts.append({**_slow, "format": schema,
@@ -401,6 +414,23 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             prompt = build_critic_prompt(
                 shot, labels, n_refs=len(scaled_refs),
                 compact=True)
+            # fix130 readability axis (janetto: character
+            # stays sharp/readable even at the climax; a
+            # full-frame blur that hides the kill scores low
+            # here even when vividness is high).
+            _occ = shot.get("ai_subject_occupancy_target_pct")
+            prompt += (
+                "\nAlso score readability 1-5 separately from "
+                "vividness: is the protagonist/victim large "
+                "enough and sharp enough to read the fight "
+                "(subject occupancy, centre sharpness, victim "
+                "visible dying)? 1=character lost/blurred "
+                "beyond reading, 3=readable but small/soft, "
+                "5=clearly readable at the kill moment. "
+                f"Target occupancy for this shot: {_occ}% of "
+                "frame height. Return readability in the JSON "
+                "alongside vividness/color_harmony/"
+                "motion_energy.")
             result = _ask_vlm(
                 prompt, all_paths,
                 cfg.get("vlm_model", VLM_MODEL),
@@ -680,9 +710,20 @@ def _normalise_evaluation(result):
     vivid = _score("vividness")
     color = _score("color_harmony")
     motion = _score("motion_energy")
+    # fix130 readability: old responses without it stay
+    # valid (None, not unrated, average unchanged); when
+    # present it is its own axis with a low flag, because
+    # boosting bloom/saturation for low readability would
+    # make the character even less readable.
+    readability = _score("readability")
     if vivid is None or color is None or motion is None:
         return {"vividness": vivid, "color_harmony": color,
-                "motion_energy": motion, "score_average": None,
+                "motion_energy": motion,
+                "readability": readability,
+                "readability_low": bool(
+                    readability is not None
+                    and readability <= 2),
+                "score_average": None,
                 "low_score": False, "adjustments": [],
                 "unrated": True,
                 "reason": str(result.get("reason", ""))[:200]}
@@ -690,7 +731,11 @@ def _normalise_evaluation(result):
     adj = [a for a in (result.get("adjustments") or [])
            if a in _VALID_ADJUSTMENTS]
     return {"vividness": vivid, "color_harmony": color,
-            "motion_energy": motion, "score_average": avg,
+            "motion_energy": motion,
+            "readability": readability,
+            "readability_low": bool(
+                readability is not None and readability <= 2),
+            "score_average": avg,
             "low_score": avg <= 3.0, "adjustments": adj,
             "reason": str(result.get("reason", ""))[:200]}
 
@@ -704,7 +749,20 @@ def apply_critic_feedback(shot_plan, evaluations, cfg, progress=print):
             ev.update(norm)
         if not norm["low_score"]:
             if isinstance(ev, dict):
-                ev["decision"] = "score_ok"
+                # fix130: low readability alone never triggers
+                # the vividness boost (more bloom/saturation
+                # hides the character further); it is recorded
+                # for the reselect/log path instead.
+                ev["decision"] = (
+                    "readability_low"
+                    if norm.get("readability_low")
+                    else "score_ok")
+                if norm.get("readability_low"):
+                    progress(
+                        f"  [CRITIC] {sid} readability="
+                        f"{norm.get('readability')}/5 low "
+                        "(no vividness boost; character "
+                        "readability is the problem)")
             continue
         # fix110: no program-invented adjustments.  If the critic
         # AI named none, nothing is boosted.
@@ -956,17 +1014,47 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
 # shot does not already use.  The program never invents, drops, or
 # substitutes ids: an invalid answer is rejected whole and the
 # original shot is kept (completion-first; the video is never
-# discarded over a reselect failure).  Validated ids are appended
-# to ai_techniques -- director choices are never removed.
-RESELECT_MAX_ADDED = 3
+# discarded over a reselect failure).
+#
+# fix130 (montage_26: reselect 0/12, every answer empty): the old
+# schema had no minItems so [] was legal, there was no correction
+# re-ask, the raw answer was never logged, and the critic could
+# only add -- never remove e.g. fx_radial_blur.  Now: techniques
+# is minItems=1/maxItems=2, removed_techniques (max 2, must be on
+# the shot) lets the AI swap techniques out, an empty/invalid
+# answer gets exactly one correction re-ask naming the problem
+# with 8-12 described candidates from different systems (the AI
+# still chooses; the program never picks), every raw answer is
+# logged, and the reselect call runs hotter (0.6) than evaluation
+# (0.2, unchanged).  Failure after the re-ask keeps the original
+# shot; only a successfully changed shot re-renders (existing
+# whole-shot hash reuse untouched); the evaluated=0 gate is
+# unchanged.  Old responses without removed_techniques still parse.
+RESELECT_MAX_ADDED = 2
+RESELECT_MAX_REMOVED = 2
+RESELECT_TEMPERATURE = 0.6
 _RESELECT_SCHEMA = {
     "type": "object",
     "properties": {
         "techniques": {"type": "array",
                        "items": {"type": "string"},
+                       "minItems": 1,
                        "maxItems": RESELECT_MAX_ADDED},
+        "removed_techniques": {
+            "type": "array",
+            "items": {"type": "string"},
+            "maxItems": RESELECT_MAX_REMOVED},
         "reason": {"type": "string"}},
     "required": ["techniques", "reason"]}
+
+# Systems whose pixels can still change on re-render come first
+# when offering candidates; camera/transition/audio are last
+# (the shot is already filmed).  Unknown systems (e.g. a future
+# "shake"/"fx" family) sort after these, alphabetically.
+_CANDIDATE_SYSTEM_PRIORITY = (
+    "light", "temporal", "spatial", "lens", "masking",
+    "character_follow", "skill_emphasis", "color", "shake", "fx",
+    "camera", "transition", "audio")
 
 
 def _critic_change_snapshot(shot):
@@ -985,31 +1073,151 @@ def _technique_catalog():
 
     Local import: ai_director is heavy and concurrently edited;
     importing inside the function avoids any circular-import risk
-    at module load and always reads the current catalog.
+    at module load and always reads the current catalog.  fix130:
+    getattr throughout, so a catalog that only exposes some of
+    TECHNIQUE_SYSTEMS / TECHNIQUE_CONFLICTS / VALID_TECHNIQUES
+    still works.  Ids the director lists as valid but has not
+    classified into a system get a coarse prefix system
+    (shake_*/col_*/fx_*) so they stay selectable and the
+    different-system rule still applies to them; classified ids
+    are never overridden.
     """
-    from .ai_director import TECHNIQUE_CONFLICTS, TECHNIQUE_SYSTEMS
+    from . import ai_director as _ad
     systems = {}
-    for tid, system in (TECHNIQUE_SYSTEMS or {}).items():
-        # Tolerate a richer catalog value shape without depending
-        # on any new ai_director helper.
-        if isinstance(system, dict):
-            system = system.get("system")
-        elif isinstance(system, (list, tuple)) and system:
-            system = system[0]
-        if isinstance(tid, str) and isinstance(system, str) \
-                and system:
-            systems[tid] = system
+    raw_systems = getattr(_ad, "TECHNIQUE_SYSTEMS", None) or {}
+    if isinstance(raw_systems, dict):
+        for tid, system in raw_systems.items():
+            # Tolerate a richer catalog value shape without
+            # depending on any new ai_director helper.
+            if isinstance(system, dict):
+                system = system.get("system")
+            elif isinstance(system, (list, tuple)) and system:
+                system = system[0]
+            if isinstance(tid, str) and isinstance(system, str) \
+                    and system:
+                systems[tid] = system
+    for tid in getattr(_ad, "VALID_TECHNIQUES", None) or ():
+        if not isinstance(tid, str) or tid in systems:
+            continue
+        for prefix, system in (("shake_", "shake"),
+                               ("col_", "color"),
+                               ("fx_", "fx")):
+            if tid.startswith(prefix):
+                systems[tid] = system
+                break
+    raw_conflicts = getattr(_ad, "TECHNIQUE_CONFLICTS", None) or ()
     conflicts = tuple(
         (str(pair[0]), str(pair[1]))
-        for pair in (TECHNIQUE_CONFLICTS or ())
+        for pair in raw_conflicts
         if isinstance(pair, (list, tuple)) and len(pair) >= 2
         and pair[0] and pair[1])
     return systems, conflicts
 
 
-def build_reselect_prompt(shot, evaluation, systems_map, conflicts):
+def _technique_descriptions():
+    """id -> 1-line Japanese description from ai_director.
+
+    fix130 shared contract: TECHNIQUE_DESCRIPTIONS.  Missing dict
+    or missing ids are fine -- callers fall back per id.
+    """
+    try:
+        from . import ai_director as _ad
+        raw = getattr(_ad, "TECHNIQUE_DESCRIPTIONS", None) or {}
+    except Exception:
+        return {}
+    descriptions = {}
+    if isinstance(raw, dict):
+        for tid, desc in raw.items():
+            if isinstance(tid, str) and isinstance(desc, str) \
+                    and desc.strip():
+                descriptions[tid] = \
+                    desc.strip().splitlines()[0][:120]
+    return descriptions
+
+
+def _description_for(tid, systems_map, descriptions):
+    desc = (descriptions or {}).get(tid)
+    if isinstance(desc, str) and desc.strip():
+        return desc.strip()
+    return f"{systems_map.get(tid, '不明')}系統の技法"
+
+
+def build_reselect_candidates(current_ids, systems_map, conflicts,
+                              descriptions=None, limit=12):
+    """8-12 candidate ids the AI may choose from (fix130).
+
+    Presentation only: the program narrows the menu, the AI
+    picks.  Candidates exclude the shot's current ids, every
+    system the shot already uses, ids conflicting with a current
+    id, and conflict pairs among the candidates themselves.
+    Round-robin across systems (re-render-effective systems
+    first) so the menu spans systems instead of one family's
+    first dozen ids.  Deterministic.  Returns a list of
+    {"id", "system", "description"} dicts; fewer than 8 only
+    when the catalog itself has fewer eligible ids.
+    """
+    if descriptions is None:
+        descriptions = _technique_descriptions()
+    current = [t for t in (current_ids or [])
+               if isinstance(t, str)]
+    current_set = set(current)
+    current_systems = {systems_map[t] for t in current
+                       if t in systems_map}
+    conflict_with_current = set()
+    for a, b in conflicts or ():
+        if a in current_set:
+            conflict_with_current.add(b)
+        if b in current_set:
+            conflict_with_current.add(a)
+    by_system = {}
+    for tid, system in (systems_map or {}).items():
+        if tid in current_set or system in current_systems \
+                or tid in conflict_with_current:
+            continue
+        by_system.setdefault(system, []).append(tid)
+    for ids in by_system.values():
+        ids.sort()
+    order = [s for s in _CANDIDATE_SYSTEM_PRIORITY
+             if s in by_system]
+    order += sorted(s for s in by_system
+                    if s not in _CANDIDATE_SYSTEM_PRIORITY)
+    selected, selected_ids = [], set()
+    depth = max((len(v) for v in by_system.values()), default=0)
+    for idx in range(depth):
+        for system in order:
+            if len(selected) >= limit:
+                return selected
+            ids = by_system[system]
+            if idx >= len(ids):
+                continue
+            tid = ids[idx]
+            if any((tid == a and b in selected_ids)
+                   or (tid == b and a in selected_ids)
+                   for a, b in conflicts or ()):
+                continue
+            selected.append({
+                "id": tid, "system": system,
+                "description": _description_for(
+                    tid, systems_map, descriptions)})
+            selected_ids.add(tid)
+    return selected
+
+
+def _candidate_lines(candidates):
+    return "\n".join(
+        f"- {c['id']} ({c['system']}): {c['description']}"
+        for c in candidates) or "- (候補なし)"
+
+
+def build_reselect_prompt(shot, evaluation, systems_map, conflicts,
+                          descriptions=None, candidates=None):
+    if descriptions is None:
+        descriptions = _technique_descriptions()
     current = [t for t in (shot.get("ai_techniques") or [])
                if isinstance(t, str)]
+    if candidates is None:
+        candidates = build_reselect_candidates(
+            current, systems_map, conflicts, descriptions)
     current_systems = sorted(
         {systems_map[t] for t in current if t in systems_map})
     by_system = {}
@@ -1036,6 +1244,7 @@ def build_reselect_prompt(shot, evaluation, systems_map, conflicts):
         f"評価: vividness={ev.get('vividness')}/5 "
         f"color_harmony={ev.get('color_harmony')}/5 "
         f"motion_energy={ev.get('motion_energy')}/5 "
+        f"readability={ev.get('readability')}/5 "
         f"理由={ev.get('reason', '')}\n"
         f"shot tier={shot.get('ai_tier')} "
         f"skillshot={bool(shot.get('skillshot'))} "
@@ -1043,83 +1252,243 @@ def build_reselect_prompt(shot, evaluation, systems_map, conflicts):
         f"現在のtechniques: {current_desc}\n"
         f"現在の系統: {', '.join(current_systems) or 'なし'}\n"
         "ルール:\n"
-        "- vividnessを上げるため、追加するtechnique idを1-2個"
-        "選んでください（最大3個）。既存のidは消さず、追加だけです。\n"
+        "- techniquesは必ず1-2個返せ、空配列不可。vividnessを"
+        "上げるため、追加するtechnique idを1個か2個選んでください。"
+        "「追加なし」は認められません。\n"
         "- 追加するidは全て、現在の系統とは違う系統から選んで"
-        "ください。現在の系統のidは禁止です。\n"
+        "ください。現在の系統のidは禁止です（下で外すidの系統だけ"
+        "は、外した後に使えます）。\n"
+        "- 現在のtechniquesのうち邪魔なもの（例: fx_radial_blurで"
+        "ぼやける等）は removed_techniques に最大2個まで入れて"
+        "外せます。外せるのは現在このショットに付いているidだけ"
+        "です。外さない場合は空配列か省略で構いません。追加は"
+        "外す場合でも必ず1-2個必要です。\n"
         "- カタログにあるidだけを使ってください。重複・既存idの"
-        "再指定は禁止です。\n"
-        f"- 競合: {conflict_desc}。既存id・追加id同士とも競合させ"
-        "ないでください。\n"
+        "再指定・外すidと追加idの重複は禁止です。\n"
+        f"- 競合: {conflict_desc}。残る既存id・追加id同士とも競合"
+        "させないでください。\n"
         "- fx_mosaic_character はキャラクターROI（対象キャラの"
         "範囲）だけに適用されるモザイクで、使用回数の上限は"
         "ありません（使うかどうか・何回使うかはAIの判断）。\n"
         "- このショットは撮影済みで、再描画で画素を変える系統"
         "（light/temporal/spatial/lens/masking/character_follow/"
-        "skill_emphasis/color）を優先してください。camera/"
+        "skill_emphasis/color/shake）を優先してください。camera/"
         "transition/audio系統は撮影後では見た目が変わらない"
         "場合があります。\n"
+        "候補（現在の系統とは違う系統から。ここから選ぶのが"
+        "確実ですが、カタログ内の他idでも構いません）:\n"
+        + _candidate_lines(candidates) + "\n"
         "技術カタログ（系統別）:\n"
         + "\n".join(catalog_lines) + "\n"
         "JSONのみで答えてください: "
         "{\"techniques\": [\"追加するid\", ...], "
+        "\"removed_techniques\": [\"外すid\", ...], "
         "\"reason\": \"日本語で理由\"}")
+
+
+_RESELECT_ERROR_GLOSS = (
+    ("empty_techniques", "techniquesが空配列でした"),
+    ("missing_techniques_key", "techniquesキーがありませんでした"),
+    ("invalid_techniques_type", "techniquesが配列ではありませんでした"),
+    ("too_many_techniques", "techniquesが多すぎました（最大2個）"),
+    ("too_many_removed", "removed_techniquesが多すぎました（最大2個）"),
+    ("remove_not_on_shot",
+     "removed_techniquesに現在付いていないidがありました"),
+    ("removed_and_added", "外すidと追加idが重複していました"),
+    ("duplicate_removed", "removed_techniques内で重複がありました"),
+    ("duplicate_technique", "既存id・追加idの重複がありました"),
+    ("unknown_technique", "カタログにないidがありました"),
+    ("invalid_technique_id", "idとして不正な値がありました"),
+    ("same_system", "現在の系統と同じ系統のidがありました"),
+    ("conflict", "同時使用不可の競合ペアがありました"),
+    ("non_dict_answer", "JSONオブジェクトではありませんでした"),
+)
+
+
+def build_reselect_reask_prompt(shot, evaluation, systems_map,
+                                conflicts, error, raw_answer=None,
+                                descriptions=None, candidates=None):
+    """Correction re-ask after an empty/invalid answer (fix130).
+
+    Names the exact problem, shows the previous raw answer, and
+    presents 8-12 described candidates from different systems
+    than the shot's.  The AI still chooses -- the program only
+    validates the new answer the same way.
+    """
+    if descriptions is None:
+        descriptions = _technique_descriptions()
+    current = [t for t in (shot.get("ai_techniques") or [])
+               if isinstance(t, str)]
+    if candidates is None:
+        candidates = build_reselect_candidates(
+            current, systems_map, conflicts, descriptions)
+    current_systems = sorted(
+        {systems_map[t] for t in current if t in systems_map})
+    current_desc = ", ".join(
+        f"{t}({systems_map.get(t, '不明')})" for t in current) \
+        or "なし"
+    gloss = next(
+        (g for prefix, g in _RESELECT_ERROR_GLOSS
+         if str(error).startswith(prefix)),
+        "回答が検証を通りませんでした")
+    try:
+        raw_desc = json.dumps(
+            raw_answer, ensure_ascii=False)[:300]
+    except (TypeError, ValueError):
+        raw_desc = repr(raw_answer)[:300]
+    ev = evaluation if isinstance(evaluation, dict) else {}
+    return (
+        "さっきの再選出の回答は使えませんでした。直して答え直して"
+        "ください。演出は全部あなた（AI）が決めます。プログラムは"
+        "検証だけして、勝手に技法を選びません。\n"
+        f"問題: {gloss}（{error}）\n"
+        f"前回の回答: {raw_desc}\n"
+        f"評価: vividness={ev.get('vividness')}/5 "
+        f"color_harmony={ev.get('color_harmony')}/5 "
+        f"motion_energy={ev.get('motion_energy')}/5 "
+        f"readability={ev.get('readability')}/5 "
+        f"理由={ev.get('reason', '')}\n"
+        f"現在のtechniques: {current_desc}\n"
+        f"現在の系統: {', '.join(current_systems) or 'なし'}\n"
+        "ルール:\n"
+        "- techniquesは必ず1-2個返せ、空配列不可。「追加なし」は"
+        "認められません。\n"
+        "- 下の候補から選ぶのが確実です。候補は全て現在の系統とは"
+        "違う系統で、現在のid・競合ペアを含みません。カタログ内の"
+        "他idでも構いませんが、現在の系統・既存id・競合は禁止です。\n"
+        "- 現在のtechniquesのうち邪魔なものは removed_techniques"
+        "に最大2個まで入れて外せます（現在付いているidだけ）。"
+        "外さない場合は空配列か省略で構いません。\n"
+        "候補:\n"
+        + _candidate_lines(candidates) + "\n"
+        "JSONのみで答えてください: "
+        "{\"techniques\": [\"追加するid\", ...], "
+        "\"removed_techniques\": [\"外すid\", ...], "
+        "\"reason\": \"日本語で理由\"}")
+
+
+def _parse_reselect_answer(answer):
+    """(raw_added, raw_removed, error) from an AI answer.
+
+    Backward compatible: old answers without removed_techniques
+    parse with removed=[].  A missing techniques key is reported
+    distinctly from an empty array so the log/re-ask can tell
+    montage_26-style empties from a malformed answer.
+    """
+    if not isinstance(answer, dict):
+        return None, [], "non_dict_answer"
+    raw_ids = None
+    for key in ("techniques", "technique_ids",
+                "added_techniques", "reselected_techniques",
+                "ids"):
+        if key in answer:
+            raw_ids = answer[key]
+            break
+    else:
+        return None, [], "missing_techniques_key"
+    if isinstance(raw_ids, str):
+        raw_ids = [raw_ids]
+    if not isinstance(raw_ids, (list, tuple)):
+        return None, [], "invalid_techniques_type"
+    raw_removed = []
+    for key in ("removed_techniques", "remove_techniques",
+                "removed", "removals"):
+        if key in answer:
+            raw_removed = answer[key]
+            break
+    if raw_removed is None:
+        raw_removed = []
+    if isinstance(raw_removed, str):
+        raw_removed = [raw_removed]
+    if not isinstance(raw_removed, (list, tuple)):
+        return None, [], "invalid_removed_type"
+    return list(raw_ids), list(raw_removed), ""
+
+
+def _validate_reselect(raw_ids, raw_removed, current_ids,
+                       systems_map, conflicts):
+    """Validate AI-chosen additions/removals; never pick ids.
+
+    Returns (added, removed, "") or (None, None, error).  Added:
+    1-2 ids, all known, not duplicating remaining/added ids, from
+    a system different from every remaining system, no conflicts
+    with remaining or added ids.  Removed: at most 2 ids, each
+    currently on the shot, not also added.  Removing the last id
+    of a system frees that system for an addition (a swap).
+    Any violation rejects the whole answer.
+    """
+    if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
+        return None, None, "empty_techniques"
+    if len(raw_ids) > RESELECT_MAX_ADDED:
+        return None, None, f"too_many_techniques:{len(raw_ids)}"
+    raw_removed = list(raw_removed or [])
+    if len(raw_removed) > RESELECT_MAX_REMOVED:
+        return None, None, f"too_many_removed:{len(raw_removed)}"
+    current = [t for t in (current_ids or [])
+               if isinstance(t, str)]
+    removed = []
+    for tid in raw_removed:
+        if not isinstance(tid, str) or not tid.strip():
+            return None, None, f"invalid_technique_id:{tid!r}"
+        tid = tid.strip()
+        if tid not in current:
+            return None, None, f"remove_not_on_shot:{tid}"
+        if tid in removed:
+            return None, None, f"duplicate_removed:{tid}"
+        removed.append(tid)
+    remaining = [t for t in current if t not in removed]
+    remaining_systems = {systems_map[t] for t in remaining
+                         if t in systems_map}
+    added = []
+    for tid in raw_ids:
+        if not isinstance(tid, str) or not tid.strip():
+            return None, None, f"invalid_technique_id:{tid!r}"
+        tid = tid.strip()
+        if tid not in systems_map:
+            return None, None, f"unknown_technique:{tid}"
+        if tid in removed:
+            return None, None, f"removed_and_added:{tid}"
+        if tid in remaining or tid in added:
+            return None, None, f"duplicate_technique:{tid}"
+        if systems_map[tid] in remaining_systems:
+            return None, None, (
+                f"same_system:{tid}({systems_map[tid]})")
+        added.append(tid)
+    combined = set(remaining) | set(added)
+    for a, b in conflicts or ():
+        if a in combined and b in combined and (
+                a in added or b in added):
+            return None, None, f"conflict:{a}+{b}"
+    return added, removed, ""
 
 
 def _validate_reselect_ids(raw_ids, current_ids, systems_map,
                            conflicts):
-    """Validate AI-chosen ids only; never pick/drop/substitute.
-
-    Returns (added_ids, "") or (None, error).  Every added id must
-    exist, not duplicate current/added ids, belong to a system
-    different from every current system, and not conflict with
-    existing or added ids.  Any violation rejects the whole
-    answer (the caller keeps the original shot unchanged).
-    """
-    if not isinstance(raw_ids, (list, tuple)) or not raw_ids:
-        return None, "empty_techniques"
-    if len(raw_ids) > RESELECT_MAX_ADDED:
-        return None, f"too_many_techniques:{len(raw_ids)}"
-    current = [t for t in (current_ids or [])
-               if isinstance(t, str)]
-    current_systems = {systems_map[t] for t in current
-                       if t in systems_map}
-    added = []
-    for tid in raw_ids:
-        if not isinstance(tid, str) or not tid.strip():
-            return None, f"invalid_technique_id:{tid!r}"
-        tid = tid.strip()
-        if tid not in systems_map:
-            return None, f"unknown_technique:{tid}"
-        if tid in current or tid in added:
-            return None, f"duplicate_technique:{tid}"
-        if systems_map[tid] in current_systems:
-            return None, (
-                f"same_system:{tid}({systems_map[tid]})")
-        added.append(tid)
-    combined = set(current) | set(added)
-    for a, b in conflicts:
-        if a in combined and b in combined and (
-                a in added or b in added):
-            return None, f"conflict:{a}+{b}"
-    return added, ""
+    """fix128-compatible wrapper: (added_ids, "") or (None, error)."""
+    added, _removed, error = _validate_reselect(
+        raw_ids, [], current_ids, systems_map, conflicts)
+    return added, error
 
 
 def reselect_shot_techniques(shot, evaluation, cfg, frames=None,
                              progress=print):
-    """One extra critic-AI call for a vividness<=3 shot.
+    """Extra critic-AI call(s) for a vividness<=3 shot.
 
     Mutates the shot only on a fully validated AI answer
-    (append ids, set critic_boosted/critic_reselected markers and
-    record the AI reason).  Every failure -- invalid ids, timeout,
-    VLM error, no usable frame -- leaves the shot untouched and
-    returns {"attempted": True, "succeeded": False, ...} so the
-    round completes with the original presentation.
+    (remove/add ids, set critic_boosted/critic_reselected markers
+    and record the AI reason).  An empty/invalid answer gets one
+    correction re-ask (fix130); every failure after that --
+    invalid ids, timeout, VLM error, no usable frame -- leaves
+    the shot untouched and returns {"attempted": True,
+    "succeeded": False, ...} so the round completes with the
+    original presentation and the finished video is kept.
     """
     cfg = cfg if isinstance(cfg, dict) else {}
     sid = shot.get("shot_id")
     result = {"attempted": True, "succeeded": False,
-              "added": [], "reason": "", "error": ""}
+              "added": [], "removed": [], "reason": "",
+              "error": "", "attempts": 0, "reasked": False,
+              "raw_response": ""}
     try:
         systems_map, conflicts = _technique_catalog()
         if not systems_map:
@@ -1164,61 +1533,97 @@ def reselect_shot_techniques(shot, evaluation, cfg, frames=None,
 def _reselect_ask(shot, evaluation, cfg, image_paths,
                   systems_map, conflicts, progress, result):
     sid = shot.get("shot_id")
+    descriptions = _technique_descriptions()
+    candidates = build_reselect_candidates(
+        shot.get("ai_techniques"), systems_map, conflicts,
+        descriptions)
     prompt = build_reselect_prompt(
-        shot, evaluation, systems_map, conflicts)
-    answer = _ask_vlm(
-        prompt, image_paths,
-        cfg.get("vlm_model", VLM_MODEL),
-        cfg.get("vlm_url", VLM_URL),
-        cfg.get("vlm_timeout", VLM_TIMEOUT),
-        progress=progress,
-        # Same residency as evaluation; critic_round's wrapper
-        # unloads the VLM after the whole round (never director
-        # and critic loaded together).
-        keep_alive=cfg.get("vlm_keep_alive", "180s"),
-        schema=_RESELECT_SCHEMA, num_ctx=8192)
-    if not isinstance(answer, dict):
-        result["error"] = "non_dict_answer"
+        shot, evaluation, systems_map, conflicts,
+        descriptions=descriptions, candidates=candidates)
+    first_error = ""
+    # fix130: attempt 1 = normal ask; attempt 2 = one correction
+    # re-ask naming the problem.  Exceptions (timeout/VLM error)
+    # are NOT re-asked -- they propagate to the caller's
+    # completion-first handler, which keeps the original shot.
+    for attempt in (1, 2):
+        answer = _ask_vlm(
+            prompt, image_paths,
+            cfg.get("vlm_model", VLM_MODEL),
+            cfg.get("vlm_url", VLM_URL),
+            cfg.get("vlm_timeout", VLM_TIMEOUT),
+            progress=progress,
+            # Same residency as evaluation; critic_round's wrapper
+            # unloads the VLM after the whole round (never director
+            # and critic loaded together).  Hotter than evaluation
+            # (0.2) so a stuck empty answer can break loose.
+            keep_alive=cfg.get("vlm_keep_alive", "180s"),
+            schema=_RESELECT_SCHEMA, num_ctx=8192,
+            temperature=RESELECT_TEMPERATURE)
+        result["attempts"] = attempt
+        result["reasked"] = attempt > 1
+        # fix130: always log the raw answer (truncated) so an
+        # empty array is distinguishable from a missing key.
+        try:
+            raw_desc = json.dumps(
+                answer, ensure_ascii=False)
+        except (TypeError, ValueError):
+            raw_desc = repr(answer)
+        result["raw_response"] = raw_desc[:500]
+        progress(f"  [CRITIC] {sid} reselect raw="
+                 f"{raw_desc[:500]}")
+        raw_ids, raw_removed, error = _parse_reselect_answer(answer)
+        added = removed = None
+        if not error:
+            added, removed, error = _validate_reselect(
+                raw_ids, raw_removed, shot.get("ai_techniques"),
+                systems_map, conflicts)
+        if not error:
+            reason = str(answer.get("reason", ""))[:200]
+            current = [t for t in (shot.get("ai_techniques") or [])
+                       if isinstance(t, str)]
+            shot["ai_techniques"] = [
+                t for t in current if t not in removed] + added
+            # Markers change the whole-shot render hash in
+            # one_click, so exactly this shot is re-rendered;
+            # other shots are reused.
+            shot["critic_boosted"] = True
+            shot["critic_reselected"] = True
+            shot["critic_reselect"] = {
+                "added": list(added),
+                "removed": list(removed),
+                "systems": [systems_map[t] for t in added],
+                "vividness": (evaluation or {}).get("vividness"),
+                "reason": reason,
+                "attempts": attempt}
+            shot.setdefault("ai_reasons", []).append(
+                f"VLM再選出(vividness="
+                f"{(evaluation or {}).get('vividness')}): "
+                f"+{', '.join(added)}"
+                + (f" -{', '.join(removed)}" if removed else "")
+                + f" ({reason})")
+            result.update({"succeeded": True,
+                           "added": list(added),
+                           "removed": list(removed),
+                           "reason": reason, "error": ""})
+            progress(f"  [CRITIC] {sid} reselected techniques: "
+                     f"+{added} -{removed} ({reason})")
+            return result
+        if attempt == 1:
+            first_error = error
+            progress(f"  [CRITIC] {sid} reselect invalid "
+                     f"({error}), correction re-ask with "
+                     f"{len(candidates)} candidates")
+            prompt = build_reselect_reask_prompt(
+                shot, evaluation, systems_map, conflicts, error,
+                raw_answer=answer, descriptions=descriptions,
+                candidates=candidates)
+            continue
+        result["error"] = (
+            f"{error} (after re-ask; first: {first_error})")
         progress(f"  [CRITIC] {sid} reselect rejected: "
                  f"{result['error']}, keeping original")
         return result
-    raw_ids = None
-    for key in ("techniques", "technique_ids",
-                "added_techniques", "reselected_techniques",
-                "ids"):
-        if isinstance(answer.get(key), (list, tuple)):
-            raw_ids = answer[key]
-            break
-    added, error = _validate_reselect_ids(
-        raw_ids, shot.get("ai_techniques"),
-        systems_map, conflicts)
-    if error:
-        result["error"] = error
-        progress(f"  [CRITIC] {sid} reselect rejected: {error}, "
-                 f"keeping original")
-        return result
-    reason = str(answer.get("reason", ""))[:200]
-    current = [t for t in (shot.get("ai_techniques") or [])
-               if isinstance(t, str)]
-    shot["ai_techniques"] = current + added
-    # Markers change the whole-shot render hash in one_click, so
-    # exactly this shot is re-rendered; other shots are reused.
-    shot["critic_boosted"] = True
-    shot["critic_reselected"] = True
-    shot["critic_reselect"] = {
-        "added": list(added),
-        "systems": [systems_map[t] for t in added],
-        "vividness": (evaluation or {}).get("vividness"),
-        "reason": reason}
-    shot.setdefault("ai_reasons", []).append(
-        f"VLM再選出(vividness="
-        f"{(evaluation or {}).get('vividness')}): "
-        f"{', '.join(added)} ({reason})")
-    result.update({"succeeded": True, "added": list(added),
-                   "reason": reason})
-    progress(f"  [CRITIC] {sid} reselected techniques: "
-             f"+{added} ({reason})")
-    return result
+    return result  # pragma: no cover - loop always returns
 
 
 def apply_critic_reselect(shot_plan, evaluations, cfg,
@@ -1248,17 +1653,36 @@ def apply_critic_reselect(shot_plan, evaluations, cfg,
         if not isinstance(ev, dict):
             continue
         vivid = ev.get("vividness")
-        if not isinstance(vivid, (int, float)) \
-                or isinstance(vivid, bool) or vivid > 3:
+        _vivid_low = (isinstance(vivid, (int, float))
+                      and not isinstance(vivid, bool)
+                      and vivid <= 3)
+        # fix130 readability: a shot the character cannot be
+        # read in also gets a reselect (the critic AI can
+        # remove blur/glow techniques), even when vivid.
+        _read = ev.get("readability")
+        _read_low = (isinstance(_read, (int, float))
+                     and not isinstance(_read, bool)
+                     and _read <= 2)
+        if not _vivid_low and not _read_low:
             continue
+        # fix130: make the forced trigger explicit in the log
+        # (montage_26 had vividness=3 on 7/9 shots; whether the
+        # reselect even fired must be readable from the log).
+        _trigger = (f"vividness={vivid}<=3" if _vivid_low
+                    else f"readability={_read}<=2")
+        progress(f"  [CRITIC] {sid} {_trigger}: "
+                 f"forced reselect attempt "
+                 f"(vividness={vivid} readability={_read})")
         if shot.get("critic_reselected"):
             ev["reselect"] = {"attempted": False,
                               "succeeded": False, "added": [],
+                              "removed": [],
                               "error": "already_reselected"}
             continue
         if timed_out:
             ev["reselect"] = {"attempted": False,
                               "succeeded": False, "added": [],
+                              "removed": [],
                               "error": "skipped_after_timeout"}
             progress(f"  [CRITIC] {sid} reselect skipped "
                      f"(earlier reselect timed out)")

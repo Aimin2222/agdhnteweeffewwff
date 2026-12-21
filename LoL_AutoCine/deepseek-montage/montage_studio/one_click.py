@@ -1012,6 +1012,135 @@ def build_music_segment(analysis, start, duration):
     }
 
 
+def _merge_grouped_shots(shots, music):
+    """fix130 battle-unit shots: merge consecutive kills the
+    AI grouped (shot_groups) into ONE shot when execution can
+    really do it, else connect them cutlessly and say why.
+
+    A true merge needs the grouped kills to be one fight in
+    source time: kill times strictly increasing and the last
+    kill (plus 0.8s aftermath) inside the summed AI edit
+    durations, total <=25s.  The merged shot keeps the
+    emphasis representative's shot_id (its direction row
+    drives camera/effects), carries every member event and
+    kill time, and its output window is the sum of the member
+    edit durations so music fill is unchanged.  When merging
+    is infeasible (reordered kills, fight longer than the
+    allocated edit time), members stay separate shots with
+    transition_seconds=0 (hard-cut join, xfade floor 0.01s)
+    and group_merge="cutless:<reason>" recorded -- never a
+    silent drop of the AI grouping.  Singleton groups (the
+    old 1-kill-1-shot shape) pass through untouched."""
+    if not isinstance(shots, list) or len(shots) < 2:
+        return shots
+    out = []
+    i = 0
+    while i < len(shots):
+        shot = shots[i]
+        positions = shot.get("group_kill_positions") \
+            if isinstance(shot, dict) else None
+        if not (isinstance(positions, list)
+                and len(positions) > 1
+                and shot.get("group_position") == positions[0]):
+            out.append(shot)
+            i += 1
+            continue
+        members = shots[i:i + len(positions)]
+        if len(members) < len(positions) or any(
+                m.get("group_kill_positions") != positions
+                for m in members):
+            out.append(shot)
+            i += 1
+            continue
+        kill_times = [_safe_float(m.get("kill_time"))
+                      for m in members]
+        total_dur = sum(
+            max(0.0, _safe_float(m.get("output_end"), 0.0)
+                - _safe_float(m.get("output_start"), 0.0))
+            for m in members)
+        start = _safe_float(members[0].get("start"), 0.0)
+        reason = None
+        if any(t is None for t in kill_times) or any(
+                kill_times[j + 1] <= kill_times[j]
+                for j in range(len(kill_times) - 1)):
+            reason = "kill_times_not_increasing"
+        elif total_dur > 25.0:
+            reason = f"group_duration>{25.0}s({total_dur:.1f})"
+        elif kill_times[-1] + 0.8 > start + total_dur:
+            # Shift the window start later to keep 0.8s of
+            # aftermath after the last kill, as long as the
+            # first kill keeps >=2.0s of lead-in.
+            _shifted = kill_times[-1] + 0.8 - total_dur
+            if _shifted <= kill_times[0] - 2.0:
+                start = round(_shifted, 3)
+            else:
+                reason = (
+                    "last_kill_outside_allocated_edit_time"
+                    f"(kill@{kill_times[-1]:.1f}+0.8>"
+                    f"{start + total_dur:.1f})")
+        if reason:
+            for j, m in enumerate(members):
+                m["group_merge"] = f"cutless:{reason}"
+                m["group_kill_times"] = kill_times
+                if j > 0:
+                    m["group_internal_boundary"] = True
+                    m["ai_transition_seconds"] = 0.0
+                out.append(m)
+            _safe_print(
+                f"  [COMPOSITION] group {positions} cutless "
+                f"join ({reason}); transition_seconds=0")
+            i += len(members)
+            continue
+        emph_positions = shot.get(
+            "group_emphasis_positions") or [positions[-1]]
+        emph_members = [members[positions.index(p)]
+                        for p in emph_positions
+                        if p in positions] or [members[-1]]
+        rep = emph_members[0]
+        merged = dict(rep)
+        merged["events"] = [ev for m in members
+                            for ev in (m.get("events") or [])]
+        merged["start"] = start
+        merged["end"] = round(start + total_dur, 3)
+        merged["anchor_time"] = rep["kill_time"]
+        merged["kill_time"] = rep["kill_time"]
+        merged["group_kill_times"] = kill_times
+        merged["group_emphasis_kill_times"] = [
+            m["kill_time"] for m in emph_members]
+        merged["group_member_shot_ids"] = [
+            m.get("shot_id") for m in members]
+        merged["group_merge"] = "merged"
+        merged["output_start"] = members[0]["output_start"]
+        merged["output_end"] = members[-1]["output_end"]
+        merged["pre_kill_seconds"] = round(
+            rep["kill_time"] - start, 3)
+        merged["is_finale"] = any(
+            m.get("is_finale") for m in members)
+        merged["skillshot"] = any(
+            m.get("skillshot") for m in emph_members)
+        merged["multi_kill_count"] = max(
+            [_safe_int(m.get("multi_kill_count"), 1)
+             for m in members] + [len(members)])
+        merged["multi_kill"] = True
+        merged["ai_transition_seconds"] = members[0].get(
+            "ai_transition_seconds")
+        merged["ai_edit"] = members[0].get("ai_edit")
+        merged["speed_ramp"] = _speed_ramp(
+            total_dur, rep["kill_time"] - start,
+            merged["is_finale"],
+            energy_curve=(music or {}).get("energy_curve"),
+            shot_music_start=members[0]["output_start"],
+            skillshot=merged["skillshot"])
+        _safe_print(
+            f"  [COMPOSITION] group {positions} merged into "
+            f"one shot {merged.get('shot_id')} "
+            f"({total_dur:.1f}s, kills={kill_times}, "
+            f"emphasis={merged['group_emphasis_kill_times']})")
+        out.append(merged)
+        i += len(members)
+    return out
+
+
 def plan_shots(events, music, cfg, selected_kills=None,
                edit_plan=None):
     cfg = _sanitize_cfg(cfg)
@@ -1266,6 +1395,14 @@ def plan_shots(events, music, cfg, selected_kills=None,
             "ai_transition_seconds": erow.get(
                 "transition_seconds"),
             "ai_source": erow.get("source"),
+            # fix130 battle-unit grouping allocation
+            "shot_group_id": erow.get("shot_group_id"),
+            "group_kill_positions": erow.get(
+                "group_kill_positions"),
+            "group_emphasis_positions": erow.get(
+                "group_emphasis_positions"),
+            "group_position": i,
+            "ai_dominant_color": erow.get("dominant_color"),
             "is_finale": is_final,
             "skillshot": shot_skillshot,
             "multi_kill_count": max(
@@ -1281,6 +1418,9 @@ def plan_shots(events, music, cfg, selected_kills=None,
                 skillshot=shot_skillshot),
         })
         out_cursor += shot_dur_i
+    # fix130: execute the AI battle-unit grouping (merge or
+    # cutless join with recorded reason).
+    shots = _merge_grouped_shots(shots, music)
     return {"shots": shots,
             "music": {"start": _safe_float(music.get("start"), 0.0),
                       "end": _safe_float(
@@ -1522,7 +1662,12 @@ def solve_camera_for_shots(shot_plan, cfg):
                     f"yaw_off={shot.get('ai_camera_yaw_offset_deg')} "
                     f"pitch={shot.get('ai_camera_pitch_deg')} "
                     f"dist_mult={shot.get('ai_camera_distance_mult')} "
-                    f"track={shot.get('ai_camera_track_target')}")
+                    f"track={shot.get('ai_camera_track_target')} "
+                    f"occupancy={shot.get('ai_subject_occupancy_target_pct')}%"
+                    + (f" pitch_clamp="
+                       f"{shot.get('ai_pitch_clamp_log')}"
+                       if shot.get("ai_pitch_clamp_log")
+                       else ""))
                 applied = True
                 break
             except Exception as exc:
@@ -2134,6 +2279,15 @@ def apply_kill_mapping(shot_plan, source_video, cfg, events=None,
         out.pop("mapped_source", None)
         out.pop("source_offset", None)
         out.pop("source_mapping", None)
+        # fix130: a replacement kill is no longer the AI
+        # grouped fight; drop stale group execution fields.
+        for _gk in ("group_kill_positions",
+                    "group_emphasis_positions",
+                    "group_kill_times",
+                    "group_emphasis_kill_times",
+                    "group_member_shot_ids", "group_merge",
+                    "group_internal_boundary"):
+            out.pop(_gk, None)
         return out
 
     kill_candidates = [ev for ev in (events or [])
@@ -2513,6 +2667,49 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     post = (f"({z_settle - z_base:.4f})*"
             f"({u_post}*{u_post}*(3-2*{u_post}))")
     expr = f"{buildup}+{punch_expr}+{post}"
+    # fix130 push-in profile: +20-35%/s for 1-2.5s with an
+    # accelerating curve into the kill, then pull back
+    # (janetto climax push).  Rate/duration are the AI's,
+    # clamped here to the measured execution bounds; total
+    # added zoom is capped so the victim stays in frame.
+    _rate = _safe_float(shot.get("ai_push_in_rate_pct_per_s"))
+    if _rate is not None and _rate > 0:
+        _rate = max(20.0, min(35.0, _rate))
+        _pdur = _clamp(shot.get("ai_push_in_duration_s"),
+                       1.0, 2.5, 1.8)
+        _amp = min(0.35, _rate * _pdur / 100.0)
+        _push_f = max(2.0, _pdur * fps)
+        _u = (f"clip((in-({kill_f}-{_push_f:.1f}))"
+              f"/{_push_f:.1f},0,1)")
+        _curve = shot.get("ai_push_in_curve")
+        if _curve == "linear":
+            _shape = _u
+        elif _curve == "ease_in_out":
+            _shape = f"({_u}*{_u}*(3-2*{_u}))"
+        else:  # accelerate (default janetto profile)
+            _shape = f"({_u}*{_u})"
+        if shot.get("ai_pull_back_after_push", True):
+            _pull_f = max(2.0, _pdur * 0.8 * fps)
+            _v = f"clip((in-{kill_f})/{_pull_f:.1f},0,1)"
+            expr += (f"+{_amp:.4f}*{_shape}"
+                     f"*(1-{_v}*{_v}*(3-2*{_v}))")
+        else:
+            expr += f"+{_amp:.4f}*{_shape}"
+    # fix130 grouped shot: punch also fires at the other
+    # AI-chosen emphasis kills inside the one-cut shot.
+    _emph_times = shot.get("group_emphasis_kill_times") or []
+    _start = _safe_float(shot.get("start"), 0.0)
+    for _t in _emph_times:
+        _rel = _safe_float(_t)
+        if _rel is None:
+            continue
+        _rel -= _start
+        if abs(_rel - kill_rel) < 0.05 or not (
+                0.0 <= _rel <= total_dur):
+            continue
+        _ef = max(1, round(_rel * fps))
+        expr += (f"+{punch:.4f}*"
+                 f"clip(1-abs(in-{_ef})/{punch_half},0,1)")
     # fix127: skill-timed camera techniques.  Gaussian /
     # smoothstep envelopes only (no zoom step = no judder).
     # Recording shots never reach here (framing untouched).
@@ -2695,6 +2892,11 @@ _SKILLSHOT_WASH = {
     "cyan": (-0.06, 0.06, 0.14),
     "orange": (0.14, 0.02, -0.08),
     "red": (0.16, -0.04, -0.06),
+    # fix130 dominant-colour plan colours beyond the
+    # skillshot palette (teal river / white mist / mono).
+    "teal": (-0.08, 0.08, 0.10),
+    "white": (0.06, 0.06, 0.06),
+    "mono": (0.0, 0.0, 0.0),
 }
 
 
@@ -2731,7 +2933,12 @@ def _skillshot_fx(shot, kill_rel, cfg=None):
     pulse = _skillshot_pulse(probe, kill_rel, cfg=cfg or {})
     if pulse is None:
         return None
-    color = shot.get("ai_skillshot_color")
+    # fix130: the global dominant-colour allocation wins
+    # when present (it is the AI's per-clip colour plan);
+    # otherwise the per-shot skillshot colour executes.
+    color = shot.get("ai_dominant_color")
+    if color not in _SKILLSHOT_WASH:
+        color = shot.get("ai_skillshot_color")
     if color not in _SKILLSHOT_WASH:
         color = "cyan"
     return {"center": pulse[0], "emphasis": emph,
@@ -2981,6 +3188,299 @@ def _effective_kill_effect(shot):
     return shot.get("ai_kill_effect"), None
 
 
+# --- fix130: render-side execution of the expanded catalog ---
+# AI decides presentation; the program only executes plus the
+# safety clamps below (kill-effect cap 2, blur-layer budget 2,
+# bloom+glow+aura opacity cap 0.18, shake amplitude sum cap
+# 1.5).  Old ids/fields coexist and keep working unchanged.
+_FIX130_SHAKE_TECHNIQUES = (
+    "shake_translate_x", "shake_translate_y",
+    "shake_rotate_snap", "shake_sway", "shake_bass_pulse",
+)
+_FIX130_FX_TECHNIQUES = (
+    "fx_rgb_split", "fx_anamorphic_streak", "fx_halation",
+    "col_duotone", "col_split_tone", "fx_zoom_blur_center",
+    "fx_silhouette_glow", "fx_afterimage", "fx_shockwave",
+    "fx_particle_burst",
+)
+# New kill-effect names a director-side mapping may produce,
+# back to the technique fragment that executes them.
+_FIX130_EFFECT_TECHNIQUE = {
+    "rgb_split": "fx_rgb_split",
+    "anamorphic_streak": "fx_anamorphic_streak",
+    "halation": "fx_halation",
+    "duotone": "col_duotone",
+    "split_tone": "col_split_tone",
+    "zoom_blur_center": "fx_zoom_blur_center",
+    "zoom_blur": "fx_zoom_blur_center",
+    "silhouette_glow": "fx_silhouette_glow",
+    "shockwave": "fx_shockwave",
+    "particle_burst": "fx_particle_burst",
+}
+_VALID_KILL_EFFECTS_130 = (
+    "flash", "ca_pulse", "bloom_burst", "zoom_punch",
+    "lens_barrel", "lens_pincushion", "edge_pop",
+    "monochrome_flash", "color_invert", "light_streak",
+    "afterimage", "radial_blur", "perspective_tilt",
+    "rotate_tilt", "none",
+) + tuple(_FIX130_EFFECT_TECHNIQUE) + _FIX130_FX_TECHNIQUES
+_FIX130_LOG_SEEN = set()
+
+
+def _log_once_130(key, msg):
+    if key in _FIX130_LOG_SEEN:
+        return
+    _FIX130_LOG_SEEN.add(key)
+    _safe_print(msg, flush=True)
+
+
+def _effective_kill_effects(shot):
+    """fix130: up to 2 mapped kill effects actually execute.
+
+    Returns [(effect, source_technique_or_None), ...] in
+    technique order.  Uses ai_director.effective_kill_effects
+    (techniques, declared) when available; falls back to the
+    local TECHNIQUE_KILL_EFFECT scan (same contract) so render
+    never depends on director version.  Safety clamp: distinct
+    effects, max 2, whatever the director returned."""
+    shot = shot if isinstance(shot, dict) else {}
+    techs = list(shot.get("ai_techniques") or [])
+    declared = shot.get("ai_kill_effect")
+    try:
+        from .ai_director import TECHNIQUE_KILL_EFFECT
+    except Exception:
+        TECHNIQUE_KILL_EFFECT = {}
+    names = None
+    try:
+        from .ai_director import effective_kill_effects
+        names = list(effective_kill_effects(techs, declared)
+                     or [])
+    except Exception:
+        names = None
+    if names is None:
+        names = []
+        for t in techs:
+            eff = TECHNIQUE_KILL_EFFECT.get(t)
+            if eff and eff not in names:
+                names.append(eff)
+        if not names and declared:
+            names = [declared]
+    elif not names and declared:
+        names = [declared]
+    out, used = [], set()
+    for eff in names:
+        if not eff or eff in [e for e, _ in out]:
+            continue
+        if len(out) >= 2:
+            _log_once_130(
+                ("ke-cap", shot.get("shot_id"), tuple(names)),
+                f"  [KILL-EFFECT] {shot.get('shot_id')} "
+                f"safety cap 2: dropped {names[2:]}")
+            break
+        src = None
+        for t in techs:
+            if t in used:
+                continue
+            if TECHNIQUE_KILL_EFFECT.get(t) == eff or t == eff:
+                src = t
+                used.add(t)
+                break
+        out.append((eff, src))
+    return out
+
+
+def _log_kill_effects_130(shot, effs):
+    _log_once_130(
+        ("ke", shot.get("shot_id"),
+         tuple(e for e, _ in effs),
+         shot.get("ai_kill_effect")),
+        f"  [KILL-EFFECT] {shot.get('shot_id')} "
+        f"declared={shot.get('ai_kill_effect')} "
+        f"effective={[e for e, _ in effs]}")
+
+
+def _target_center_norm(shot):
+    """Target centre as normalised (x, y) when shot data has
+    it (target_focus/hero/victim coords in any of the shapes
+    directors have used); frame centre otherwise.  The camera
+    tracks the target, so centre is the honest fallback."""
+    shot = shot if isinstance(shot, dict) else {}
+
+    def _xy(obj):
+        if isinstance(obj, dict):
+            x = _safe_float(obj.get("x", obj.get("cx")))
+            y = _safe_float(obj.get("y", obj.get("cy")))
+            if x is not None and y is not None:
+                return x, y
+        if isinstance(obj, (list, tuple)) and len(obj) >= 2:
+            x, y = _safe_float(obj[0]), _safe_float(obj[1])
+            if x is not None and y is not None:
+                return x, y
+        return None
+
+    for key in ("target_focus", "ai_target_focus",
+                "target_pos", "hero_pos", "victim_pos",
+                "hero", "victim", "target"):
+        got = _xy(shot.get(key))
+        if got:
+            x, y = got
+            # values >1.5 are pixels of an unknown canvas;
+            # only normalised coords are trustworthy here
+            if 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+                return x, y
+    x = _safe_float(shot.get("target_x",
+                             shot.get("hero_x")))
+    y = _safe_float(shot.get("target_y",
+                             shot.get("hero_y")))
+    if x is not None and y is not None \
+            and 0.0 <= x <= 1.0 and 0.0 <= y <= 1.0:
+        return x, y
+    return 0.5, 0.52
+
+
+def _target_roi(shot, w, h, frac_w=0.30, frac_h=0.52):
+    """Even-sized character ROI centred on the target."""
+    cx, cy = _target_center_norm(shot)
+    rw = max(32, int(w * frac_w) // 2 * 2)
+    rh = max(32, int(h * frac_h) // 2 * 2)
+    x = int(round(cx * w - rw / 2)) // 2 * 2
+    y = int(round(cy * h - rh / 2)) // 2 * 2
+    return (max(0, min(w - rw, x)), max(0, min(h - rh, y)),
+            rw, rh)
+
+
+# Blur-ish layers that can stack in the kill window, weakest
+# first (execution safety cap: max 2 simultaneous; the AI
+# kill effect itself is never dropped before a weaker extra).
+_BLUR_LAYER_STRENGTH = {
+    "tech:fx_soft_focus": 1,
+    "tech:fx_freeze_frame": 2,
+    "tech:fx_directional_blur": 3,
+    "tech:fx_depth_blur": 4,
+    "tech:fx_speed_lines": 5,
+    "motion_blur": 6,
+    "tech:fx_afterimage": 7,
+    "kill:afterimage": 8,
+    "tech:fx_zoom_blur_center": 9,
+    "kill:zoom_blur_center": 10,
+    "kill:zoom_blur": 10,
+    "kill:radial_blur": 11,
+}
+
+
+def _blur_layers(shot, effs, include_motion_blur=True):
+    layers = []
+    for eff, _src in effs or []:
+        key = f"kill:{eff}"
+        if key in _BLUR_LAYER_STRENGTH:
+            layers.append(key)
+    if include_motion_blur and shot.get("ai_motion_blur") \
+            in ("low", "medium", "strong"):
+        layers.append("motion_blur")
+    for t in shot.get("ai_techniques") or []:
+        key = f"tech:{t}"
+        if key in _BLUR_LAYER_STRENGTH \
+                and key not in layers:
+            # a technique already executing as the kill
+            # effect is one layer, not two
+            if t in [s for _e, s in (effs or []) if s]:
+                continue
+            layers.append(key)
+    return layers
+
+
+def _blur_budget_dropped(shot, effs,
+                         include_motion_blur=True):
+    """fix130 blur-layer budget: max 2 in the kill window.
+
+    Returns the set of dropped layer keys; weakest extras go
+    first, kill-effect layers last.  Logged, never silent."""
+    layers = _blur_layers(shot, effs, include_motion_blur)
+    dropped = set()
+    kept = list(layers)
+    while len(kept) > 2:
+        extra = [k for k in kept
+                 if not k.startswith("kill:")]
+        pool = extra or kept
+        weakest = min(
+            pool, key=lambda k: _BLUR_LAYER_STRENGTH.get(k, 5))
+        kept.remove(weakest)
+        dropped.add(weakest)
+    if dropped:
+        _log_once_130(
+            ("blur", shot.get("shot_id"), tuple(sorted(dropped))),
+            f"  [BLUR-BUDGET] {shot.get('shot_id')} "
+            f"dropped={sorted(dropped)} kept={kept} (cap 2)")
+    return dropped
+
+
+def _glow_opacity_budget(shot, kill_rel=None, cfg=None,
+                         bloom_default=0.0):
+    """fix130: bloom+glow+aura total opacity cap 0.18.
+
+    Proportional scale-down of all three when the sum exceeds
+    the cap (execution safety; which effects fire is still
+    the AI's choice).  Returns dict with scaled values."""
+    shot = shot if isinstance(shot, dict) else {}
+    bloom = _clamp(shot.get("ai_bloom_opacity"), 0.0, 0.40,
+                   bloom_default)
+    if shot.get("ai_bloom_opacity") is None:
+        bloom = _clamp(bloom_default, 0.0, 0.40, 0.0)
+    glow = 0.0
+    kr = kill_rel
+    if kr is None:
+        kr = _safe_float(shot.get("pre_kill_seconds"), 3.0)
+    fx = _skillshot_fx(shot, kr, cfg=cfg or {})
+    if fx:
+        glow = float(fx["glow_opacity"])
+    aura = 0.38 if "fx_skill_aura" in (
+        shot.get("ai_techniques") or []) else 0.0
+    total = bloom + glow + aura
+    scale = 1.0
+    if total > 0.18:
+        scale = 0.18 / total
+        _log_once_130(
+            ("opacity", shot.get("shot_id"),
+             round(bloom, 3), round(glow, 3), round(aura, 3)),
+            f"  [OPACITY-BUDGET] {shot.get('shot_id')} "
+            f"bloom={bloom:.3f} glow={glow:.3f} "
+            f"aura={aura:.3f} total={total:.3f} "
+            f"cap=0.18 scale={scale:.3f}")
+    return {"bloom": round(bloom * scale, 4),
+            "glow": round(glow * scale, 4),
+            "aura": round(aura * scale, 4),
+            "total_before": round(total, 4),
+            "scale": round(scale, 4)}
+
+
+def _log_unknown_techniques(shot):
+    """fix130: technique ids reaching render that nothing
+    executes (not in the director catalog, not a render id)
+    are logged, never silently ignored.  cam_*/tr_*/spd_*/
+    aud_* label ids in the catalog execute in filming /
+    transition / speed / audio stages, so they are known."""
+    techs = list(shot.get("ai_techniques") or [])
+    if not techs:
+        return []
+    known = set(_FIX130_SHAKE_TECHNIQUES) \
+        | set(_FIX130_FX_TECHNIQUES) \
+        | set(_FIX130_CAM_TECHNIQUES)
+    try:
+        from . import ai_director as _ad
+        known |= set(getattr(_ad, "VALID_TECHNIQUES", ()) or ())
+        known |= set(getattr(
+            _ad, "TECHNIQUE_KILL_EFFECT", {}) or {})
+    except Exception:
+        pass
+    unknown = [t for t in techs if t not in known]
+    if unknown:
+        _log_once_130(
+            ("unknown", shot.get("shot_id"), tuple(unknown)),
+            f"  [TECHNIQUE] {shot.get('shot_id')} "
+            f"unknown={unknown}")
+    return unknown
+
+
 
 # fix127: character-ROI / skill-emphasis technique execution.
 # The camera tracks the target, so the character sits near
@@ -3072,7 +3572,8 @@ def _selective_graph(tag, roi, bg_branch, center, opacity,
 
 
 def _technique127_filters(shot, kill_rel, cfg=None,
-                          w=1920, h=1080):
+                          w=1920, h=1080, exclude=(),
+                          opacity_budget=None):
     """fix127 video techniques -> ffmpeg filter strings.
 
     One graph per named technique, in AI order; labels are
@@ -3081,7 +3582,8 @@ def _technique127_filters(shot, kill_rel, cfg=None,
     ones on kill_rel.  Amplitudes are execution constants
     (safety caps); whether/when is the AI's choice."""
     tech = [t for t in (shot.get("ai_techniques") or [])
-            if t in _FIX127_VIDEO_TECHNIQUES]
+            if t in _FIX127_VIDEO_TECHNIQUES
+            and t not in (exclude or ())]
     if not tech:
         return []
     w = max(64, int(w or 1920))
@@ -3120,11 +3622,15 @@ def _technique127_filters(shot, kill_rel, cfg=None,
                 center, 0.9, fade_in=0.30, hold=0.10,
                 fade_out=0.45))
         elif t == "fx_skill_aura":
+            # fix130: aura shares the 0.18 bloom+glow+aura
+            # opacity budget (proportional scale-down)
+            _budget = opacity_budget or _glow_opacity_budget(
+                shot, kill_rel, cfg=cfg)
             out.append(_roi_graph(
                 tag, aura_roi,
                 "gblur=sigma=18,eq=saturation=1.45"
                 ":brightness=0.06",
-                center, 0.38))
+                center, _budget["aura"]))
         elif t == "fx_skill_outline":
             out.append(_roi_graph(
                 tag, roi,
@@ -3273,13 +3779,536 @@ def _skill_audio_volume_filter(cfg, base_vol):
     return f"volume='{expr}':eval=frame"
 
 
+def _overlay_graph_130(tag, branch, center, opacity,
+                       fade_in=0.10, hold=0.06, fade_out=0.20):
+    """Treated copy alpha-faded over the untouched frame
+    (kill-window envelope, no hard enable gate)."""
+    return (
+        f"split[{tag}base][{tag}src];"
+        f"[{tag}src]{branch},"
+        f"{_alpha_window(center, opacity, fade_in, hold, fade_out)}"
+        f"[{tag}fx];"
+        f"[{tag}base][{tag}fx]overlay=format=auto,"
+        f"format=yuv420p")
+
+
+def _radial_blur_graph(shot, kill_rel, w, h, tag="r130"):
+    """fix130 real radial blur: periphery gblur sigma=2.0
+    (+ slight radial lens stretch), character ROI at the
+    target location stays sharp, alpha envelope over
+    kill+-0.15s (100ms fades, no hard gate)."""
+    cx, cy = _target_center_norm(shot)
+    roi = _target_roi(shot, w, h)
+    return _selective_graph(
+        tag, roi,
+        f"gblur=sigma=2.0,lenscorrection=cx={cx:.3f}"
+        f":cy={cy:.3f}:k1=0.10:k2=0.10:i=bilinear",
+        kill_rel - 0.05, 1.0,
+        fade_in=0.10, hold=0.10, fade_out=0.10)
+
+
+def _fx130_fragment(tid, shot, kill_rel, w, h, tag):
+    """One fix130 fx/col technique -> ffmpeg graph that
+    truly changes pixels, kill-window alpha envelope."""
+    cx, cy = _target_center_norm(shot)
+    if tid == "fx_rgb_split":
+        return _overlay_graph_130(
+            tag, "rgbashift=rh=10:gh=4:bh=-10:rv=2:bv=-2",
+            kill_rel, 0.85, 0.08, 0.04, 0.16)
+    if tid == "fx_anamorphic_streak":
+        return _overlay_graph_130(
+            tag,
+            f"format=gbrp,scale=iw/2:ih/2,"
+            f"gblur=sigma=18:sigmaV=1,"
+            f"scale={w}:{h}:flags=bilinear,"
+            f"eq=saturation=1.30:brightness=0.05",
+            kill_rel, 0.30, 0.10, 0.08, 0.24)
+    if tid == "fx_halation":
+        return _overlay_graph_130(
+            tag,
+            "format=gbrp,gblur=sigma=14,"
+            "colorbalance=rs=0.18:gs=0.05:bs=-0.12"
+            ":rh=0.10:bh=-0.08,eq=brightness=0.04",
+            kill_rel, 0.32, 0.10, 0.08, 0.26)
+    if tid == "col_duotone":
+        return _overlay_graph_130(
+            tag,
+            "hue=s=0.05,eq=contrast=1.08,"
+            "colorbalance=rs=-0.10:gs=0.02:bs=0.14"
+            ":rm=0.02:bm=0.05:rh=0.14:gh=0.05:bh=-0.10",
+            kill_rel, 0.55, 0.25, 0.35, 0.40)
+    if tid == "col_split_tone":
+        return _overlay_graph_130(
+            tag,
+            "colorbalance=rs=-0.06:bs=0.10"
+            ":rh=0.10:gh=0.03:bh=-0.07,eq=saturation=1.05",
+            kill_rel, 0.60, 0.25, 0.35, 0.40)
+    if tid == "fx_zoom_blur_center":
+        # centre ROI sharp, periphery zoom-smeared + blurred
+        roi = _target_roi(shot, w, h)
+        zw = max(64, int(w * 1.08) // 2 * 2)
+        zh = max(64, int(h * 1.08) // 2 * 2)
+        return _selective_graph(
+            tag, roi,
+            f"scale={zw}:{zh}:flags=bilinear,"
+            f"crop={w}:{h},gblur=sigma=3.0",
+            kill_rel - 0.02, 1.0,
+            fade_in=0.10, hold=0.06, fade_out=0.14)
+    if tid == "fx_silhouette_glow":
+        roi = _target_roi(shot, w, h, 0.42, 0.66)
+        return _roi_graph(
+            tag, roi,
+            "edgedetect=mode=colormix:low=0.06:high=0.24,"
+            "gblur=sigma=5,eq=saturation=1.50"
+            ":brightness=0.08",
+            kill_rel, 0.50, fade_in=0.10, hold=0.08,
+            fade_out=0.24)
+    if tid == "fx_afterimage":
+        return _overlay_graph_130(
+            tag, "tmix=frames=3:weights='1 2 1'",
+            kill_rel, 0.80, 0.08, 0.10, 0.25)
+    if tid == "fx_shockwave":
+        # expanding ring from the target + radial distortion
+        # pulse, alpha-faded (ring radius is a per-frame expr)
+        u = f"clip((t-{kill_rel:.3f})/0.35,0,1)"
+        ring = (
+            f"drawbox=x='{cx * w:.0f}-(30+{int(w * 0.45)}*{u})/2'"
+            f":y='{cy * h:.0f}-(24+{int(h * 0.45)}*{u})/2'"
+            f":w='30+{int(w * 0.45)}*{u}'"
+            f":h='24+{int(h * 0.45)}*{u}'"
+            f":color=white@0.45:t=3"
+            f":enable='between(t,{kill_rel:.3f},"
+            f"{kill_rel + 0.35:.3f})'")
+        return ring + "," + _overlay_graph_130(
+            tag,
+            f"lenscorrection=cx={cx:.3f}:cy={cy:.3f}"
+            f":k1=-0.22:k2=-0.22:i=bilinear",
+            kill_rel, 0.70, 0.06, 0.02, 0.30)
+    if tid == "fx_particle_burst":
+        # subtle sparkle around the character only: low
+        # temporal noise softened by blur (never block noise,
+        # never full frame), low alpha, short envelope
+        roi = _target_roi(shot, w, h, 0.42, 0.66)
+        return _roi_graph(
+            tag, roi,
+            "noise=alls=16:allf=t+u,gblur=sigma=1,"
+            "eq=brightness=0.10:contrast=1.30",
+            kill_rel, 0.22, fade_in=0.06, hold=0.02,
+            fade_out=0.22)
+    return None
+
+
+# fix130 shake kinds: (freq Hz, envelope sigma s,
+# amplitude by intensity).  Translate/sway amplitude is px,
+# rotate_snap degrees, bass_pulse fractional zoom.
+_SHAKE130_SPEC = {
+    "shake_translate_x": (7.0, 0.15,
+                          {"weak": 3.0, "medium": 7.0,
+                           "strong": 12.0}),
+    "shake_translate_y": (9.0, 0.15,
+                          {"weak": 3.0, "medium": 7.0,
+                           "strong": 12.0}),
+    "shake_rotate_snap": (11.0, 0.11,
+                          {"weak": 0.5, "medium": 1.0,
+                           "strong": 1.5}),
+    "shake_sway": (4.0, 0.32,
+                   {"weak": 4.0, "medium": 8.0,
+                    "strong": 14.0}),
+    "shake_bass_pulse": (2.5, 0.40,
+                         {"weak": 0.006, "medium": 0.012,
+                          "strong": 0.020}),
+}
+
+
+def _shake_intensity(shot):
+    val = shot.get("shake_intensity") \
+        or shot.get("ai_shake_intensity")
+    return val if val in ("weak", "medium", "strong") \
+        else "medium"
+
+
+def _shake130_filters(shot, kill_rel, w, h):
+    """fix130 shake execution, 5 kinds x 3 intensities.
+
+    Gaussian envelope around the kill (no on/off step);
+    normalised amplitude sum capped at 1.5 proportionally.
+    Old ai_shake amplitude + fx_directional_shake are
+    untouched and coexist."""
+    techs = [t for t in (shot.get("ai_techniques") or [])
+             if t in _SHAKE130_SPEC]
+    if not techs:
+        return []
+    intensity = _shake_intensity(shot)
+    amps = {}
+    for t in techs:
+        _f, _s, by_intensity = _SHAKE130_SPEC[t]
+        amps[t] = by_intensity[intensity]
+    # normalised units: strong single shake = 1.0
+    units = sum(amps[t] / _SHAKE130_SPEC[t][2]["strong"]
+                for t in techs)
+    scale = 1.0
+    if units > 1.5:
+        scale = 1.5 / units
+        _log_once_130(
+            ("shake", shot.get("shot_id"), tuple(techs),
+             intensity),
+            f"  [SHAKE-BUDGET] {shot.get('shot_id')} "
+            f"amplitude sum={units:.2f} cap=1.5 "
+            f"scale={scale:.3f}")
+    out = []
+    for t in techs:
+        freq, sigma, _by = _SHAKE130_SPEC[t]
+        amp = amps[t] * scale
+        env = f"exp(-pow((t-{kill_rel:.3f})/{sigma:.2f},2))"
+        osc = f"sin(2*PI*{freq:.1f}*(t-{kill_rel:.3f}))"
+        if t in ("shake_translate_x", "shake_translate_y"):
+            pad = max(16, int(amp + 8) // 2 * 2)
+            pad_y = max(8, int(pad * h / max(1, w)) // 2 * 2)
+            main = f"{amp:.2f}*{env}*{osc}"
+            side = (f"{amp * 0.35:.2f}*{env}*"
+                    f"sin(2*PI*{freq:.1f}*(t-{kill_rel:.3f})"
+                    f"+1.3)")
+            x_expr, y_expr = (main, side) \
+                if t == "shake_translate_x" else (side, main)
+            out.append(
+                f"scale={w + 2 * pad}:{h + 2 * pad_y}"
+                f":flags=bilinear,"
+                f"crop={w}:{h}:x='{pad}+({x_expr})'"
+                f":y='{pad_y}+({y_expr})',format=yuv420p")
+        elif t == "shake_rotate_snap":
+            pad = max(32, int(w * 0.03) // 2 * 2)
+            pad_y = max(16, int(pad * h / max(1, w)) // 2 * 2)
+            rad = amp * 3.14159265 / 180.0
+            out.append(
+                f"scale={w + 2 * pad}:{h + 2 * pad_y}"
+                f":flags=bilinear,"
+                f"rotate=angle='{rad:.5f}*{env}*{osc}'"
+                f":ow=iw:oh=ih,"
+                f"crop={w}:{h}:{pad}:{pad_y},format=yuv420p")
+        elif t == "shake_sway":
+            pad = max(24, int(amp + 16) // 2 * 2)
+            pad_y = max(12, int(pad * h / max(1, w)) // 2 * 2)
+            rad = amp * 0.06 * 3.14159265 / 180.0
+            out.append(
+                f"scale={w + 2 * pad}:{h + 2 * pad_y}"
+                f":flags=bilinear,"
+                f"rotate=angle='{rad:.5f}*{env}*{osc}'"
+                f":ow=iw:oh=ih,"
+                f"crop={w}:{h}"
+                f":x='{pad}+{amp:.2f}*{env}*{osc}'"
+                f":y='{pad_y}+{amp * 0.4:.2f}*{env}*"
+                f"sin(2*PI*{freq:.1f}*(t-{kill_rel:.3f})"
+                f"+0.9)',format=yuv420p")
+        elif t == "shake_bass_pulse":
+            zoom = (f"1.03*(1+{amp:.4f}*{env}*{osc})")
+            out.append(
+                f"scale=w='trunc(iw*{zoom}/2)*2'"
+                f":h='trunc(ih*{zoom}/2)*2'"
+                f":eval=frame:flags=bilinear,"
+                f"crop={w}:{h}"
+                f":x='(in_w-out_w)/2'"
+                f":y='(in_h-out_h)/2+{amp * 300:.2f}*{env}"
+                f"*{osc}',format=yuv420p")
+    return out
+
+
+def _kill_effect_filters(effs, shot, kill_rel, w, h, cfg=None,
+                         dropped=(), opacity_budget=None):
+    """fix130: execute every effective kill effect (max 2).
+
+    Bright family / ca_pulse / monochrome_flash /
+    color_invert / zoom_punch / none are integrated in the
+    render paths (eq terms, final graph) and skipped here;
+    everything else gets its own graph, in AI order."""
+    out = []
+    kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.25)'"
+    for i, (eff, _src) in enumerate(effs or []):
+        tag = f"k130{i}"
+        if eff in (None, "flash", "bloom_burst", "ca_pulse",
+                   "monochrome_flash", "color_invert",
+                   "zoom_punch", "none"):
+            continue
+        if f"kill:{eff}" in (dropped or ()):
+            continue  # blur budget (logged there)
+        if eff == "lens_barrel":
+            out.append(
+                f"lenscorrection=cx=0.5:cy=0.5:k1=-0.18"
+                f":k2=-0.18:i=bilinear:{kw}")
+        elif eff == "lens_pincushion":
+            out.append(
+                f"lenscorrection=cx=0.5:cy=0.5:k1=0.18"
+                f":k2=0.18:i=bilinear:{kw}")
+        elif eff == "edge_pop":
+            out.append(
+                "unsharp=luma_msize_x=5:luma_msize_y=5:"
+                f"luma_amount=1.6:{kw}")
+        elif eff == "afterimage":
+            out.append(_overlay_graph_130(
+                tag, "tmix=frames=3:weights='1 2 1'",
+                kill_rel, 0.85, 0.08, 0.10, 0.25))
+        elif eff == "radial_blur":
+            out.append(_radial_blur_graph(
+                shot, kill_rel, w, h, tag=tag))
+        elif eff == "perspective_tilt":
+            out.append(
+                "perspective=x0=0:y0=0:x1=W:y1=H*0.06:"
+                f"x2=0:y2=H:x3=W:y3=H*0.94:{kw}")
+        elif eff == "rotate_tilt":
+            out.append(f"rotate=angle=0.035:ow=iw:oh=ih:{kw}")
+        elif eff == "light_streak":
+            budget = opacity_budget or _glow_opacity_budget(
+                shot, kill_rel, cfg=cfg,
+                bloom_default=(cfg or {}).get(
+                    "bloom_opacity", 0.26))
+            out.append(
+                "format=gbrp,split[lsrc][lbase];"
+                "[lsrc]scale=iw/2:ih/2,"
+                "gblur=sigma=2:sigmaV=15,"
+                f"scale={w}:{h}:flags=bilinear[streak];"
+                "[lbase][streak]blend=all_mode=screen:"
+                f"all_opacity={budget['bloom']:.3f},"
+                "format=yuv420p")
+        elif eff in _FIX130_EFFECT_TECHNIQUE \
+                or eff in _FIX130_FX_TECHNIQUES:
+            frag = _fx130_fragment(
+                _FIX130_EFFECT_TECHNIQUE.get(eff, eff),
+                shot, kill_rel, w, h, tag)
+            if frag:
+                out.append(frag)
+        else:
+            _log_once_130(
+                ("ke-unknown", shot.get("shot_id"), eff),
+                f"  [KILL-EFFECT] {shot.get('shot_id')} "
+                f"unknown={eff}")
+    return out
+
+
+# fix130 (Aimin 2026-12-21 + DeepSeek): kill-moment camera
+# presentation is not only shake.  18 cam_* ids, chosen by
+# the AI via shot.camera_kill_moment {primary_technique,
+# secondary_technique, intensity, timing} (ai_techniques
+# cam_* ids also execute, old fields coexist).
+# Execution routes: editing-side ids (push_in/pull_back/
+# hold/subject_size) execute here as crop/zoom post;
+# filming-side ids (orbit/crane/tilt/fov/follow) belong to
+# replay sequence keys -- render post-approximates them
+# (pan/roll/lens) ONLY when filming did not already apply
+# them (shot.camera_kill_moment_filmed), so no id is ever a
+# silent label and nothing double-executes.
+# Clamps: push-in rate <=35%/s, orbit <=2.1deg/s, smooth
+# sigmoids/envelopes only (no hard gate, 8.3ms offset in
+# filming untouched).  whip_pan/roll_snap not included.
+_FIX130_CAM_TECHNIQUES = (
+    "cam_push_in_fast", "cam_push_in_slow",
+    "cam_push_in_after_kill", "cam_orbit_reverse",
+    "cam_orbit_accel", "cam_hold_angle", "cam_crane_up",
+    "cam_crane_down", "cam_tilt_up", "cam_tilt_down",
+    "cam_pull_back_fast", "cam_pull_back_slow",
+    "cam_hold_still", "cam_fov_narrow", "cam_fov_wide",
+    "cam_follow_lead", "cam_follow_lag",
+    "cam_subject_size",
+)
+# director-confirmed route split: filming ids are converted
+# director-side to preset/pitch/distance/viewpoint/
+# follow_offset; editing ids (push_in/pull_back/fov +
+# shake) execute here.  Filming ids arriving via
+# ai_camera_kill_moment are therefore NOT post-executed
+# (no double execution); the same ids in ai_techniques
+# still post-approximate so they never become labels.
+_CAM130_FILMING = frozenset((
+    "cam_crane_up", "cam_crane_down", "cam_orbit_reverse",
+    "cam_orbit_accel", "cam_hold_angle", "cam_tilt_up",
+    "cam_tilt_down", "cam_follow_lead", "cam_follow_lag",
+    "cam_subject_size", "cam_hold_still",
+))
+# pre-final candidate ids -> final ids (robustness only)
+_CAM130_ALIASES = {
+    "cam_push_in_snap": "cam_push_in_fast",
+    "cam_pull_back_reveal": "cam_pull_back_fast",
+    "cam_fov_pulse": "cam_fov_wide",
+    "cam_tilt_snap": "cam_tilt_up",
+}
+
+
+def _camera_kill_moment_entries(shot):
+    """[(technique, intensity, timing, from_moment), ...]
+    from camera_kill_moment primary/secondary plus any
+    cam_* ids in ai_techniques (deduped, moment wins)."""
+    entries, seen = [], set()
+    moment = shot.get("ai_camera_kill_moment") \
+        or shot.get("camera_kill_moment")
+    if isinstance(moment, dict):
+        intensity = moment.get("intensity")
+        timing = moment.get("timing")
+        for key in ("primary_technique",
+                    "secondary_technique"):
+            tid = _CAM130_ALIASES.get(
+                moment.get(key), moment.get(key))
+            if tid in _FIX130_CAM_TECHNIQUES \
+                    and tid not in seen:
+                seen.add(tid)
+                entries.append((tid, intensity, timing, True))
+    for raw in shot.get("ai_techniques") or []:
+        tid = _CAM130_ALIASES.get(raw, raw)
+        if tid in _FIX130_CAM_TECHNIQUES and tid not in seen:
+            seen.add(tid)
+            entries.append((tid, None, None, False))
+    return entries
+
+
+def _cam130_filters(shot, kill_rel, w, h):
+    """Kill-moment camera techniques -> ffmpeg fragments."""
+    entries = _camera_kill_moment_entries(shot)
+    if not entries:
+        return []
+    cx, cy = _target_center_norm(shot)
+    direction = -1.0 if shot.get("cam_direction") == "left" \
+        else 1.0
+    out = []
+
+    def zoom_frag(zoom_expr):
+        return (
+            f"scale=w='trunc(iw*({zoom_expr})/2)*2'"
+            f":h='trunc(ih*({zoom_expr})/2)*2'"
+            f":eval=frame:flags=bilinear,"
+            f"crop={w}:{h}:x='(in_w-out_w)*{cx:.3f}'"
+            f":y='(in_h-out_h)*{cy:.3f}',format=yuv420p")
+
+    def pan_frag(x_expr, y_expr, pad):
+        pad_y = max(8, int(pad * h / max(1, w)) // 2 * 2)
+        return (
+            f"scale={w + 2 * pad}:{h + 2 * pad_y}"
+            f":flags=bilinear,"
+            f"crop={w}:{h}:x='{pad}+({x_expr})'"
+            f":y='{pad_y}+({y_expr})',format=yuv420p")
+
+    def rotate_frag(angle_expr):
+        pad = max(32, int(w * 0.03) // 2 * 2)
+        pad_y = max(16, int(pad * h / max(1, w)) // 2 * 2)
+        return (
+            f"scale={w + 2 * pad}:{h + 2 * pad_y}"
+            f":flags=bilinear,"
+            f"rotate=angle='{angle_expr}':ow=iw:oh=ih,"
+            f"crop={w}:{h}:{pad}:{pad_y},format=yuv420p")
+
+    def sig(center, width):
+        return f"(1/(1+exp(-(t-{center:.3f})/{width:.3f})))"
+
+    for i, (t, intensity, timing, from_moment) \
+            in enumerate(entries):
+        if from_moment and t in _CAM130_FILMING:
+            # director converted it to filming parameters
+            # (preset/pitch/distance/viewpoint/follow);
+            # post-executing would double the move.  Hold
+            # ids still suppress shake below via entries.
+            if t not in ("cam_hold_still", "cam_hold_angle"):
+                _log_once_130(
+                    ("cam-route", shot.get("shot_id"), t),
+                    f"  [CAMERA] {shot.get('shot_id')} {t} "
+                    "route=filming (director-converted)")
+                continue
+        inten = intensity or shot.get("cam_intensity") \
+            or _shake_intensity(shot)
+        k = {"weak": 0.6, "medium": 1.0,
+             "strong": 1.4}.get(inten, 1.0)
+        center = kill_rel + {"before": -0.35, "at": 0.0,
+                             "after": 0.35}.get(timing, 0.0)
+        if t in ("cam_hold_still", "cam_hold_angle"):
+            _log_once_130(
+                ("cam-hold", shot.get("shot_id"), t),
+                f"  [CAMERA] {shot.get('shot_id')} {t} "
+                "(intentional stillness)")
+            continue
+        elif t == "cam_push_in_fast":
+            # +14%*k over ~0.64s, max rate <=31%/s (cap 35)
+            out.append(zoom_frag(
+                f"1.02+{0.14 * k:.3f}*{sig(center, 0.16)}"))
+        elif t == "cam_push_in_slow":
+            out.append(zoom_frag(
+                f"1.02+{0.10 * k:.3f}*{sig(center, 0.35)}"))
+        elif t == "cam_push_in_after_kill":
+            out.append(zoom_frag(
+                f"1.02+{0.12 * k:.3f}"
+                f"*{sig(kill_rel + 0.30, 0.18)}"))
+        elif t == "cam_pull_back_fast":
+            out.append(zoom_frag(
+                f"1.02+{0.14 * k:.3f}"
+                f"*(1-{sig(center, 0.16)})"))
+        elif t == "cam_pull_back_slow":
+            out.append(zoom_frag(
+                f"1.02+{0.10 * k:.3f}"
+                f"*(1-{sig(center, 0.35)})"))
+        elif t == "cam_subject_size":
+            # subject grows to a held size at the kill
+            out.append(zoom_frag(
+                f"1.02+{0.08 * k:.3f}*{sig(center, 0.22)}"))
+        elif t in ("cam_orbit_reverse", "cam_orbit_accel"):
+            # post approx of filming orbit; pan rate capped
+            # ~1.5deg/s equivalent (limit 2.1)
+            amp = max(12.0, w * 0.018 * k)
+            pad = int(amp + 12) // 2 * 2
+            sign = -direction if t == "cam_orbit_reverse" \
+                else direction
+            width = 0.35 if t == "cam_orbit_reverse" else 0.28
+            out.append(pan_frag(
+                f"{sign * amp:.1f}"
+                f"*({sig(center, width)}-0.5)*2", "0", pad))
+            out.append(rotate_frag(
+                f"{sign * 0.016 * k:.4f}"
+                f"*exp(-pow((t-{center:.3f})/0.50,2))"))
+        elif t in ("cam_crane_up", "cam_crane_down",
+                   "cam_tilt_up", "cam_tilt_down"):
+            amp = max(12.0, h * 0.035 * k)
+            pad = max(24, int((amp + 12) * w
+                              / max(1, h)) // 2 * 2)
+            sign = -1.0 if t.endswith("_up") else 1.0
+            out.append(pan_frag(
+                "0",
+                f"{sign * amp:.1f}"
+                f"*({sig(center, 0.24)}-0.5)*2", pad))
+        elif t in ("cam_fov_narrow", "cam_fov_wide"):
+            k1 = 0.16 if t == "cam_fov_narrow" else -0.20
+            out.append(_overlay_graph_130(
+                f"c130{i}",
+                f"lenscorrection=cx={cx:.3f}:cy={cy:.3f}"
+                f":k1={k1:.2f}:k2={k1:.2f}:i=bilinear",
+                center, min(0.85, 0.65 * k),
+                0.14, 0.12, 0.30))
+            if t == "cam_fov_narrow":
+                out.append(zoom_frag(
+                    f"1.02+{0.05 * k:.3f}"
+                    f"*{sig(center, 0.20)}"))
+        elif t in ("cam_follow_lag", "cam_follow_lead"):
+            amp = max(12.0, w * 0.016 * k)
+            pad = int(amp + 12) // 2 * 2
+            c2 = center + 0.18 if t == "cam_follow_lag" \
+                else center - 0.20
+            out.append(pan_frag(
+                f"{direction * amp:.1f}"
+                f"*({sig(c2, 0.14)}-0.5)*2", "0", pad))
+    return out
+
+
 def _technique_extra_filters(shot, kill_rel, cfg=None,
-                             w=1920, h=1080):
+                             w=1920, h=1080, dropped=(),
+                             opacity_budget=None):
     """fix121: execute new fx_/col_ technique ids that have no
-    kill_effect equivalent, so selecting them changes pixels."""
+    kill_effect equivalent, so selecting them changes pixels.
+
+    fix130: also executes the new fx/col ids and shake kinds
+    in both render paths (this helper is shared), applies
+    the blur-layer budget drops, and logs unknown ids.
+    Techniques already executing as an effective kill effect
+    are not run twice."""
+    _log_unknown_techniques(shot)
+    dropped = set(dropped or ())
+    eff_srcs = {s for _e, s in _effective_kill_effects(shot)
+                if s}
     out = []
     kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'"
     for t in shot.get("ai_techniques") or []:
+        if f"tech:{t}" in dropped:
+            continue  # blur budget (logged there)
         if t in ("fx_skill_glow", "color_wash",
                  "col_color_wash"):
             continue  # fix125: _skillshot_fx executes these
@@ -3309,10 +4338,37 @@ def _technique_extra_filters(shot, kill_rel, cfg=None,
             out.append("hue=s=0.55,eq=contrast=1.15:brightness=0.02")
         elif t == "col_selective_saturation":
             out.append("hue=s=1.25")
+    # fix130: new fx/col techniques (unless already running
+    # as an effective kill effect or blur-budget dropped)
+    for i, t in enumerate(shot.get("ai_techniques") or []):
+        if t in _FIX130_FX_TECHNIQUES and t not in eff_srcs \
+                and f"tech:{t}" not in dropped:
+            frag = _fx130_fragment(
+                t, shot, kill_rel, w, h, f"q130{i}")
+            if frag:
+                out.append(frag)
+    # fix130: kill-moment camera techniques (not only
+    # shake); cam_hold_still is intentional stillness and
+    # suppresses shake techniques in render.
+    out.extend(_cam130_filters(shot, kill_rel, w, h))
+    if any(t in ("cam_hold_still", "cam_hold_angle")
+           for t, _i, _tm, _m
+           in _camera_kill_moment_entries(shot)):
+        _log_once_130(
+            ("cam-hold-shake", shot.get("shot_id")),
+            f"  [CAMERA] {shot.get('shot_id')} "
+            "hold suppresses shake techniques")
+    else:
+        # fix130: shake kinds (old ai_shake / directional
+        # shake above coexist unchanged)
+        out.extend(_shake130_filters(shot, kill_rel, w, h))
     # fix127: character-ROI / skill-emphasis techniques
     # execute in both render paths through here.
-    out.extend(_technique127_filters(shot, kill_rel, cfg=cfg,
-                                     w=w, h=h))
+    _exclude127 = {k[5:] for k in dropped
+                   if k.startswith("tech:")}
+    out.extend(_technique127_filters(
+        shot, kill_rel, cfg=cfg, w=w, h=h,
+        exclude=_exclude127, opacity_budget=opacity_budget))
     return out
 
 
@@ -3451,13 +4507,16 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shake_x = shake_y = "0"
     # fix111: kill effect is the AI's per-shot choice; only the
     # chosen effect fires (was flash+CA on every shot).
-    _ke, _ke_tech = _effective_kill_effect(shot)
-    if cfg.get("ai_required") and _ke not in (
-            "flash", "ca_pulse", "bloom_burst", "zoom_punch",
-            "lens_barrel", "lens_pincushion", "edge_pop",
-            "monochrome_flash", "color_invert",
-            "light_streak", "afterimage", "radial_blur",
-            "perspective_tilt", "rotate_tilt", "none"):
+    # fix130: up to 2 mapped kill effects execute (was
+    # first-wins); declared ai_kill_effect is the fallback.
+    _effs = _effective_kill_effects(shot)
+    _ke_names = [e for e, _s in _effs]
+    _ke = _ke_names[0] if _ke_names else None
+    _log_kill_effects_130(shot, _effs)
+    if cfg.get("ai_required") and (
+            not _ke_names or any(
+                e not in _VALID_KILL_EFFECTS_130
+                for e in _ke_names)):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_kill_effectが無い/不正な"
             "ため描画しません（演出判断はAI必須）")
@@ -3467,15 +4526,43 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_motion_blurが無い/不正な"
             "ため描画しません（演出判断はAI必須）")
+    # fix130 safety clamps: blur layers max 2, bloom+glow+
+    # aura opacity total max 0.18 (proportional).
+    _blur_dropped = _blur_budget_dropped(
+        shot, _effs,
+        include_motion_blur=source_kind != "recording")
+    _opacity_budget = _glow_opacity_budget(
+        shot, kill_rel, cfg=cfg,
+        bloom_default=(cfg.get("bloom_opacity", 0.26)
+                       if "light_streak" in _ke_names
+                       or (is_skill
+                           and not cfg.get("ai_required"))
+                       else 0.0))
     _mb_filter = _tmix_filter(_mb)
-    if _mb_filter and source_kind != "recording":
+    if _mb_filter and source_kind != "recording" \
+            and "motion_blur" not in _blur_dropped:
         filters.append(_mb_filter)
     bright_terms = []
     flash_width = 0.11 if is_skill else 0.09  # fix121 restored
-    if _ke in (None, "flash", "bloom_burst"):
+    if not _ke_names or any(
+            e in ("flash", "bloom_burst") for e in _ke_names):
         bright_terms.append(
             f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})/"
             f"{flash_width:.2f},2))")
+        # fix130 grouped shot: the same AI flash also fires
+        # at the other emphasis kills in the one-cut shot.
+        _gstart = _safe_float(shot.get("start"), 0.0)
+        for _t in shot.get("group_emphasis_kill_times") or []:
+            _rel = _safe_float(_t)
+            if _rel is None:
+                continue
+            _rel -= _gstart
+            if abs(_rel - kill_rel) < 0.05 or not (
+                    0.0 <= _rel <= total_dur):
+                continue
+            bright_terms.append(
+                f"{kfb:.3f}*exp(-pow((t-{_rel:.3f})/"
+                f"{flash_width:.2f},2))")
     else:
         bright_terms.append("0")
     # fix110: no program-added anticipation/secondary flash;
@@ -3497,7 +4584,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             _sat_expr += (
                 "+0.07*" + _pulse_env_expr(
                     "t", -_bph2, _bper2))
-        if _ke == "monochrome_flash":
+        if "monochrome_flash" in _ke_names:
             # fix119: >=100ms gaussian envelope (no on/off step)
             _sat_expr = (f"({_sat_expr})*(1-0.92*exp(-pow("
                          f"(t-{kill_rel:.3f})/0.11,2)))")
@@ -3514,8 +4601,13 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     ca = int(_clamp(cfg["kill_ca_shift"], 0, 32,
                     DEFAULT_CONFIG["kill_ca_shift"]))
-    if _ke not in (None, "ca_pulse"):
+    if _ke_names and "ca_pulse" not in _ke_names:
         ca = 0
+    elif "ca_pulse" in _ke_names and ca <= 0:
+        # fix130: cfg kill_ca_shift is forced 0 (fix101), so
+        # an AI-chosen ca_pulse never executed; execution
+        # amplitude when the AI actually chose it
+        ca = 8
     if ca > 0:
         # Event CA only (never a constant CA layer outside the impact).
         # A short gate at the kill; no between() and no full-shot shift.
@@ -3525,39 +4617,21 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append(
             f"rgbashift=rh={ca_val}:bh=-{ca_val}:"
             f"enable='lt(abs(t-{kill_rel:.3f}),{ca_width:.2f})'")
-    # fix119 kill effects beyond the bright family.  All are
-    # kill-window gated; invert/mono use >=100ms envelopes.
-    _kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.25)'"
-    if _ke == "lens_barrel":
-        filters.append(
-            f"lenscorrection=cx=0.5:cy=0.5:k1=-0.18:k2=-0.18:"
-            f"i=bilinear:{_kw}")
-    elif _ke == "lens_pincushion":
-        filters.append(
-            f"lenscorrection=cx=0.5:cy=0.5:k1=0.18:k2=0.18:"
-            f"i=bilinear:{_kw}")
-    elif _ke == "edge_pop":
-        filters.append(
-            "unsharp=luma_msize_x=5:luma_msize_y=5:"
-            f"luma_amount=1.6:{_kw}")
-    elif _ke == "afterimage":
-        filters.append(
-            f"tmix=frames=3:weights='1 2 1':"
-            f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'")
-    elif _ke == "radial_blur":
-        filters.append(f"gblur=sigma=4:{_kw}")
-    elif _ke == "perspective_tilt":
-        filters.append(
-            "perspective=x0=0:y0=0:x1=W:y1=H*0.06:"
-            f"x2=0:y2=H:x3=W:y3=H*0.94:{_kw}")
-    elif _ke == "rotate_tilt":
-        filters.append(
-            f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
+    # fix119 kill effects beyond the bright family; fix130
+    # executes BOTH effective effects via the shared builder
+    # (radial_blur is now a real ROI-protected radial graph,
+    # light_streak its streak graph in this path too).
+    filters.extend(_kill_effect_filters(
+        _effs, shot, kill_rel, w, h, cfg=cfg,
+        dropped=_blur_dropped,
+        opacity_budget=_opacity_budget))
     # fix125: fx_/col_ techniques execute for every kill
     # effect (was nested under rotate_tilt, so e.g. col_*
     # silently did nothing on 13/14 effects).
     filters.extend(_technique_extra_filters(
-        shot, kill_rel, cfg=cfg, w=w, h=h))
+        shot, kill_rel, cfg=cfg, w=w, h=h,
+        dropped=_blur_dropped,
+        opacity_budget=_opacity_budget))
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)
@@ -3571,13 +4645,15 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         filters.append(f"vignette={cfg['vignette']}")
     # Film grain and all kill/SKILLSHOT text are abolished.  ai_text is
     # ignored even if an old cache still contains it.
+    # fix130: light_streak executes as its own streak graph
+    # in _kill_effect_filters; per-shot bloom is separate.
     per_shot_bloom = bool(
         cfg.get("bloom_enabled", True)
+        and "light_streak" not in _ke_names
         and ((_safe_float(shot.get("ai_bloom_opacity")) is not None
               and float(shot["ai_bloom_opacity"]) > 0)
-             or _ke == "light_streak"
              or (is_skill and not cfg.get("ai_required"))))
-    if _ke == "color_invert":
+    if "color_invert" in _ke_names:
         # fix119: negate overlay with 120ms alpha fades
         # (>=100ms envelope; a hard negate step flickers).
         _pre = ",".join(filters)
@@ -3591,18 +4667,19 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             "[ibase][inv]overlay=format=auto,"
             "format=yuv420p")
     elif _ss_fx and cfg.get("bloom_enabled", True):
-        # fix125 fx_skill_glow timed to the skill centre;
-        # opacity honours the AI bloom choice when larger.
+        # fix125 fx_skill_glow timed to the skill centre.
+        # fix130: one graph carries glow+bloom, both scaled
+        # by the 0.18 bloom+glow+aura budget (bloom already
+        # spent by a light_streak graph is not spent twice).
         sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
-        _op = max(_ss_fx["glow_opacity"], _clamp(
-            shot.get("ai_bloom_opacity"), 0.0, 0.40, 0.0))
+        _op = _opacity_budget["glow"] + (
+            0.0 if "light_streak" in _ke_names
+            else _opacity_budget["bloom"])
         pre = ",".join(filters)
         vf = f"{pre}," + _skillshot_glow_graph(
             _ss_fx, w, h, sigma, opacity=_op)
     elif per_shot_bloom:
-        opacity = _clamp(
-            shot.get("ai_bloom_opacity"), 0.0, 0.40,
-            cfg.get("bloom_opacity", 0.26))
+        opacity = _opacity_budget["bloom"]
         sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
         pre = ",".join(filters)
         vf = (
@@ -5464,6 +6541,21 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 cfg = dict(cfg)
                 cfg["bloom_opacity"] = round(
                     sum(_blooms) / len(_blooms), 3)
+            # fix130 finale_style execution: a lingering /
+            # hero-hold / pull-back finale closes quietly
+            # (LTK credits + hero tracking), so its fade-out
+            # floor is longer; climax keeps the AI fade as-is.
+            _finale_style = (shot_plan.get("ai_master") or {}
+                             ).get("finale_style")
+            _fade_out = _safe_float(
+                _out_plan.get("fade_out_seconds"),
+                cfg["fade_out_seconds"])
+            if _finale_style in ("lingering", "hero_hold",
+                                 "pull_back_fade"):
+                _fade_out = max(_fade_out or 0.0, 1.2)
+                progress(
+                    f"  [COMPOSITION] finale_style="
+                    f"{_finale_style} fade_out>={_fade_out:.1f}s")
             _t_xfade = time.monotonic()
             _xfade_chain(
                 rendered, video_only, XFADE_DURATION,
@@ -5471,9 +6563,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 fade_in=_safe_float(
                     _out_plan.get("fade_in_seconds"),
                     cfg["fade_in_seconds"]),
-                fade_out=_safe_float(
-                    _out_plan.get("fade_out_seconds"),
-                    cfg["fade_out_seconds"]),
+                fade_out=_fade_out,
                 has_audio=has_audio,
                 transitions=_transitions,
                 grade=(cfg, music.get("beats") or [], fps))
@@ -6371,7 +7461,12 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
 _DIRECTION_SHOT_FIELDS = (
     "shot_id", "anchor_time", "start", "end", "output_start",
     "output_end", "is_finale", "skillshot", "multi_kill",
-    "source_kind", "filmed_3d")
+    "source_kind", "filmed_3d",
+    # fix130 composition execution record
+    "shot_group_id", "group_kill_positions",
+    "group_emphasis_positions", "group_kill_times",
+    "group_emphasis_kill_times", "group_member_shot_ids",
+    "group_merge", "group_internal_boundary")
 
 def build_direction_record(plan, master, segment, outputs,
                            version_results, cfg, audio_file=None):
@@ -7303,56 +8398,56 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
         eq_parts.append(
             f"contrast={_clamp(_con, 0.90, 1.30, 1.0):.3f}")
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
-    # fix119 kill effects beyond the bright family.  All are
-    # kill-window gated; invert/mono use >=100ms envelopes.
-    # fix120: _ke was never defined in this function (NameError
-    # on the render_3d replayonly path); define + validate it
-    # exactly like _render_shot_base.
-    _ke, _ke_tech = _effective_kill_effect(shot)
-    if cfg.get("ai_required") and _ke not in (
-            "flash", "ca_pulse", "bloom_burst", "zoom_punch",
-            "lens_barrel", "lens_pincushion", "edge_pop",
-            "monochrome_flash", "color_invert",
-            "light_streak", "afterimage", "radial_blur",
-            "perspective_tilt", "rotate_tilt", "none"):
+    # fix119 kill effects beyond the bright family; fix120
+    # defined _ke here (NameError on the render_3d path).
+    # fix130: up to 2 mapped kill effects execute via the
+    # shared builder, same safety clamps as _render_shot_base
+    # (this path has no motion-blur tmix layer).
+    _effs = _effective_kill_effects(shot)
+    _ke_names = [e for e, _s in _effs]
+    _ke = _ke_names[0] if _ke_names else None
+    _log_kill_effects_130(shot, _effs)
+    if cfg.get("ai_required") and (
+            not _ke_names or any(
+                e not in _VALID_KILL_EFFECTS_130
+                for e in _ke_names)):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_kill_effect missing/invalid"
             " (AI required, not rendering)")
-    _kw = f"enable='lt(abs(t-{kill_rel:.3f}),0.25)'"
-    if _ke == "monochrome_flash":
+    _blur_dropped = _blur_budget_dropped(
+        shot, _effs, include_motion_blur=False)
+    _opacity_budget = _glow_opacity_budget(
+        shot, kill_rel, cfg=cfg,
+        bloom_default=(cfg.get("bloom_opacity", 0.26)
+                       if "light_streak" in _ke_names
+                       else 0.0))
+    if "monochrome_flash" in _ke_names:
         # fix120: same >=100ms gaussian envelope as the main
         # path (saturation -> ~0 at the kill, no on/off step).
         filters.append(
             "eq=saturation='1-0.92*exp(-pow("
             f"(t-{kill_rel:.3f})/0.11,2))':eval=frame")
-    elif _ke == "lens_barrel":
-        filters.append(
-            f"lenscorrection=cx=0.5:cy=0.5:k1=-0.18:k2=-0.18:"
-            f"i=bilinear:{_kw}")
-    elif _ke == "lens_pincushion":
-        filters.append(
-            f"lenscorrection=cx=0.5:cy=0.5:k1=0.18:k2=0.18:"
-            f"i=bilinear:{_kw}")
-    elif _ke == "edge_pop":
-        filters.append(
-            "unsharp=luma_msize_x=5:luma_msize_y=5:"
-            f"luma_amount=1.6:{_kw}")
-    elif _ke == "afterimage":
-        filters.append(
-            f"tmix=frames=3:weights='1 2 1':"
-            f"enable='lt(abs(t-{kill_rel:.3f}),0.35)'")
-    elif _ke == "radial_blur":
-        filters.append(f"gblur=sigma=4:{_kw}")
-    elif _ke == "perspective_tilt":
-        filters.append(
-            "perspective=x0=0:y0=0:x1=W:y1=H*0.06:"
-            f"x2=0:y2=H:x3=W:y3=H*0.94:{_kw}")
-    elif _ke == "rotate_tilt":
-        filters.append(
-            f"rotate=angle=0.035:ow=iw:oh=ih:{_kw}")
+    if "ca_pulse" in _ke_names:
+        # fix130: ca_pulse as second effect also executes
+        # here (main path already had the CA layer)
+        _ca = int(_clamp(cfg.get("kill_ca_shift"), 0, 32,
+                         DEFAULT_CONFIG["kill_ca_shift"]))
+        if _ca <= 0:
+            _ca = 8  # fix130: AI chose ca_pulse, execute it
+        if _ca > 0:
+            filters.append(
+                f"rgbashift=rh={min(20, _ca)}"
+                f":bh=-{min(20, _ca)}:"
+                f"enable='lt(abs(t-{kill_rel:.3f}),0.12)'")
+    filters.extend(_kill_effect_filters(
+        _effs, shot, kill_rel, w, h, cfg=cfg,
+        dropped=_blur_dropped,
+        opacity_budget=_opacity_budget))
     # fix125: techniques + color_wash for every kill effect
     filters.extend(_technique_extra_filters(
-        shot, kill_rel, cfg=cfg, w=w, h=h))
+        shot, kill_rel, cfg=cfg, w=w, h=h,
+        dropped=_blur_dropped,
+        opacity_budget=_opacity_budget))
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)
@@ -7367,10 +8462,11 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     if cfg.get("film_grain", 0) > 0:
         filters.append(
             f"noise=alls={cfg['film_grain']}:allf=t+u")
-    # fix120: color_invert / light_streak need a split graph,
-    # same as _render_shot_base.  The caller joins the list
-    # with commas, so the graph rides as one element.
-    if _ke == "color_invert":
+    # fix120: color_invert needs a split graph, same as
+    # _render_shot_base (fix130: light_streak already ran in
+    # _kill_effect_filters).  The caller joins the list with
+    # commas, so the graph rides as one element.
+    if "color_invert" in _ke_names:
         _st = max(0.0, kill_rel - 0.12)
         filters.append(
             "format=gbrp,split[isrc][ibase];"
@@ -7380,25 +8476,16 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
             "alpha=1[inv];"
             "[ibase][inv]overlay=format=auto,"
             "format=yuv420p")
-    elif _ss_fx and cfg.get("bloom_enabled", True) \
-            and _ke != "light_streak":
-        # fix125 fx_skill_glow (kill-effect light_streak and
-        # color_invert keep priority; wash still applied)
+    elif _ss_fx and cfg.get("bloom_enabled", True):
+        # fix125 fx_skill_glow; fix130 opacity from the
+        # 0.18 bloom+glow+aura budget (bloom spent by a
+        # light_streak graph is not spent twice)
         sigma = _clamp(cfg.get("bloom_sigma"), 0.0, 200.0, 18.0)
-        _op = max(_ss_fx["glow_opacity"], _clamp(
-            shot.get("ai_bloom_opacity"), 0.0, 0.40, 0.0))
+        _op = _opacity_budget["glow"] + (
+            0.0 if "light_streak" in _ke_names
+            else _opacity_budget["bloom"])
         filters.append(_skillshot_glow_graph(
             _ss_fx, w, h, sigma, opacity=_op))
-    elif _ke == "light_streak":
-        _op = _clamp(shot.get("ai_bloom_opacity"), 0.0, 0.40,
-                     cfg.get("bloom_opacity", 0.26))
-        filters.append(
-            "format=gbrp,split[lsrc][lbase];"
-            "[lsrc]scale=iw/2:ih/2,"
-            "gblur=sigma=2:sigmaV=15,"
-            f"scale={w}:{h}:flags=bilinear[streak];"
-            "[lbase][streak]blend=all_mode=screen:"
-            f"all_opacity={_op:.3f},format=yuv420p")
     else:
         filters.append("format=yuv420p")
     return filters
