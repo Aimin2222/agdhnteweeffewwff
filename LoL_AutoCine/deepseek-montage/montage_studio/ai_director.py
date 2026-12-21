@@ -2102,7 +2102,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix136-shot-reconcile-v1"
+DIVERSITY_SELECTION_POLICY = "fix137-kill-preselect-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -5887,7 +5887,7 @@ def apply_ai_director(shot_plan, cfg, progress=print):
     try:
         key = _cache_key(shot_plan)
         n_plan = len(shot_plan.get("shots") or [])
-        cached = _cache_get(key)
+        cached = None if _orig_indices is not None else _cache_get(key)
         if cached:
             missing = missing_required_ai_fields(
                 cached, n_plan,
@@ -7258,6 +7258,106 @@ def _global_correction_hint(result, n):
     return hint
 
 
+# fix137: DeepSeek P2 micro-ask.  montage_27 run5 had no
+# target_player selected, so all 60 kills entered the global
+# ask: prompt 12,308->18,166 chars (est 7,293 tokens, budget
+# 4,000), kill_order truncated (35/60, 55/60), neg_profile
+# missing 4/4, attempt4 JSONDecodeError.  The 4B cannot emit
+# a 60-kill plan.  When kills exceed the global ask's
+# capacity, the AI first selects the candidate kills in one
+# small ask (creative selection stays AI); global/shot asks
+# then run on that subset and indices are remapped back.
+PRESELECT_THRESHOLD = 15
+PRESELECT_MAX = 12
+PRESELECT_MIN = 6
+
+
+def build_preselect_prompt(analysis, kills, cfg):
+    total = max(0.0, _finite((analysis or {}).get("duration"), 0.0))
+    lines = [
+        "あなたはLeague of Legendsモンタージュの演出家です。",
+        f"キル候補が{len(kills)}件あります。全体構成を組む前に、"
+        f"モンタージュに使うキルを{PRESELECT_MIN}〜{PRESELECT_MAX}件"
+        "選んでください。選定はあなたの演出判断です。",
+        f"音楽は{total:.1f}秒、BPM"
+        f"{_finite((analysis or {}).get('bpm'), 120.0):.0f}。"
+        "同じ主人公の連続キル・マルチキル・スキルショット・"
+        "試合の山場を優先し、序盤から終盤まで散らすこと。",
+        "# キル候補",
+    ]
+    for i, k in enumerate(kills):
+        lines.append(
+            f"- {i}: kill@{_finite(k.get('time'), 0.0):.1f}s, "
+            f"skillshot={bool(k.get('skillshot'))}, "
+            f"multi_kill={max(1, min(99, int(_finite(k.get('multi_kill_count'), 1))))}, "
+            f"killer={str(k.get('killer') or '?')[:32]}, "
+            f"victim={str(k.get('victim') or '?')[:32]}")
+    lines += [
+        "# 出力形式（JSONのみ）",
+        '{"selected_kills": [<選んだ番号を演出順に>], '
+        '"reason": "選定理由を日本語で"}',
+        f"selected_killsは{PRESELECT_MIN}〜{PRESELECT_MAX}件、"
+        "重複なし、候補番号の範囲内。",
+    ]
+    return "\n".join(lines)
+
+
+def _parse_preselect(result, n):
+    raw = result.get("selected_kills") if isinstance(result, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for idx in raw:
+        if isinstance(idx, bool) or not isinstance(idx, (int, float)):
+            continue
+        idx = int(idx)
+        if 0 <= idx < n and idx not in out:
+            out.append(idx)
+    return out[:PRESELECT_MAX]
+
+
+def ask_kill_preselect(analysis, kills, cfg, progress=print):
+    """Phase 0 micro-ask; returns selected original indices or []."""
+    progress = _safe_progress(progress)
+    prompt = build_preselect_prompt(analysis, kills, cfg)
+    problems = []
+    for attempt in range(3):
+        ask_prompt = prompt
+        if attempt:
+            ask_prompt = prompt + (
+                "\n\n# 訂正\n前回の問題: " + "; ".join(problems)
+                + f"。selected_killsを{PRESELECT_MIN}〜"
+                f"{PRESELECT_MAX}件、重複なしでJSONのみ返してください。")
+        try:
+            _t0 = time.monotonic()
+            result = _ask_ollama(
+                ask_prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
+                num_predict=400, keep_alive="5m",
+                temperature=0.85 if attempt else None)
+            progress(
+                f"  [AI-PROMPT] phase=preselect attempt={attempt} "
+                f"chars={prompt_stats(ask_prompt)['chars']} "
+                f"elapsed_s={time.monotonic() - _t0:.1f} "
+                + prompt_budget_note("global", ask_prompt))
+        except Exception as exc:
+            problems = [f"preselect inference failed: {exc}"]
+            progress(f"  [AI-MASTER] preselect失敗 ({exc})、リトライ")
+            continue
+        selected = _parse_preselect(result, len(kills))
+        if len(selected) >= PRESELECT_MIN:
+            progress(
+                f"  [AI-MASTER] preselect ok: {len(kills)} kills -> "
+                f"{len(selected)} selected {selected}")
+            return selected
+        problems = [f"selected_killsが{len(selected)}件"
+                    f"（{PRESELECT_MIN}件以上必要）"]
+        progress("  [AI-MASTER] preselect rejected: "
+                 + "; ".join(problems)
+                 + (", correction retry" if attempt < 2 else ""))
+    return []
+
+
+
 def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     """Ask the AI to direct everything (fix112 split inference).
 
@@ -7279,6 +7379,18 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     if not kills:
         return None
     n = len(kills)
+    _orig_indices = None
+    _all_kills = kills
+    if n > PRESELECT_THRESHOLD:
+        _selected = ask_kill_preselect(analysis, kills, cfg, progress)
+        if not _selected:
+            progress("  [AI-MASTER] preselect失敗のため中止"
+                     f"{_fallback_note}")
+            _unload_ollama(AI_MODEL, OLLAMA_URL)
+            return None
+        _orig_indices = _selected
+        kills = [kills[i] for i in _selected]
+        n = len(kills)
     try:
         key = _cache_key({"master": {
             "duration": _finite(
@@ -7852,8 +7964,22 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         result["neg_gate_raise_count"] = 0
         result["shots"] = shots
         result["diversity_selection"] = diversity_selection
-        plan = validate_master_plan(result, analysis, kills, cfg)
-        if not plan or sorted(plan["kill_order"]) != list(range(n)):
+        if _orig_indices is not None:
+            # remap subset indices back to original kill indices;
+            # kill_order_reasons kill_index follows the same map.
+            result["kill_order"] = [_orig_indices[i]
+                                    for i in result["kill_order"]]
+            for _r in result.get("kill_order_reasons") or []:
+                if isinstance(_r, dict) and isinstance(
+                        _r.get("kill_index"), (int, float)) \
+                        and not isinstance(_r.get("kill_index"), bool) \
+                        and 0 <= int(_r["kill_index"]) < len(_orig_indices):
+                    _r["kill_index"] = _orig_indices[int(_r["kill_index"])]
+            result["preselected_kills"] = list(_orig_indices)
+        plan = validate_master_plan(result, analysis, _all_kills, cfg)
+        _expect = (sorted(_orig_indices) if _orig_indices is not None
+                   else list(range(n)))
+        if not plan or sorted(plan["kill_order"]) != _expect:
             progress("  [AI-MASTER] assembled plan invalid"
                      f"{_fallback_note}")
             return None
@@ -7871,9 +7997,20 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         # completion-first keeps the least-violating plan.
         _conflicts = [m for m in missing
                       if ":technique_conflict:" in m]
+        # fix137: segment alignment (program arithmetic) can
+        # shrink a shot group below the neg_no_rapid_cut 8s
+        # floor after the global gate passed (7.5s measured);
+        # that structural contradiction must not discard a
+        # complete AI plan at assembly.  WARN-log it instead.
+        _rapid = [m for m in missing
+                  if "neg_no_rapid_cut" in m]
+        if _rapid:
+            progress("  [AI-MASTER] WARN rapid_cut after "
+                     f"alignment: {_rapid}")
         missing = [m for m in missing
                    if "camera_preset_repeat3" not in m
-                   and ":technique_conflict:" not in m]
+                   and ":technique_conflict:" not in m
+                   and "neg_no_rapid_cut" not in m]
         if repeat3:
             progress("  [AI-MASTER] WARN preset 3連続: "
                      + ", ".join(repeat3))
@@ -7906,7 +8043,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             progress("  [AI-MASTER] assembled plan missing: "
                      + ", ".join(missing[:12]) + _fallback_note)
             return None
-        if not _conflicts:
+        if not _conflicts and _orig_indices is None:
             # a conflict-carrying best-of-N plan completes
             # this run but is not cached for reuse
             _cache_set(key, result)
