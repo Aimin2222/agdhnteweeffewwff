@@ -4338,6 +4338,9 @@ def _technique_extra_filters(shot, kill_rel, cfg=None,
             out.append("hue=s=0.55,eq=contrast=1.15:brightness=0.02")
         elif t == "col_selective_saturation":
             out.append("hue=s=1.25")
+        elif t == "col_low_saturation_aftermath":
+            # fix131 aftermath: saturation 0.6, slight lift
+            out.append("hue=s=0.60,eq=brightness=0.03:contrast=0.98")
     # fix130: new fx/col techniques (unless already running
     # as an effective kill effect or blur-budget dropped)
     for i, t in enumerate(shot.get("ai_techniques") or []):
@@ -4353,7 +4356,9 @@ def _technique_extra_filters(shot, kill_rel, cfg=None,
     out.extend(_cam130_filters(shot, kill_rel, w, h))
     if any(t in ("cam_hold_still", "cam_hold_angle")
            for t, _i, _tm, _m
-           in _camera_kill_moment_entries(shot)):
+           in _camera_kill_moment_entries(shot)) or \
+            "cam_decisive_hold" in (
+                shot.get("ai_techniques") or []):
         _log_once_130(
             ("cam-hold-shake", shot.get("shot_id")),
             f"  [CAMERA] {shot.get('shot_id')} "

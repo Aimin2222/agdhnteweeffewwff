@@ -231,6 +231,12 @@ VALID_TECHNIQUES = (
     "cam_pull_back_slow", "cam_hold_still", "cam_fov_narrow",
     "cam_fov_wide", "cam_follow_lead", "cam_follow_lag",
     "cam_subject_size",
+    # fix131 (janetto technique book): decisive-frame hold
+    # and low-saturation aftermath; the only genuinely new
+    # ids -- white-sky is a composition guideline, VFX-only
+    # is neg_no_extra_fx, peripheral blur is fx_radial_blur /
+    # fx_depth_blur with updated numbers.
+    "cam_decisive_hold", "col_low_saturation_aftermath",
 )
 # fix130 catalog audit removals: ids that still cannot execute
 # after director-side field mapping.  keyframe_camera only
@@ -336,7 +342,7 @@ for _sys, _ids in {
                "cam_pull_back_slow", "cam_hold_still",
                "cam_fov_narrow", "cam_fov_wide",
                "cam_follow_lead", "cam_follow_lag",
-               "cam_subject_size",
+               "cam_subject_size", "cam_decisive_hold",
                "fx_skill_push",
                "fx_skill_anticipation_zoom"),
     "lens": ("fx_chromatic_aberration", "fx_lens_barrel",
@@ -356,6 +362,7 @@ for _sys, _ids in {
               "col_bleach_bypass", "col_cool_blue",
               "col_magenta_tint", "col_noir",
               "col_selective_saturation",
+              "col_low_saturation_aftermath",
               "fx_color_invert", "fx_monochrome_flash",
               "skillshot_emphasis", "skill_glow",
               "col_duotone", "col_split_tone"),
@@ -460,6 +467,316 @@ def _technique_conflicts(techniques):
                                    "fx_directional_shake"})):
             pairs.append(("cam_hold_still", t))
     return pairs
+
+
+# --- fix131 negative techniques (janetto technique book,
+# DeepSeek design 2026-12-21, Aimin: follow it).  "Not doing"
+# is an explicit AI choice, declared OUTSIDE the techniques
+# cap of 6: global neg_profile (required declaration, empty
+# list = impact type, max 8) + per-shot neg (optional, max
+# 4); effective = union.  A declared neg that contradicts
+# the same shot's techniques/fields is a named correction
+# problem (retry, then AI-failure stop); the program never
+# drops either side itself.  No forced either/or: declaring
+# nothing is valid, it just means no restraint was chosen.
+NEG_TECHNIQUES = (
+    "neg_no_shake", "neg_no_flash", "neg_no_extra_fx",
+    "neg_no_kill_text", "neg_no_fullscreen_blur",
+    "neg_no_xfade", "neg_no_repush", "neg_no_rapid_cut",
+)
+NEG_DESCRIPTIONS = {
+    "neg_no_shake": "キル瞬間にシェイクを使わない",
+    "neg_no_flash": "フラッシュ/発光バーストを使わない",
+    "neg_no_extra_fx": "追加エフェクトを重ねない（スキルVFX発光のみ）",
+    "neg_no_kill_text": "キル文字を出さない",
+    "neg_no_fullscreen_blur": "全面ブラーを使わない（周辺のみ可）",
+    "neg_no_xfade": "xfadeを使わずハードカット",
+    "neg_no_repush": "キル後に寄り直さない",
+    "neg_no_rapid_cut": "細かく切らない（カット間隔8秒以上）",
+}
+NEG_PROFILE_MAX = 8
+NEG_SHOT_MAX = 4
+# Real-catalog mapping (audit fix131; DeepSeek ids were
+# assumed: fx_flash->flash/flash_white, fx_bloom_burst->
+# bloom/bloom_glow, tr_hard_cut->tr_cut).
+_NEG_BLOCKED_TECHNIQUES = {
+    "neg_no_shake": frozenset(SHAKE_TECHNIQUES) | {
+        "shake", "shake_fx", "fx_directional_shake"},
+    "neg_no_flash": frozenset({
+        "flash", "flash_white", "bloom", "bloom_glow",
+        "fx_impact_frame", "fx_monochrome_flash"}),
+    # fx_radial_blur (centre-protected, periphery only) and
+    # fx_depth_blur (background ROI) stay allowed.
+    "neg_no_fullscreen_blur": frozenset({
+        "blur_transition", "tr_hblur", "fx_soft_focus"}),
+    "neg_no_xfade": frozenset({
+        t for t in VALID_TECHNIQUES
+        if (t.startswith("tr_") and t != "tr_cut")} | {
+        "cross_dissolve", "fade_black", "fade_white", "wipe",
+        "slide", "zoom_transition", "glitch_pixelize",
+        "circle_open", "blur_transition", "fade_in",
+        "fade_out"}),
+    "neg_no_repush": frozenset({"cam_push_in_after_kill"}),
+}
+_NEG_FLASH_KILL_EFFECTS = frozenset({
+    "flash", "bloom_burst", "monochrome_flash"})
+_NEG_PUSH_TECHNIQUES = frozenset({
+    "cam_push_in_fast", "cam_push_in_slow",
+    "cam_push_in_after_kill"})
+
+
+def normalize_neg_list(value, max_items, field):
+    """Validate one neg declaration.  Returns (ids, problems).
+    Absent -> ([], []) only when field allows absence; the
+    caller decides requiredness (global profile required,
+    per-shot optional).  Unknown/over-cap = named problems,
+    never silent truncation."""
+    if value is None:
+        return [], []
+    if isinstance(value, str):
+        value = [t.strip() for t in value.replace(
+            ";", ",").split(",") if t.strip()]
+    if not isinstance(value, list):
+        return [], [f"{field}:not_list"]
+    ids, problems = [], []
+    for t in value:
+        if t not in NEG_TECHNIQUES:
+            problems.append(f"{field}_unknown:{t}")
+        elif t not in ids:
+            ids.append(t)
+    if len(ids) > max_items:
+        problems.append(
+            f"{field}_too_many:{len(ids)}>{max_items}")
+    return ids, problems
+
+
+def effective_neg(row, neg_profile=None):
+    """Union of the global profile and the shot's own neg."""
+    out = []
+    for src in (neg_profile,
+                (row or {}).get("neg")
+                if isinstance(row, dict) else None):
+        ids, _p = normalize_neg_list(src, NEG_PROFILE_MAX, "neg")
+        for t in ids:
+            if t not in out:
+                out.append(t)
+    return out
+
+
+def neg_conflicts(row, neg_profile=None):
+    """Declared neg vs the shot's own choices, by name.
+
+    Returns ["neg_conflict:<neg>+<offender>", ...].  Only
+    contradictions with the AI's OWN declaration are named;
+    undeclared restraint is never enforced."""
+    row = row if isinstance(row, dict) else {}
+    neg = effective_neg(row, neg_profile)
+    if not neg:
+        return []
+    tech = set(_row_techniques(row))
+    problems = []
+    ckm = _row_camera_kill_moment(row) or {}
+    ckm_ids = {ckm.get("primary_technique"),
+               ckm.get("secondary_technique")} - {None}
+    for n in neg:
+        blocked = _NEG_BLOCKED_TECHNIQUES.get(n, frozenset())
+        for t in sorted(tech & blocked):
+            problems.append(f"neg_conflict:{n}+{t}")
+        if n == "neg_no_shake":
+            for t in sorted(ckm_ids & set(SHAKE_TECHNIQUES)):
+                problems.append(f"neg_conflict:{n}+{t}")
+            if _is_number(row.get("shake")) \
+                    and float(row["shake"]) > 0:
+                problems.append(f"neg_conflict:{n}+shake")
+        elif n == "neg_no_flash":
+            eff = set(_row_effective_kill_effects(row))
+            dec = _row_declared_kill_effect(row)
+            for e in sorted((eff | ({dec} if dec else set()))
+                            & _NEG_FLASH_KILL_EFFECTS):
+                problems.append(
+                    f"neg_conflict:{n}+kill_effect:{e}")
+        elif n == "neg_no_extra_fx":
+            # skill_glow (natural skill VFX emphasis) allowed;
+            # every other fx_* is an added effect.
+            for t in sorted(tech):
+                if t.startswith("fx_"):
+                    problems.append(f"neg_conflict:{n}+{t}")
+            for e in _row_effective_kill_effects(row):
+                if e and e != "none":
+                    problems.append(
+                        f"neg_conflict:{n}+kill_effect:{e}")
+        elif n == "neg_no_kill_text":
+            text = row.get("ai_text")
+            if isinstance(text, str) and text.strip():
+                problems.append(f"neg_conflict:{n}+ai_text")
+        elif n == "neg_no_repush":
+            if ckm.get("timing") == "after":
+                for t in sorted(ckm_ids & _NEG_PUSH_TECHNIQUES):
+                    if f"neg_conflict:{n}+{t}" not in problems:
+                        problems.append(
+                            f"neg_conflict:{n}+{t}")
+    return problems
+
+
+def neg_global_problems(result, n_shots=None):
+    """Global neg gates: profile declaration itself plus the
+    two plan-level restraints (xfade seconds, cut cadence)."""
+    result = result if isinstance(result, dict) else {}
+    problems = []
+    if "neg_profile" not in result:
+        # Required declaration; [] is a valid impact-type
+        # choice, absence is not (old cached plans re-ask).
+        problems.append("neg_profile")
+        return problems
+    profile, probs = normalize_neg_list(
+        result.get("neg_profile"), NEG_PROFILE_MAX,
+        "neg_profile")
+    problems += probs
+    edit = [e for e in (result.get("edit_plan") or [])
+            if isinstance(e, dict)]
+    if "neg_no_xfade" in profile:
+        for i, e in enumerate(edit):
+            secs = e.get("transition_seconds")
+            if _is_number(secs) and float(secs) > 0.05:
+                problems.append(
+                    f"neg_conflict:neg_no_xfade+"
+                    f"edit_plan[{i}].transition_seconds:"
+                    f"{secs}")
+    if "neg_no_rapid_cut" in profile and edit:
+        n = len(edit)
+        groups, gprob, _gd = normalize_shot_groups(
+            result.get("shot_groups"), n)
+        if not gprob:
+            durs = [_finite(e.get("shot_duration_seconds"),
+                            0.0) for e in edit]
+            for gi, g in enumerate(groups):
+                total = sum(durs[p] for p in
+                            g["kill_positions"]
+                            if p < len(durs))
+                if total < 8.0:
+                    problems.append(
+                        f"neg_conflict:neg_no_rapid_cut+"
+                        f"shot_groups[{gi}]:{total:.1f}s<8s")
+    return problems
+
+
+def neg_metrics(result):
+    """fix131 verification numbers for logs/direction JSON."""
+    result = result if isinstance(result, dict) else {}
+    shots = [r for r in (result.get("shots") or [])
+             if isinstance(r, dict)]
+    profile, _p = normalize_neg_list(
+        result.get("neg_profile"), NEG_PROFILE_MAX,
+        "neg_profile")
+    n = len(shots)
+    declared = [effective_neg(r, profile) for r in shots]
+    def _rate(pred):
+        return (round(sum(1 for r in shots if pred(r)) / n, 3)
+                if n else None)
+    edit = [e for e in (result.get("edit_plan") or [])
+            if isinstance(e, dict)]
+    durs = [_finite(e.get("shot_duration_seconds"), 0.0)
+            for e in edit]
+    groups, _gp, _gd = normalize_shot_groups(
+        result.get("shot_groups"), len(edit))
+    group_durs = [sum(durs[p] for p in g["kill_positions"]
+                      if p < len(durs)) for g in groups]
+    return {
+        "plan_neg_profile_declared": "neg_profile" in result,
+        "neg_profile": profile,
+        "neg_declaration_rate": (
+            round(sum(1 for d in declared if d) / n, 3)
+            if n else None),
+        "neg_no_shake_rate": (
+            round(sum(1 for d in declared
+                      if "neg_no_shake" in d) / n, 3)
+            if n else None),
+        "neg_conflict_count": sum(
+            len(neg_conflicts(r, profile)) for r in shots),
+        "cut_cadence_avg_s": (
+            round(sum(group_durs) / len(group_durs), 2)
+            if group_durs else None),
+        "cut_cadence_min_s": (
+            round(min(group_durs), 2) if group_durs else None),
+        "kill_moment_extra_fx_rate": _rate(
+            lambda r: any(t.startswith("fx_")
+                          for t in _row_techniques(r))),
+        "kill_text_present_rate": _rate(
+            lambda r: isinstance(r.get("ai_text"), str)
+            and bool(r["ai_text"].strip())),
+        "fullscreen_blur_rate": _rate(
+            lambda r: bool(set(_row_techniques(r))
+                           & _NEG_BLOCKED_TECHNIQUES[
+                               "neg_no_fullscreen_blur"])),
+        "xfade_usage_rate": (
+            round(sum(1 for e in edit
+                      if _is_number(
+                          e.get("transition_seconds"))
+                      and float(e["transition_seconds"]) > 0.05)
+                  / len(edit), 3) if edit else None),
+    }
+
+
+# fix131 Tier1 principles (janetto technique book): shown at
+# the head of every director prompt; Tier2 filters candidates
+# by section; the full catalog stays available below.
+JANETTO_TIER1 = """\
+# janetto型モンタージュの原則（目標動画の技術書）
+1. 1戦闘ワンカット。カットは13-40秒に1回
+2. カメラはワイド追走（占有5-12%）が基本。寄りは山場だけ
+3. 山場: 寄り（+20-35%/s、1-2.5s）＋俯角低下（56→20°）＋空が映る構図なら白い空＋スキルVFX発光
+4. キル瞬間の追加FXは原則不要。使わない場合はneg_*で明示する
+5. クリップ毎に支配色が変わる（赤→青→紫→ティール→橙）
+6. フィナーレは余韻型。寄り直さず低彩度で終わる
+7. 「何もしない」も正当な選択（neg_*とcam_hold_still）"""
+
+NEG_CATALOG_TEXT = (
+    "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
+    + "\n".join(f"- {t}: {NEG_DESCRIPTIONS[t]}"
+                for t in NEG_TECHNIQUES)
+    + "\n全体の姿勢はneg_profile（必須宣言、最大8個、"
+      "空リスト=インパクト型で正当）、ショット個別は"
+      "neg（任意、最大4個）。有効な宣言は両方の和集合。"
+      "宣言と矛盾するtechniques/フィールドは名前付き"
+      "訂正になる（例: neg_no_shakeならshake系id禁止・"
+      "shake=0、neg_no_extra_fxならfx_*禁止で"
+      "kill_effect=none、neg_no_xfadeなら"
+      "transition_seconds<=0.05、neg_no_rapid_cutなら"
+      "shot_group合計8秒以上）。どちらかを強制はしない。"
+      "宣言しない=抑制を選ばなかった、という判断")
+
+# fix131 few-shot: techniques and neg are separate fields.
+NEG_FEW_SHOT = """\
+# 選択例（janetto型。techniquesとnegは別フィールド）
+- build（energy中、ワイド追走）: techniques=["wide_establish","col_cool_blue"] neg=["neg_no_shake","neg_no_flash"] 理由: 戦闘開始、広く見せて状況を読ませる
+- climax（山場）: techniques=["cam_push_in_slow","low_hero","skill_glow"] neg=["neg_no_extra_fx","neg_no_shake"] 理由: 寄り+俯角低下+VFX発光のみ、追加FXなし
+- finale（余韻）: techniques=["cam_decisive_hold","col_low_saturation_aftermath"] neg=["neg_no_repush","neg_no_extra_fx"] 理由: 決め画保持、寄り直さず低彩度で終わる"""
+
+_TIER2_BY_SECTION = {
+    "intro": "cam_hold_still/wide_establish/neg_no_repush/"
+             "col_low_saturation_aftermath",
+    "outro": "cam_hold_still/cam_decisive_hold/neg_no_repush/"
+             "col_low_saturation_aftermath",
+    "build": "wide_establish/cam_orbit_accel/neg_no_extra_fx/"
+             "neg_no_shake",
+    "climax": "cam_push_in_slow/low_hero/skill_glow/"
+              "neg_no_extra_fx（空が映る構図なら白い空背景）",
+    "drop": "cam_push_in_fast/skill_glow/neg_no_flash",
+    "high": "cam_push_in_slow/skill_glow/neg_no_extra_fx",
+    "quiet": "wide_establish/cam_hold_still/neg_no_shake",
+    "afterglow": "cam_pull_back_slow/neg_no_repush/"
+                 "col_low_saturation_aftermath",
+    "mid": "wide_establish/cam_follow_lag/neg_no_extra_fx",
+}
+
+
+def tier2_candidates(section_key):
+    """fix131 Tier2: section-filtered candidate line."""
+    cands = _TIER2_BY_SECTION.get(
+        section_key, _TIER2_BY_SECTION["mid"])
+    return (f"# Tier2 場面別候補（section={section_key}）: "
+            f"{cands}。全カタログから選んでもよいが、"
+            "まずこの候補とneg_*を検討すること")
 
 
 KILL_EFFECT_SYSTEMS = {
@@ -701,11 +1018,11 @@ TECHNIQUE_DESCRIPTIONS = {
     "height_falling": "高さが下がり緊張を高める接近",
     "orbit_left": "左回り込みで斜めから追う通常キル",
     "orbit_right": "右回り込みで斜めから追う通常キル",
-    "wide_establish": "ワイドで2人と戦闘を読ませる導入",
+    "wide_establish": "ワイド追走・占有5-12%で2人と戦闘を読ませる導入",
     "push_in": "緩やかに寄るスキル発動・山場",
     "pull_back": "引いて余韻を残すキル後・終盤",
     "high_crane": "俯瞰へ上がるフィナーレ・全体把握",
-    "low_hero": "ローアングルで決め画にする山場",
+    "low_hero": "低俯角pitch20-30°・占有25-50%で決め画にする山場",
     "speed_ramp_fast": "キル前を加速し勢いを付ける接近",
     "speed_ramp_slow": "キル瞬間をスローで見せる決め所",
     "beat_pulse": "ビートで画が弾むドロップ・山場",
@@ -795,7 +1112,7 @@ TECHNIQUE_DESCRIPTIONS = {
     "tr_dissolve": "ディゾルブで時間を溶かす繋ぎ",
     "tr_pixelize": "ピクセル遷移で崩して繋ぐ",
     "tr_hblur": "水平ブラー遷移で柔らかく繋ぐ",
-    "tr_cut": "ほぼカットで鋭く切るビート転換",
+    "tr_cut": "ハードカット・13-40秒に1回だけ鋭く切る転換",
     "aud_impact_duck": "キルでBGMを下げ衝撃を通す",
     "aud_beat_pulse": "ビートで音圧が脈打つドロップ",
     "aud_fade_out_finale": "長い音フェードで締める終盤",
@@ -806,7 +1123,7 @@ TECHNIQUE_DESCRIPTIONS = {
     "fx_skill_outline": "輪郭発光でキャラを立てる発動",
     "fx_skill_color_wash": "キャラ周囲だけスキル色が広がる",
     "fx_background_desat": "背景だけモノクロでキャラを立てる",
-    "fx_depth_blur": "背景だけぼかす被写界深度風の寄り",
+    "fx_depth_blur": "周辺/背景だけsigma9ぼかし中心キャラ保護のDoF風寄り",
     "fx_skill_impact_ring": "着弾点から光の輪が広がるスキル",
     "fx_speed_lines": "集中線で速度と衝撃を示す突進",
     "fx_chromatic_burst": "スキルで色収差が割れる着弾",
@@ -836,7 +1153,7 @@ TECHNIQUE_DESCRIPTIONS = {
     "fx_shockwave": "衝撃波が広がる重い着弾・マルチキル",
     "fx_particle_burst": "粒子が弾けるスキル着弾・フィナーレ",
     "cam_push_in_fast": "速く寄る・山場/フィナーレの決め所",
-    "cam_push_in_slow": "緩く寄る・広い画から山場へ",
+    "cam_push_in_slow": "山場で加速して寄る+20-35%/s・1-2.5s、広い画から",
     "cam_push_in_after_kill": "キル後に寄って結果を見せる余韻",
     "cam_orbit_reverse": "回り込み反転・局面転換/追撃",
     "cam_orbit_accel": "回り込み加速・buildの勢い",
@@ -851,6 +1168,8 @@ TECHNIQUE_DESCRIPTIONS = {
     "cam_follow_lead": "追従先行で着地点を見せる突進",
     "cam_follow_lag": "追従遅れで流れを見せる移動戦",
     "cam_subject_size": "占有率を変え寄り引きの落差を作る",
+    "cam_decisive_hold": "決め画を0.5-1.5s保持・シルエットを立てる山場",
+    "col_low_saturation_aftermath": "彩度0.5-0.7・霧っぽい白で余韻を閉じる終盤",
 }
 # fix130 execution route for every catalog id.  Audit before:
 # 50/135 executable (16 kill-effect-mapped + 13 extra-filter +
@@ -868,7 +1187,8 @@ _TECHNIQUE_EXECUTION_GROUPS = {
         "fx_directional_shake", "fx_freeze_frame",
         "col_teal_orange", "col_cool_blue",
         "col_magenta_tint", "col_noir",
-        "col_bleach_bypass", "col_selective_saturation"),
+        "col_bleach_bypass", "col_selective_saturation",
+        "col_low_saturation_aftermath"),
     "render:fix127": FIX127_TECHNIQUES,
     "render:fix130_shake": SHAKE_TECHNIQUES,
     "render:fix130_fx": tuple(
@@ -946,6 +1266,8 @@ for _ids, _route in (
         (("viewpoint_switch", "cam_orbit_sweep",
           "cam_whip_pan"), "director:ai_viewpoint_sequence"),
         (("capture_passes",), "director:ai_capture_passes"),
+        (("cam_decisive_hold",),
+         "director:ai_decisive_hold+render:hold"),
         (("height_rising", "height_falling"),
          "director:ai_height_transition"),
         (("speed_ramp_fast", "speed_up", "spd_ramp_up"),
@@ -1209,7 +1531,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix130-effective-novelty-v1"
+DIVERSITY_SELECTION_POLICY = "fix131-neg-profile-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -1270,7 +1592,8 @@ def _valid_preset_names():
 
 def missing_required_ai_fields(
         result, n_shots=None,
-        allow_derived_camera_kill_moment=False):
+        allow_derived_camera_kill_moment=False,
+        neg_profile=None):
     """fix109: AI-required per-shot fields gate.
 
     Returns a list of "shot-i:field" strings for every required
@@ -1280,6 +1603,8 @@ def missing_required_ai_fields(
     a field, must be re-asked, not silently completed.
     """
     missing = []
+    if neg_profile is None and isinstance(result, dict):
+        neg_profile = result.get("neg_profile")
     shots = result.get("shots") if isinstance(result, dict) else None
     if not isinstance(shots, list) or not shots:
         return ["shots"]
@@ -1450,6 +1775,19 @@ def missing_required_ai_fields(
         if "shake_intensity" in ai and ai.get(
                 "shake_intensity") not in VALID_SHAKE_INTENSITIES:
             missing.append(f"shot-{i + 1:03d}:shake_intensity")
+        # fix131 neg: optional per-shot restraint declaration
+        # (max 4, separate from the techniques cap of 6).
+        # Unknown/over-cap and contradictions with the
+        # effective (profile + shot) declaration are named
+        # correction problems; program drops neither side.
+        if "neg" in ai:
+            _neg_ids, _neg_probs = normalize_neg_list(
+                ai.get("neg"), NEG_SHOT_MAX, "neg")
+            ai["neg"] = _neg_ids
+            missing += [f"shot-{i + 1:03d}:{p}"
+                        for p in _neg_probs]
+        missing += [f"shot-{i + 1:03d}:{p}"
+                    for p in neg_conflicts(ai, neg_profile)]
         # fix130 composition: occupancy target is required.
         # Absent but derivable from the AI's own distance ->
         # derived + flagged; absent and underivable, or
@@ -3443,6 +3781,10 @@ def missing_master_fields(result, n_shots):
     _style, _sd, _sprob = normalize_finale_style(
         result.get("finale_style"))
     missing += _sprob
+    # fix131: neg_profile required declaration (empty list =
+    # impact type) + plan-level neg gates (xfade seconds,
+    # cut cadence).  Absence re-asks; never derived.
+    missing += neg_global_problems(result, n_shots)
     # fix116: AI allocates the total capture-pass budget first.
     _budget = result.get("total_pass_budget")
     if not (_is_number(_budget)
@@ -3486,8 +3828,11 @@ def _correction_prompt(prompt, missing):
         "dominant_color, push_in_rate_pct_per_s, "
         "push_in_duration_s, push_in_curve, "
         "pull_back_after_push), plus "
+        "neg (max 4 neg_* ids, separate from techniques; "
+        "declared neg must not contradict techniques/fields), "
         "music_interpretation, shot_groups, "
-        "dominant_color_plan, finale_style, "
+        "dominant_color_plan, finale_style, neg_profile "
+        "(required declaration, empty list allowed), "
         "edit_plan and output_plan when the format asks for them. "
         "Never use the same camera_preset three shots in a row. "
         "Techniques must be catalog ids: "
@@ -3582,8 +3927,10 @@ def _build_prompt(shot_plan):
         if _ref_status.get("ready") else
         "# 参照フレーム: 未構築。上のじゃねっと実測基準で判断すること")
     lines = [
+        JANETTO_TIER1, "",
         technique_usage_table([]), "",
         JANETTO_STYLE_DOC, _ref_line, "",
+        NEG_CATALOG_TEXT, NEG_FEW_SHOT, "",
         "あなたはLeague of Legendsモンタージュの演出家です。",
         "以下のショット計画に対し、各ショットの演出をJSONで返してください。",
         "",
@@ -3636,6 +3983,7 @@ def _build_prompt(shot_plan):
         "# 出力形式（JSONのみ、説明文不要）",
         "{",
         '  "mood": "energetic|cinematic|dramatic",',
+        '  "neg_profile": ["<neg_* id、最大8個。空リスト可>"],',
         '  "shots": [',
         '    {',
         '      "shot_id": "shot-001",',
@@ -3665,6 +4013,7 @@ def _build_prompt(shot_plan):
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
         '      "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
         '      "techniques": ["<camera系id>", "<appearance系id>", "<color/audio系id>"],',
+        '      "neg": ["<neg_* id、最大4個>"],',
         '      "camera_kill_moment": {"primary_technique": "<キル時カメラ18種かシェイク5種>", "secondary_technique": null, "intensity": "weak|medium|strong", "timing": "before|at|after"},',
         '      "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '      "camera_mode": "preset|free",',
@@ -4168,6 +4517,13 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
         # intentional still: no shake, minimal punch
         _set("ai_shake", 0.0)
         _ceil("ai_punch", 0.04, 0.0, 0.30)
+    if "cam_decisive_hold" in tech:
+        # fix131 decisive frame held 0.5-1.5s: still camera,
+        # no shake/punch; render also suppresses shake ids.
+        _set("ai_decisive_hold_seconds", 1.0)
+        _set("ai_camera_hold_angle", True)
+        _set("ai_shake", 0.0)
+        _ceil("ai_punch", 0.04, 0.0, 0.30)
     # speed
     ramp = shot.get("speed_ramp")
     segs = ramp.get("segments") if isinstance(ramp, dict) \
@@ -4496,6 +4852,8 @@ def _validate_and_apply(shot_plan, ai_result):
                 if ai.get("shake_intensity")
                 in VALID_SHAKE_INTENSITIES else "medium"))
         if isinstance(ai.get("techniques"), list):
+            shot["ai_neg"] = normalize_neg_list(
+                ai.get("neg"), NEG_SHOT_MAX, "neg")[0]
             shot["ai_techniques"] = [
                 t for t in ai["techniques"]
                 if t in VALID_TECHNIQUES][:6]
@@ -5087,6 +5445,7 @@ def build_master_prompt(analysis, kills, cfg):
         '  "dominant_color_plan": [<支配色>],',
         '  "finale_style": '
         '"climax|lingering|hero_hold|pull_back_fade",',
+        '  "neg_profile": ["<neg_* id、最大8個。空リスト可>"],',
         f'  "total_pass_budget": {len(kills) + 4},',
         '  "reason": "全体の構成理由を日本語で"',
         "}",
@@ -5247,6 +5606,18 @@ def validate_master_plan(result, analysis, kills, cfg):
         "dominant_color_plan_derived": _cderived,
         "finale_style": _finale_style,
         "finale_style_derived": _fderived,
+        # fix131 negative-technique declaration + metrics
+        "neg_profile": normalize_neg_list(
+            result.get("neg_profile"), NEG_PROFILE_MAX,
+            "neg_profile")[0],
+        "neg_metrics": neg_metrics({
+            "neg_profile": result.get("neg_profile"),
+            "shots": shots, "edit_plan": edit,
+            "shot_groups": result.get("shot_groups")}),
+        "neg_gate_retry_count": result.get(
+            "neg_gate_retry_count"),
+        "neg_gate_raise_count": result.get(
+            "neg_gate_raise_count"),
         "composition_metrics": composition_metrics({
             "kill_order": order, "edit_plan": edit,
             "shot_groups": result.get("shot_groups"),
@@ -5301,6 +5672,7 @@ def build_global_prompt(analysis, kills, cfg):
             buckets.append(f"{i * total / len(curve):.0f}s:"
                            f"{sum(seg) / len(seg):.2f}")
     lines = [
+        JANETTO_TIER1, "",
         JANETTO_STYLE_DOC, "",
         "あなたはLeague of Legendsモンタージュの演出家です。"
         "全ての演出をあなたが決めます。プログラムは撮影・HUD消し・"
@@ -5374,6 +5746,9 @@ def build_global_prompt(analysis, kills, cfg):
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
         "kill_order_rolesのoutroとは独立の判断",
+        "- neg_profile必須宣言: 全体の姿勢として使わない"
+        "技法neg_*を最大8個（空リスト=インパクト型で正当、"
+        "techniques上限6とは別枠）。" + NEG_CATALOG_TEXT,
         f"- onset集中区間（音の山、実測）: "
         f"{onset_dense_windows(analysis)}。寄り区間は拍の"
         "一点でなくこの山区間に重ねるよう、区間開始と"
@@ -5626,7 +6001,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
             "finale（最後。一番強いキル、hot必須、余韻長め）"
             if index == n - 1 else "中盤")
     lines = [
-        # fix130: usage-count table at the TOP from attempt 0
+        # fix131 Tier1 principles at the head, then the
+        # fix130 usage-count table (attempt 0).
+        JANETTO_TIER1, "",
         technique_usage_table(prev_choices), "",
         # fix125: compact forms (all rules/ids kept, repeated
         # explanation dropped); full forms stay in Phase 1.
@@ -5690,6 +6067,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "決める（全体予算内）。山場/フィナーレは2件以上でうち"
         "1件はdistance_band=close。パターンごとにpresetと"
         "distance_band/pitch_bandを変え、criticが採用を選ぶ",
+        tier2_candidates(ctx['section_key']),
+        f"- 全体neg_profile（あなたが全体計画で宣言済み）: "
+        f"{global_plan.get('neg_profile')}。このショット個別の"
+        "抑制はneg（最大4個、techniques上限6とは別枠）で"
+        "追加宣言できる。有効宣言=和集合、矛盾は名前付き訂正",
+        NEG_CATALOG_TEXT,
+        NEG_FEW_SHOT,
         _compact_technique_catalog(prev_choices),
         "- 多様性: 有効kill_effect（techniques変換idで実際に"
         "描画される分）とskillshot_colorは前ショットと"
@@ -5786,6 +6170,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         ' "distance_band": "close", "pitch_band": "low"}],',
         '  "techniques": ["<camera系id>", "<appearance系id>",'
         ' "<color/audio系id>"],',
+        '  "neg": ["<neg_* id、最大4個。無ければ空リスト>"],',
         '  "camera_kill_moment": {"primary_technique":'
         ' "<キル時カメラ18種かシェイク5種>",'
         ' "secondary_technique": null,'
@@ -5947,6 +6332,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                  f"(all {n} kills, music segment, edit plan)...")
         result = None
         problems = []
+        _neg_gate_retries = 0
         for attempt in range(5):
             ask_prompt = prompt
             if attempt:
@@ -5959,7 +6345,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "reasonを全件付け、edit_planも同じ個数・順番で返し、"
                     "shot_duration_seconds合計がmusic_durationの"
                     "90〜102%に収まるよう区間長と配分を一致させて"
-                    "ください。JSONのみ。"
+                    "ください。neg_profile（使わない技法neg_*の"
+                    "宣言、最大8個、空リスト可）も必須です。"
+                    "JSONのみ。"
                     + _global_correction_hint(result, n))
             try:
                 _t0 = time.monotonic()
@@ -5995,6 +6383,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     f"kill_orderに不足 {missing_kills} "
                     f"({len(order)}/{n}件しかない)")
             problems += missing_master_fields(result, n)
+            _neg_gate_retries += sum(
+                1 for p in problems
+                if "neg_" in p or p == "neg_profile")
             # fix112 measured: the 4B cannot do fill arithmetic
             # (fill 1.88/1.45/2.04 over 3 attempts).  Segment
             # length is still the AI's call via its per-shot
@@ -6028,6 +6419,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                      + "; ".join(problems[:6])
                      + (", correction retry" if attempt < 4 else ""))
         if problems:
+            progress(
+                f"  [NEG] gate_retry_count={_neg_gate_retries} "
+                "gate_raise_count=1 (global)")
             progress("  [AI-MASTER] global plan still invalid "
                      f"after retries{_fallback_note}")
             _unload_ollama(AI_MODEL, OLLAMA_URL)
@@ -6159,7 +6553,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # stop apply.
                 shot_problems = missing_required_ai_fields(
                     {"shots": [cand]}, 1,
-                    allow_derived_camera_kill_moment=True)
+                    allow_derived_camera_kill_moment=True,
+                    neg_profile=global_result.get(
+                        "neg_profile"))
                 # A cancelling technique pair is named by
                 # missing_required_ai_fields, but in this
                 # flow it is a scored diversity violation
@@ -6173,6 +6569,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         for p in shot_problems):
                     shot_problems = []
                 if shot_problems:
+                    _neg_gate_retries += sum(
+                        1 for p in shot_problems
+                        if "neg_" in p)
                     progress(
                         f"  [AI-MASTER] shot-{i + 1:03d} "
                         f"attempt{attempt} problems="
@@ -6252,6 +6651,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     prev_choices, cand, _score, n, i)
             _chosen = choose_best_candidate(_candidates)
             if _chosen is None:
+                progress(
+                    f"  [NEG] gate_retry_count="
+                    f"{_neg_gate_retries} gate_raise_count=1 "
+                    f"(shot-{i + 1:03d})")
                 progress(f"  [AI-MASTER] shot-{i + 1:03d} detail "
                          "invalid after retry: "
                          + ", ".join(shot_problems[:10])
@@ -6328,6 +6731,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                      f"slow={row.get('speed_ramp_slow')}")
         _unload_ollama(AI_MODEL, OLLAMA_URL)
         result = dict(global_result)
+        result["neg_gate_retry_count"] = _neg_gate_retries
+        result["neg_gate_raise_count"] = 0
         result["shots"] = shots
         result["diversity_selection"] = diversity_selection
         plan = validate_master_plan(result, analysis, kills, cfg)
@@ -6367,6 +6772,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # AI choices itself).
             progress("  [AI-MASTER] WARN diversity shortfall: "
                      + ", ".join(_div))
+        progress(f"  [NEG] metrics={neg_metrics(result)} "
+                 f"gate_retry_count={_neg_gate_retries} "
+                 "gate_raise_count=0")
         _metrics = diversity_metrics(shots)
         progress(
             f"  [DIVERSITY] assembled metrics={_metrics} "
@@ -6569,6 +6977,13 @@ def apply_master_shots(shot_plan, master):
             "composition_metrics"),
         "composition_problems": master.get(
             "composition_problems"),
+        # fix131 neg declaration + verification metrics
+        "neg_profile": master.get("neg_profile"),
+        "neg_metrics": master.get("neg_metrics"),
+        "neg_gate_retry_count": master.get(
+            "neg_gate_retry_count"),
+        "neg_gate_raise_count": master.get(
+            "neg_gate_raise_count"),
         "model": master.get("model") or AI_MODEL,
     }
     if master.get("output_plan"):
