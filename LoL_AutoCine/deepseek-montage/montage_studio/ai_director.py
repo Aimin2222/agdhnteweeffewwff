@@ -1531,7 +1531,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix131-neg-profile-v1"
+DIVERSITY_SELECTION_POLICY = "fix132-global-format-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -5651,6 +5651,30 @@ def _music_mismatch(plan):
 
 
 
+def _shot_groups_example(n):
+    """fix132: concrete consecutive-partition skeleton.
+
+    montage_27 (2026-12-21) failed all 5 global attempts:
+    the model wrote kill candidate numbers into
+    kill_positions (partition came back as a shuffled
+    permutation like [3,0,4,5,7,8,2,1,6]) instead of
+    kill_order positions 0..n-1 in ascending consecutive
+    groups.  A copyable example for the actual n fixes the
+    shape; which kills group together stays the AI's call.
+    """
+    n = max(0, int(n or 0))
+    groups, pos, sizes = [], 0, (2, 3, 2, 2, 3)
+    i = 0
+    while pos < n:
+        size = min(sizes[i % len(sizes)], n - pos)
+        if n - pos - size == 1 and size > 1:
+            size -= 1
+        groups.append(list(range(pos, pos + size)))
+        pos += size
+        i += 1
+    return groups
+
+
 def build_global_prompt(analysis, kills, cfg):
     """fix112 Phase 1: global direction only (no per-shot detail).
 
@@ -5731,13 +5755,19 @@ def build_global_prompt(analysis, kills, cfg):
         # fix130 composition layer: battle-unit grouping,
         # dominant colour allocation, finale style, onset
         # mountain synchronisation (all AI choices).
-        "- shot_groups必須: kill_orderの位置0〜"
-        f"{max(0, n - 1)}を連続グループに分け、同じ戦闘の"
-        "連続キルは1グループ=1shotに束ねること（1グループ"
-        "1〜4キル、emphasis_positionsに強調するキル位置を"
-        "指定）。1キル1shotも選べるが、カット間隔平均10秒"
-        "以上が目安（9キルなら3〜5shot）。kill_order/edit_plan"
-        "は従来通り全キル分返し、groupingはその上の構成判断",
+        "- shot_groups必須: kill_positionsはキル候補の番号"
+        "ではなく、kill_orderの中の位置（0から順に"
+        f"0〜{max(0, n - 1)}）を書くこと。位置を昇順に"
+        "連続グループへ分け、全位置をちょうど1回ずつ使う"
+        "（例: kill_positionsの並びは "
+        f"{_shot_groups_example(n)} のような形。数字の"
+        "並び自体はコピーせず、同じ戦闘の連続キルを"
+        "1グループ=1shotに束ねる判断はあなたがする。"
+        "1グループ1〜4キル、emphasis_positionsも同じ"
+        "位置の数字で指定）。1キル1shotも選べるが、"
+        "カット間隔平均10秒以上が目安（9キルなら"
+        "3〜5shot）。kill_order/edit_planは従来通り全キル分"
+        "返し、groupingはその上の構成判断",
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
         "white|mono）を先に配分。同色3連続禁止、全体で3色"
@@ -5796,6 +5826,13 @@ def build_global_prompt(analysis, kills, cfg):
         f'  "dominant_color_plan": [<支配色 x{n}件>],',
         '  "finale_style": '
         '"climax|lingering|hero_hold|pull_back_fade",',
+        '  "neg_profile": ["neg_no_shake", "neg_no_flash", '
+        '"neg_no_extra_fx", "neg_no_kill_text", '
+        '"neg_no_fullscreen_blur", "neg_no_xfade", '
+        '"neg_no_repush", "neg_no_rapid_cut"],',
+        "  （neg_profileは必須宣言。上はjanetto型の例で、"
+        "使う姿勢に合わせて選ぶ。空リスト[]も正当だが、"
+        "欄自体を省略すると不可）",
         '  "reason": "全体の構成理由を日本語で"',
         "}",
         "- edit_planはkill_orderと同じ個数・同じ順番。"
@@ -6262,6 +6299,33 @@ def _global_correction_hint(result, n):
             "埋めて返すこと（kill_indexはこのまま、"
             "途中の1件以上はclimax）: ["
             + ", ".join(slots) + "]。")
+    # fix132: montage_27 dropped neg_profile on all 5
+    # attempts (the global output format had no neg_profile
+    # line) and wrote kill numbers into kill_positions.
+    # Hand back copyable skeletons for both, plus the valid
+    # transition_in vocabulary (edit_plan[8] was invalid on
+    # attempts 0-2).
+    hint += (
+        "\nneg_profile欄を必ず入れること。形の例: "
+        '\"neg_profile\": [\"neg_no_shake\", '
+        '\"neg_no_flash\", \"neg_no_extra_fx\", '
+        '\"neg_no_kill_text\", '
+        '\"neg_no_fullscreen_blur\", \"neg_no_xfade\", '
+        '\"neg_no_repush\", \"neg_no_rapid_cut\"]'
+        "（姿勢に合わせて選び直してよい。空リスト[]も"
+        "正当だが欄の省略は不可）。")
+    hint += (
+        "\nshot_groupsのkill_positionsはキル候補の番号"
+        "ではなくkill_orderの位置0〜"
+        f"{max(0, n - 1)}を昇順の連続グループに分けた"
+        f"もの。形の例: {_shot_groups_example(n)}"
+        "（各グループのemphasis_positionsも同じ位置の"
+        "数字）。全位置をちょうど1回ずつ使うこと。")
+    hint += (
+        "\nedit_planのtransition_inは最後のショットも含め"
+        "fade|fadeblack|fadewhite|wipeleft|wiperight|"
+        "dissolve|zoomin|pixelize|circleopenのどれか"
+        "（noneやcutは不可）。")
     start = result.get("music_start")
     dur = result.get("music_duration")
     if _is_number(start) and _is_number(dur) and dur > 0:
