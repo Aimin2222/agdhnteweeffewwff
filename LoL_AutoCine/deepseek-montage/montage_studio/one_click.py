@@ -2698,7 +2698,13 @@ def _zoom_filter(z_expr, shake_x, shake_y, w, h, fps, cfg=None):
                 f"s={2*w}x{2*h}:fps={fps},"
                 f"scale={w}:{h}:flags=lanczos")
     def _conv(e):
-        e = str(e).replace("in_time", "t")
+        # fix142: crop w/h/x/y expressions have no `t`
+        # variable (only n/pos); converting in_time -> t
+        # made every camera_pulse shot and the grade zoom
+        # breath fail with frame=0 / no packets (montage_30
+        # shots 4-6 excluded, then _xfade_chain grade died).
+        # in_time == n/fps in crop terms.
+        e = str(e).replace("in_time", f"(n/{float(fps):.3f})")
         return re.sub(r"\bin\b", "n", e)
     z, sx, sy = _conv(z_expr), _conv(shake_x), _conv(shake_y)
     return (f"crop=w='trunc(iw/({z})/2)*2'"
