@@ -320,6 +320,12 @@ FIX127_TECHNIQUES = (
     "aud_skill_duck", "aud_skill_accent",
 )
 # fix119 technique system tags for diversity gates.
+# fix140 (Aimin montage_29 24s: mosaic unnecessary):
+# fx_mosaic_character is never presented as selectable
+# (shot catalog / featured / critic reselect).  The id
+# stays valid for old direction.json playback.
+PRESENTATION_EXCLUDED_TECHNIQUES = frozenset({
+    "fx_mosaic_character"})
 TECHNIQUE_SYSTEMS = {}
 for _sys, _ids in {
     "camera": ("orbit", "push_in_cam", "pull_back_cam",
@@ -1956,6 +1962,7 @@ def technique_usage_table(prev_choices, banned=None):
     used = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     banned = [tid for tid, c in used if c >= 3]
     _banned = set(banned or ())
+    _banned |= PRESENTATION_EXCLUDED_TECHNIQUES
     unused = [t for t in _UNUSED_PRIORITY
               if t not in counts and t not in _banned]
     unused += [t for t in VALID_TECHNIQUES
@@ -1998,7 +2005,7 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
     counts = technique_usage_counts(prev_choices)
     order = {tid: i for i, tid in enumerate(VALID_TECHNIQUES)}
     groups = {}
-    _banned = set(banned or ())
+    _banned = set(banned or ()) | PRESENTATION_EXCLUDED_TECHNIQUES
     for tid in VALID_TECHNIQUES:
         if tid in _banned:
             continue
@@ -2028,7 +2035,7 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "fx_radial_blur) skillshot=character_follow+"
         "skill_emphasis(fx_skill_aura,fx_skill_outline,"
         "fx_speed_lines,fx_skill_impact_ring,"
-        "fx_mosaic_character,fx_target_lock_reticle) "
+        "fx_target_lock_reticle) "
         "finale=camera+color+transition(high_crane,"
         "fx_particle_burst,fx_anamorphic_streak,fade_black) "
         "multi_kill=camera+spatial(cam_orbit_sweep,"
@@ -2037,9 +2044,8 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "technique(fx_skill_*/aud_skill_*等)は選んでよい"
         "（発動近似時刻で実行される）。skillshot_emphasisの"
         "低さで禁止されない",
-        "[masking] fx_mosaic_characterは対象キャラ周囲だけ"
-        "(画面全体ではない)。回数上限なし、使うか・何回かは"
-        "あなたの判断。aud_skill_duckとaud_skill_accentは"
+        "[masking] fx_mosaic_characterは選択禁止（不要判定）。"
+        "aud_skill_duckとaud_skill_accentは"
         "同じショットに両方入れない",
         "[キル時カメラ] cam_hold_still（何もしないも正当な"
         "演出判断）を先頭に、シェイク必須ではない。"
@@ -2082,7 +2088,7 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "有効kill_effectはtechniques先頭側の変換idで決まる"
         "ので、宣言kill_effectと食い違わせないこと",
         "[衝突ペア禁止] " + ", ".join(
-            f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS),
+            f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS if a not in _banned and b not in _banned),
         "[実行不可・選択肢に無い] フィルムグレイン,ブロックノイズ,"
         "キル文字,ダサいSFX,レンズフレア,スピン遷移,EQ/リバーブ",
     ]
@@ -2131,7 +2137,7 @@ def featured_techniques(prev_choices=None, banned=None,
     from the ID-only remainder."""
     import random as _random
     counts = technique_usage_counts(prev_choices)
-    banned = set(banned or ())
+    banned = set(banned or ()) | PRESENTATION_EXCLUDED_TECHNIQUES
     avail = [t for t in VALID_TECHNIQUES if t not in banned]
     order = {t: i for i, t in enumerate(VALID_TECHNIQUES)}
     picked, layers = [], {}
@@ -2186,7 +2192,10 @@ def featured_catalog_text(prev_choices=None, banned=None,
     featured, layers = featured_techniques(
         prev_choices, banned, section_key, index, energy)
     _FEATURED_LAST[int(index)] = list(featured)
-    banned = set(banned or ())
+    banned = set(banned or ()) | PRESENTATION_EXCLUDED_TECHNIQUES
+    # fix140 camera monotony: present featured sorted by
+    # usage ascending so unused ids are read first.
+    featured = sorted(featured, key=lambda t: counts.get(t, 0))
     lines = [
         "# 技術カタログ（全164件選択可。説明付きfeatured"
         "35件を優先検討、残りはIDのみだが選んでよい。"
@@ -2194,8 +2203,7 @@ def featured_catalog_text(prev_choices=None, banned=None,
         "cam_hold_still=何もしないも正当）",
         "[featured] " + "; ".join(
             f"{t}({TECHNIQUE_DESCRIPTIONS[t][:8]}"
-            f"|{layers.get(t, '?')[:1]}"
-            f"{counts.get(t, 0)})" for t in featured),
+            f"|使用{counts.get(t, 0)}回)" for t in featured),
     ]
     rest = [t for t in VALID_TECHNIQUES
             if t not in featured and t not in banned]
@@ -2211,7 +2219,8 @@ def featured_catalog_text(prev_choices=None, banned=None,
                          + ",".join(groups[sys_name]))
     lines.append(
         "[衝突ペア禁止] " + ", ".join(
-            f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS))
+            f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS
+            if a not in banned and b not in banned))
     (progress or print)(
         f"  [CATALOG_SELECT] shot={int(index) + 1} "
         f"section={section_key} featured={len(featured)} "
@@ -3063,6 +3072,88 @@ def normalize_shot_groups(value, n, kill_order=None):
             return translated, [], False
         return _singleton_groups(n), problems, False
     return groups, [], False
+
+
+
+def adjacent_group_candidates(kills, max_gap_s=25.0):
+    """fix140: program presents only same-fight adjacent
+    kill pairs (source-time gap<=25s); the AI chooses which
+    pairs to group or none.  Presentation of feasible
+    candidates is measurement, not a creative decision."""
+    timed = sorted(
+        ((float(k.get("time")), i) for i, k in
+         enumerate(kills or []) if isinstance(k, dict)
+         and _is_number(k.get("time"))))
+    out = []
+    for (t0, i), (t1, j) in zip(timed, timed[1:]):
+        if 0 < t1 - t0 <= max_gap_s:
+            out.append([i, j])
+    return out
+
+
+def groups_from_group_pairs(result, kills):
+    """Translate AI-chosen group_pairs (kill candidate
+    numbers) into a valid shot_groups partition of
+    kill_order positions.  Pairs that are not adjacent in
+    kill_order, overlap, or are not presented candidates
+    are dropped (logged by caller via actions), so an
+    invalid partition is structurally impossible and never
+    burns a correction retry (montage_29 global x5)."""
+    result = result if isinstance(result, dict) else {}
+    order = _clean_kill_order(result.get("kill_order"),
+                              len(kills or []))
+    n = len(order)
+    if not n:
+        return None, []
+    cand = {tuple(p) for p in adjacent_group_candidates(kills)}
+    pos_of = {k: p for p, k in enumerate(order)}
+    chosen, used, actions = [], set(), []
+    for raw in result.get("group_pairs") or []:
+        if not (isinstance(raw, (list, tuple))
+                and len(raw) == 2):
+            actions.append(f"drop_pair:{raw!r}")
+            continue
+        a, b = raw
+        if (isinstance(a, bool) or isinstance(b, bool)
+                or not isinstance(a, (int, float))
+                or not isinstance(b, (int, float))):
+            actions.append(f"drop_pair:{raw!r}")
+            continue
+        a, b = int(a), int(b)
+        if (a, b) not in cand and (b, a) not in cand:
+            actions.append(f"drop_pair_not_candidate:[{a},{b}]")
+            continue
+        if a in used or b in used:
+            actions.append(f"drop_pair_overlap:[{a},{b}]")
+            continue
+        pa, pb = pos_of.get(a), pos_of.get(b)
+        if pa is None or pb is None or abs(pa - pb) != 1:
+            actions.append(
+                f"drop_pair_not_adjacent_in_order:[{a},{b}]")
+            continue
+        chosen.append(sorted((pa, pb)))
+        used |= {a, b}
+    groups, p = [], 0
+    starts = {c[0]: c for c in chosen}
+    while p < n:
+        if p in starts:
+            c = starts[p]
+            groups.append({
+                "kill_positions": c,
+                "emphasis_positions": [c[-1]],
+                "reason": "AI group_pairs choice",
+                "_derived": False,
+                "_emphasis_derived": True})
+            p += 2
+        else:
+            groups.append({
+                "kill_positions": [p],
+                "emphasis_positions": [p],
+                "reason": "AI group_pairs: singleton",
+                "_derived": False,
+                "_emphasis_derived": True})
+            p += 1
+    return groups, actions
 
 
 def normalize_dominant_color_plan(value, n):
@@ -7013,6 +7104,15 @@ def build_global_prompt(analysis, kills, cfg):
         # fix130 composition layer: battle-unit grouping,
         # dominant colour allocation, finale style, onset
         # mountain synchronisation (all AI choices).
+        "- グループ化はgroup_pairsで答えること: 下の候補ペア"
+        "（同じ戦闘の連続キル、間隔25秒以内）から束ねたい"
+        "ペアだけを [[番号,番号],...] で選び、束ねないなら"
+        "空リスト[]。候補に無い組み合わせは書かない。"
+        f"候補ペア: {adjacent_group_candidates(kills)}。"
+        "kill_orderで隣り合うペアだけが1shotに束ねられる"
+        "ので、束ねたいキルはkill_orderでも隣に置くこと。"
+        "shot_groups欄は書かなくてよい（group_pairsから"
+        "プログラムが変換する）",
         "- shot_groups必須: kill_positionsはキル候補の番号"
         "ではなく、kill_orderの中の位置（0から順に"
         f"0〜{max(0, n - 1)}）を書くこと。位置を昇順に"
@@ -7086,6 +7186,7 @@ def build_global_prompt(analysis, kills, cfg):
         ' "sfx_ducking": "none|low|medium|strong",'
         ' "reason": "理由"},',
         f'  "total_pass_budget": {n + 4},',
+        '  "group_pairs": [[<束ねる候補ペアの番号2件>], ...],'
         '  "shot_groups": [{"kill_positions": [<連続する'
         'kill_order位置>], "emphasis_positions": [<強調する'
         '位置>], "reason": "同じ戦闘として束ねる理由"}],',
@@ -7302,7 +7403,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
             "finale（最後。一番強いキル、hot必須、余韻長め）"
             if index == n - 1 else "中盤")
     _neg_profile = global_plan.get("neg_profile") or []
-    _banned = neg_banned_techniques(_neg_profile)
+    _banned = (neg_banned_techniques(_neg_profile)
+               | PRESENTATION_EXCLUDED_TECHNIQUES)
     _no_shake = "neg_no_shake" in _neg_profile
     _no_fx = "neg_no_extra_fx" in _neg_profile
     _no_flash = "neg_no_flash" in _neg_profile
@@ -7399,6 +7501,21 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
             section_key=ctx['section_key'], index=index,
             energy=ctx.get('energy_at') or 0.5,
             progress=progress),
+        (lambda _prims: (
+            "- キル時カメラprimary使用回数: "
+            + (", ".join(f"{k}x{v}" for k, v in
+                         sorted(_prims.items(),
+                                key=lambda kv: -kv[1]))
+               or "なし")
+            + "。直前2shotと同じprimaryを続けない、全体で"
+            "同じprimaryが半分を超えない、unique>=3を"
+            "目指すこと（最終判断はあなた）"))(
+            {p: sum(1 for c in (prev_choices or [])
+                    if ((c.get("camera_kill_moment") or {})
+                        .get("primary_technique")) == p)
+             for p in {(c.get("camera_kill_moment") or {})
+                       .get("primary_technique")
+                       for c in (prev_choices or [])} if p}),
         "- 多様性: 有効kill_effect（techniques変換idで実際に"
         "描画される分）とskillshot_colorは前ショットと"
         "同じものを続けない。全体で有効kill_effect3種以上・"
@@ -7846,6 +7963,18 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         continue
                     if 0 <= int(idx) < n and int(idx) not in order:
                         order.append(int(idx))
+            # fix140: AI group_pairs -> valid partition;
+            # grouping notation can no longer reject global.
+            if isinstance(result, dict) and (
+                    "group_pairs" in result):
+                _gg, _gacts = groups_from_group_pairs(
+                    result, kills)
+                if _gg is not None:
+                    result["shot_groups"] = _gg
+                    progress(
+                        "  [GROUP-PAIRS] chosen="
+                        f"{result.get('group_pairs')} "
+                        f"groups={len(_gg)} actions={_gacts}")
             missing_kills = [i for i in range(n) if i not in order]
             if missing_kills:
                 problems.append(
@@ -8004,6 +8133,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         shots = []
         prev_choices = []
         diversity_selection = []
+        _attempt_counts = []
+        _adopted_at_0 = 0
         _roles = [r.get("role") for r in
                   _normalized_kill_order_reasons(
                       global_result, order)]
@@ -8032,7 +8163,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # (completion-first, Aimin).  Candidate rows are
             # deep-copied into selection records and never
             # mutated by scoring/selection.
+            _attempts_used = 0
             for attempt in range(3):
+                _attempts_used = attempt + 1
                 ask_prompt = shot_prompt
                 if attempt:
                     ask_prompt = shot_prompt + (
@@ -8195,6 +8328,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             (len(shot_problems), attempt,
                              copy.deepcopy(cand),
                              list(shot_problems)))
+                    # fix140: attempt2 only for major
+                    # (neg/structural) problems; with a valid
+                    # candidate in hand, stop at best-of-2.
+                    _major = any(
+                        "neg_conflict" in p
+                        or "unknown" in p
+                        or "camera_kill_moment" in p
+                        for p in shot_problems)
+                    if attempt == 1 and _candidates \
+                            and not _major:
+                        progress(
+                            f"  [DIVERSITY-SPEED] shot-"
+                            f"{i + 1:03d} best-of-2 stop "
+                            f"(non-major {shot_problems[:3]})")
+                        break
                     progress(
                         f"  [AI-MASTER] shot-{i + 1:03d} "
                         f"attempt{attempt} problems="
@@ -8279,6 +8427,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         f"shot-{i + 1:03d} attempt={attempt} "
                         f"violations="
                         f"{_score['violation_names']}")
+                    break
+                # fix140 speed (montage_29: best-of-3 nearly
+                # every shot, ai 1031s): attempt0 score<=40
+                # adopts immediately; otherwise one more
+                # attempt and best-of-2 stops.  AI candidates
+                # only; nothing is mutated or invented.
+                if attempt == 0 and _score["score"] <= 40:
+                    progress(
+                        f"  [DIVERSITY-ACCEPT40] shot-"
+                        f"{i + 1:03d} score={_score['score']}")
+                    break
+                if attempt == 1:
+                    progress(
+                        f"  [DIVERSITY-SPEED] shot-{i + 1:03d} "
+                        "best-of-2 stop")
                     break
                 shot_problems = [
                     "diversity: "
@@ -8396,6 +8559,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                          + _fallback_note)
                 _unload_ollama(AI_MODEL, OLLAMA_URL)
                 return None
+            _attempt_counts.append(_attempts_used)
+            if _chosen["attempt"] == 0:
+                _adopted_at_0 += 1
             row = copy.deepcopy(_chosen["row"])
             _mode = ("zero" if _chosen["raw_count"] == 0
                      else "best-of-N")
@@ -8535,6 +8701,19 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         progress(
             f"  [CATALOG_DIVERSITY] "
             f"{catalog_diversity_metrics(shots)}")
+        if _attempt_counts:
+            progress("  [DIVERSITY-SPEED] avg_attempts="
+                     f"{sum(_attempt_counts)/len(_attempt_counts):.2f} "
+                     f"adopted_at_0={_adopted_at_0}/{len(_attempt_counts)} "
+                     f"attempts={_attempt_counts}")
+        _prims=[((s.get("camera_kill_moment") or {}).get("primary_technique")) for s in shots]
+        _prims=[p for p in _prims if p]
+        if _prims:
+            from collections import Counter as _Counter
+            _dist=dict(_Counter(_prims))
+            progress(f"  [CAMERA-DISTRIBUTION] {_dist} unique={len(_dist)}")
+            if len(_prims)>=4 and (max(_dist.values())>len(_prims)/2 or len(_dist)<3):
+                progress("  [CAMERA-GATE] WARN monotony (AI choice kept)")
         progress(f"  [NEG] metrics={neg_metrics(result)} "
                  f"gate_retry_count={_neg_gate_retries} "
                  "gate_raise_count=0")

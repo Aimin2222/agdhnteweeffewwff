@@ -111,14 +111,22 @@ def _fc_args(fc):
     Windows のコマンドライン長制限 (約32k) で多クリップ結合が
     CreateProcess エラーになるのを防ぐ。通常長では従来どおり。
     """
+    # fix140: explicit filter threads (0=auto/cores;
+    # MONTAGE_FC_THREADS overrides).  Python never touches
+    # frames directly (no numpy/cv2/PIL in render path);
+    # ffmpeg subprocess + Ollama + filming dominate, so
+    # Rust/C rewrite would save ~3% (DeepSeek+Muse).
+    _fct = os.environ.get("MONTAGE_FC_THREADS", "0")
     if len(fc) <= 6000:
-        yield ["-filter_complex", fc]
+        yield ["-filter_complex_threads", _fct,
+               "-filter_complex", fc]
         return
     fd, name = tempfile.mkstemp(prefix="montage-fc-", suffix=".txt")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(fc)
-        yield ["-filter_complex_script", name]
+        yield ["-filter_complex_threads", _fct,
+               "-filter_complex_script", name]
     finally:
         try:
             os.unlink(name)
@@ -1804,9 +1812,21 @@ def solve_camera_for_shots(shot_plan, cfg):
     return shot_plan
 
 
+_PROBE_CACHE = {}
+
+
 def _probe_video_info(path):
+    # fix140 dedup: cache by path+mtime+size.
     if not path:
         return None
+    _key = None
+    try:
+        _st = os.stat(str(path))
+        _key = (os.path.abspath(str(path)), _st.st_mtime_ns, _st.st_size)
+        if _key in _PROBE_CACHE:
+            return _PROBE_CACHE[_key]
+    except OSError:
+        pass
     try:
         proc = subprocess.run(
             [FFPROBE, "-v", "quiet", "-print_format", "json",
@@ -1872,7 +1892,10 @@ def _probe_video_info(path):
             }
     if not video:
         return None
-    return {**video, "duration": duration, "audio": audio}
+    _info = {**video, "duration": duration, "audio": audio}
+    if _key is not None:
+        _PROBE_CACHE[_key] = _info
+    return _info
 
 
 def _has_audio(path):
@@ -2654,6 +2677,37 @@ def _atempo_chain(speed):
     return ",".join(parts) if parts else "anull"
 
 
+
+def _zoom_mode(cfg=None):
+    """fix140 zoompan alternative (Aimin decision): default
+    crop+scale; MONTAGE_ZOOM_MODE=zoompan or cfg
+    zoom_mode=zoompan restores old 2x zoompan for visual
+    comparison.  Both coexist."""
+    mode = os.environ.get("MONTAGE_ZOOM_MODE") or (
+        (cfg or {}).get("zoom_mode") if isinstance(cfg, dict)
+        else None) or "crop"
+    return "zoompan" if str(mode).lower() == "zoompan" else "crop"
+
+
+def _zoom_filter(z_expr, shake_x, shake_y, w, h, fps, cfg=None):
+    if _zoom_mode(cfg) == "zoompan":
+        return (f"scale={2*w}:{2*h}:flags=lanczos,"
+                f"zoompan=z='{z_expr}':d=1:"
+                f"x='iw/2-(iw/zoom/2)+2*({shake_x})':"
+                f"y='ih/2-(ih/zoom/2)+2*({shake_y})':"
+                f"s={2*w}x{2*h}:fps={fps},"
+                f"scale={w}:{h}:flags=lanczos")
+    def _conv(e):
+        e = str(e).replace("in_time", "t")
+        return re.sub(r"\bin\b", "n", e)
+    z, sx, sy = _conv(z_expr), _conv(shake_x), _conv(shake_y)
+    return (f"crop=w='trunc(iw/({z})/2)*2'"
+            f":h='trunc(ih/({z})/2)*2'"
+            f":x='trunc((iw-iw/({z}))/2+({sx}))/2*2'"
+            f":y='trunc((ih-ih/({z}))/2+({sy}))/2*2',"
+            f"scale={w}:{h}:flags=bicubic")  # fix140 bicubic; crop trunc is integer like zoompan, shudder not root-fixed, benchmark: crop2.6s vs zoompan9.2s per 4s 1080p60 (VM)
+
+
 def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(shot, dict):
@@ -3112,11 +3166,9 @@ def _grade_filter_parts(cfg, beat_times, fps, in_label,
             "zoom_breath_enabled", True):
         # fix111: 2x supersample zoompan (pixel-snap judder fix)
         filters.append(
-            f"{cur}scale={2*w}:{2*h}:flags=lanczos,"
-            f"zoompan=z='{bp['zoom_breath_expr']}':d=1:"
-            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"s={2*w}x{2*h}:fps={fps},"
-            f"scale={w}:{h}:flags=lanczos[p3]")
+            f"{cur}" + _zoom_filter(
+                bp['zoom_breath_expr'], "0", "0",
+                w, h, fps, cfg) + "[p3]")
         cur = "[p3]"
     if filters and cur != out_label:
         filters.append(f"{cur}null{out_label}")
@@ -3672,9 +3724,11 @@ def _technique127_filters(shot, kill_rel, cfg=None,
                 f"rh={r:.3f}:gh={g:.3f}:bh={b:.3f}",
                 center, 0.60))
         elif t == "fx_background_desat":
+            # fix140: larger ROI + gentler + lower opacity
+            # so no rectangle patch edge remains.
             out.append(_selective_graph(
-                tag, roi, "hue=s=0.12,eq=contrast=1.05",
-                center, 1.0))
+                tag, aura_roi, "hue=s=0.45,eq=contrast=1.02",
+                center, 0.55))
         elif t == "fx_depth_blur":
             out.append(_selective_graph(
                 tag, roi, "gblur=sigma=9", center, 1.0))
@@ -4529,13 +4583,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         x_expr = f"iw/2-(iw/zoom/2)+({shake_x})"
         y_expr = f"ih/2-(ih/zoom/2)+({shake_y})"
         # fix111: 2x supersample zoompan; shake x2 in input px
-        filters.append(
-            f"scale={2*w}:{2*h}:flags=lanczos,"
-            f"zoompan=z='{z_expr}':d=1:"
-            f"x='iw/2-(iw/zoom/2)+2*({shake_x})':"
-            f"y='ih/2-(ih/zoom/2)+2*({shake_y})':"
-            f"s={2*w}x{2*h}:fps={fps},"
-            f"scale={w}:{h}:flags=lanczos")
+        filters.append(_zoom_filter(
+            z_expr, shake_x, shake_y, w, h, fps, cfg))
     else:
         # No zoompan / punch / shake: recording framing is untouched.
         shake_x = shake_y = "0"
@@ -5258,11 +5307,13 @@ def _black_segments(path):
     The critic scored montage_27 black shots readability=5;
     black is detected programmatically before the critic."""
     try:
+        _hw = (["-hwaccel", "cuda"]
+               if _gpu_state().get("nvenc") else [])
         proc = subprocess.run(
-            [FFMPEG, "-hide_banner", "-nostats", "-i",
+            [FFMPEG, "-hide_banner", "-nostats", *_hw, "-i",
              str(path), "-vf",
-             "blackdetect=d=0.5:pix_th=0.10", "-an",
-             "-f", "null", "-"],
+             "scale=320:-2,blackdetect=d=0.5:pix_th=0.10",
+             "-an", "-f", "null", "-"],
             capture_output=True, text=True, timeout=300)
     except Exception:
         return []
@@ -5829,8 +5880,8 @@ def _enc_args(final=False, cfg=None):
             return ["-c:v", "libx264", "-crf", "12",
                     "-preset", "fast"]
         return ["-c:v", "h264_nvenc", "-rc", "vbr",
-                "-cq", "12", "-b:v", "0", "-preset", "p4",
-                "-tune", "hq"]
+                "-cq", "12", "-b:v", "0", "-preset", "p2",
+                "-tune", "hq"]  # fix140 intermediate p4->p2, final p5
     if final and cfg:
         return ["-c:v", "libx264", "-crf", str(cfg["crf"]),
                 "-preset", cfg["preset"]]
@@ -6255,13 +6306,25 @@ def _nvenc_encoder_listed():
     return _NVENC_LISTED
 
 
+def _hashable_shot(value):
+    # fix140: strip non-pixel metadata so round2 re-renders
+    # only shots whose techniques/params actually changed.
+    if isinstance(value, dict):
+        return {k: _hashable_shot(v) for k, v in value.items()
+                if not k.startswith("critic_")
+                and k not in ("reason", "evaluation", "evaluations", "_derived", "ai_reason")}
+    if isinstance(value, (list, tuple)):
+        return [_hashable_shot(v) for v in value]
+    return value
+
+
 def _shot_render_hash(shot, cfg):
     """fix113: identity of everything that changes a shot's
     rendered pixels, for critic-round reuse of unboosted
     shots.  Any doubt -> different hash -> re-render."""
     try:
         payload = json.dumps(
-            {"shot": shot,
+            {"shot": _hashable_shot(shot),
              "cfg": {k: cfg.get(k) for k in (
                  "resolution", "fps", "bloom_enabled",
                  "bloom_sigma", "shake_amplitude",
@@ -6610,6 +6673,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         and Path(str(_prev[0])).exists()):
                     rendered_by_idx[i] = (_prev[0], _prev[1])
                     _reused += 1
+            if round_idx > 0:
+                progress("  [ROUND2] "
+                         f"round2_shots={len(shots)-_reused} "
+                         f"changed={len(shots)-_reused} "
+                         f"reused={_reused}/{len(shots)}")
             if _reused:
                 progress(f"  [RENDER] critic再利用: "
                          f"{_reused}/{len(shots)} shots "
@@ -8547,13 +8615,8 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
             f"{shake_freq * 1.3:.0f}),0)")
     else:
         shake_x = shake_y = "0"
-    filters.append(
-        f"scale={2*w}:{2*h}:flags=lanczos,"
-        f"zoompan=z='{z_expr}':d=1:"
-        f"x='iw/2-(iw/zoom/2)+2*({shake_x})':"
-        f"y='ih/2-(ih/zoom/2)+2*({shake_y})':"
-        f"s={2*w}x{2*h}:fps={fps},"
-        f"scale={w}:{h}:flags=lanczos")
+    filters.append(_zoom_filter(
+        z_expr, shake_x, shake_y, w, h, fps, cfg))
     is_skill = shot.get("skillshot")
     # fix125: same smooth execution as _render_shot_base.
     # Was: between() brightness/saturation steps (on/off =

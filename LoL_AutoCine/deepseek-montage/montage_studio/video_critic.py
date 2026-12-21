@@ -135,13 +135,28 @@ def _extract_frame(video, t, out, ffmpeg):
     return out
 
 
+_DURATION_CACHE = {}
+
+
 def _probe_duration(path, ffmpeg="ffmpeg"):
+    # fix140 dedup: was ffprobe per shot on same video.
+    _key = None
+    try:
+        _st = Path(path).stat()
+        _key = (str(Path(path).resolve()), _st.st_mtime_ns, _st.st_size)
+        if _key in _DURATION_CACHE:
+            return _DURATION_CACHE[_key]
+    except OSError:
+        pass
     try:
         p = subprocess.run(
             ["ffprobe", "-v", "quiet", "-show_entries",
              "format=duration", "-of", "csv=p=0", str(path)],
             capture_output=True, text=True, timeout=30)
-        return float(p.stdout.strip())
+        _dur = float(p.stdout.strip())
+        if _key is not None:
+            _DURATION_CACHE[_key] = _dur
+        return _dur
     except Exception:
         return None
 
@@ -1030,6 +1045,7 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
 # shot; only a successfully changed shot re-renders (existing
 # whole-shot hash reuse untouched); the evaluated=0 gate is
 # unchanged.  Old responses without removed_techniques still parse.
+RESELECT_EXCLUDED_TECHNIQUES = frozenset({"fx_mosaic_character","fx_pixel_dissolve","fx_background_desat"})  # fix140 Aimin: mosaic unnecessary
 RESELECT_MAX_ADDED = 2
 RESELECT_MAX_REMOVED = 2
 RESELECT_TEMPERATURE = 0.6
@@ -1172,7 +1188,7 @@ def build_reselect_candidates(current_ids, systems_map, conflicts,
     by_system = {}
     for tid, system in (systems_map or {}).items():
         if tid in current_set or system in current_systems \
-                or tid in conflict_with_current:
+                or tid in conflict_with_current or tid in RESELECT_EXCLUDED_TECHNIQUES:
             continue
         by_system.setdefault(system, []).append(tid)
     for ids in by_system.values():
@@ -1229,7 +1245,7 @@ def build_reselect_prompt(shot, evaluation, systems_map, conflicts,
             if system in current_systems else ""
         catalog_lines.append(
             f"- {system}{mark}: "
-            + ",".join(sorted(by_system[system])))
+            + ",".join(sorted(t for t in by_system[system] if t not in RESELECT_EXCLUDED_TECHNIQUES)))
     current_desc = ", ".join(
         f"{t}({systems_map.get(t, '不明')})" for t in current) \
         or "なし"
@@ -1267,8 +1283,7 @@ def build_reselect_prompt(shot, evaluation, systems_map, conflicts,
         "再指定・外すidと追加idの重複は禁止です。\n"
         f"- 競合: {conflict_desc}。残る既存id・追加id同士とも競合"
         "させないでください。\n"
-        "- fx_mosaic_character はキャラクターROI（対象キャラの"
-        "範囲）だけに適用されるモザイクで、使用回数の上限は"
+        "- fx_mosaic_character/fx_pixel_dissolve/fx_background_desat は選択禁止。\n"
         "ありません（使うかどうか・何回使うかはAIの判断）。\n"
         "- このショットは撮影済みで、再描画で画素を変える系統"
         "（light/temporal/spatial/lens/masking/character_follow/"
@@ -1444,6 +1459,8 @@ def _validate_reselect(raw_ids, raw_removed, current_ids,
         if not isinstance(tid, str) or not tid.strip():
             return None, None, f"invalid_technique_id:{tid!r}"
         tid = tid.strip()
+        if tid in RESELECT_EXCLUDED_TECHNIQUES:
+            return None, None, f"excluded_technique:{tid}"
         if tid not in systems_map:
             return None, None, f"unknown_technique:{tid}"
         if tid in removed:
