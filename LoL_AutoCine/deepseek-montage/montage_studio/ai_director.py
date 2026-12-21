@@ -103,7 +103,7 @@ def _safe_progress(progress):
 VALID_TIERS = ("quiet", "medium", "hot")
 VALID_LUTS = ("warm", "greencut", "sun")
 # fix116: executable xfade transitions (Premiere/Resolve names)
-VALID_TRANSITIONS = ("fade", "fadeblack", "fadewhite",
+VALID_TRANSITIONS = ("cut", "fade", "fadeblack", "fadewhite",
                      "wipeleft", "wiperight", "wipeup",
                      "wipedown", "slideleft", "slideright",
                      "dissolve", "zoomin", "pixelize",
@@ -634,18 +634,21 @@ def neg_global_problems(result, n_shots=None):
     problems += probs
     edit = [e for e in (result.get("edit_plan") or [])
             if isinstance(e, dict)]
-    if "neg_no_xfade" in profile:
-        for i, e in enumerate(edit):
-            secs = e.get("transition_seconds")
-            if _is_number(secs) and float(secs) > 0.05:
-                problems.append(
-                    f"neg_conflict:neg_no_xfade+"
-                    f"edit_plan[{i}].transition_seconds:"
-                    f"{secs}")
+    # fix134: neg_no_xfade + transition_seconds>0.05 is NOT
+    # a rejection.  montage_27 run 2 (5/5) and the fix134
+    # probe showed the 4B declares neg_no_xfade (template
+    # example) yet writes 0.06-0.14s from the edit_plan
+    # example and never zeroes it on correction.  The
+    # declaration is the AI's presentation decision;
+    # transition_seconds is a subordinate execution
+    # parameter, so validate_edit_output_plan executes the
+    # declared hard cut (cut/0s).  Wanting xfade stays
+    # available by dropping neg_no_xfade from the profile.
     if "neg_no_rapid_cut" in profile and edit:
         n = len(edit)
         groups, gprob, _gd = normalize_shot_groups(
-            result.get("shot_groups"), n)
+            result.get("shot_groups"), n,
+            kill_order=result.get("kill_order"))
         if not gprob:
             durs = [_finite(e.get("shot_duration_seconds"),
                             0.0) for e in edit]
@@ -678,7 +681,8 @@ def neg_metrics(result):
     durs = [_finite(e.get("shot_duration_seconds"), 0.0)
             for e in edit]
     groups, _gp, _gd = normalize_shot_groups(
-        result.get("shot_groups"), len(edit))
+        result.get("shot_groups"), len(edit),
+        kill_order=result.get("kill_order"))
     group_durs = [sum(durs[p] for p in g["kill_positions"]
                       if p < len(durs)) for g in groups]
     return {
@@ -1568,7 +1572,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix133-unit-shot-stats-v1"
+DIVERSITY_SELECTION_POLICY = "fix134-global-equivalent-forms-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -2158,7 +2162,20 @@ def _singleton_groups(n):
             for i in range(max(0, n))]
 
 
-def normalize_shot_groups(value, n):
+def _clean_kill_order(value, n):
+    order = []
+    if isinstance(value, (list, tuple)):
+        for idx in value:
+            if isinstance(idx, bool) or not isinstance(
+                    idx, (int, float)):
+                continue
+            idx = int(idx)
+            if 0 <= idx < n and idx not in order:
+                order.append(idx)
+    return order if len(order) == n else []
+
+
+def normalize_shot_groups(value, n, kill_order=None):
     """Battle-unit shot grouping contract.
 
     shot_groups partitions kill_order positions 0..n-1 into
@@ -2168,7 +2185,16 @@ def normalize_shot_groups(value, n):
     emphasis (AI choice; absent -> last kill, _derived).
     Returns (groups, problems, derived): absent value ->
     singletons derived (old plans), present-but-broken ->
-    named problems for the correction retry."""
+    named problems for the correction retry.
+
+    fix134: the real 4B writes the SAME grouping with kill
+    candidate numbers instead of positions (montage_27 run 2,
+    5/5 attempts: groups were contiguous slices of its own
+    kill_order, e.g. [3,0,4,5]+[7,8,2,1]+[6]).  When the
+    flattened kill_positions equal kill_order exactly, that
+    is an equivalent spelling of the AI's own grouping, so
+    translate candidate numbers to positions losslessly.
+    Anything else stays a named correction problem."""
     n = max(0, int(n or 0))
     if value is None:
         return _singleton_groups(n), [], True
@@ -2223,6 +2249,62 @@ def normalize_shot_groups(value, n):
         problems.append(
             f"shot_groups.partition:{seen}!=0..{n - 1}")
     if problems:
+        order = _clean_kill_order(kill_order, n)
+        raw_groups = value if isinstance(value, list) else []
+        if order and seen == order and len(groups) == len(
+                raw_groups) and all(
+                1 <= len(g["kill_positions"])
+                <= SHOT_GROUP_MAX_KILLS for g in groups):
+            translated, pos = [], 0
+            for g in groups:
+                size = len(g["kill_positions"])
+                positions = list(range(pos, pos + size))
+                emph = [pos + g["kill_positions"].index(e)
+                        for e in g["emphasis_positions"]
+                        if e in g["kill_positions"]]
+                translated.append({
+                    "kill_positions": positions,
+                    "emphasis_positions": (
+                        sorted(set(emph)) or [positions[-1]]),
+                    "reason": g["reason"],
+                    "_derived": False,
+                    "_emphasis_derived": not emph,
+                    "_translated_from_kill_numbers": True})
+                pos += size
+            return translated, [], False
+        # fix134b: mixed spellings (probe attempts wrote
+        # [0,1,2]+[4,7,8]+[3,5,6]).  A valid grouping is
+        # exactly a partition into consecutive ranges, so
+        # the executable content of the AI's answer is its
+        # group SIZES (shot count + kills per shot); the
+        # numbers are a redundant encoding the 4B mixes up.
+        # When sizes are 1-4 and sum to n, translate by
+        # size.  Group structure stays the AI's decision.
+        if len(groups) == len(raw_groups) and groups and all(
+                1 <= len(g["kill_positions"])
+                <= SHOT_GROUP_MAX_KILLS for g in groups) and sum(
+                len(g["kill_positions"]) for g in groups) == n:
+            translated, pos = [], 0
+            for g in groups:
+                size = len(g["kill_positions"])
+                positions = list(range(pos, pos + size))
+                emph = []
+                for e in g["emphasis_positions"]:
+                    if e in g["kill_positions"]:
+                        emph.append(
+                            pos + g["kill_positions"].index(e))
+                    elif e in positions:
+                        emph.append(e)
+                translated.append({
+                    "kill_positions": positions,
+                    "emphasis_positions": (
+                        sorted(set(emph)) or [positions[-1]]),
+                    "reason": g["reason"],
+                    "_derived": False,
+                    "_emphasis_derived": not emph,
+                    "_translated_from_group_sizes": True})
+                pos += size
+            return translated, [], False
         return _singleton_groups(n), problems, False
     return groups, [], False
 
@@ -2278,7 +2360,7 @@ def composition_problems(result, n_shots=None):
     n = int(n_shots) if _is_number(n_shots) else len(order)
     problems = []
     groups, gprob, gderived = normalize_shot_groups(
-        result.get("shot_groups"), n)
+        result.get("shot_groups"), n, kill_order=order)
     problems += gprob
     plan, cprob, _ = normalize_dominant_color_plan(
         result.get("dominant_color_plan"), n)
@@ -2466,7 +2548,7 @@ def composition_metrics(result):
     order = result.get("kill_order") or []
     n = len(order) or len(result.get("edit_plan") or [])
     groups, _p, gderived = normalize_shot_groups(
-        result.get("shot_groups"), n)
+        result.get("shot_groups"), n, kill_order=order)
     plan, _cp, _cd = normalize_dominant_color_plan(
         result.get("dominant_color_plan"), n)
     style, sderived, _sp = normalize_finale_style(
@@ -4015,7 +4097,8 @@ def missing_master_fields(result, n_shots):
     # colour/cut-interval diversity stays scored guidance
     # (composition_problems), not a hard stop.
     _groups, _gprob, _gd = normalize_shot_groups(
-        result.get("shot_groups"), n_shots)
+        result.get("shot_groups"), n_shots,
+        kill_order=result.get("kill_order"))
     missing += _gprob
     _plan, _cprob, _cd = normalize_dominant_color_plan(
         result.get("dominant_color_plan"), n_shots)
@@ -4239,7 +4322,7 @@ def _build_prompt(shot_plan):
         '      "target_focus": {"killer": 0.7, "victim": 0.3},',
         '      "target_focus_fallback": "killer_only|victim_only|raise",',
         '      "punch_strength": 0.10,',
-        '      "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
+        '      "transition_in": "cut|fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
         '      "bloom_opacity": 0.16,',
@@ -5356,7 +5439,11 @@ def segment_fill(result):
         if not _is_number(d):
             return None
         total += max(3.2, min(7.5, float(d)))
-        if i > 0 and _is_number(row.get("transition_seconds")):
+        _no_xfade = "neg_no_xfade" in normalize_neg_list(
+            result.get("neg_profile"), NEG_PROFILE_MAX,
+            "neg_profile")[0]
+        if i > 0 and not _no_xfade and _is_number(
+                row.get("transition_seconds")):
             total -= max(0.0, min(0.15,
                                   float(row["transition_seconds"])))
     return round(total / dur, 3)
@@ -5454,7 +5541,8 @@ def validate_edit_output_plan(result, n_shots, total):
     # plan_shots/render execute the AI grouping + colour plan
     # without re-reading the global plan.
     _groups, _gprob, _gderived = normalize_shot_groups(
-        result.get("shot_groups"), n_shots)
+        result.get("shot_groups"), n_shots,
+        kill_order=result.get("kill_order"))
     _color_plan, _cprob, _cderived = \
         normalize_dominant_color_plan(
             result.get("dominant_color_plan"), n_shots)
@@ -5499,6 +5587,14 @@ def validate_edit_output_plan(result, n_shots, total):
                 # Aimin rule: crossfade never exceeds 0.15s
                 e["transition_seconds"] = _clamp_num(
                     row["transition_seconds"], 0.0, 0.15, 0.15)
+            _profile = normalize_neg_list(
+                result.get("neg_profile"), NEG_PROFILE_MAX,
+                "neg_profile")[0]
+            if "neg_no_xfade" in _profile:
+                # fix134: execute the AI's declared restraint
+                # (see neg_global_problems).
+                e["transition_in"] = "cut"
+                e["transition_seconds"] = 0.0
             if row.get("source") in VALID_SOURCES:
                 e["source"] = row["source"]
             if row.get("reason"):
@@ -5634,7 +5730,7 @@ def build_master_prompt(analysis, kills, cfg):
         ' "pre_kill_seconds": 4.0,'
         ' "cut_on": "downbeat|beat|energy_peak|free",'
         ' "kill_on": "downbeat|beat|free",'
-        ' "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",'
+        ' "transition_in": "cut|fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",'
         ' "transition_seconds": 0.15,'
         ' "source": "recording|replay|auto"}],',
         '  "output_plan": {"fade_in_seconds": 0.5,'
@@ -5653,7 +5749,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "target_focus": {"killer": 0.7, "victim": 0.3},',
         '      "target_focus_fallback": "killer_only|victim_only|raise",',
         '      "punch_strength": 0.10,',
-        '      "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
+        '      "transition_in": "cut|fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
         '      "speed_ramp_fast": 1.08,',
         '      "speed_ramp_slow": 0.60,',
         '      "skillshot_color": "gold|violet|cyan|orange|red",',
@@ -5816,7 +5912,8 @@ def validate_master_plan(result, analysis, kills, cfg):
     interp, edit, output = validate_edit_output_plan(
         result, len(order), total)
     _groups, _gprob, _gderived = normalize_shot_groups(
-        result.get("shot_groups"), len(order))
+        result.get("shot_groups"), len(order),
+        kill_order=order)
     _color_plan, _cprob, _cderived = \
         normalize_dominant_color_plan(
             result.get("dominant_color_plan"), len(order))
@@ -5855,6 +5952,7 @@ def validate_master_plan(result, analysis, kills, cfg):
         "neg_metrics": neg_metrics({
             "neg_profile": result.get("neg_profile"),
             "shots": shots, "edit_plan": edit,
+            "kill_order": order,
             "shot_groups": result.get("shot_groups")}),
         "neg_gate_retry_count": result.get(
             "neg_gate_retry_count"),
@@ -6014,7 +6112,9 @@ def build_global_prompt(analysis, kills, cfg):
         "並び自体はコピーせず、同じ戦闘の連続キルを"
         "1グループ=1shotに束ねる判断はあなたがする。"
         "1グループ1〜4キル、emphasis_positionsも同じ"
-        "位置の数字で指定）。1キル1shotも選べるが、"
+        "位置の数字で指定。kill_orderの並び通りにキル候補"
+        "番号で書いても同じ意味として受理する）。"
+        "1キル1shotも選べるが、"
         "ショット尺は中央値20秒・通常12-30秒が目安"
         "（9-13キルなら4-6shot、最小6秒・上限45秒）。"
         "kill_order/edit_planは従来通り全キル分"
@@ -6030,7 +6130,10 @@ def build_global_prompt(analysis, kills, cfg):
         "kill_order_rolesのoutroとは独立の判断",
         "- neg_profile必須宣言: 全体の姿勢として使わない"
         "技法neg_*を最大8個（空リスト=インパクト型で正当、"
-        "techniques上限6とは別枠）。" + NEG_CATALOG_TEXT,
+        "techniques上限6とは別枠）。neg_no_xfadeを選ぶなら"
+        "edit_plan全件 transition_in=\"cut\" かつ "
+        "transition_seconds=0 にすること（0.06でも矛盾で"
+        "訂正再質問になる）。" + NEG_CATALOG_TEXT,
         f"- onset集中区間（音の山、実測）: "
         f"{onset_dense_windows(analysis)}。寄り区間は拍の"
         "一点でなくこの山区間に重ねるよう、区間開始と"
@@ -6063,7 +6166,7 @@ def build_global_prompt(analysis, kills, cfg):
         ' "pre_kill_seconds": 3.4,'
         ' "cut_on": "downbeat|beat|energy_peak|free",'
         ' "kill_on": "downbeat|beat|free",'
-        ' "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",'
+        ' "transition_in": "cut|fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",'
         ' "transition_seconds": 0.15,'
         ' "source": "recording|replay|auto"}}>],',
         '  "output_plan": {"fade_in_seconds": 0.5,'
@@ -6430,7 +6533,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "target_focus": {"killer": 0.7, "victim": 0.3},',
         '  "target_focus_fallback": "killer_only|victim_only|raise",',
         '  "punch_strength": 0.10,',
-        '  "transition_in": "fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
+        '  "transition_in": "cut|fade|fadeblack|fadewhite|wipeleft|wiperight|dissolve|zoomin|pixelize|circleopen",',
         '  "speed_ramp_fast": 1.08,',
         '  "speed_ramp_slow": 0.60,',
         '  "skillshot_color": "gold|violet|cyan|orange|red",',
@@ -6572,12 +6675,17 @@ def _global_correction_hint(result, n):
         f"{max(0, n - 1)}を昇順の連続グループに分けた"
         f"もの。形の例: {_shot_groups_example(n)}"
         "（各グループのemphasis_positionsも同じ位置の"
-        "数字）。全位置をちょうど1回ずつ使うこと。")
+        "数字）。全位置をちょうど1回ずつ使うこと。"
+        "kill_orderの並び通りのキル候補番号で"
+        "グループ分けしても受理する。")
     hint += (
         "\nedit_planのtransition_inは最後のショットも含め"
-        "fade|fadeblack|fadewhite|wipeleft|wiperight|"
+        "cut|fade|fadeblack|fadewhite|wipeleft|wiperight|"
         "dissolve|zoomin|pixelize|circleopenのどれか"
-        "（noneやcutは不可）。")
+        "（noneは不可）。neg_profileにneg_no_xfadeが"
+        "あるなら全件 transition_in=\"cut\" かつ "
+        "transition_seconds=0 にすること"
+        "（0.05超は矛盾）。")
     start = result.get("music_start")
     dur = result.get("music_duration")
     if _is_number(start) and _is_number(dur) and dur > 0:

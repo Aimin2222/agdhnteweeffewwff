@@ -5069,6 +5069,11 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             row = transitions[i - 1]
         if isinstance(row, (list, tuple)) and len(row) >= 2:
             t, d = row[0], _safe_float(row[1])
+            if t == "cut":
+                # fix134: AI hard cut (neg_no_xfade).  xfade
+                # floor is 0.01s, visually a hard cut; never
+                # fall through to the default full fade.
+                return "fade", 0.01
             if t in _valid_trans and d is not None:
                 return t, max(0.01, min(
                     fade, _clamp(d, 0.0, XFADE_DURATION, fade)))
