@@ -618,6 +618,87 @@ def neg_conflicts(row, neg_profile=None):
     return problems
 
 
+
+def neg_banned_techniques(neg_ids):
+    """Technique ids the AI's own neg declaration forbids.
+
+    fix135: montage_27 run 3 global passed attempt 0, then
+    shot-001 failed all 3 attempts on neg conflicts: the
+    shot prompt still listed every fx_*/shake id in the
+    catalog, the output template showed shake=0.8, and the
+    generic correction suggested kill_effect=bloom_burst --
+    the prompt itself contradicted the declared profile.
+    Filtering the catalog/template by the declaration is
+    execution of the AI's decision, not a new decision."""
+    banned = set()
+    for n in neg_ids or []:
+        banned |= set(_NEG_BLOCKED_TECHNIQUES.get(n, ()))
+        if n == "neg_no_extra_fx":
+            banned |= {t for t in VALID_TECHNIQUES
+                       if t.startswith("fx_")}
+        if n == "neg_no_shake":
+            banned |= set(SHAKE_TECHNIQUES)
+    return banned
+
+
+def reconcile_neg_conflicts(row, neg_profile=None):
+    """Enforce the AI's own neg declaration on its shot row.
+
+    fix135 completion-first (same principle as fix134
+    neg_no_xfade): after correction retries, if the ONLY
+    problems are neg conflicts, the declaration wins over
+    the contradictory subordinate picks -- banned technique
+    ids are dropped, shake=0, kill_effect=none, ai_text
+    cleared, a banned kill-moment primary becomes
+    cam_hold_still (doing nothing).  Returns (row, actions);
+    the caller re-validates and only accepts a clean row.
+    Presentation stays AI-decided: restraint was declared
+    by the AI in the global plan / shot neg."""
+    import copy as _copy
+    row = _copy.deepcopy(row) if isinstance(row, dict) else {}
+    neg = effective_neg(row, neg_profile)
+    banned = neg_banned_techniques(neg)
+    actions = []
+    tech = _row_techniques(row)
+    kept = [t for t in tech if t not in banned]
+    if kept != tech:
+        actions.append(
+            "drop_techniques:" + ",".join(
+                t for t in tech if t in banned))
+        row["techniques"] = kept
+    if "neg_no_shake" in neg and _is_number(row.get("shake")) \
+            and float(row["shake"]) > 0:
+        row["shake"] = 0
+        actions.append("shake=0")
+    if ("neg_no_extra_fx" in neg or "neg_no_flash" in neg) \
+            and _row_declared_kill_effect(row) not in (None, "none"):
+        # neg_no_flash only bans flash-class effects; keep
+        # a non-flash effect the AI chose.
+        if "neg_no_extra_fx" in neg or \
+                _row_declared_kill_effect(row) in \
+                _NEG_FLASH_KILL_EFFECTS:
+            row["kill_effect"] = "none"
+            actions.append("kill_effect=none")
+    if "neg_no_kill_text" in neg and isinstance(
+            row.get("ai_text"), str) and row["ai_text"].strip():
+        row["ai_text"] = ""
+        actions.append("ai_text=''")
+    ckm = row.get("camera_kill_moment")
+    if isinstance(ckm, dict):
+        for key in ("primary_technique", "secondary_technique"):
+            v = ckm.get(key)
+            bad = v in banned or (
+                "neg_no_repush" in neg
+                and ckm.get("timing") == "after"
+                and v in _NEG_PUSH_TECHNIQUES)
+            if bad:
+                ckm[key] = ("cam_hold_still"
+                            if key == "primary_technique"
+                            else None)
+                actions.append(f"{key}={ckm[key]}")
+    return row, actions
+
+
 def neg_global_problems(result, n_shots=None):
     """Global neg gates: profile declaration itself plus the
     two plan-level restraints (xfade seconds, cut cadence)."""
@@ -1357,7 +1438,7 @@ def technique_usage_counts(prev_choices):
 _UNUSED_PRIORITY = FIX127_TECHNIQUES + FIX130_TECHNIQUES
 
 
-def technique_usage_table(prev_choices):
+def technique_usage_table(prev_choices, banned=None):
     """fix130 usage-count table shown at the TOP of the
     per-shot prompt from attempt 0 (prev_choices = shots
     already chosen; empty on shot 1).  >=3 uses = banned for
@@ -1368,9 +1449,12 @@ def technique_usage_table(prev_choices):
     counts = technique_usage_counts(prev)
     used = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     banned = [tid for tid, c in used if c >= 3]
-    unused = [t for t in _UNUSED_PRIORITY if t not in counts]
+    _banned = set(banned or ())
+    unused = [t for t in _UNUSED_PRIORITY
+              if t not in counts and t not in _banned]
     unused += [t for t in VALID_TECHNIQUES
-               if t not in counts and t not in unused]
+               if t not in counts and t not in unused
+               and t not in _banned]
     eff_counts = {}
     dec_counts = {}
     for row in prev:
@@ -1398,7 +1482,7 @@ def technique_usage_table(prev_choices):
     return "\n".join(lines)
 
 
-def _compact_technique_catalog(prev_choices=None):
+def _compact_technique_catalog(prev_choices=None, banned=None):
     """fix130 compressed catalog WITH 1-line descriptions.
 
     Ids inside each system are ordered unused-first (by the
@@ -1408,7 +1492,10 @@ def _compact_technique_catalog(prev_choices=None):
     counts = technique_usage_counts(prev_choices)
     order = {tid: i for i, tid in enumerate(VALID_TECHNIQUES)}
     groups = {}
+    _banned = set(banned or ())
     for tid in VALID_TECHNIQUES:
+        if tid in _banned:
+            continue
         groups.setdefault(TECHNIQUE_SYSTEMS[tid], []).append(tid)
     lines = [
         "# 実行可能な技術カタログ(Premiere Pro/After Effects/"
@@ -1572,7 +1659,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix134-global-equivalent-forms-v1"
+DIVERSITY_SELECTION_POLICY = "fix135-neg-reconcile-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -6392,11 +6479,16 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
     role = ("opening" if index == 0 else
             "finale（最後。一番強いキル、hot必須、余韻長め）"
             if index == n - 1 else "中盤")
+    _neg_profile = global_plan.get("neg_profile") or []
+    _banned = neg_banned_techniques(_neg_profile)
+    _no_shake = "neg_no_shake" in _neg_profile
+    _no_fx = "neg_no_extra_fx" in _neg_profile
+    _no_flash = "neg_no_flash" in _neg_profile
     lines = [
         # fix131 Tier1 principles at the head, then the
         # fix130 usage-count table (attempt 0).
         JANETTO_TIER1, "",
-        technique_usage_table(prev_choices), "",
+        technique_usage_table(prev_choices, banned=_banned), "",
         # fix125: compact forms (all rules/ids kept, repeated
         # explanation dropped); full forms stay in Phase 1.
         JANETTO_STYLE_DOC_COMPACT, "",
@@ -6466,7 +6558,17 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "追加宣言できる。有効宣言=和集合、矛盾は名前付き訂正",
         NEG_CATALOG_TEXT,
         NEG_FEW_SHOT,
-        _compact_technique_catalog(prev_choices),
+        (f"- 宣言済みneg_profileに矛盾するtechnique idは"
+         f"カタログから除外済み（{len(_banned)}件）。"
+         "カタログに無いidは選ばないこと。"
+         + ("shakeは必ず0。" if _no_shake else "")
+         + ("fx_*は選ばずkill_effect=none必須。"
+            if _no_fx else "")
+         + ("kill_effectにflash/bloom_burst/"
+            "monochrome_flashは選ばない。" if _no_flash
+            and not _no_fx else "")),
+        _compact_technique_catalog(prev_choices,
+                                   banned=_banned),
         "- 多様性: 有効kill_effect（techniques変換idで実際に"
         "描画される分）とskillshot_colorは前ショットと"
         "同じものを続けない。全体で有効kill_effect3種以上・"
@@ -6542,12 +6644,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "saturation": 1.08,',
         '  "contrast": 1.08,',
         '  "bloom_opacity": 0.16,',
-        '  "shake": 0.8,',
+        f'  "shake": {0 if _no_shake else 0.8},',
         '  "shake_intensity": "weak|medium|strong",',
         '  "flash_brightness": 0.15,',
         '  "cinema_bar_fraction": 0.06,',
         '  "viewpoint_sequence": ["wide_establish", "push_in"],',
-        '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",',
+        ('  "kill_effect": "none",' if _no_fx else
+         '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",'),
         '  "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '  "camera_mode": "preset|free",',
         '  "camera_keyframes": [{"beat_offset": 0, "yaw": 0,'
@@ -6904,6 +7007,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             shot_problems = []
             _correction_hint = ""
             _candidates = []
+            _neg_only_candidates = []
             # fix113: montage_11 still came out orbit_right
             # 11/13 + zoom_punch 13/13 because the retry needed
             # camera_presetとkill_effect+color ALL same and
@@ -6929,8 +7033,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "多様性の訂正では、camera_presetは"
                         "push_in/pull_back/high_crane/"
                         "wide_establish/orbit_left等、"
-                        "kill_effectはflash/ca_pulse/"
-                        "bloom_burst/none等、"
+                        "kill_effectは宣言済みneg_profileに"
+                        "矛盾しないもの（neg_no_extra_fxなら"
+                        "none必須、neg_no_flashならflash/"
+                        "bloom_burst/monochrome_flash禁止）、"
                         "viewpoint_sequenceは前回と違う"
                         "組み合わせを必ず選ぶこと。"
                         "distance_band_mismatchなら"
@@ -7009,6 +7115,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
                         if "neg_" in p)
+                    if all(":neg_conflict:" in p
+                           for p in shot_problems):
+                        _neg_only_candidates.append(
+                            (len(shot_problems), attempt,
+                             copy.deepcopy(cand)))
                     progress(
                         f"  [AI-MASTER] shot-{i + 1:03d} "
                         f"attempt{attempt} problems="
@@ -7087,6 +7198,51 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 _correction_hint = diversity_correction_hint(
                     prev_choices, cand, _score, n, i)
             _chosen = choose_best_candidate(_candidates)
+            if _chosen is None and _neg_only_candidates:
+                # fix135: retries exhausted and every
+                # candidate was valid except neg conflicts.
+                # Enforce the AI's own declaration on the
+                # least-conflicting candidate and re-validate;
+                # accept only a fully clean row.
+                _neg_only_candidates.sort(
+                    key=lambda c: (c[0], c[1]))
+                _fixed, _actions = reconcile_neg_conflicts(
+                    _neg_only_candidates[0][2],
+                    global_result.get("neg_profile"))
+                _recheck = missing_required_ai_fields(
+                    {"shots": [_fixed]}, 1,
+                    allow_derived_camera_kill_moment=True,
+                    neg_profile=global_result.get(
+                        "neg_profile"))
+                if not _recheck:
+                    progress(
+                        f"  [NEG-RECONCILE] shot-{i + 1:03d} "
+                        f"attempt={_neg_only_candidates[0][1]} "
+                        f"conflicts={_neg_only_candidates[0][0]} "
+                        f"actions={_actions} "
+                        f"techniques={_fixed.get('techniques')}")
+                    _score = candidate_violation_score(
+                        prev_choices, _fixed, total_shots=n,
+                        shot_index=i,
+                        energy_context=_energy_ctx)
+                    _chosen = {
+                        "attempt": _neg_only_candidates[0][1],
+                        "row": _fixed,
+                        "score": _score["score"],
+                        "violation_score":
+                            _score["violation_score"],
+                        "ranking_score":
+                            _score["ranking_score"],
+                        "novelty_bonus":
+                            _score["novelty_bonus"],
+                        "raw_count": _score["raw_count"],
+                        "violations":
+                            list(_score["violation_names"]),
+                        "declared_kill_effect":
+                            _score["declared_kill_effect"],
+                        "effective_kill_effects": list(
+                            _score["effective_kill_effects"]),
+                    }
             if _chosen is None:
                 progress(
                     f"  [NEG] gate_retry_count="
