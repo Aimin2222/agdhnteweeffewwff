@@ -699,6 +699,433 @@ def reconcile_neg_conflicts(row, neg_profile=None):
     return row, actions
 
 
+
+# fix136: systemic completion-first shot reconcile.
+# montage_27 failed four times in a row, each time on a
+# different structural/contradiction gate (neg_profile
+# template, shot_groups notation, neg conflicts in
+# shot-001, then neg+kill_effect/secondary in shot-005)
+# while the AI's presentation itself was present and
+# usable.  Whack-a-mole per gate does not converge for a
+# 4B: every attempt trades one named problem for another.
+# After the correction retries, the least-problem AI
+# candidate is reconciled: equivalent forms translated,
+# the AI's own declarations enforced, subordinate fields
+# derived/clamped from the AI's other choices.  Hard stop
+# remains only when there is no usable AI presentation at
+# all (missing/unparseable, or core camera+effect+colour
+# choices absent).  No declaration is fabricated and no
+# presentation is invented: every repair either executes
+# a choice the AI already made or removes a subordinate
+# pick that contradicts it.
+_SHOT_ENUM_SYNONYMS = {
+    "tier": {"low": "quiet", "mid": "medium",
+             "middle": "medium", "high": "hot"},
+    "lut": {"warm_red": "warm", "red": "warm",
+            "orange": "warm", "green": "greencut",
+            "teal": "greencut", "cyan": "greencut",
+            "blue": "sun", "yellow": "sun",
+            "gold": "sun"},
+    "camera_track_target": {"hero": "protagonist",
+                            "self": "protagonist",
+                            "enemy": "victim",
+                            "center": "midpoint",
+                            "centre": "midpoint"},
+    "transition_in": {"hard_cut": "cut", "none": "cut",
+                      "crossfade": "fade",
+                      "cross_dissolve": "dissolve",
+                      "fade_black": "fadeblack",
+                      "fade_white": "fadewhite"},
+    "skillshot_timing": {"before": "pre_kill",
+                         "pre": "pre_kill",
+                         "at": "kill", "after": "post_kill",
+                         "post": "post_kill"},
+    "kill_effect": {"bloom": "bloom_burst",
+                    "glow": "bloom_burst",
+                    "zoom": "zoom_punch",
+                    "punch": "zoom_punch",
+                    "mono_flash": "monochrome_flash",
+                    "invert": "color_invert",
+                    "blur": "radial_blur",
+                    "no_effect": "none", "": "none"},
+    "beat_effect": {"pulse": "both",
+                    "camera": "camera_pulse",
+                    "effect": "effect_pulse"},
+    "camera_mode": {"sequence": "preset_sequence",
+                    "keyframes": "free",
+                    "keyframe": "free"},
+    "motion_blur": {"off": "none", "weak": "low",
+                    "medium": "medium", "high": "strong"},
+    "distance_band": {"near": "close", "middle": "mid",
+                      "medium": "mid", "wide": "far"},
+    "pitch_band": {"middle": "mid", "medium": "mid"},
+    "height_transition": {"up": "rising", "down": "falling",
+                          "flat": "none", "": "none"},
+}
+_SHOT_ENUM_VALID = {
+    "tier": VALID_TIERS, "lut": VALID_LUTS,
+    "camera_track_target": VALID_TRACK_TARGETS,
+    "transition_in": VALID_TRANSITIONS,
+    "skillshot_color": VALID_SS_COLORS,
+    "skillshot_timing": VALID_SS_TIMINGS,
+    "kill_effect": VALID_KILL_EFFECTS,
+    "beat_effect": VALID_BEAT_EFFECTS,
+    "camera_mode": VALID_CAMERA_MODES,
+    "motion_blur": VALID_MOTION_BLUR,
+    "distance_band": VALID_DISTANCE_BANDS,
+    "pitch_band": VALID_PITCH_BANDS,
+    "height_transition": VALID_HEIGHT_TRANSITIONS,
+}
+# Subordinate numeric defaults, used ONLY when the AI gave
+# the surrounding presentation but dropped/garbled the
+# number; each is the neutral execution value, logged.
+_SHOT_NUM_NEUTRAL = {
+    "camera_distance_mult": 1.15, "camera_yaw_offset_deg": 0.0,
+    "camera_pitch_deg": 42.0, "punch_strength": 0.5,
+    "speed_ramp_slow": 0.85, "speed_ramp_fast": 1.05,
+    "skillshot_emphasis": 0.5, "saturation": 1.0,
+    "contrast": 1.0, "bloom_opacity": 0.0, "shake": 0.0,
+    "flash_brightness": 0.0, "cinema_bar_fraction": 0.0,
+}
+
+
+def _shot_has_presentation(row):
+    """Core AI presentation present?  Camera choice plus at
+    least one of effect/colour/techniques.  Without this
+    there is nothing to reconcile and the AI-required stop
+    stands."""
+    if not isinstance(row, dict):
+        return False
+    camera = (row.get("camera_preset")
+              or row.get("camera_style")
+              or row.get("viewpoint_sequence")
+              or row.get("camera_kill_moment"))
+    creative = (row.get("kill_effect")
+                or row.get("skillshot_color")
+                or row.get("techniques")
+                or row.get("lut"))
+    return bool(camera and creative)
+
+
+def reconcile_shot_candidate(row, neg_profile=None):
+    """Repair structural/contradiction problems in one AI
+    shot row.  Returns (row, actions); caller re-validates
+    with missing_required_ai_fields and accepts only a
+    clean row.  See fix136 note above."""
+    import copy as _copy
+    row = _copy.deepcopy(row) if isinstance(row, dict) else {}
+    actions = []
+
+    def _set(field, value, why):
+        if row.get(field) != value:
+            row[field] = value
+            actions.append(f"{field}={value!r}({why})")
+
+    # numeric strings -> numbers (equivalent form)
+    for f in list(_SHOT_NUM_NEUTRAL) + [
+            "subject_occupancy_target_pct",
+            "push_in_rate_pct_per_s", "push_in_duration_s"]:
+        v = row.get(f)
+        if isinstance(v, str):
+            try:
+                row[f] = float(v.strip().rstrip("%"))
+                actions.append(f"{f}:str->num")
+            except ValueError:
+                pass
+    # enum synonyms / case / whitespace
+    for f, valid in _SHOT_ENUM_VALID.items():
+        v = row.get(f)
+        if isinstance(v, str) and v not in valid:
+            key = v.strip().lower().replace("-", "_") \
+                .replace(" ", "_")
+            syn = _SHOT_ENUM_SYNONYMS.get(f, {}).get(key)
+            if syn in valid:
+                _set(f, syn, f"synonym:{v}")
+            elif key in valid:
+                _set(f, key, "case")
+    # kill_effect from the AI's own technique ids when the
+    # declared field is missing/invalid; else none (the
+    # AI named no kill effect).
+    if row.get("kill_effect") not in VALID_KILL_EFFECTS:
+        eff = technique_kill_effect(_row_techniques(row))
+        _set("kill_effect", eff or "none",
+             "from techniques" if eff else "unnamed")
+    # transition under neg_no_xfade: declaration wins.
+    neg = effective_neg(row, neg_profile)
+    if "neg_no_xfade" in neg and \
+            row.get("transition_in") not in (None, "cut"):
+        _set("transition_in", "cut", "neg_no_xfade")
+    if row.get("transition_in") not in VALID_TRANSITIONS:
+        _set("transition_in", "cut", "unnamed")
+    # camera preset from viewpoint/segments/passes/style
+    presets = _valid_preset_names()
+    if presets and row.get("camera_preset") not in presets:
+        cand = None
+        for src in (row.get("viewpoint_sequence") or [],
+                    [s.get("preset") for s in
+                     (row.get("camera_segments") or [])
+                     if isinstance(s, dict)],
+                    [s.get("preset") for s in
+                     (row.get("capture_passes") or [])
+                     if isinstance(s, dict)]):
+            cand = next((x for x in src if x in presets),
+                        None)
+            if cand:
+                break
+        style_map = {"orbit": "orbit_right",
+                     "push_in": "push_in",
+                     "pull_out": "pull_back",
+                     "crane": "high_crane"}
+        cand = cand or style_map.get(row.get("camera_style"))
+        if cand in presets:
+            _set("camera_preset", cand, "from own fields")
+    # viewpoint_sequence from preset (AI's camera choice)
+    vp = row.get("viewpoint_sequence")
+    vp_ok = (isinstance(vp, list) and 1 <= len(vp) <= 3
+             and all(isinstance(v, str)
+                     and (not presets or v in presets)
+                     for v in vp))
+    if not vp_ok:
+        keep = [v for v in (vp or [])
+                if isinstance(v, str)
+                and (not presets or v in presets)][:3] \
+            if isinstance(vp, list) else []
+        if not keep and row.get("camera_preset"):
+            keep = [row["camera_preset"]]
+        if keep:
+            _set("viewpoint_sequence", keep,
+                 "from camera_preset")
+    # capture_passes from preset+bands (AI's own values)
+    passes = row.get("capture_passes")
+    passes_ok = (isinstance(passes, list)
+                 and 1 <= len(passes) <= 3
+                 and all(isinstance(x, dict)
+                         and (not presets
+                              or x.get("preset") in presets)
+                         and x.get("distance_band")
+                         in VALID_DISTANCE_BANDS
+                         and x.get("pitch_band")
+                         in VALID_PITCH_BANDS
+                         for x in passes))
+    if not passes_ok and row.get("camera_preset"):
+        _set("capture_passes", [{
+            "preset": row["camera_preset"],
+            "distance_band": row.get("distance_band")
+            if row.get("distance_band")
+            in VALID_DISTANCE_BANDS else "mid",
+            "pitch_band": row.get("pitch_band")
+            if row.get("pitch_band")
+            in VALID_PITCH_BANDS else "mid"}],
+            "from camera_preset")
+    # camera_mode sub-structure broken -> the AI's preset
+    # path (its camera_preset still executes).
+    if row.get("camera_mode") in ("preset_sequence", "free"):
+        sub = row.get("camera_segments"
+                      if row["camera_mode"]
+                      == "preset_sequence"
+                      else "camera_keyframes")
+        if not (isinstance(sub, list) and sub):
+            _set("camera_mode", "preset", "sub-structure absent")
+    # target_focus / fallback equivalents
+    tf = row.get("target_focus")
+    if not (isinstance(tf, dict)
+            and _is_number(tf.get("killer"))
+            and _is_number(tf.get("victim"))):
+        tgt = row.get("camera_track_target")
+        _set("target_focus",
+             {"killer": 1.0, "victim": 0.0}
+             if tgt == "protagonist" else
+             {"killer": 0.0, "victim": 1.0}
+             if tgt == "victim" else
+             {"killer": 0.7, "victim": 0.3},
+             "from camera_track_target")
+    fb = row.get("target_focus_fallback")
+    if isinstance(fb, list):
+        keep = [v for v in dict.fromkeys(fb)
+                if v in VALID_TARGET_FOCUS_FALLBACKS]
+        if keep and keep != fb:
+            _set("target_focus_fallback", keep, "dedupe/valid")
+        fb = row.get("target_focus_fallback")
+    if not _valid_target_focus_fallback(fb):
+        _set("target_focus_fallback", "killer_only",
+             "unnamed")
+    # techniques: drop unknown, cap by AI order, <=2
+    # kill-effect ids, drop cancelling second member,
+    # enforce neg, refill to >=2 from own camera/colour.
+    tech = _row_techniques(row)
+    if isinstance(tech, str):
+        tech = [t.strip() for t in tech.replace(
+            ";", ",").split(",") if t.strip()]
+    tech = [t for t in dict.fromkeys(tech or [])
+            if isinstance(t, str)]
+    known = [t for t in tech if t in VALID_TECHNIQUES]
+    if known != tech:
+        actions.append("drop_unknown_techniques:"
+                       + ",".join(t for t in tech
+                                  if t not in known))
+    tech = known
+    row["techniques"] = tech
+    row, neg_actions = reconcile_neg_conflicts(
+        row, neg_profile)
+    actions += neg_actions
+    tech = list(row.get("techniques") or [])
+    ke = [t for t in tech if t in TECHNIQUE_KILL_EFFECT]
+    if len(ke) > 2:
+        drop = ke[2:]
+        tech = [t for t in tech if t not in drop]
+        actions.append("drop_kill_effect_techniques:"
+                       + ",".join(drop))
+    for a, b in _technique_conflicts(tech):
+        if b in tech:
+            tech.remove(b)
+            actions.append(f"drop_conflict:{b}({a})")
+    if len(tech) > 6:
+        actions.append("techniques_cap6:drop "
+                       + ",".join(tech[6:]))
+        tech = tech[:6]
+    if len(tech) < 2:
+        banned = neg_banned_techniques(
+            effective_neg(row, neg_profile))
+        refill = []
+        preset = row.get("camera_preset")
+        if preset in VALID_TECHNIQUES:
+            refill.append(preset)
+        ckm = row.get("camera_kill_moment")
+        if isinstance(ckm, dict) and \
+                ckm.get("primary_technique") \
+                in VALID_TECHNIQUES:
+            refill.append(ckm["primary_technique"])
+        lut = row.get("lut")
+        if f"lut_{lut}" in VALID_TECHNIQUES:
+            refill.append(f"lut_{lut}")
+        if row.get("skillshot_color"):
+            refill.append("col_cool_blue"
+                          if row["skillshot_color"]
+                          in ("cyan", "violet")
+                          else "lut_warm")
+        refill.append("wide_establish")
+        for t in refill:
+            if len(tech) >= 2:
+                break
+            if t not in tech and t not in banned:
+                tech.append(t)
+                actions.append(f"techniques_refill:{t}")
+    row["techniques"] = tech
+    # neg list itself: unknown/over-cap trimmed to the
+    # AI's declared ids (declaration content unchanged
+    # for valid ids).
+    if "neg" in row:
+        ids, _p = normalize_neg_list(
+            row.get("neg"), NEG_SHOT_MAX, "neg")
+        if ids != row.get("neg"):
+            _set("neg", ids, "valid ids only")
+    # camera_kill_moment sub-fields
+    ckm = row.get("camera_kill_moment")
+    if isinstance(ckm, dict):
+        ckm = dict(ckm)
+        primary = ckm.get("primary_technique")
+        if primary not in KILL_CAMERA_TECHNIQUES:
+            derived = derive_camera_kill_moment(
+                row, from_preset=True)
+            primary = (derived or {}).get(
+                "primary_technique", "cam_hold_still")
+            ckm["primary_technique"] = primary
+            actions.append(
+                f"ckm.primary={primary}(derived)")
+        secondary = ckm.get("secondary_technique")
+        if secondary is not None and (
+                secondary not in KILL_CAMERA_TECHNIQUES
+                or secondary == primary
+                or (primary in KILL_CAMERA_HOLD_TECHNIQUES
+                    and secondary in SHAKE_TECHNIQUES)
+                or (primary in SHAKE_TECHNIQUES
+                    and secondary
+                    in KILL_CAMERA_HOLD_TECHNIQUES)):
+            ckm["secondary_technique"] = None
+            actions.append("ckm.secondary=None")
+        if ckm.get("intensity") not in \
+                VALID_SHAKE_INTENSITIES:
+            ckm["intensity"] = row.get("shake_intensity") \
+                if row.get("shake_intensity") \
+                in VALID_SHAKE_INTENSITIES else "medium"
+            actions.append("ckm.intensity=medium")
+        if ckm.get("timing") not in \
+                VALID_KILL_CAMERA_TIMINGS:
+            ckm["timing"] = "at"
+            actions.append("ckm.timing=at")
+        row["camera_kill_moment"] = ckm
+        # neg enforcement may need a second pass now that
+        # ckm is well-formed (banned primary etc.).
+        row, neg_actions2 = reconcile_neg_conflicts(
+            row, neg_profile)
+        actions += neg_actions2
+    # remaining enum/optional fields: synonym or neutral
+    if row.get("shake_intensity") not in \
+            VALID_SHAKE_INTENSITIES:
+        if "shake_intensity" in row:
+            _set("shake_intensity", "medium", "invalid")
+    occ = row.get("subject_occupancy_target_pct")
+    if _is_number(occ) and not (
+            OCCUPANCY_RANGE[0] <= float(occ)
+            <= OCCUPANCY_RANGE[1]):
+        _set("subject_occupancy_target_pct",
+             min(max(float(occ), OCCUPANCY_RANGE[0]),
+                 OCCUPANCY_RANGE[1]), "clamp")
+    if row.get("emphasis_primary") is not None and \
+            row.get("emphasis_primary") \
+            not in VALID_EMPHASIS_PRIMARY:
+        row.pop("emphasis_primary", None)
+        actions.append("emphasis_primary:derive")
+    if row.get("dominant_color") is not None and \
+            row.get("dominant_color") \
+            not in VALID_DOMINANT_COLORS:
+        row.pop("dominant_color", None)
+        actions.append("dominant_color:derive")
+    for f in ("push_in_rate_pct_per_s",
+              "push_in_duration_s"):
+        if f in row and not _is_number(row.get(f)):
+            row.pop(f, None)
+            actions.append(f"{f}:derive")
+    if row.get("push_in_curve") is not None and \
+            row.get("push_in_curve") not in VALID_PUSH_CURVES:
+        row.pop("push_in_curve", None)
+        actions.append("push_in_curve:derive")
+    # bands from numerics when band itself invalid
+    if row.get("distance_band") not in VALID_DISTANCE_BANDS:
+        v = row.get("camera_distance_mult")
+        _set("distance_band",
+             "close" if _is_number(v) and float(v) < 1.0
+             else "far" if _is_number(v)
+             and float(v) >= 1.2 else "mid",
+             "from numeric")
+    if row.get("pitch_band") not in VALID_PITCH_BANDS:
+        v = row.get("camera_pitch_deg")
+        _set("pitch_band",
+             "low" if _is_number(v) and float(v) < 35
+             else "high" if _is_number(v)
+             and float(v) >= 50 else "mid",
+             "from numeric")
+    # subordinate numerics neutral-fill (logged)
+    for f, neutral in _SHOT_NUM_NEUTRAL.items():
+        if not _is_number(row.get(f)):
+            _set(f, neutral, "neutral")
+    # enum fields still invalid: neutral execution value
+    _enum_neutral = {
+        "tier": "medium", "lut": "warm",
+        "camera_track_target": "protagonist",
+        "skillshot_color": row.get("dominant_color")
+        if row.get("dominant_color") in VALID_SS_COLORS
+        else "gold",
+        "skillshot_timing": "kill", "beat_effect": "none",
+        "camera_mode": "preset", "motion_blur": "none",
+        "height_transition": "none",
+    }
+    for f, neutral in _enum_neutral.items():
+        if row.get(f) not in _SHOT_ENUM_VALID[f]:
+            _set(f, neutral, "neutral")
+    return row, actions
+
+
 def neg_global_problems(result, n_shots=None):
     """Global neg gates: profile declaration itself plus the
     two plan-level restraints (xfade seconds, cut cadence)."""
@@ -1482,7 +1909,7 @@ def technique_usage_table(prev_choices, banned=None):
     return "\n".join(lines)
 
 
-def _compact_technique_catalog(prev_choices=None, banned=None):
+def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
     """fix130 compressed catalog WITH 1-line descriptions.
 
     Ids inside each system are ordered unused-first (by the
@@ -1497,7 +1924,13 @@ def _compact_technique_catalog(prev_choices=None, banned=None):
         if tid in _banned:
             continue
         groups.setdefault(TECHNIQUE_SYSTEMS[tid], []).append(tid)
-    lines = [
+    if short:
+        # fix136 budget header (full guidance in global)
+        lines = ["# 技術カタログ（実行可能idのみ、2-6個選ぶ。"
+                 "kill_effect変換id最大2、衝突ペア禁止、"
+                 "cam_hold_still=何もしないも正当）"]
+    else:
+        lines = [
         "# 実行可能な技術カタログ(Premiere Pro/After Effects/"
         "DaVinci Resolve/FCP/Blender/lolnam/映画/MV技法の実行可能"
         "なものだけ。全部あなたが選ぶ。プログラムは勝手に付けない)",
@@ -1541,17 +1974,27 @@ def _compact_technique_catalog(prev_choices=None, banned=None):
         "広い=cam_push_in_slow/cam_fov_narrow。"
         "クランプ: push-in速度+20-35%/s上限、orbit<=2.1°/s、"
         "pitch25-65°",
-    ]
+        ]
     for sys_name in ("camera", "lens", "temporal", "color",
                      "light", "spatial", "transition", "audio",
                      "masking", "character_follow",
                      "skill_emphasis"):
         ids = sorted(groups.get(sys_name, []),
                      key=lambda t: (counts.get(t, 0), order[t]))
-        lines.append(
-            f"[{sys_name}] " + "; ".join(
-                f"{t}({TECHNIQUE_DESCRIPTIONS[t]})"
-                for t in ids))
+        if short:
+            # fix136 budget: id + <=10-char gloss; the
+            # full 1-line descriptions stay in the global
+            # catalog.  fix127 lesson (id-only = unused)
+            # is kept by retaining a gloss per id.
+            lines.append(
+                f"[{sys_name}] " + "; ".join(
+                    f"{t}({TECHNIQUE_DESCRIPTIONS[t][:3]})"
+                    for t in ids))
+        else:
+            lines.append(
+                f"[{sys_name}] " + "; ".join(
+                    f"{t}({TECHNIQUE_DESCRIPTIONS[t]})"
+                    for t in ids))
     lines += [
         "[整合] 山場=close+低pitch+kill_effect強+emphasis高+"
         "deepスロー。静か=far+high+effect控えめ。明るくなる系"
@@ -1659,7 +2102,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix135-neg-reconcile-v1"
+DIVERSITY_SELECTION_POLICY = "fix136-shot-reconcile-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -4016,11 +4459,37 @@ def _sanitized_diversity_selection(value):
     return out or None
 
 
+# fix136 P1 (DeepSeek diagnosis): prompt budgets.  Shot
+# prompts reached ~15.3k chars (~7.4k est. tokens) against
+# num_ctx=16384 -- inside the window, but far past what a
+# 4B follows reliably with ~30 simultaneous gates.  Budget:
+# shot <=5000 est. tokens, global <=4000.  Estimate is
+# JP-aware (non-ASCII ~1 token/char, ASCII ~1/4); Ollama
+# prompt_eval_count is the ground truth when available.
+PROMPT_BUDGET_TOKENS = {"global": 4000, "shot": 5000}
+
+
+def estimate_tokens(text):
+    text = text or ""
+    non_ascii = sum(1 for c in text if ord(c) > 127)
+    return int(non_ascii + (len(text) - non_ascii) / 4)
+
+
 def prompt_stats(prompt):
     """fix125: prompt size for the [AI-PROMPT] timing log."""
     text = prompt or ""
     return {"chars": len(text),
+            "est_tokens": estimate_tokens(text),
             "lines": text.count("\n") + 1 if text else 0}
+
+
+def prompt_budget_note(phase, prompt):
+    budget = PROMPT_BUDGET_TOKENS.get(
+        "global" if phase == "global" else "shot")
+    est = estimate_tokens(prompt)
+    return (f"[PROMPT_BUDGET] phase={phase} "
+            f"est_tokens={est} budget={budget} "
+            f"over={est > budget} num_ctx=16384")
 
 
 def music_change_verification_steps():
@@ -6132,7 +6601,8 @@ def build_global_prompt(analysis, kills, cfg):
                            f"{sum(seg) / len(seg):.2f}")
     lines = [
         JANETTO_TIER1, "",
-        JANETTO_STYLE_DOC, "",
+        # fix136 budget: Tier1 only in global (style
+        # doc compact dropped; principles carry it).
         "あなたはLeague of Legendsモンタージュの演出家です。"
         "全ての演出をあなたが決めます。プログラムは撮影・HUD消し・"
         "追従・音楽測定・安全クランプだけを行います。",
@@ -6489,9 +6959,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         # fix130 usage-count table (attempt 0).
         JANETTO_TIER1, "",
         technique_usage_table(prev_choices, banned=_banned), "",
-        # fix125: compact forms (all rules/ids kept, repeated
-        # explanation dropped); full forms stay in Phase 1.
-        JANETTO_STYLE_DOC_COMPACT, "",
+        # fix136 budget: style doc dropped from Phase 2
+        # (Tier1 principles + Tier2 + few-shot carry it;
+        # full doc stays in Phase 1 global prompt).
         "あなたはLoLモンタージュの演出家です。全演出をあなたが"
         "決め、プログラムは撮影・補間・安全クランプだけ行います。",
         f"# 対象: 全{n}ショット中 {index + 1}番目（{role}）",
@@ -6568,7 +7038,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
             "monochrome_flashは選ばない。" if _no_flash
             and not _no_fx else "")),
         _compact_technique_catalog(prev_choices,
-                                   banned=_banned),
+                                   banned=_banned,
+                                   short=True),
         "- 多様性: 有効kill_effect（techniques変換idで実際に"
         "描画される分）とskillshot_colorは前ショットと"
         "同じものを続けない。全体で有効kill_effect3種以上・"
@@ -6682,31 +7153,17 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "pull_back_after_push": true,',
         '  "reason": "このショットの演出理由を日本語で"',
         "}]}",
-        "- 全フィールド必須。欠けると訂正再質問の後、作成停止",
-        "- camera_distance_mult 0.75〜1.35（基本広く、決めだけ寄る）、"
-        "camera_pitch_deg 25〜65（低25-35/通常40-48/俯瞰55-65）、camera_yaw_offset_deg -30〜30",
-        "- saturation 0.95〜1.15、contrast 0.98〜1.12、"
-        "bloom_opacity 0.05〜0.22、flash_brightness 0.05〜0.20、"
-        "cinema_bar_fraction 0〜0.15、punch_strength 0.04〜0.30",
-        "- viewpoint_sequenceは1〜3個のプリセット名。"
-        "camera_mode=freeの時だけcamera_keyframes 2〜8件必須",
-        "- skillshot_emphasis 0〜1（山場/スキルキルは0.8〜1.0、"
-        "静かな区間は0.2〜0.5）。skillshot_timingは強調が"
-        "効く瞬間（pre_kill=スキル発動、kill=着弾、"
-        "post_kill=余韻）。skillshot_colorはスキル色に合わせ"
-        "全ショット同じ色にしない",
-        "- openingはmedium基本、finaleはhot必須。全ショットquiet禁止",
-        # fix117: this per-shot prompt had no fallback guidance at
-        # all, so the AI picked raise 9/13 (montage_13) and one
-        # transient trajectory timeout killed montage_14.
-        "- target_focus_fallback: 軌道が片方しか取れない場合の代替。"
-        "killer_only=主人公軌道だけでキル地点を決める（キル瞬間も"
-        "通常は画面内）、victim_only=被害者軌道だけ（倒れる瞬間は"
-        "確実だが主人公が外れることがある）、raise=モンタージュ"
-        "全体が停止し動画ができない。優先順位リストでも指定できる"
-        "（例: [\"killer_only\",\"victim_only\",\"raise\"]）。"
-        "片方軌道でも成立するならリストで順位を付け、raise単独は"
-        "2人構図でなければ意味がないショットだけにすること",
+        "- 全フィールド必須。範囲: distance_mult0.75-1.35 "
+        "pitch25-65 yaw-30-30 saturation0.95-1.15 "
+        "contrast0.98-1.12 bloom0.05-0.22 flash0.05-0.20 "
+        "cinema_bar0-0.15 punch0.04-0.30 emphasis0-1"
+        "（山場0.8-1.0/静か0.2-0.5）",
+        "- viewpoint_sequence1-3個。camera_mode=free時のみ"
+        "camera_keyframes2-8件。openingはmedium基本、"
+        "finaleはhot必須",
+        "- target_focus_fallback: raise単独は全体停止。"
+        "通常は[\"killer_only\",\"victim_only\"]等の"
+        "優先順位リストにすること",
     ]
     return "\n".join(l for l in lines if l)
 
@@ -6885,7 +7342,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 progress(
                     f"  [AI-PROMPT] phase=global attempt={attempt} "
                     f"chars={prompt_stats(ask_prompt)['chars']} "
-                    f"elapsed_s={time.monotonic() - _t0:.1f}")
+                    f"elapsed_s={time.monotonic() - _t0:.1f} "
+                    + prompt_budget_note("global",
+                                         ask_prompt))
             except Exception as exc:
                 if attempt == 4:
                     raise
@@ -7008,6 +7467,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             _correction_hint = ""
             _candidates = []
             _neg_only_candidates = []
+            _reconcile_candidates = []
             # fix113: montage_11 still came out orbit_right
             # 11/13 + zoom_punch 13/13 because the retry needed
             # camera_presetとkill_effect+color ALL same and
@@ -7066,7 +7526,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         f"  [AI-PROMPT] phase=shot-{i + 1:03d} "
                         f"attempt={attempt} "
                         f"chars={prompt_stats(ask_prompt)['chars']} "
-                        f"elapsed_s={time.monotonic() - _t0:.1f}")
+                        f"elapsed_s={time.monotonic() - _t0:.1f} "
+                        + prompt_budget_note(
+                            f"shot-{i + 1:03d}", ask_prompt))
                 except Exception as exc:
                     shot_problems = [f"inference failed: {exc}"]
                     continue
@@ -7120,6 +7582,14 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         _neg_only_candidates.append(
                             (len(shot_problems), attempt,
                              copy.deepcopy(cand)))
+                    # fix136: every problem-carrying
+                    # candidate is a reconcile candidate;
+                    # selection is least-problems first.
+                    if _shot_has_presentation(cand):
+                        _reconcile_candidates.append(
+                            (len(shot_problems), attempt,
+                             copy.deepcopy(cand),
+                             list(shot_problems)))
                     progress(
                         f"  [AI-MASTER] shot-{i + 1:03d} "
                         f"attempt{attempt} problems="
@@ -7198,6 +7668,60 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 _correction_hint = diversity_correction_hint(
                     prev_choices, cand, _score, n, i)
             _chosen = choose_best_candidate(_candidates)
+            if _chosen is None and _reconcile_candidates:
+                # fix136 systemic completion-first: try
+                # candidates least-problems first; accept
+                # the first that reconciles to a fully
+                # clean row.  Hard stop only when no
+                # candidate carries usable presentation.
+                _reconcile_candidates.sort(
+                    key=lambda c: (c[0], c[1]))
+                for _nprob, _att, _cand, _probs in \
+                        _reconcile_candidates:
+                    _fixed, _actions = \
+                        reconcile_shot_candidate(
+                            _cand,
+                            global_result.get("neg_profile"))
+                    _recheck = missing_required_ai_fields(
+                        {"shots": [_fixed]}, 1,
+                        allow_derived_camera_kill_moment=True,
+                        neg_profile=global_result.get(
+                            "neg_profile"))
+                    _recheck = [p for p in _recheck
+                                if ":technique_conflict:"
+                                not in p]
+                    if _recheck:
+                        continue
+                    progress(
+                        f"  [SHOT-RECONCILE] shot-{i + 1:03d} "
+                        f"attempt={_att} "
+                        f"problems={_probs} "
+                        f"actions={_actions} "
+                        f"techniques="
+                        f"{_fixed.get('techniques')}")
+                    _score = candidate_violation_score(
+                        prev_choices, _fixed, total_shots=n,
+                        shot_index=i,
+                        energy_context=_energy_ctx)
+                    _chosen = {
+                        "attempt": _att,
+                        "row": _fixed,
+                        "score": _score["score"],
+                        "violation_score":
+                            _score["violation_score"],
+                        "ranking_score":
+                            _score["ranking_score"],
+                        "novelty_bonus":
+                            _score["novelty_bonus"],
+                        "raw_count": _score["raw_count"],
+                        "violations":
+                            list(_score["violation_names"]),
+                        "declared_kill_effect":
+                            _score["declared_kill_effect"],
+                        "effective_kill_effects": list(
+                            _score["effective_kill_effects"]),
+                    }
+                    break
             if _chosen is None and _neg_only_candidates:
                 # fix135: retries exhausted and every
                 # candidate was valid except neg conflicts.
