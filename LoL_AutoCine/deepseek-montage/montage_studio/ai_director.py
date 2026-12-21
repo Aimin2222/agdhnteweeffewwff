@@ -1985,9 +1985,9 @@ def technique_usage_table(prev_choices, banned=None):
         "- 3回以上で使用禁止: "
         + (", ".join(banned) if banned else "なし"),
         "- 未使用優先id（この中から場面に合うものを優先検討）: "
-        + ", ".join(unused[:12])
-        + (f"（他未使用{len(unused) - 12}件はカタログ先頭）"
-           if len(unused) > 12 else ""),
+        + ", ".join(unused[:8])
+        + (f"（他未使用{len(unused) - 8}件はカタログ先頭）"
+           if len(unused) > 8 else ""),
         "- 有効kill_effect使用回数（techniquesから実際に"
         f"描画される分）: {fmt(sorted(eff_counts.items()))}"
         f" / 宣言kill_effect: {fmt(sorted(dec_counts.items()))}",
@@ -2202,7 +2202,7 @@ def featured_catalog_text(prev_choices=None, banned=None,
         "2-6個、kill_effect変換id最大2、衝突ペア禁止、"
         "cam_hold_still=何もしないも正当）",
         "[featured] " + "; ".join(
-            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:8]}"
+            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:6]}"
             f"|使用{counts.get(t, 0)}回)" for t in featured),
     ]
     rest = [t for t in VALID_TECHNIQUES
@@ -2217,10 +2217,12 @@ def featured_catalog_text(prev_choices=None, banned=None,
         if groups.get(sys_name):
             lines.append(f"[{sys_name}] "
                          + ",".join(groups[sys_name]))
+    _feat_set = set(featured)
     lines.append(
         "[衝突ペア禁止] " + ", ".join(
             f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS
-            if a not in banned and b not in banned))
+            if a not in banned and b not in banned
+            and (a in _feat_set or b in _feat_set)))
     (progress or print)(
         f"  [CATALOG_SELECT] shot={int(index) + 1} "
         f"section={section_key} featured={len(featured)} "

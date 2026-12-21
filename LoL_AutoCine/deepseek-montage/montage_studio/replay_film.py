@@ -607,6 +607,21 @@ def sample_trajectory(name, start, end, progress=print):
             try:
                 _samples = _sample_with_selection(
                     selection, name, start, end)
+                _span = max(0.1, end - start)
+                if len(_samples) / _span < 2.0 and \
+                        os.environ.get(
+                            "MONTAGE_TRAJ_SPEED") != "1":
+                    progress(
+                        f"  [FILM] {name} 軌道密度不足"
+                        f"（{len(_samples)}点/{_span:.1f}s）"
+                        "1倍速で再サンプリング")
+                    os.environ["MONTAGE_TRAJ_SPEED"] = "1"
+                    try:
+                        _samples = _sample_with_selection(
+                            selection, name, start, end)
+                    finally:
+                        os.environ.pop(
+                            "MONTAGE_TRAJ_SPEED", None)
                 _traj_store(_ckey, _samples)
                 return _samples
             except Exception as exc:
@@ -658,10 +673,20 @@ def _sample_with_selection(selection, name, start, end):
         if not (isinstance(pb, dict) and pb.get("seeking")):
             break
         time.sleep(0.05)
+    # fix141: trajectory sampling at speed (default 4x,
+    # MONTAGE_TRAJ_SPEED up to 8).  Density is validated by
+    # the caller; too sparse -> 1x resample fallback.
+    try:
+        _traj_speed = float(os.environ.get(
+            "MONTAGE_TRAJ_SPEED", "4"))
+    except ValueError:
+        _traj_speed = 4.0
+    _traj_speed = max(1.0, min(8.0, _traj_speed))
     _http("POST", "/replay/playback",
-          {"paused": False, "speed": 1.0}, timeout=3.0)
+          {"paused": False, "speed": _traj_speed}, timeout=3.0)
     samples = []
-    deadline = time.monotonic() + (end - start) + 15.0
+    deadline = time.monotonic() + \
+        (end - start) / _traj_speed + 15.0
     poll_failures = 0
     try:
         while True:

@@ -4458,7 +4458,8 @@ def _technique_extra_filters(shot, kill_rel, cfg=None,
 
 
 def _render_shot_base(shot, source_video, cfg, out_path,
-                      fps, source_duration, has_audio):
+                      fps, source_duration, has_audio,
+                      ramp=None, target_dur=None):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(shot, dict):
         shot = {}
@@ -4824,6 +4825,99 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # duration instead of silently shortening the shot.
     vf = (vf + f",tpad=stop_mode=clone:stop=-1,"
           f"trim=0:{total_dur:.3f},setpts=PTS-STARTPTS")
+    # fix141 single-encode: speed ramp joins the shot graph
+    # (base+ramp were 2 encodes/shot).  Guarded: caller
+    # falls back to the two-step path on any failure, and
+    # MONTAGE_SINGLE_ENCODE=0 disables.  xfade+grade was
+    # already 1 encode (fix113) and BGM mix is -c:v copy,
+    # so per-shot is the remaining double encode.
+    _segs = []
+    if ramp is not None and \
+            os.environ.get("MONTAGE_SINGLE_ENCODE") != "0":
+        _segs = _ramp_segments(ramp, total_dur, target_dur)
+        if all(abs(sg["speed"] - 1.0) < 0.01 for sg in _segs):
+            _segs = []
+    if _segs:
+        _n = len(_segs)
+        _parts = [f"[0:v]{vf}[vbase141]",
+                  "[vbase141]split=" + str(_n) + "".join(
+                      f"[vb{i}]" for i in range(_n))]
+        if has_audio:
+            _parts.append(f"[0:a]{af}[abase141]")
+            _parts.append(
+                "[abase141]asplit=" + str(_n) + "".join(
+                    f"[ab{i}]" for i in range(_n)))
+            for i, seg in enumerate(_segs):
+                _sp = max(0.05, seg["speed"])
+                _interp = (
+                    f",minterpolate=fps={fps}:mi_mode=mci"
+                    ":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                    if _sp < 0.98 else "")
+                _parts.append(
+                    f"[vb{i}]trim=start={seg['start']:.3f}:"
+                    f"end={seg['end']:.3f},"
+                    f"setpts=(PTS-STARTPTS)/{_sp:.4f}"
+                    f"{_interp}[v{i}]")
+                _parts.append(
+                    f"[ab{i}]atrim=start={seg['start']:.3f}:"
+                    f"end={seg['end']:.3f},"
+                    f"asetpts=PTS-STARTPTS,"
+                    f"{_atempo_chain(_sp)}[a{i}]")
+        else:
+            for i, seg in enumerate(_segs):
+                _sp = max(0.05, seg["speed"])
+                _interp = (
+                    f",minterpolate=fps={fps}:mi_mode=mci"
+                    ":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                    if _sp < 0.98 else "")
+                _parts.append(
+                    f"[vb{i}]trim=start={seg['start']:.3f}:"
+                    f"end={seg['end']:.3f},"
+                    f"setpts=(PTS-STARTPTS)/{_sp:.4f}"
+                    f"{_interp}[v{i}]")
+        _pad141 = ""
+        if target_dur and float(target_dur) > 0:
+            _pad141 = (",tpad=stop_mode=clone:stop=-1,"
+                       f"trim=0:{float(target_dur):.3f},"
+                       "setpts=PTS-STARTPTS")
+        _parts.append(
+            "".join(f"[v{i}]" for i in range(_n))
+            + f"concat=n={_n}:v=1:a=0,fps={fps},"
+            f"format=yuv420p{_pad141}[vout]")
+        if has_audio:
+            _parts.append(
+                "".join(f"[a{i}]" for i in range(_n))
+                + f"concat=n={_n}:v=0:a=1[aout]")
+        else:
+            _parts.append(
+                "[1:a]aresample=48000,"
+                "aformat=sample_fmts=fltp:"
+                "channel_layouts=stereo[aout]")
+        _fc141 = ";".join(_parts)
+        with _fc_args(_fc141) as _fca:
+            _cmd141 = cmd + _fca + [
+                "-map", "[vout]", "-map", "[aout]",
+                "-c:a", "aac", "-b:a", "192k"]
+            if not has_audio:
+                _cmd141 += ["-t", f"{float(target_dur or total_dur):.3f}"]
+            _cmd141 += _enc_args(cfg=cfg) + [str(out_path)]
+            try:
+                _run(_cmd141)
+            except RuntimeError as exc:
+                if not _lut_gpu:
+                    raise
+                _safe_print(
+                    f"  [GPU-LUT] libplacebo failed ({exc}); "
+                    "CPU lut3d fallback")
+                _drop = set(_vulkan_device_args())
+                _cmd141 = [c for c in _cmd141
+                           if c not in _drop]
+                _cmd141[_cmd141.index("-filter_complex") + 1] = \
+                    _fc141.replace(_lut_seg_gpu, _lut_seg_cpu)
+                _run(_cmd141)
+        _safe_print("  [SINGLE-ENCODE] shot base+ramp "
+                    "1 encode")
+        return
     cmd += ["-vf", vf] + audio_args + _enc_args(cfg=cfg) + [
         str(out_path)]
     try:
@@ -4842,10 +4936,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         _run(cmd)
 
 
-def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
-                                   has_audio, target_dur=None,
-                                   cfg=None):
-    fps = int(_clamp(fps, 1, 240, FPS))
+def _ramp_segments(ramp, in_dur=0.0, target_dur=None):
+    """fix141: shared ramp parsing for the single-encode
+    shot path and the legacy two-step path (coexistence)."""
     raw_segs = ramp.get("segments") if isinstance(ramp, dict) \
         else None
     segs = []
@@ -4866,28 +4959,14 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
             segs.append({"start": start, "end": end,
                          "speed": speed})
     segs = segs[:64]
-    _in_info = _probe_video_info(in_path)
-    _in_dur = _in_info["duration"] if _in_info else 0.0
-    if _in_dur > 0:
+    if in_dur > 0:
         segs = [
             {"start": seg["start"],
-             "end": min(seg["end"], _in_dur + 0.05),
+             "end": min(seg["end"], in_dur + 0.05),
              "speed": seg["speed"]}
-            for seg in segs if seg["start"] < _in_dur]
+            for seg in segs if seg["start"] < in_dur]
         segs = [seg for seg in segs
                 if seg["end"] - seg["start"] >= 0.01]
-    if not segs or all(abs(s["speed"] - 1.0) < 0.01
-                       for s in segs):
-        if _is_same_path(in_path, out_path):
-            return
-        try:
-            _run([FFMPEG, "-y", "-hide_banner", "-nostats",
-                  "-i", str(in_path),
-                  "-map", "0:v:0", "-map", "0:a?",
-                  "-c", "copy", str(out_path)])
-        except Exception:
-            shutil.copyfile(str(in_path), str(out_path))
-        return
     target_dur = _safe_float(target_dur)
     if target_dur and target_dur > 0:
         total_out = sum(
@@ -4902,6 +4981,11 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                  "speed": round(
                      max(0.3, min(2.5, s["speed"] * factor)), 3)}
                 for s in segs]
+    return segs
+
+
+def _ramp_filter_parts(segs, fps, has_audio, target_dur=None,
+                       v_in="[0:v]", a_in="[0:a]"):
     parts = []
     for i, seg in enumerate(segs):
         speed = max(0.05, seg["speed"])
@@ -4914,7 +4998,7 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                    f":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
                    if speed < 0.98 else "")
         parts.append(
-            f"[0:v]trim=start={seg['start']:.3f}:"
+            f"{v_in}trim=start={seg['start']:.3f}:"
             f"end={seg['end']:.3f},"
             # STARTPTS を引かないと絶対PTSが残り、concat後の
             # fps フィルタが隙間を複製フレームで埋めて尺が膨らむ
@@ -4922,7 +5006,7 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
         if has_audio:
             atempo = _atempo_chain(speed)
             parts.append(
-                f"[0:a]atrim=start={seg['start']:.3f}:"
+                f"{a_in}atrim=start={seg['start']:.3f}:"
                 f"end={seg['end']:.3f},"
                 f"asetpts=PTS-STARTPTS,{atempo}[a{i}]")
     v_in = "".join(f"[v{i}]" for i in range(len(segs)))
@@ -4938,6 +5022,29 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
         a_in = "".join(f"[a{i}]" for i in range(len(segs)))
         parts.append(
             f"{a_in}concat=n={len(segs)}:v=0:a=1[aout]")
+    return parts
+
+
+def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
+                                   has_audio, target_dur=None,
+                                   cfg=None):
+    fps = int(_clamp(fps, 1, 240, FPS))
+    _in_info = _probe_video_info(in_path)
+    _in_dur = _in_info["duration"] if _in_info else 0.0
+    segs = _ramp_segments(ramp, _in_dur, target_dur)
+    if not segs or all(abs(sg["speed"] - 1.0) < 0.01
+                       for sg in segs):
+        if _is_same_path(in_path, out_path):
+            return
+        try:
+            _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+                  "-i", str(in_path),
+                  "-map", "0:v:0", "-map", "0:a?",
+                  "-c", "copy", str(out_path)])
+        except Exception:
+            shutil.copyfile(str(in_path), str(out_path))
+        return
+    parts = _ramp_filter_parts(segs, fps, has_audio, target_dur)
     fc = ";".join(parts)
     # 入力=出力の上書きで入力を壊さない
     dest, tmp_dest = out_path, None
@@ -5306,6 +5413,16 @@ def _black_segments(path):
     """fix138: ffmpeg blackdetect segments [(start,end)].
     The critic scored montage_27 black shots readability=5;
     black is detected programmatically before the critic."""
+    _cached = None
+    try:
+        _st = Path(str(path)).stat()
+        _cached = _SHARED_DECODE_CACHE.get(
+            (str(Path(str(path)).resolve()), _st.st_size,
+             _st.st_mtime_ns, 160, 90))
+    except OSError:
+        pass
+    if _cached is not None:
+        return list(_cached[1])
     try:
         _hw = (["-hwaccel", "cuda"]
                if _gpu_state().get("nvenc") else [])
@@ -5388,16 +5505,28 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
                 cfg_try["_force_cpu_render"] = True
             base = tmp_dir / f"base-{idx:03d}.mp4"
             ramped = tmp_dir / f"shot-{idx:03d}.mp4"
-            _render_shot_base(shot, source_video, cfg_try,
-                              base, fps, source_duration,
-                              has_audio)
             target_dur = (
                 _safe_float(shot.get("output_end"), 0.0)
                 - _safe_float(shot.get("output_start"), 0.0))
-            _apply_speed_ramp_per_segment(
-                base, ramped, shot.get("speed_ramp") or {},
-                fps, has_audio, target_dur=target_dur,
-                cfg=cfg_try)
+            try:
+                _render_shot_base(
+                    shot, source_video, cfg_try, ramped, fps,
+                    source_duration, has_audio,
+                    ramp=shot.get("speed_ramp") or {},
+                    target_dur=target_dur)
+            except Exception as _se_exc:
+                _safe_print(
+                    f"  [SINGLE-ENCODE] shot {idx + 1} "
+                    f"fallback two-step: "
+                    f"{str(_se_exc)[:120]}")
+                _render_shot_base(shot, source_video, cfg_try,
+                                  base, fps, source_duration,
+                                  has_audio)
+                _apply_speed_ramp_per_segment(
+                    base, ramped,
+                    shot.get("speed_ramp") or {},
+                    fps, has_audio, target_dur=target_dur,
+                    cfg=cfg_try)
             info = _probe_video_info(ramped)
             dur_s = ((info.get("video_duration")
                       or info["duration"]) if info else 0.0)
@@ -5418,6 +5547,20 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
             f"{type(last_err).__name__}: {last_err}\n"
             f"{traceback.format_exc()[-400:]}")
 
+
+def _audio_mean_db(path):
+    """fix141: mean volume dB of first audio stream."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i",
+             str(path), "-map", "0:a:0", "-af",
+             "volumedetect", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+        m = re.findall(r"mean_volume:\s*(-?[0-9.]+) dB",
+                       proc.stderr or "")
+        return float(m[-1]) if m else None
+    except Exception:
+        return None
 
 def _mix_bgm_with_game_audio(video_with_game, audio_file,
                               out_mp4, cfg, music, progress=print):
@@ -5452,6 +5595,12 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
     game_has_audio = _has_audio(video_with_game)
+    if game_has_audio:
+        progress(
+            "  [GAME-AUDIO] game track mean="
+            f"{_audio_mean_db(video_with_game)}dB "
+            f"loudnorm I=-18 -> AI game_volume={game_vol} "
+            f"bgm_volume={bgm_vol}")
     _anorm = ("aresample=48000,"
               "aformat=sample_fmts=fltp:channel_layouts=stereo")
     if game_has_audio:
@@ -5462,7 +5611,13 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"afade=t=in:st=0:d={_fade_in:.3f},"
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"{_skill_audio_volume_filter(cfg, bgm_vol)}[bgm];"
-            f"[0:a]{_anorm},volume={game_vol}[game];"
+            f"[0:a]{_anorm},"
+            # fix141: filmed game audio measured -52.9dB
+            # mean (montage_29) -- inaudible under BGM.
+            # loudnorm the game track to -18 LUFS, then
+            # apply the AI-chosen game_volume as relative.
+            f"loudnorm=I=-18:TP=-1.5:LRA=11,"
+            f"volume={game_vol}[game];"
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
             + (f"[bgm][game]sidechaincompress=threshold=0.02:"
@@ -5901,24 +6056,80 @@ def _hwaccel_args(cuda_output=False):
 
 
 
+_SHARED_DECODE_CACHE = {}
+
+
+def _shared_decode(path, w=160, h=90):
+    """fix141 critic/glitch decode integration: one decode
+    yields gray frames (glitch) + black segments (critic
+    pre-gate).  Cached by path+size+mtime; fallback to the
+    legacy separate passes on any failure."""
+    _key = None
+    try:
+        _st = Path(str(path)).stat()
+        _key = (str(Path(str(path)).resolve()), _st.st_size,
+                _st.st_mtime_ns, w, h)
+        if _key in _SHARED_DECODE_CACHE:
+            return _SHARED_DECODE_CACHE[_key]
+    except OSError:
+        pass
+    frames, segs = [], []
+    if os.environ.get("MONTAGE_SHARED_DECODE") != "0":
+        for _hw in ((["-hwaccel", "cuda"], [])
+                    if _gpu_state().get("nvenc") else ([],)):
+            try:
+                proc = subprocess.run(
+                    [FFMPEG, "-hide_banner", "-nostats", *_hw,
+                     "-i", str(path), "-filter_complex",
+                     f"[0:v]split=2[g141][b141];"
+                     f"[g141]scale={w}:{h},format=gray[gray];"
+                     "[b141]scale=320:-2,"
+                     "blackdetect=d=0.5:pix_th=0.10[blk]",
+                     "-map", "[gray]", "-f", "rawvideo", "-",
+                     "-map", "[blk]", "-an", "-f", "null", "-"],
+                    capture_output=True, timeout=600)
+            except Exception:
+                proc = None
+            if proc is not None and proc.returncode == 0 \
+                    and proc.stdout:
+                raw = proc.stdout
+                size = w * h
+                frames = [raw[i:i + size] for i in range(
+                    0, len(raw) - size + 1, size)]
+                segs = [(float(m.group(1)), float(m.group(2)))
+                        for m in re.finditer(
+                            r"black_start:([0-9.]+) "
+                            r"black_end:([0-9.]+)",
+                            (proc.stderr or b"").decode(
+                                "utf-8", "replace"))]
+                break
+    if not frames:
+        # legacy fallback (coexistence)
+        for _hw in ((["-hwaccel", "cuda"], [])
+                    if _gpu_state().get("nvenc") else ([],)):
+            proc = subprocess.run(
+                [FFMPEG, "-hide_banner", "-nostats", *_hw,
+                 "-i", str(path),
+                 "-vf", f"scale={w}:{h},format=gray",
+                 "-f", "rawvideo", "-"],
+                capture_output=True, timeout=600)
+            if proc.returncode == 0 and proc.stdout:
+                break
+        raw = proc.stdout or b""
+        size = w * h
+        frames = [raw[i:i + size] for i in range(
+            0, len(raw) - size + 1, size)]
+    result = (frames, segs)
+    if _key is not None:
+        if len(_SHARED_DECODE_CACHE) > 32:
+            _SHARED_DECODE_CACHE.clear()
+        _SHARED_DECODE_CACHE[_key] = result
+    return result
+
+
 def _small_gray_frames(path, w=160, h=90):
     """Decode small gray frames for isolated-frame detection."""
-    # fix139: NVDEC decode for the diagnostic pass when
-    # available (46s of CPU decode in montage_28); CPU
-    # fallback on any failure, same frames/thresholds.
-    for _hw in ((["-hwaccel", "cuda"], [])
-                if _gpu_state().get("nvenc") else ([],)):
-        proc = subprocess.run(
-            [FFMPEG, "-hide_banner", "-nostats", *_hw,
-             "-i", str(path),
-             "-vf", f"scale={w}:{h},format=gray",
-             "-f", "rawvideo", "-"],
-            capture_output=True, timeout=600)
-        if proc.returncode == 0 and proc.stdout:
-            break
-    raw = proc.stdout or b""
-    size = w * h
-    return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+    return _shared_decode(path, w, h)[0]
 
 
 GLITCH_REPAIR_CAP = 100          # fix123 target: <=100 repairs
@@ -6312,7 +6523,7 @@ def _hashable_shot(value):
     if isinstance(value, dict):
         return {k: _hashable_shot(v) for k, v in value.items()
                 if not k.startswith("critic_")
-                and k not in ("reason", "evaluation", "evaluations", "_derived", "ai_reason")}
+                and k not in ("reason", "evaluation", "evaluations", "_derived", "ai_reason", "skip_render", "skip_reason")}
     if isinstance(value, (list, tuple)):
         return [_hashable_shot(v) for v in value]
     return value
@@ -6678,6 +6889,38 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                          f"round2_shots={len(shots)-_reused} "
                          f"changed={len(shots)-_reused} "
                          f"reused={_reused}/{len(shots)}")
+            if round_idx == 0:
+                _pf = shot_plan.get("_prerender_futures") or {}
+                _pipe_used = 0
+                for _pi, _entry in list(_pf.items()):
+                    if _pi in rendered_by_idx or \
+                            _pi >= len(shots):
+                        continue
+                    try:
+                        _fut, _phash, _psrc = _entry
+                        _idx, _path, _dur, _ha, _err = \
+                            _fut.result()
+                        if (not _err and _path
+                                and Path(str(_path)).exists()
+                                and _phash == _shot_render_hash(
+                                    shots[_pi], cfg)
+                                and str(shots[_pi].get(
+                                    "render_source")) == _psrc):
+                            rendered_by_idx[_pi] = (_path, _dur)
+                            _pipe_used += 1
+                    except Exception as _pex:
+                        progress(
+                            "  [PIPELINE] 先行render失敗"
+                            f"（通常render）: {_pex}")
+                if _pf:
+                    progress(
+                        f"  [PIPELINE] 先行render再利用 "
+                        f"{_pipe_used}/{len(_pf)} shots")
+                _pexec = shot_plan.pop(
+                    "_prerender_executor", None)
+                shot_plan.pop("_prerender_futures", None)
+                if _pexec is not None:
+                    _pexec.shutdown(wait=False)
             if _reused:
                 progress(f"  [RENDER] critic再利用: "
                          f"{_reused}/{len(shots)} shots "
@@ -7562,6 +7805,19 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         f"executed_plan={_executed_plan} "
         f"extra_budget={_extra_budget}")
     filmed = 0
+    # fix141 filming/render pipeline: as each shot finishes
+    # filming, its round-1 render starts on a side executor
+    # while the next shot films.  replayonly only (multiangle
+    # source assignment can still change the source).
+    # MONTAGE_PIPELINE=0 disables; render_final_mp4 reuses
+    # only on exact hash+source match, else normal path.
+    _pipe_ex = None
+    _pipe_futures = {}
+    if version_name == "replayonly" and \
+            os.environ.get("MONTAGE_PIPELINE") != "0":
+        _pipe_ex = ThreadPoolExecutor(max_workers=2)
+        vplan["_prerender_executor"] = _pipe_ex
+        vplan["_prerender_futures"] = _pipe_futures
     for _i, shot in enumerate(shots):
         if not isinstance(shot, dict):
             continue
@@ -7696,6 +7952,34 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         shot["source_offset"] = float(shot.get("start") or 0.0)
         shot["filmed_3d"] = True
         filmed += 1
+        if _pipe_ex is not None:
+            try:
+                _pcfg = _sanitize_cfg(cfg or {})
+                _pbp = _beat_params(
+                    (vplan.get("music") or {}).get("beats")
+                    or [], 0.5)
+                if _pbp["period"]:
+                    _pcfg["_beat_period"] = _pbp["period"]
+                    _pcfg["_beat_first"] = _pbp["first"]
+                _pinfo = _probe_video_info(clip) or {}
+                _pdir = out_dir / ".prerender"
+                _pdir.mkdir(parents=True, exist_ok=True)
+                _pipe_futures[_i] = (
+                    _pipe_ex.submit(
+                        _render_one_shot_worker,
+                        copy.deepcopy(shot), _i, clip, _pcfg,
+                        _pdir, _pcfg["fps"],
+                        _safe_float(_pinfo.get("duration"),
+                                    60.0),
+                        bool(_pinfo.get("audio"))),
+                    _shot_render_hash(shot, _pcfg), str(clip))
+                progress(
+                    f"  [PIPELINE] {shot.get('shot_id')} "
+                    "render開始（撮影と並行）")
+            except Exception as _pex:
+                progress(
+                    f"  [PIPELINE] 開始失敗（通常render）: "
+                    f"{_pex}")
     if version_name == "replayonly" and filmed == 0:
         raise RuntimeError("3D撮影できたショットがありません")
     progress(f"  [FILM] {version_name}: {filmed} shots filmed "

@@ -191,6 +191,61 @@ def extract_shot_frames(video_path, shot, tmp_dir, ffmpeg):
     return frames
 
 
+def _kill_frame_time(video_path, shot, ffmpeg):
+    out_start = float(shot.get("output_start", 0.0))
+    out_end = float(shot.get("output_end", out_start + 3.0))
+    dur = max(0.3, out_end - out_start)
+    kill_rel = max(0.1, min(
+        dur - 0.1,
+        float(shot.get("anchor_time", 0.0))
+        - float(shot.get("start", 0.0))))
+    kill_t = max(out_start + 0.15,
+                 min(out_end - 0.15, out_start + kill_rel))
+    video_dur = _probe_duration(video_path, ffmpeg)
+    if video_dur and video_dur > 0.3:
+        kill_t = max(0.15, min(video_dur - 0.15, kill_t))
+    return kill_t
+
+
+def extract_all_shot_frames(video_path, shots, tmp_dir, ffmpeg):
+    """fix141: all critic kill frames in ONE ffmpeg process
+    (was one process+seek per shot).  Returns
+    {shot_id: [(label, path)]}; missing shots fall back to
+    per-shot extraction by the caller."""
+    import os as _os
+    if _os.environ.get("MONTAGE_CRITIC_BATCH") == "0":
+        return {}
+    jobs = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        sid = shot.get("shot_id") or "shot"
+        fp = Path(tmp_dir) / f"{sid}_kill.jpg"
+        jobs.append((sid, _kill_frame_time(
+            video_path, shot, ffmpeg), fp))
+    if not jobs:
+        return {}
+    cmd = [str(ffmpeg), "-y", "-hide_banner", "-nostats"]
+    for _sid, t, _fp in jobs:
+        cmd += ["-ss", f"{t:.3f}", "-i", str(video_path)]
+    for i, (_sid, _t, fp) in enumerate(jobs):
+        cmd += ["-map", f"{i}:v:0", "-frames:v", "1",
+                "-vf", "scale=960:-2", "-q:v", "3", str(fp)]
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.PIPE, timeout=120)
+    except Exception:
+        return {}
+    out = {}
+    for sid, _t, fp in jobs:
+        try:
+            if fp.is_file() and fp.stat().st_size >= 200:
+                out[sid] = [("kill", fp)]
+        except OSError:
+            pass
+    return out
+
+
 def _ask_vlm(prompt, image_paths, model, url, timeout,
              progress=print, keep_alive=0, schema=None,
              num_ctx=None, num_predict=None, temperature=None):
@@ -908,9 +963,17 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
     ffmpeg = cfg.get("ffmpeg", "ffmpeg")
     evaluations, reasons = {}, []
     frames_by_shot = {}
+    _batch_frames = extract_all_shot_frames(
+        video_path, shots, tmp_dir, ffmpeg)
+    if _batch_frames:
+        progress(
+            f"  [CRITIC] フレーム一括抽出 "
+            f"{len(_batch_frames)}/{len(shots)} shots "
+            "(1 ffmpeg)")
     for shot in shots:
         sid = shot.get("shot_id")
-        frames = extract_shot_frames(video_path, shot, tmp_dir, ffmpeg)
+        frames = _batch_frames.get(sid) or \
+            extract_shot_frames(video_path, shot, tmp_dir, ffmpeg)
         if not frames:
             reasons.append(f"{sid}: no_frames")
             continue
