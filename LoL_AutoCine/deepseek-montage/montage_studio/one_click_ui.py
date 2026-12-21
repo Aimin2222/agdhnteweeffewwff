@@ -174,6 +174,143 @@ QComboBox:disabled { color: #a0a0a0; background-color: #f0f0f0; }
 """
 
 
+# fix139: stage-weighted overall progress.  Weights from
+# montage_28 timings (replay12 ai31 filming13 render1 30
+# critic5 render2 18 finalize1; normalized to 100).
+STAGE_WEIGHTS = (
+    ("replay", 12.0), ("ai", 31.0), ("filming", 13.0),
+    ("render1", 30.0), ("critic", 5.0), ("render2", 18.0),
+    ("finalize", 1.0),
+)
+STAGE_LABELS = {
+    "replay": "リプレイ解析", "ai": "AI演出判断",
+    "filming": "撮影", "render1": "レンダリング",
+    "critic": "VLM評価", "render2": "再レンダリング",
+    "finalize": "仕上げ",
+}
+
+
+def format_minutes(seconds):
+    """X.X分 display (Aimin: completion time in minutes)."""
+    try:
+        return f"{max(0.0, float(seconds)) / 60.0:.1f}分"
+    except (TypeError, ValueError):
+        return "-分"
+
+
+class ProgressTracker:
+    """Overall % from stage weights + inner stage fraction.
+
+    Pure logic (no Qt) so tests can drive it with log lines.
+    Percent never goes backwards; finalize = 100.0%.
+    """
+
+    def __init__(self, now=None):
+        self._t0 = now
+        self.stage = "replay"
+        self.inner = 0.0
+        self._round = 1
+        self.done = False
+
+    def start(self, now):
+        self._t0 = now
+        self.stage = "replay"
+        self.inner = 0.0
+        self._round = 1
+        self.done = False
+
+    def _set(self, stage, inner):
+        order = [k for k, _w in STAGE_WEIGHTS]
+        if order.index(stage) < order.index(self.stage):
+            return
+        if stage == self.stage:
+            inner = max(self.inner, inner)
+        self.stage = stage
+        self.inner = max(0.0, min(1.0, inner))
+
+    def feed(self, msg):
+        import re as _re
+        text = "" if msg is None else str(msg)
+        t = text.strip()
+        m = _re.search(r"\[RENDER\] round (\d+)/(\d+)", t)
+        if m:
+            self._round = int(m.group(1))
+            self._set("render1" if self._round == 1
+                      else "render2", 0.02)
+            return
+        m = _re.search(r"shot-(\d+) attempt", t)
+        if "[AI-MASTER]" in t or "[AI-PROMPT]" in t:
+            if m:
+                self._set("ai", 0.15 + 0.8 * min(
+                    1.0, int(m.group(1)) / 9.0))
+            elif "global" in t:
+                self._set("ai", 0.08)
+            else:
+                self._set("ai", 0.1)
+            return
+        if t.startswith(("Checking music", "Analyzing music",
+                         "Extracting replay", "Selecting music",
+                         "Planning shots")) or "[EVENTS]" in t \
+                or " kills" in t:
+            self._set("replay", 0.5)
+            return
+        if "[FILM]" in t or "Assigning render" in t \
+                or "Solving camera" in t:
+            m2 = _re.search(r"shot-(\d+)", t)
+            self._set("filming", 0.1 + 0.85 * min(
+                1.0, (int(m2.group(1)) if m2 else 1) / 9.0))
+            return
+        if "[CRITIC]" in t:
+            self._set("critic", 0.5)
+            return
+        m = _re.search(r"^shot (\d+)/(\d+)", t)
+        if m:
+            frac = int(m.group(1)) / max(1, int(m.group(2)))
+            self._set("render1" if self._round == 1
+                      else "render2", 0.05 + 0.75 * frac)
+            return
+        if "xfade" in t or "mixing BGM" in t \
+                or "[RENDER" in t:
+            self._set("render1" if self._round == 1
+                      else "render2", 0.85)
+            return
+        if t.startswith("Timings:") or "[DIRECTION]" in t:
+            self._set("finalize", 0.8)
+            return
+
+    def finish(self):
+        self.done = True
+        self.stage = "finalize"
+        self.inner = 1.0
+
+    def percent(self):
+        if self.done:
+            return 100.0
+        total = sum(w for _k, w in STAGE_WEIGHTS)
+        acc = 0.0
+        for key, weight in STAGE_WEIGHTS:
+            if key == self.stage:
+                acc += weight * self.inner
+                break
+            acc += weight
+        return round(min(99.9, 100.0 * acc / total), 1)
+
+    def label(self, now=None):
+        pct = self.percent()
+        elapsed = (max(0.0, now - self._t0)
+                   if now is not None and self._t0 is not None
+                   else 0.0)
+        if self.done:
+            return (f"100.0% 完了（{format_minutes(elapsed)}）")
+        remain = (elapsed * (100.0 - pct) / pct
+                  if pct >= 2.0 and elapsed > 0 else None)
+        remain_txt = (format_minutes(remain)
+                      if remain is not None else "計算中")
+        return (f"{pct:.1f}% {STAGE_LABELS[self.stage]}中 "
+                f"経過{format_minutes(elapsed)} "
+                f"残り約{remain_txt}")
+
+
 PHASE_MAP = [
     ("Checking music duration", "🔍 音楽の長さを確認中"),
     ("Analyzing music", "🎵 音楽を解析中"),
@@ -726,8 +863,16 @@ class SimpleWindow(QMainWindow):
         self.generate_btn.clicked.connect(self._generate)
         v.addWidget(self.generate_btn)
         self.progress = QProgressBar()
-        self.progress.setRange(0, 0)
+        # fix139: determinate overall % (was busy spinner)
+        self.progress.setRange(0, 1000)
+        self.progress.setValue(0)
+        self.progress.setFormat("0.0%")
         self.progress.setVisible(False)
+        self._tracker = ProgressTracker()
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setInterval(1000)
+        self._progress_timer.timeout.connect(
+            self._refresh_progress)
         v.addWidget(self.progress)
         self.phase_label = QLabel("")
         self.phase_label.setObjectName("phaseLabel")
@@ -1199,6 +1344,9 @@ class SimpleWindow(QMainWindow):
         self.generate_btn.setEnabled(False)
         self.generate_btn.setText("生成中...")
         self.progress.setVisible(True)
+        self._tracker.start(time.monotonic())
+        self._refresh_progress()
+        self._progress_timer.start()
         self.phase_label.setVisible(True)
         self.phase_label.setText("🚀 開始準備中...")
         self.log.setVisible(True)
@@ -1227,9 +1375,22 @@ class SimpleWindow(QMainWindow):
             self._is_generating = False
             raise
 
+    def _refresh_progress(self):
+        try:
+            pct = self._tracker.percent()
+            self.progress.setValue(int(pct * 10))
+            self.progress.setFormat(f"{pct:.1f}%")
+            if self._generating() or self._tracker.done:
+                self.phase_label.setText(
+                    self._tracker.label(time.monotonic()))
+        except Exception:
+            traceback.print_exc()
+
     def _on_progress(self, msg):
         try:
             if not self._closing:
+                self._tracker.feed(msg)
+                self._refresh_progress()
                 self._append_log(msg)
         except Exception:
             traceback.print_exc()
@@ -1243,7 +1404,13 @@ class SimpleWindow(QMainWindow):
             traceback.print_exc()
 
     def _finish_ui(self, phase_text):
-        self.progress.setVisible(False)
+        self._progress_timer.stop()
+        if "完了" in str(phase_text):
+            self._tracker.finish()
+            self._refresh_progress()
+            self.progress.setVisible(True)
+        else:
+            self.progress.setVisible(False)
         self.phase_label.setText(phase_text)
         self._set_inputs_enabled(True)
         self.generate_btn.setText("▶ 生成する")

@@ -1142,7 +1142,7 @@ def _merge_grouped_shots(shots, music):
 
 
 def plan_shots(events, music, cfg, selected_kills=None,
-               edit_plan=None):
+               edit_plan=None, progress=None):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(music, dict):
         music = {}
@@ -1285,8 +1285,10 @@ def plan_shots(events, music, cfg, selected_kills=None,
     ai_durs = []
     for i in range(len(selected_kills)):
         d = _safe_float(_edit_row(i).get("shot_duration_seconds"))
+        _grp = _edit_row(i).get("group_kill_positions") or []
+        _cap = 15.0 if len(_grp) > 1 else 7.5
         ai_durs.append(
-            max(3.2, min(7.5, d)) if d is not None else shot_dur)
+            max(3.2, min(_cap, d)) if d is not None else shot_dur)
     if ai_durs and sum(ai_durs) > duration + 0.5 and duration > 0:
         scale = duration / sum(ai_durs)
         ai_durs = [max(2.8, round(d * scale, 3)) for d in ai_durs]
@@ -1442,7 +1444,8 @@ def plan_shots(events, music, cfg, selected_kills=None,
             if str(sh.get("group_merge") or "")
             .startswith("cutless")}),
     }
-    _safe_print(f"  [EXECUTION] metrics={_exec_metrics}")
+    (progress or _safe_print)(
+        f"  [EXECUTION] metrics={_exec_metrics}")
     return {"shots": shots,
             "execution_metrics": _exec_metrics,
             "music": {"start": _safe_float(music.get("start"), 0.0),
@@ -5109,6 +5112,51 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         return ("fadeblack"
                 if is_last_pair and transition == "dip_finale"
                 else "fade"), fade
+    # fix139: every boundary a hard cut (neg_no_xfade)
+    # -> concat instead of an xfade chain of 0.01s fades.
+    # Same encode/grade/audio; xfade filter cost removed.
+    _all_cut = bool(_nw) and isinstance(
+        transitions, (list, tuple)) and len(transitions) >= n - 1 \
+        and all(
+            isinstance(r, (list, tuple)) and len(r) >= 2
+            and (r[0] == "cut"
+                 or (_safe_float(r[1]) is not None
+                     and _safe_float(r[1]) <= 0.01))
+            for r in transitions[:n - 1])
+    if _all_cut:
+        total_dur = sum(d for _, d in clips_and_durations)
+        fo_st = max(fade_in, total_dur - fade_out)
+        _vin = "".join(f"[vin{i}]" for i in range(n))
+        vparts.append(f"{_vin}concat=n={n}:v=1:a=0[vx]")
+        vparts.append(
+            f"[vx]fade=t=in:st=0:d={fade_in:.3f},"
+            f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}[vf]")
+        aparts = []
+        if has_audio:
+            for i, (_, dur) in enumerate(clips_and_durations):
+                aparts.append(
+                    f"[{i}:a]aresample=48000,"
+                    "aformat=sample_fmts=fltp:"
+                    "channel_layouts=stereo,"
+                    f"atrim=0:{dur:.3f},"
+                    f"asetpts=PTS-STARTPTS[a{i}]")
+            a_in = "".join(f"[a{i}]" for i in range(n))
+            aparts.append(
+                f"{a_in}concat=n={n}:v=0:a=1[aout]")
+        fc = ";".join(vparts + _grade_parts + aparts)
+        with _fc_args(fc) as fc_args:
+            cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
+                   *inputs, *fc_args,
+                   "-map", _grade_label]
+            if has_audio:
+                cmd += ["-map", "[aout]", "-c:a", "aac",
+                        "-b:a", "192k"]
+            else:
+                cmd += ["-an"]
+            cmd += _enc + ["-pix_fmt", "yuv420p",
+                           str(out_path)]
+            _run(cmd)
+        return
     cumulative = clips_and_durations[0][1]
     for i in range(1, n):
         trans, fade_i = _boundary(i)
@@ -5804,11 +5852,19 @@ def _hwaccel_args(cuda_output=False):
 
 def _small_gray_frames(path, w=160, h=90):
     """Decode small gray frames for isolated-frame detection."""
-    proc = subprocess.run(
-        [FFMPEG, "-hide_banner", "-nostats", "-i", str(path),
-         "-vf", f"scale={w}:{h},format=gray",
-         "-f", "rawvideo", "-"],
-        capture_output=True, timeout=600)
+    # fix139: NVDEC decode for the diagnostic pass when
+    # available (46s of CPU decode in montage_28); CPU
+    # fallback on any failure, same frames/thresholds.
+    for _hw in ((["-hwaccel", "cuda"], [])
+                if _gpu_state().get("nvenc") else ([],)):
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", *_hw,
+             "-i", str(path),
+             "-vf", f"scale={w}:{h},format=gray",
+             "-f", "rawvideo", "-"],
+            capture_output=True, timeout=600)
+        if proc.returncode == 0 and proc.stdout:
+            break
     raw = proc.stdout or b""
     size = w * h
     return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
@@ -6412,6 +6468,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         _selected_total = 0
         _repaired_total = 0
         _per_source = []
+        if _classified and not any(_selected):
+            progress("  [RAW-GLITCH] selected=0 repair skipped")
         if _classified:
             _items = [(_src, _cls, _nfr, _sel)
                       for (_src, _cls, _nfr), _sel
@@ -6627,6 +6685,15 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                  sh.get("ai_transition_seconds"))
                 if isinstance(sh, dict) else (None, None)
                 for sh in shots[1:]]
+            # fix139: declared neg_no_xfade executes as
+            # hard cuts (concat path in _xfade_chain).
+            _negp = ((shot_plan.get("ai_master") or {})
+                     .get("neg_profile") or [])
+            if "neg_no_xfade" in _negp:
+                _transitions = [("cut", 0.0)] * len(
+                    _transitions)
+                progress("  [RENDER] neg_no_xfade: "
+                         "hard-cut concat (xfadeなし)")
             if _safe_float(_out_plan.get("beat_pulse")) is not None:
                 cfg = dict(cfg)
                 cfg["ai_beat_pulse"] = _out_plan["beat_pulse"]
@@ -8064,7 +8131,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         _selected = [kills[i] for i in master["kill_order"]]
         shot_plan = plan_shots(
             events, segment, cfg, selected_kills=_selected,
-            edit_plan=master.get("edit_plan"))
+            edit_plan=master.get("edit_plan"),
+            progress=progress)
         try:
             from .ai_director import apply_master_shots
             shot_plan = apply_master_shots(shot_plan, master)
@@ -8074,7 +8142,8 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         except Exception as exc:
             progress(f"  [AI-MASTER] apply failed: {exc}")
     else:
-        shot_plan = plan_shots(events, segment, cfg)
+        shot_plan = plan_shots(events, segment, cfg,
+                              progress=progress)
     if isinstance(shot_plan, dict):
         shot_plan["sources"] = {
             "recording": str(recording_path) if rec_ok else None,

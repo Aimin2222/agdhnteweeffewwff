@@ -576,12 +576,21 @@ def sample_trajectory(name, start, end, progress=print):
     start, end = float(start), float(end)
     if end <= start:
         raise ReplayFilmError(f"軌道サンプリング区間が不正です: {start}..{end}")
-    _ckey = _traj_cache_key(name, start, end)
-    _cached = _traj_load(_ckey, start, end)
+    # fix139: quantize the sampling window to a 1s grid
+    # (expand, never shrink).  AI edit changes shifted
+    # start/end by fractions of a second every run, so the
+    # exact-window cache almost never hit for the
+    # protagonist (~15s sampling per shot in montage_28).
+    import math as _math
+    qstart = float(_math.floor(start))
+    qend = float(_math.ceil(end))
+    _ckey = _traj_cache_key(name, qstart, qend)
+    _cached = _traj_load(_ckey, qstart, qend)
     if _cached is not None:
         progress(f"  [FILM] {name} 軌道キャッシュ再利用"
                  f"（{len(_cached)}点）")
         return _cached
+    start, end = qstart, qend
     candidates = _selection_candidates(name)
     if not candidates:
         raise ReplayFilmError(f"追従対象名がありません: {name!r}")

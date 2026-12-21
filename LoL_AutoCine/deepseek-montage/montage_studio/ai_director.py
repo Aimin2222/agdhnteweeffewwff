@@ -487,14 +487,14 @@ NEG_TECHNIQUES = (
 NEG_DESCRIPTIONS = {
     "neg_no_shake": "キル瞬間にシェイクを使わない",
     "neg_no_flash": "フラッシュ/発光バーストを使わない",
-    "neg_no_extra_fx": "追加エフェクトを重ねない（スキルVFX発光のみ）",
+    "neg_no_extra_fx": "エフェクトを重ねすぎない（fx_*は最大1個。個別の抑制は他のneg_*で）",
     "neg_no_kill_text": "キル文字を出さない",
     "neg_no_fullscreen_blur": "全面ブラーを使わない（周辺のみ可）",
     "neg_no_xfade": "xfadeを使わずハードカット",
     "neg_no_repush": "キル後に寄り直さない",
     "neg_no_rapid_cut": "細かく切らない（カット間隔8秒以上）",
 }
-NEG_PROFILE_MAX = 8
+NEG_PROFILE_MAX = 4  # fix139: 8/8 declaration killed all fx (montage_28)
 NEG_SHOT_MAX = 4
 # Real-catalog mapping (audit fix131; DeepSeek ids were
 # assumed: fx_flash->flash/flash_white, fx_bloom_burst->
@@ -556,7 +556,7 @@ def effective_neg(row, neg_profile=None):
     for src in (neg_profile,
                 (row or {}).get("neg")
                 if isinstance(row, dict) else None):
-        ids, _p = normalize_neg_list(src, NEG_PROFILE_MAX, "neg")
+        ids, _p = normalize_neg_list(src, 99, "neg")
         for t in ids:
             if t not in out:
                 out.append(t)
@@ -603,19 +603,17 @@ def neg_conflicts(row, neg_profile=None):
                 problems.append(
                     f"neg_conflict:{n}+kill_effect:{e}")
         elif n == "neg_no_extra_fx":
-            for f in ("flash_brightness", "bloom_opacity"):
-                if _is_number(row.get(f)) \
-                        and float(row[f]) > 0:
-                    problems.append(f"neg_conflict:{n}+{f}")
-            # skill_glow (natural skill VFX emphasis) allowed;
-            # every other fx_* is an added effect.
-            for t in sorted(tech):
-                if t.startswith("fx_"):
-                    problems.append(f"neg_conflict:{n}+{t}")
-            for e in _row_effective_kill_effects(row):
-                if e and e != "none":
-                    problems.append(
-                        f"neg_conflict:{n}+kill_effect:{e}")
+            # fix139: montage_28 declared all 8 negs and
+            # neg_no_extra_fx banned every fx_* + kill_effect,
+            # so the kill moment had no effect at all (Aimin:
+            # effects sparse).  It now only caps stacking:
+            # at most ONE fx_* technique.  Individual
+            # restraints (shake/flash/text/blur) are the other
+            # neg_* ids; flash/bloom numerics belong to
+            # neg_no_flash only.
+            fx = sorted(t for t in tech if t.startswith("fx_"))
+            for t in fx[1:]:
+                problems.append(f"neg_conflict:{n}+{t}")
         elif n == "neg_no_kill_text":
             text = row.get("ai_text")
             if isinstance(text, str) and text.strip():
@@ -644,9 +642,8 @@ def neg_banned_techniques(neg_ids):
     banned = set()
     for n in neg_ids or []:
         banned |= set(_NEG_BLOCKED_TECHNIQUES.get(n, ()))
-        if n == "neg_no_extra_fx":
-            banned |= {t for t in VALID_TECHNIQUES
-                       if t.startswith("fx_")}
+        # fix139: neg_no_extra_fx caps fx stacking at 1;
+        # it bans no id from the catalog.
         if n == "neg_no_shake":
             banned |= set(SHAKE_TECHNIQUES)
     return banned
@@ -681,16 +678,21 @@ def reconcile_neg_conflicts(row, neg_profile=None):
             and float(row["shake"]) > 0:
         row["shake"] = 0
         actions.append("shake=0")
-    if ("neg_no_extra_fx" in neg or "neg_no_flash" in neg) \
-            and _row_declared_kill_effect(row) not in (None, "none"):
-        # neg_no_flash only bans flash-class effects; keep
-        # a non-flash effect the AI chose.
-        if "neg_no_extra_fx" in neg or \
-                _row_declared_kill_effect(row) in \
-                _NEG_FLASH_KILL_EFFECTS:
-            row["kill_effect"] = "none"
-            actions.append("kill_effect=none")
-    if "neg_no_flash" in neg or "neg_no_extra_fx" in neg:
+    if "neg_no_flash" in neg \
+            and _row_declared_kill_effect(row) in \
+            _NEG_FLASH_KILL_EFFECTS:
+        row["kill_effect"] = "none"
+        actions.append("kill_effect=none")
+    if "neg_no_extra_fx" in neg:
+        _fx = [t for t in _row_techniques(row)
+               if t.startswith("fx_")]
+        if len(_fx) > 1:
+            row["techniques"] = [
+                t for t in _row_techniques(row)
+                if not t.startswith("fx_") or t == _fx[0]]
+            actions.append(
+                "fx_cap1:drop " + ",".join(_fx[1:]))
+    if "neg_no_flash" in neg:
         # fix138: declaration wins over numeric flash/bloom.
         for f in ("flash_brightness", "bloom_opacity"):
             if _is_number(row.get(f)) and float(row[f]) > 0:
@@ -1246,6 +1248,39 @@ def neg_metrics(result):
     }
 
 
+def neg_usage_text(prev_choices, neg_profile=None):
+    """fix139: show how often each neg was already used so
+    the AI sees restraint stacking (montage_28: all 8)."""
+    counts = {t: 0 for t in NEG_TECHNIQUES}
+    for c in prev_choices or []:
+        for t in effective_neg(c, neg_profile):
+            if t in counts:
+                counts[t] += 1
+    return ("- neg使用: "
+            + " ".join(f"{t[7:]}={counts[t]}"
+                       for t in NEG_TECHNIQUES)
+            + "（neg_profile最大4個）")
+
+
+def fx_min_problem(row, role=None, is_finale=False):
+    """fix139: climax/finale shots need at least one fx_*
+    technique (skill_glow alone does not count) or a
+    non-none kill_effect.  montage_28 had fx_* 0/9 and
+    kill_effect none 9/9; Aimin: effects sparse."""
+    if role not in ("climax", "outro") and not is_finale:
+        return None
+    row = row if isinstance(row, dict) else {}
+    tech = _row_techniques(row)
+    if any(t.startswith("fx_") for t in tech):
+        return None
+    if _row_declared_kill_effect(row) not in (None, "none"):
+        return None
+    if [e for e in _row_effective_kill_effects(row)
+            if e and e != "none"]:
+        return None
+    return "fx_min:climax_finale_needs_fx"
+
+
 # fix131 Tier1 principles (janetto technique book): shown at
 # the head of every director prompt; Tier2 filters candidates
 # by section; the full catalog stays available below.
@@ -1254,7 +1289,7 @@ JANETTO_TIER1 = """\
 1. 1戦闘ワンカット。ショット尺は中央値20秒・通常12-30秒（最小6秒・上限45秒目安）。9-13キルなら4-6shotに束ねる
 2. カメラはワイド追走（占有5-12%）が基本。寄りは山場だけ
 3. 山場: 寄り（+20-35%/s、1-2.5s）＋俯角低下（56→20°）＋空が映る構図なら白い空＋スキルVFX発光
-4. キル瞬間の追加FXは原則不要。使わない場合はneg_*で明示する
+4. シェイク/文字/全面ブラー/白フラッシュ無し（neg_*明示）。VFX発光・寄り・色・chromatic fxは使う。山場/フィナーレはfx_*最低1個
 5. 支配色は赤/暖色主体+青の対比（janetto実測 赤44/青33/緑22%）。緑・teal/cyan固定にせず、クリップ毎に転ぶ
 6. フィナーレは余韻型。寄り直さず低彩度で終わる
 7. 「何もしない」も正当な選択（neg_*とcam_hold_still）
@@ -1300,13 +1335,13 @@ NEG_CATALOG_TEXT = (
     "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
     + "\n".join(f"- {t}: {NEG_DESCRIPTIONS[t]}"
                 for t in NEG_TECHNIQUES)
-    + "\n全体の姿勢はneg_profile（必須宣言、最大8個、"
+    + "\n全体の姿勢はneg_profile（必須宣言、最大4個。本当に使わないものだけ選ぶ。全宣言は演出を殺す、"
       "空リスト=インパクト型で正当）、ショット個別は"
       "neg（任意、最大4個）。有効な宣言は両方の和集合。"
       "宣言と矛盾するtechniques/フィールドは名前付き"
       "訂正になる（例: neg_no_shakeならshake系id禁止・"
-      "shake=0、neg_no_extra_fxならfx_*禁止で"
-      "kill_effect=none、neg_no_xfadeなら"
+      "shake=0、neg_no_extra_fxはfx_*最大1個まで、"
+      "neg_no_flashはflash/bloom系だけ禁止、neg_no_xfadeなら"
       "transition_seconds<=0.05、neg_no_rapid_cutなら"
       "shot_group合計8秒以上）。どちらかを強制はしない。"
       "宣言しない=抑制を選ばなかった、という判断")
@@ -1321,12 +1356,12 @@ NEG_FEW_SHOT_EXAMPLES = (
     '["neg_no_shake","neg_no_flash"] 理由: 戦闘開始、'
     '広く見せて状況を読ませる',
     '- climax（山場）: techniques=["cam_push_in_slow",'
-    '"low_hero","skill_glow"] neg=["neg_no_extra_fx",'
-    '"neg_no_shake"] 理由: 寄り+俯角低下+VFX発光のみ、'
-    '追加FXなし',
+    '"low_hero","skill_glow","fx_chromatic_burst"] neg='
+    '["neg_no_shake","neg_no_flash"] 理由: 寄り+俯角低下'
+    '+VFX発光+chromatic、白フラッシュとシェイクは無し',
     '- finale（余韻）: techniques=["cam_decisive_hold",'
     '"col_low_saturation_aftermath"] neg='
-    '["neg_no_repush","neg_no_extra_fx"] 理由: 決め画保持、'
+    '["neg_no_repush"] 理由: 決め画保持、'
     '寄り直さず低彩度で終わる',
     '- drop（ドロップ）: techniques=["cam_crane_down",'
     '"lut_warm","spd_slow_kill"] neg='
@@ -1350,16 +1385,16 @@ _TIER2_BY_SECTION = {
              "col_low_saturation_aftermath",
     "outro": "cam_hold_still/cam_decisive_hold/neg_no_repush/"
              "col_low_saturation_aftermath",
-    "build": "wide_establish/cam_orbit_accel/neg_no_extra_fx/"
+    "build": "wide_establish/cam_orbit_accel/fx_skill_color_wash/"
              "neg_no_shake",
     "climax": "cam_push_in_slow/low_hero/skill_glow/"
-              "neg_no_extra_fx（空が映る構図なら白い空背景）",
+              "fx_chromatic_burst（空が映る構図なら白い空背景）",
     "drop": "cam_push_in_fast/skill_glow/neg_no_flash",
-    "high": "cam_push_in_slow/skill_glow/neg_no_extra_fx",
+    "high": "cam_push_in_slow/skill_glow/fx_edge_pop",
     "quiet": "wide_establish/cam_hold_still/neg_no_shake",
     "afterglow": "cam_pull_back_slow/neg_no_repush/"
                  "col_low_saturation_aftermath",
-    "mid": "wide_establish/cam_follow_lag/neg_no_extra_fx",
+    "mid": "wide_establish/cam_follow_lag/fx_skill_aura",
 }
 
 
@@ -2145,7 +2180,7 @@ def featured_techniques(prev_choices=None, banned=None,
 
 def featured_catalog_text(prev_choices=None, banned=None,
                           section_key="mid", index=0,
-                          energy=0.5):
+                          energy=0.5, progress=None):
     """Featured 35 with descriptions+usage, rest ID-only."""
     counts = technique_usage_counts(prev_choices)
     featured, layers = featured_techniques(
@@ -2158,7 +2193,7 @@ def featured_catalog_text(prev_choices=None, banned=None,
         "2-6個、kill_effect変換id最大2、衝突ペア禁止、"
         "cam_hold_still=何もしないも正当）",
         "[featured] " + "; ".join(
-            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:10]}"
+            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:8]}"
             f"|{layers.get(t, '?')[:1]}"
             f"{counts.get(t, 0)})" for t in featured),
     ]
@@ -2177,7 +2212,7 @@ def featured_catalog_text(prev_choices=None, banned=None,
     lines.append(
         "[衝突ペア禁止] " + ", ".join(
             f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS))
-    print(
+    (progress or print)(
         f"  [CATALOG_SELECT] shot={int(index) + 1} "
         f"section={section_key} featured={len(featured)} "
         f"core={[t for t in featured if layers.get(t) == 'core'][:4]}"
@@ -2293,7 +2328,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix138-featured-catalog-v1"
+DIVERSITY_SELECTION_POLICY = "fix139-neg4-fxmin-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -3068,6 +3103,20 @@ def normalize_finale_style(value):
     return value, False, []
 
 
+def _group_allocated_seconds(result, positions):
+    edit = (result or {}).get("edit_plan") or []
+    total = 0.0
+    for pos in positions:
+        if pos >= len(edit) or not isinstance(edit[pos], dict):
+            return None
+        d = _finite(edit[pos].get("shot_duration_seconds"),
+                    None)
+        if d is None:
+            return None
+        total += max(3.2, min(15.0, d))
+    return total
+
+
 def group_feasibility_problems(result, kills):
     """fix138: a shot_group executes as ONE continuous
     filmed shot, so its kills must be one fight in source
@@ -3103,6 +3152,20 @@ def group_feasibility_problems(result, kills):
             problems.append(
                 f"shot_groups_infeasible[{gi}]:"
                 f"kill_times_not_increasing{kt}")
+        elif kt[-1] - kt[0] <= 25.0 \
+                and _group_allocated_seconds(result, pos) is not None \
+                and kt[-1] - kt[0] + 2.8 \
+                > _group_allocated_seconds(result, pos):
+            # fix139: montage_28 group[4,5] span ~20s but
+            # edit_plan allocated 7.5+7.5=15s, so execution
+            # silently cutless-joined.  Name it: the AI
+            # either allocates enough seconds (member
+            # durations may go to 15s) or splits.
+            problems.append(
+                f"shot_groups_infeasible[{gi}]:"
+                f"allocated{_group_allocated_seconds(result, pos):.1f}s"
+                f"<span{kt[-1] - kt[0]:.1f}s+2.8"
+                "（edit_plan尺を増やすか単独shotに）")
         elif kt[-1] - kt[0] > 25.0:
             problems.append(
                 f"shot_groups_infeasible[{gi}]:"
@@ -5135,7 +5198,7 @@ def _build_prompt(shot_plan):
         "# 出力形式（JSONのみ、説明文不要）",
         "{",
         '  "mood": "energetic|cinematic|dramatic",',
-        '  "neg_profile": ["<neg_* id、最大8個。空リスト可>"],',
+        '  "neg_profile": ["<neg_* id、最大4個。空リスト可>"],',
         '  "shots": [',
         '    {',
         '      "shot_id": "shot-001",',
@@ -6258,6 +6321,18 @@ def segment_fill(result):
     edit = result.get("edit_plan")
     if dur <= 0 or not isinstance(edit, list) or not edit:
         return None
+    # fix139: execution caps singleton durations at 7.5s
+    # (15s only grouped); fill must use the same caps or
+    # segment alignment overshoots the song (probe fill
+    # 6.565, music segment starved to 20s for 67.5s shots).
+    _groups, _gp, _gd = normalize_shot_groups(
+        result.get("shot_groups"), len(edit),
+        kill_order=result.get("kill_order"))
+    _grouped = set()
+    if not _gp:
+        for _g in _groups:
+            if len(_g["kill_positions"]) > 1:
+                _grouped.update(_g["kill_positions"])
     total = 0.0
     for i, row in enumerate(edit):
         if not isinstance(row, dict):
@@ -6265,7 +6340,8 @@ def segment_fill(result):
         d = row.get("shot_duration_seconds")
         if not _is_number(d):
             return None
-        total += max(3.2, min(7.5, float(d)))
+        total += max(3.2, min(
+            15.0 if i in _grouped else 7.5, float(d)))
         _no_xfade = "neg_no_xfade" in normalize_neg_list(
             result.get("neg_profile"), NEG_PROFILE_MAX,
             "neg_profile")[0]
@@ -6399,8 +6475,14 @@ def validate_edit_output_plan(result, n_shots, total):
             if i == n_shots - 1:
                 e["finale_style"] = _finale_style
             if _is_number(row.get("shot_duration_seconds")):
+                # fix139: 15s cap only for grouped members;
+                # singletons stay <=7.5s (probe: AI maxed
+                # every shot to 15s, segment_fill=7.6).
+                _cap = (15.0 if len(
+                    _g.get("kill_positions") or []) > 1
+                    else 7.5)
                 e["shot_duration_seconds"] = _clamp_num(
-                    row["shot_duration_seconds"], 3.2, 7.5, 5.2)
+                    row["shot_duration_seconds"], 3.2, _cap, 5.2)
             if _is_number(row.get("pre_kill_seconds")):
                 e["pre_kill_seconds"] = _clamp_num(
                     row["pre_kill_seconds"], 2.0, 5.5, 4.0)
@@ -6610,7 +6692,7 @@ def build_master_prompt(analysis, kills, cfg):
         '  "dominant_color_plan": [<支配色>],',
         '  "finale_style": '
         '"climax|lingering|hero_hold|pull_back_fade",',
-        '  "neg_profile": ["<neg_* id、最大8個。空リスト可>"],',
+        '  "neg_profile": ["<neg_* id、最大4個。空リスト可>"],',
         f'  "total_pass_budget": {len(kills) + 4},',
         '  "reason": "全体の構成理由を日本語で"',
         "}",
@@ -6624,7 +6706,7 @@ def build_master_prompt(analysis, kills, cfg):
         f"- kill_orderの番号は0〜{max(0, len(kills) - 1)}の範囲内のみ。"
         "出力形式の<...>はプレースホルダで、数値をコピーしないこと",
         "- shotsとedit_planはkill_orderと同じ個数・同じ順番で返す",
-        "- shot_duration_seconds 3.2〜7.5、pre_kill_seconds "
+        "- shot_duration_seconds 単独3.2〜7.5、グループ各件のみ最大15で合計がキル間隔+2.8秒以上、pre_kill_seconds "
         "2.0〜5.5（キル前を十分見せる）。合計が音楽区間に"
         "収まるよう配分する。finaleは余韻長め",
         "- transition_seconds 0〜0.15。sourceはmultiangle版の"
@@ -6906,7 +6988,7 @@ def build_global_prompt(analysis, kills, cfg):
         "music_durationの90〜102%に収まること。"
         "音楽が余る区間・ショットが溢れる区間は不可。"
         f"目安は1ショット{lo / max(1, n):.1f}〜{hi / max(1, n):.1f}秒",
-        "- shot_duration_seconds 3.2〜7.5、pre_kill_seconds "
+        "- shot_duration_seconds 単独3.2〜7.5、グループ各件のみ最大15で合計がキル間隔+2.8秒以上、pre_kill_seconds "
         "2.0〜5.5（キル前を十分見せる）。finaleは余韻長め",
         "- 音ハメ: kill_onは原則downbeat、cut_onはbeatかdownbeat。"
         "BPM200級は倍テンポの可能性、ダウンビート間隔を正とする",
@@ -6942,7 +7024,7 @@ def build_global_prompt(analysis, kills, cfg):
         "1グループ1〜4キル、emphasis_positionsも同じ"
         "位置の数字で指定。kill_orderの並び通りにキル候補"
         "番号で書いても同じ意味として受理する）。"
-        "束ねるのは同じ戦闘の連続キルだけ: kill_order順でソース時刻が増え、最初と最後のキル間隔25秒以内のものだけ1グループにできる。数分離れた別戦闘のキルを束ねると連続撮影できず訂正再質問になる。離れたキルは単独shotにすること。"
+        "束ねるのは同じ戦闘の連続キルだけ: kill_order順でソース時刻が増え、最初と最後のキル間隔25秒以内のものだけ1グループにできる。数分離れた別戦闘のキルを束ねると連続撮影できず訂正再質問になる。離れたキルは単独shotにすること。グループ各件のshot_duration_seconds合計はキル間隔+2.8秒以上にすること。"
         "1キル1shotも選べるが、"
         "ショット尺は中央値20秒・通常12-30秒が目安"
         "（9-13キルなら4-6shot、最小6秒・上限45秒）。"
@@ -6958,7 +7040,7 @@ def build_global_prompt(analysis, kills, cfg):
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
         "kill_order_rolesのoutroとは独立の判断",
         "- neg_profile必須宣言: 全体の姿勢として使わない"
-        "技法neg_*を最大8個（空リスト=インパクト型で正当、"
+        "技法neg_*を最大4個（空リスト=インパクト型で正当、"
         "techniques上限6とは別枠）。neg_no_xfadeを選ぶなら"
         "edit_plan全件 transition_in=\"cut\" かつ "
         "transition_seconds=0 にすること（0.06でも矛盾で"
@@ -7011,9 +7093,7 @@ def build_global_prompt(analysis, kills, cfg):
         '  "finale_style": '
         '"climax|lingering|hero_hold|pull_back_fade",',
         '  "neg_profile": ["neg_no_shake", "neg_no_flash", '
-        '"neg_no_extra_fx", "neg_no_kill_text", '
-        '"neg_no_fullscreen_blur", "neg_no_xfade", '
-        '"neg_no_repush", "neg_no_rapid_cut"],',
+        '"neg_no_kill_text", "neg_no_fullscreen_blur"],',
         "  （neg_profileは必須宣言。上はjanetto型の例で、"
         "使う姿勢に合わせて選ぶ。空リスト[]も正当だが、"
         "欄自体を省略すると不可）",
@@ -7174,7 +7254,7 @@ def shot_music_context(analysis, global_plan, index, n):
     }
 
 
-def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
+def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, progress=None):
     """fix112 Phase 2: one shot's full presentation detail."""
     order = global_plan.get("kill_order") or []
     n = len(order)
@@ -7298,21 +7378,27 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         f"{global_plan.get('neg_profile')}。このショット個別の"
         "抑制はneg（最大4個、techniques上限6とは別枠）で"
         "追加宣言できる。有効宣言=和集合、矛盾は名前付き訂正",
-        NEG_CATALOG_TEXT,
+        # fix139 budget: compact neg line in shot prompt
+        # (full catalog text stays in the global prompt).
+        "- neg_*: " + " ".join(
+            f"{t}={NEG_DESCRIPTIONS[t]}"
+            for t in NEG_TECHNIQUES),
+        neg_usage_text(prev_choices, _neg_profile),
         neg_few_shot(index),
         (f"- 宣言済みneg_profileに矛盾するtechnique idは"
          f"カタログから除外済み（{len(_banned)}件）。"
          "カタログに無いidは選ばないこと。"
          + ("shakeは必ず0。" if _no_shake else "")
-         + ("fx_*は選ばずkill_effect=none必須。"
+         + ("fx_*は最大1個まで。"
             if _no_fx else "")
          + ("kill_effectにflash/bloom_burst/"
             "monochrome_flashは選ばない。" if _no_flash
-            and not _no_fx else "")),
+            else "")),
         featured_catalog_text(
             prev_choices, banned=_banned,
             section_key=ctx['section_key'], index=index,
-            energy=ctx.get('energy_at') or 0.5),
+            energy=ctx.get('energy_at') or 0.5,
+            progress=progress),
         "- 多様性: 有効kill_effect（techniques変換idで実際に"
         "描画される分）とskillshot_colorは前ショットと"
         "同じものを続けない。全体で有効kill_effect3種以上・"
@@ -7395,7 +7481,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         f'{0 if (_no_flash or _no_fx) else 0.15},',
         '  "cinema_bar_fraction": 0.06,',
         '  "viewpoint_sequence": ["wide_establish", "push_in"],',
-        ('  "kill_effect": "none",' if _no_fx else
+        ('  "kill_effect": "zoom_punch|ca_pulse|edge_pop|'
+         'radial_blur|none",' if _no_flash else
          '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",'),
         '  "beat_effect": "none|camera_pulse|effect_pulse|both",',
         '  "camera_mode": "preset|free",',
@@ -7438,8 +7525,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "}]}",
         "- 全フィールド必須。範囲: distance_mult0.75-1.35 "
         "pitch25-65 yaw-30-30 saturation0.95-1.15 "
-        "contrast0.98-1.12 bloom0.05-0.22 flash0.05-0.20 "
-        "cinema_bar0-0.15 punch0.04-0.30 emphasis0-1"
+        + ("contrast0.98-1.12 bloom=0 flash=0 "
+           if _no_flash else
+           "contrast0.98-1.12 bloom0.05-0.22 flash0.05-0.20 ")
+        + "cinema_bar0-0.15 punch0.04-0.30 emphasis0-1"
         "（山場0.8-1.0/静か0.2-0.5）",
         "- viewpoint_sequence1-3個。camera_mode=free時のみ"
         "camera_keyframes2-8件。openingはmedium基本、"
@@ -7506,10 +7595,8 @@ def _global_correction_hint(result, n):
     hint += (
         "\nneg_profile欄を必ず入れること。形の例: "
         '\"neg_profile\": [\"neg_no_shake\", '
-        '\"neg_no_flash\", \"neg_no_extra_fx\", '
-        '\"neg_no_kill_text\", '
-        '\"neg_no_fullscreen_blur\", \"neg_no_xfade\", '
-        '\"neg_no_repush\", \"neg_no_rapid_cut\"]'
+        '\"neg_no_flash\", \"neg_no_kill_text\", '
+        '\"neg_no_fullscreen_blur\"]（最大4個）'
         "（姿勢に合わせて選び直してよい。空リスト[]も"
         "正当だが欄の省略は不可）。")
     hint += (
@@ -7726,7 +7813,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "shot_duration_seconds合計がmusic_durationの"
                     "90〜102%に収まるよう区間長と配分を一致させて"
                     "ください。neg_profile（使わない技法neg_*の"
-                    "宣言、最大8個、空リスト可）も必須です。"
+                    "宣言、最大4個、空リスト可）も必須です。"
                     "JSONのみ。"
                     + _global_correction_hint(result, n))
             try:
@@ -7917,10 +8004,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         shots = []
         prev_choices = []
         diversity_selection = []
+        _roles = [r.get("role") for r in
+                  _normalized_kill_order_reasons(
+                      global_result, order)]
         for i in range(n):
             shot_prompt = build_shot_prompt(
                 global_result, kills, i, prev_choices,
-                analysis=analysis)
+                analysis=analysis, progress=progress)
             _energy_ctx = shot_music_context(
                 analysis, global_result, i, n)
             shot_problems = []
@@ -7954,9 +8044,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "push_in/pull_back/high_crane/"
                         "wide_establish/orbit_left等、"
                         "kill_effectは宣言済みneg_profileに"
-                        "矛盾しないもの（neg_no_extra_fxなら"
-                        "none必須、neg_no_flashならflash/"
-                        "bloom_burst/monochrome_flash禁止）、"
+                        "矛盾しないもの（neg_no_flashならflash/"
+                        "bloom_burst/monochrome_flash禁止、"
+                        "fx_minならfx_*を1個追加）、"
                         "viewpoint_sequenceは前回と違う"
                         "組み合わせを必ず選ぶこと。"
                         "distance_band_mismatchなら"
@@ -8033,6 +8123,61 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         ":technique_conflict:" in p
                         for p in shot_problems):
                     shot_problems = []
+                # fix139: numeric-only neg conflicts are
+                # subordinate execution params vs the AI's
+                # own declaration (fix134 principle).
+                # montage_28 burned 3 attempts x 9 shots on
+                # shake/flash/bloom defaults (neg retry 143);
+                # zero them immediately and keep the shot.
+                if shot_problems and all(
+                        ":neg_conflict:" in p and p.rsplit(
+                            "+", 1)[-1] in (
+                            "shake", "flash_brightness",
+                            "bloom_opacity")
+                        for p in shot_problems):
+                    cand, _nacts = reconcile_neg_conflicts(
+                        cand, global_result.get(
+                            "neg_profile"))
+                    shot_problems = [
+                        p for p in missing_required_ai_fields(
+                            {"shots": [cand]}, 1,
+                            allow_derived_camera_kill_moment=True,
+                            neg_profile=global_result.get(
+                                "neg_profile"))
+                        if ":technique_conflict:" not in p]
+                    progress(
+                        f"  [NEG-NUMERIC-RECONCILE] "
+                        f"shot-{i + 1:03d} attempt={attempt} "
+                        f"actions={_nacts}")
+                # fix139 fx_min: climax/finale needs fx.
+                # Named correction once (attempt 0 -> 1);
+                # after that completion-first keeps the
+                # least-violating AI candidate (no invented
+                # effect, no hard stop for this alone).
+                if not shot_problems:
+                    _fxp = fx_min_problem(
+                        cand,
+                        role=(_roles[i]
+                              if i < len(_roles) else None),
+                        is_finale=(i == n - 1))
+                    if _fxp and attempt == 0:
+                        shot_problems = [
+                            f"shot-{i + 1:03d}:{_fxp}"]
+                        _neg_gate_retries += 0
+                        _reconcile_candidates.append(
+                            (1, attempt, copy.deepcopy(cand),
+                             list(shot_problems)))
+                        progress(
+                            f"  [AI-MASTER] shot-{i + 1:03d} "
+                            f"attempt{attempt} problems="
+                            f"{shot_problems} techniques="
+                            f"{cand.get('techniques')!r}")
+                        continue
+                    elif _fxp:
+                        progress(
+                            f"  [FX-MIN-KEEP] shot-{i + 1:03d} "
+                            f"attempt={attempt} fxなし候補を"
+                            "完成優先で保持")
                 if shot_problems:
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
@@ -8121,6 +8266,19 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # immediately (score==0 / raw_count==0);
                 # novelty never delays or overrides this.
                 if _score["raw_count"] == 0:
+                    break
+                # fix139 speed: a single minor violation
+                # (score<=3, e.g. push rate clamped to the
+                # janetto range) is accepted immediately;
+                # best-of-3 for it cost 2 extra inferences
+                # per shot (montage_28 ai_master 791s).
+                if (_score["raw_count"] <= 1
+                        and _score["violation_score"] <= 3):
+                    progress(
+                        f"  [DIVERSITY-MINOR-ACCEPT] "
+                        f"shot-{i + 1:03d} attempt={attempt} "
+                        f"violations="
+                        f"{_score['violation_names']}")
                     break
                 shot_problems = [
                     "diversity: "
