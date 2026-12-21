@@ -589,6 +589,13 @@ def neg_conflicts(row, neg_profile=None):
                     and float(row["shake"]) > 0:
                 problems.append(f"neg_conflict:{n}+shake")
         elif n == "neg_no_flash":
+            # fix138: numeric flash/bloom fields are flash
+            # execution too (montage_27 residual 0.05-0.15
+            # under neg_no_flash+neg_no_extra_fx).
+            for f in ("flash_brightness", "bloom_opacity"):
+                if _is_number(row.get(f)) \
+                        and float(row[f]) > 0:
+                    problems.append(f"neg_conflict:{n}+{f}")
             eff = set(_row_effective_kill_effects(row))
             dec = _row_declared_kill_effect(row)
             for e in sorted((eff | ({dec} if dec else set()))
@@ -596,6 +603,10 @@ def neg_conflicts(row, neg_profile=None):
                 problems.append(
                     f"neg_conflict:{n}+kill_effect:{e}")
         elif n == "neg_no_extra_fx":
+            for f in ("flash_brightness", "bloom_opacity"):
+                if _is_number(row.get(f)) \
+                        and float(row[f]) > 0:
+                    problems.append(f"neg_conflict:{n}+{f}")
             # skill_glow (natural skill VFX emphasis) allowed;
             # every other fx_* is an added effect.
             for t in sorted(tech):
@@ -679,6 +690,12 @@ def reconcile_neg_conflicts(row, neg_profile=None):
                 _NEG_FLASH_KILL_EFFECTS:
             row["kill_effect"] = "none"
             actions.append("kill_effect=none")
+    if "neg_no_flash" in neg or "neg_no_extra_fx" in neg:
+        # fix138: declaration wins over numeric flash/bloom.
+        for f in ("flash_brightness", "bloom_opacity"):
+            if _is_number(row.get(f)) and float(row[f]) > 0:
+                row[f] = 0
+                actions.append(f"{f}=0")
     if "neg_no_kill_text" in neg and isinstance(
             row.get("ai_text"), str) and row["ai_text"].strip():
         row["ai_text"] = ""
@@ -1295,11 +1312,38 @@ NEG_CATALOG_TEXT = (
       "宣言しない=抑制を選ばなかった、という判断")
 
 # fix131 few-shot: techniques and neg are separate fields.
-NEG_FEW_SHOT = """\
-# 選択例（janetto型。techniquesとnegは別フィールド）
-- build（energy中、ワイド追走）: techniques=["wide_establish","col_cool_blue"] neg=["neg_no_shake","neg_no_flash"] 理由: 戦闘開始、広く見せて状況を読ませる
-- climax（山場）: techniques=["cam_push_in_slow","low_hero","skill_glow"] neg=["neg_no_extra_fx","neg_no_shake"] 理由: 寄り+俯角低下+VFX発光のみ、追加FXなし
-- finale（余韻）: techniques=["cam_decisive_hold","col_low_saturation_aftermath"] neg=["neg_no_repush","neg_no_extra_fx"] 理由: 決め画保持、寄り直さず低彩度で終わる"""
+# fix138: rotate one example per shot (all three every time
+# anchored wide_establish/col_cool_blue in montage_27 and
+# cost ~250 est. tokens of the shot budget).
+NEG_FEW_SHOT_EXAMPLES = (
+    '- build（energy中、ワイド追走）: techniques='
+    '["wide_establish","col_cool_blue"] neg='
+    '["neg_no_shake","neg_no_flash"] 理由: 戦闘開始、'
+    '広く見せて状況を読ませる',
+    '- climax（山場）: techniques=["cam_push_in_slow",'
+    '"low_hero","skill_glow"] neg=["neg_no_extra_fx",'
+    '"neg_no_shake"] 理由: 寄り+俯角低下+VFX発光のみ、'
+    '追加FXなし',
+    '- finale（余韻）: techniques=["cam_decisive_hold",'
+    '"col_low_saturation_aftermath"] neg='
+    '["neg_no_repush","neg_no_extra_fx"] 理由: 決め画保持、'
+    '寄り直さず低彩度で終わる',
+    '- drop（ドロップ）: techniques=["cam_crane_down",'
+    '"lut_warm","spd_slow_kill"] neg='
+    '["neg_no_kill_text","neg_no_xfade"] 理由: 降下+暖色'
+    '転び+キルだけスロー、カットは硬く',
+)
+NEG_FEW_SHOT = ("# 選択例（janetto型。techniquesとnegは"
+                "別フィールド）\n"
+                + "\n".join(NEG_FEW_SHOT_EXAMPLES[:3]))
+
+
+def neg_few_shot(index=0):
+    ex = NEG_FEW_SHOT_EXAMPLES[
+        int(index) % len(NEG_FEW_SHOT_EXAMPLES)]
+    return ("# 選択例（janetto型。techniquesとnegは"
+            "別フィールド、例は写さず場面で選ぶ）\n" + ex)
+
 
 _TIER2_BY_SECTION = {
     "intro": "cam_hold_still/wide_establish/neg_no_repush/"
@@ -1899,9 +1943,9 @@ def technique_usage_table(prev_choices, banned=None):
         "- 3回以上で使用禁止: "
         + (", ".join(banned) if banned else "なし"),
         "- 未使用優先id（この中から場面に合うものを優先検討）: "
-        + ", ".join(unused[:24])
-        + (f"（他未使用{len(unused) - 24}件はカタログ先頭）"
-           if len(unused) > 24 else ""),
+        + ", ".join(unused[:12])
+        + (f"（他未使用{len(unused) - 12}件はカタログ先頭）"
+           if len(unused) > 12 else ""),
         "- 有効kill_effect使用回数（techniquesから実際に"
         f"描画される分）: {fmt(sorted(eff_counts.items()))}"
         f" / 宣言kill_effect: {fmt(sorted(dec_counts.items()))}",
@@ -2010,6 +2054,153 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
     return "\n".join(lines)
 
 
+
+# fix138 featured catalog (Aimin: many choices are good;
+# DeepSeek: 164 ids with descriptions overflow the 4B
+# prompt budget, so only 7 safe ids were ever chosen --
+# montage_27).  All 164 stay selectable: 35 featured ids
+# carry descriptions + usage counts, the remaining ~129
+# are ID-only by category.  Featured rotates per shot so
+# different ids get described across the montage.
+_FEATURED_BY_SECTION = {
+    "intro": ("camera", "color", "audio", "lens"),
+    "outro": ("camera", "color", "transition", "audio"),
+    "build": ("camera", "transition", "light", "temporal"),
+    "climax": ("spatial", "temporal", "color",
+               "skill_emphasis"),
+    "drop": ("spatial", "light", "temporal", "camera"),
+    "high": ("camera", "spatial", "skill_emphasis",
+             "color"),
+    "quiet": ("camera", "color", "lens", "audio"),
+    "afterglow": ("camera", "color", "transition",
+                  "audio"),
+    "mid": ("camera", "color", "temporal",
+            "character_follow"),
+}
+_SYSTEM_ENERGY = {
+    "spatial": 0.9, "light": 0.85, "skill_emphasis": 0.8,
+    "temporal": 0.7, "masking": 0.6, "lens": 0.55,
+    "character_follow": 0.5, "camera": 0.45,
+    "transition": 0.4, "color": 0.35, "audio": 0.3,
+}
+_FEATURED_LAST = {}
+
+
+def featured_techniques(prev_choices=None, banned=None,
+                        section_key="mid", index=0,
+                        energy=0.5):
+    """35 featured ids: Core12 (section systems, usage<2)
+    + Unused10 (usage0, energy-close) + Variety8 (rotation
+    by shot index) + Wildcard5 (seeded random).  Neg-banned
+    ids never featured; every other id remains selectable
+    from the ID-only remainder."""
+    import random as _random
+    counts = technique_usage_counts(prev_choices)
+    banned = set(banned or ())
+    avail = [t for t in VALID_TECHNIQUES if t not in banned]
+    order = {t: i for i, t in enumerate(VALID_TECHNIQUES)}
+    picked, layers = [], {}
+
+    def _take(cands, want, layer):
+        got = []
+        for t in cands:
+            if len(got) >= want:
+                break
+            if t not in picked:
+                picked.append(t)
+                layers[t] = layer
+                got.append(t)
+        return got
+
+    systems = _FEATURED_BY_SECTION.get(
+        section_key, _FEATURED_BY_SECTION["mid"])
+    core = sorted(
+        (t for t in avail if counts.get(t, 0) < 2),
+        key=lambda t: (
+            systems.index(TECHNIQUE_SYSTEMS[t])
+            if TECHNIQUE_SYSTEMS[t] in systems else 9,
+            counts.get(t, 0), order[t]))
+    _take(core, 12, "core")
+    unused = sorted(
+        (t for t in avail if counts.get(t, 0) == 0),
+        key=lambda t: (
+            abs(_SYSTEM_ENERGY.get(
+                TECHNIQUE_SYSTEMS[t], 0.5)
+                - _finite(energy, 0.5)), order[t]))
+    _take(unused, 10, "unused")
+    rest = [t for t in avail if t not in picked]
+    if rest:
+        start = (int(index) * 8) % len(rest)
+        _take(rest[start:] + rest[:start], 8, "variety")
+    rest = [t for t in avail if t not in picked]
+    _random.Random(7919 * (int(index) + 1)
+                   + len(prev_choices or [])).shuffle(rest)
+    _take(rest, 5, "wildcard")
+    if len(picked) < 35:  # heavy neg profile: fill by usage
+        _take(sorted(avail, key=lambda t: (
+            counts.get(t, 0), order[t])),
+            35 - len(picked), "fill")
+    return picked[:35], layers
+
+
+def featured_catalog_text(prev_choices=None, banned=None,
+                          section_key="mid", index=0,
+                          energy=0.5):
+    """Featured 35 with descriptions+usage, rest ID-only."""
+    counts = technique_usage_counts(prev_choices)
+    featured, layers = featured_techniques(
+        prev_choices, banned, section_key, index, energy)
+    _FEATURED_LAST[int(index)] = list(featured)
+    banned = set(banned or ())
+    lines = [
+        "# 技術カタログ（全164件選択可。説明付きfeatured"
+        "35件を優先検討、残りはIDのみだが選んでよい。"
+        "2-6個、kill_effect変換id最大2、衝突ペア禁止、"
+        "cam_hold_still=何もしないも正当）",
+        "[featured] " + "; ".join(
+            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:10]}"
+            f"|{layers.get(t, '?')[:1]}"
+            f"{counts.get(t, 0)})" for t in featured),
+    ]
+    rest = [t for t in VALID_TECHNIQUES
+            if t not in featured and t not in banned]
+    groups = {}
+    for t in rest:
+        groups.setdefault(TECHNIQUE_SYSTEMS[t], []).append(t)
+    for sys_name in ("camera", "lens", "temporal", "color",
+                     "light", "spatial", "transition",
+                     "audio", "masking", "character_follow",
+                     "skill_emphasis"):
+        if groups.get(sys_name):
+            lines.append(f"[{sys_name}] "
+                         + ",".join(groups[sys_name]))
+    lines.append(
+        "[衝突ペア禁止] " + ", ".join(
+            f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS))
+    print(
+        f"  [CATALOG_SELECT] shot={int(index) + 1} "
+        f"section={section_key} featured={len(featured)} "
+        f"core={[t for t in featured if layers.get(t) == 'core'][:4]}"
+        f"... rest_id_only={len(rest)}")
+    return "\n".join(lines)
+
+
+def catalog_diversity_metrics(rows):
+    """fix138 targets: unique>=20, outside_featured>=1."""
+    used = []
+    outside = 0
+    for i, row in enumerate(rows or []):
+        feat = set(_FEATURED_LAST.get(i) or [])
+        for t in _row_techniques(row):
+            used.append(t)
+            if feat and t not in feat:
+                outside += 1
+    return {"unique_techniques": len(set(used)),
+            "outside_featured": outside,
+            "target_unique": 20,
+            "target_outside_featured": 1}
+
+
 def _full_technique_catalog():
     return _compact_technique_catalog() + "\n" + "\n".join([
         "[kill_effect] flash,ca_pulse,bloom_burst,zoom_punch,"
@@ -2102,7 +2293,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix137-kill-preselect-v1"
+DIVERSITY_SELECTION_POLICY = "fix138-featured-catalog-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -2875,6 +3066,86 @@ def normalize_finale_style(value):
     if value not in VALID_FINALE_STYLES:
         return None, False, [f"finale_style:{value}"]
     return value, False, []
+
+
+def group_feasibility_problems(result, kills):
+    """fix138: a shot_group executes as ONE continuous
+    filmed shot, so its kills must be one fight in source
+    time: kill times strictly increasing in kill_order and
+    span <=25s.  montage_27 grouped kills minutes apart;
+    every group fell back to cutless joins and the plan
+    metrics (5 shots/15s) never matched the output
+    (9 shots/5.56s).  Named problems -> correction retry;
+    the AI regroups (grouping stays its judgment)."""
+    result = result if isinstance(result, dict) else {}
+    order = result.get("kill_order") or []
+    n = len(order)
+    groups, gprob, _gd = normalize_shot_groups(
+        result.get("shot_groups"), n, kill_order=order)
+    if gprob:
+        return []
+    times = [_finite((k or {}).get("time"), None)
+             if isinstance(k, dict) else None
+             for k in (kills or [])]
+    problems = []
+    for gi, g in enumerate(groups):
+        pos = g["kill_positions"]
+        if len(pos) < 2:
+            continue
+        kt = [times[order[p]] for p in pos
+              if p < n and isinstance(order[p], int)
+              and 0 <= order[p] < len(times)]
+        if len(kt) != len(pos) or any(
+                t is None for t in kt):
+            continue
+        if any(kt[j + 1] <= kt[j]
+               for j in range(len(kt) - 1)):
+            problems.append(
+                f"shot_groups_infeasible[{gi}]:"
+                f"kill_times_not_increasing{kt}")
+        elif kt[-1] - kt[0] > 25.0:
+            problems.append(
+                f"shot_groups_infeasible[{gi}]:"
+                f"source_span{kt[-1] - kt[0]:.0f}s>25s"
+                "（別戦闘は束ねず単独shotに）")
+    return problems
+
+
+def split_infeasible_groups(result, kills):
+    """Completion-first reconcile: after correction retries,
+    split only the infeasible groups into singletons so
+    plan metrics equal execution.  Returns (result,
+    actions); feasible AI groups are untouched."""
+    import copy as _copy
+    result = _copy.deepcopy(result)
+    order = result.get("kill_order") or []
+    groups, gprob, _gd = normalize_shot_groups(
+        result.get("shot_groups"), len(order),
+        kill_order=order)
+    if gprob:
+        return result, []
+    bad = set()
+    for prob in group_feasibility_problems(result, kills):
+        try:
+            bad.add(int(prob.split("[")[1].split("]")[0]))
+        except (IndexError, ValueError):
+            pass
+    if not bad:
+        return result, []
+    new_groups, actions = [], []
+    for gi, g in enumerate(groups):
+        if gi in bad and len(g["kill_positions"]) > 1:
+            actions.append(
+                f"split_group{gi}{g['kill_positions']}")
+            for p in g["kill_positions"]:
+                new_groups.append({
+                    "kill_positions": [p],
+                    "emphasis_positions": [p],
+                    "reason": "fix138 infeasible split"})
+        else:
+            new_groups.append(g)
+    result["shot_groups"] = new_groups
+    return result, actions
 
 
 def composition_problems(result, n_shots=None):
@@ -6671,6 +6942,7 @@ def build_global_prompt(analysis, kills, cfg):
         "1グループ1〜4キル、emphasis_positionsも同じ"
         "位置の数字で指定。kill_orderの並び通りにキル候補"
         "番号で書いても同じ意味として受理する）。"
+        "束ねるのは同じ戦闘の連続キルだけ: kill_order順でソース時刻が増え、最初と最後のキル間隔25秒以内のものだけ1グループにできる。数分離れた別戦闘のキルを束ねると連続撮影できず訂正再質問になる。離れたキルは単独shotにすること。"
         "1キル1shotも選べるが、"
         "ショット尺は中央値20秒・通常12-30秒が目安"
         "（9-13キルなら4-6shot、最小6秒・上限45秒）。"
@@ -6929,8 +7201,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         f"emph={c.get('skillshot_emphasis')},"
         f"fast={c.get('speed_ramp_fast')},"
         f"slow={c.get('speed_ramp_slow')}"
-        for j, c in enumerate((prev_choices or [])[-4:],
-                              start=max(0, len(prev_choices or []) - 4)))
+        for j, c in enumerate((prev_choices or [])[-2:],
+                              start=max(0, len(prev_choices or []) - 2)))
     ctx = shot_music_context(analysis, global_plan, index, n)
     _combos = {}
     for c in prev_choices or []:
@@ -7027,7 +7299,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         "抑制はneg（最大4個、techniques上限6とは別枠）で"
         "追加宣言できる。有効宣言=和集合、矛盾は名前付き訂正",
         NEG_CATALOG_TEXT,
-        NEG_FEW_SHOT,
+        neg_few_shot(index),
         (f"- 宣言済みneg_profileに矛盾するtechnique idは"
          f"カタログから除外済み（{len(_banned)}件）。"
          "カタログに無いidは選ばないこと。"
@@ -7037,9 +7309,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
          + ("kill_effectにflash/bloom_burst/"
             "monochrome_flashは選ばない。" if _no_flash
             and not _no_fx else "")),
-        _compact_technique_catalog(prev_choices,
-                                   banned=_banned,
-                                   short=True),
+        featured_catalog_text(
+            prev_choices, banned=_banned,
+            section_key=ctx['section_key'], index=index,
+            energy=ctx.get('energy_at') or 0.5),
         "- 多様性: 有効kill_effect（techniques変換idで実際に"
         "描画される分）とskillshot_colorは前ショットと"
         "同じものを続けない。全体で有効kill_effect3種以上・"
@@ -7114,10 +7387,12 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         '  "skillshot_timing": "pre_kill|kill|post_kill",',
         '  "saturation": 1.08,',
         '  "contrast": 1.08,',
-        '  "bloom_opacity": 0.16,',
+        f'  "bloom_opacity": '
+        f'{0 if (_no_flash or _no_fx) else 0.16},',
         f'  "shake": {0 if _no_shake else 0.8},',
         '  "shake_intensity": "weak|medium|strong",',
-        '  "flash_brightness": 0.15,',
+        f'  "flash_brightness": '
+        f'{0 if (_no_flash or _no_fx) else 0.15},',
         '  "cinema_bar_fraction": 0.06,',
         '  "viewpoint_sequence": ["wide_establish", "push_in"],',
         ('  "kill_effect": "none",' if _no_fx else
@@ -7138,7 +7413,15 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None):
         ' "<color/audio系id>"],',
         '  "neg": ["<neg_* id、最大4個。無ければ空リスト>"],',
         '  "camera_kill_moment": {"primary_technique":'
-        ' "<キル時カメラ18種かシェイク5種>",'
+        ' "cam_hold_still|cam_push_in_fast|cam_push_in_slow|'
+        'cam_push_in_after_kill|cam_orbit_reverse|'
+        'cam_orbit_accel|cam_hold_angle|cam_crane_up|'
+        'cam_crane_down|cam_tilt_up|cam_tilt_down|'
+        'cam_pull_back_fast|cam_pull_back_slow|'
+        'cam_fov_narrow|cam_fov_wide|cam_follow_lead|'
+        'cam_follow_lag|cam_subject_size|shake_translate_x|'
+        'shake_translate_y|shake_rotate_snap|shake_sway|'
+        'shake_bass_pulse",'
         ' "secondary_technique": null,'
         ' "intensity": "weak|medium|strong",'
         ' "timing": "before|at|after"},',
@@ -7429,6 +7712,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         result = None
         problems = []
         _neg_gate_retries = 0
+        _best_global = None  # (n_problems, result)
         for attempt in range(5):
             ask_prompt = prompt
             if attempt:
@@ -7481,6 +7765,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     f"kill_orderに不足 {missing_kills} "
                     f"({len(order)}/{n}件しかない)")
             problems += missing_master_fields(result, n)
+            problems += group_feasibility_problems(
+                result, kills)
             _neg_gate_retries += sum(
                 1 for p in problems
                 if "neg_" in p or p == "neg_profile")
@@ -7511,11 +7797,73 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 problems.append("music_start/music_duration不正")
             elif _music_mismatch(plan_probe):
                 problems.append(_music_mismatch(plan_probe))
+            if isinstance(result, dict) and (
+                    _best_global is None
+                    or len(problems) < _best_global[0]):
+                import copy as _copy
+                _best_global = (len(problems),
+                                _copy.deepcopy(result),
+                                list(problems))
             if not problems:
                 break
             progress("  [AI-MASTER] global plan rejected: "
                      + "; ".join(problems[:6])
                      + (", correction retry" if attempt < 4 else ""))
+        if problems and _best_global is not None and all(
+                p.startswith("shot_groups")
+                or "neg_no_rapid_cut" in p
+                for p in _best_global[2]):
+            # fix138 completion-first (fix136 principle):
+            # grouping is subordinate structure; when every
+            # retry trades one grouping notation problem for
+            # another, keep the least-problem AI plan and
+            # execute feasible groups only (infeasible or
+            # broken grouping -> singletons, logged).  The
+            # creative core (kill_order/edit/neg) is the
+            # AI's; no plan is fabricated.
+            result = _best_global[1]
+            _order = []
+            for idx in result.get("kill_order") or []:
+                if isinstance(idx, (int, float)) \
+                        and not isinstance(idx, bool) \
+                        and 0 <= int(idx) < n \
+                        and int(idx) not in _order:
+                    _order.append(int(idx))
+            result["kill_order"] = _order
+            order = _order
+            _split, _actions = split_infeasible_groups(
+                result, kills)
+            if _actions:
+                result = _split
+            else:
+                _g, _gp, _gd = normalize_shot_groups(
+                    result.get("shot_groups"), n,
+                    kill_order=_order)
+                if _gp:
+                    result["shot_groups"] = [
+                        {"kill_positions": [i],
+                         "emphasis_positions": [i],
+                         "reason": "fix138 grouping "
+                                   "reconcile"}
+                        for i in range(n)]
+                    _actions = ["broken_grouping->singletons"]
+            progress(
+                "  [GROUP-RECONCILE] least-problem global "
+                f"candidate kept problems={_best_global[2]} "
+                f"actions={_actions}")
+            problems = []
+        if problems and all(
+                p.startswith("shot_groups_infeasible")
+                for p in problems):
+            # fix138 completion-first: split only the
+            # infeasible groups; the rest of the AI plan
+            # stands and metrics then match execution.
+            result, _split_actions = \
+                split_infeasible_groups(result, kills)
+            progress(
+                "  [GROUP-RECONCILE] infeasible groups "
+                f"split to singletons: {_split_actions}")
+            problems = []
         if problems:
             progress(
                 f"  [NEG] gate_retry_count={_neg_gate_retries} "
@@ -8026,6 +8374,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # AI choices itself).
             progress("  [AI-MASTER] WARN diversity shortfall: "
                      + ", ".join(_div))
+        progress(
+            f"  [CATALOG_DIVERSITY] "
+            f"{catalog_diversity_metrics(shots)}")
         progress(f"  [NEG] metrics={neg_metrics(result)} "
                  f"gate_retry_count={_neg_gate_retries} "
                  "gate_raise_count=0")

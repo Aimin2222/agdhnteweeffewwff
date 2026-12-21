@@ -483,7 +483,7 @@ DEFAULT_CONFIG = {
     # fix96: 30秒では VLM のコールドロード+推論に足りず
     # 実機で毎回 timeout していた (暖機時実測21秒)。初回だけ長く
     # 待ち、timeout 時は従来どおり即中止して完成扱いにする。
-    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 120),
+    "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 60),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 1,  # fix102c: 3 refs -> VLM empty
 }
@@ -1421,7 +1421,30 @@ def plan_shots(events, music, cfg, selected_kills=None,
     # fix130: execute the AI battle-unit grouping (merge or
     # cutless join with recorded reason).
     shots = _merge_grouped_shots(shots, music)
+    _durs = [round(_safe_float(sh.get("output_end"), 0.0)
+                   - _safe_float(sh.get("output_start"), 0.0), 3)
+             for sh in shots]
+    _sorted = sorted(_durs)
+    _exec_metrics = {
+        "shot_count": len(shots),
+        "shot_durations_s": _durs,
+        "shot_length_median_s": (
+            _sorted[len(_sorted) // 2] if _sorted else None),
+        "avg_cut_interval_s": (
+            round(sum(_durs) / len(_durs), 2)
+            if _durs else None),
+        "merged_groups": sum(
+            1 for sh in shots
+            if sh.get("group_merge") == "merged"),
+        "cutless_groups": len({
+            tuple(sh.get("group_kill_positions") or [])
+            for sh in shots
+            if str(sh.get("group_merge") or "")
+            .startswith("cutless")}),
+    }
+    _safe_print(f"  [EXECUTION] metrics={_exec_metrics}")
     return {"shots": shots,
+            "execution_metrics": _exec_metrics,
             "music": {"start": _safe_float(music.get("start"), 0.0),
                       "end": _safe_float(
                           music.get("end"),
@@ -4401,7 +4424,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # per-shot path too (was xfade normalisation only, which
     # same-size clips skip).  GPU: NVDEC frames stay on GPU
     # through scale_cuda, one hwdownload, then CPU filters.
-    _scale_gpu = _bench_block_choice()["scale"] == "gpu" \
+    _force_cpu = bool(cfg.get("_force_cpu_render"))
+    _scale_gpu = not _force_cpu \
+        and _bench_block_choice()["scale"] == "gpu" \
         and _gpu_state()["nvenc"]
     filters = []
     if _scale_gpu:
@@ -4433,7 +4458,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     lut = _select_lut(shot, cfg) if shot.get("ai_lut") else None
     # fix129: GPU libplacebo LUT only when the measured bench
     # picked it; CPU lut3d remains the coexisting fallback.
-    _lut_gpu = bool(lut) and _gpu_state()["nvenc"] \
+    _lut_gpu = bool(lut) and not _force_cpu \
+        and _gpu_state()["nvenc"] \
         and _lut_bench_choice()["lut"] == "gpu"
     _lut_seg_gpu = _lut_filter_segment(lut, True) if lut else None
     _lut_seg_cpu = _lut_filter_segment(lut, False) if lut else None
@@ -4700,7 +4726,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         vf = ",".join(filters)
     cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
            *(_vulkan_device_args() if _lut_gpu else []),
-           *_hwaccel_args(cuda_output=_scale_gpu),
+           *([] if _force_cpu else
+             _hwaccel_args(cuda_output=_scale_gpu)),
            "-accurate_seek",
            "-ss", f"{ss:.3f}", "-t", f"{dur:.3f}",
            "-i", str(source_video)]
@@ -4745,7 +4772,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # duration instead of silently shortening the shot.
     vf = (vf + f",tpad=stop_mode=clone:stop=-1,"
           f"trim=0:{total_dur:.3f},setpts=PTS-STARTPTS")
-    cmd += ["-vf", vf] + audio_args + _enc_args() + [
+    cmd += ["-vf", vf] + audio_args + _enc_args(cfg=cfg) + [
         str(out_path)]
     try:
         _run(cmd)
@@ -4764,7 +4791,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
 
 
 def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
-                                   has_audio, target_dur=None):
+                                   has_audio, target_dur=None,
+                                   cfg=None):
     fps = int(_clamp(fps, 1, 240, FPS))
     raw_segs = ramp.get("segments") if isinstance(ramp, dict) \
         else None
@@ -4873,14 +4901,14 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                 cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]", "-map", "[aout]",
-                       *_enc_args(),
+                       *_enc_args(cfg=cfg),
                        "-c:a", "aac", "-b:a", "192k",
                        str(dest)]
             else:
                 cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
                        "-i", str(in_path), *fc_args,
                        "-map", "[vout]",
-                       *_enc_args(), "-an",
+                       *_enc_args(cfg=cfg), "-an",
                        str(dest)]
             _run(cmd)
         if tmp_dest:
@@ -5177,6 +5205,45 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             _run(cmd)
 
 
+def _black_segments(path):
+    """fix138: ffmpeg blackdetect segments [(start,end)].
+    The critic scored montage_27 black shots readability=5;
+    black is detected programmatically before the critic."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i",
+             str(path), "-vf",
+             "blackdetect=d=0.5:pix_th=0.10", "-an",
+             "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+    except Exception:
+        return []
+    segs = []
+    for m in re.finditer(
+            r"black_start:([0-9.]+) black_end:([0-9.]+)",
+            proc.stderr or ""):
+        segs.append((float(m.group(1)), float(m.group(2))))
+    return segs
+
+
+def _black_shot_ids(path, shots):
+    """Shot ids whose output window is >50% black."""
+    segs = _black_segments(path)
+    bad = []
+    for sh in shots or []:
+        if not isinstance(sh, dict):
+            continue
+        a = _safe_float(sh.get("output_start"), 0.0)
+        b = _safe_float(sh.get("output_end"), 0.0)
+        if b - a < 0.5:
+            continue
+        black = sum(max(0.0, min(b, e) - max(a, st))
+                    for st, e in segs)
+        if black > 0.5 * (b - a):
+            bad.append(sh.get("shot_id") or "?")
+    return bad
+
+
 def _generate_placeholder_shot(shot, cfg, out_path):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(shot, dict):
@@ -5203,31 +5270,54 @@ def _generate_placeholder_shot(shot, cfg, out_path):
 def _render_one_shot_worker(shot, idx, source_video, cfg,
                             tmp_dir, fps, source_duration,
                             has_audio):
-    try:
-        if not isinstance(shot, dict):
-            shot = {}
-        tmp_dir = Path(tmp_dir)
-        if shot.get("skip_render"):
-            return (idx, None, 0.0, has_audio,
-                    f"skipped: {shot.get('skip_reason', 'unknown')}")
-        base = tmp_dir / f"base-{idx:03d}.mp4"
-        ramped = tmp_dir / f"shot-{idx:03d}.mp4"
-        _render_shot_base(shot, source_video, cfg, base, fps,
-                          source_duration, has_audio)
-        target_dur = (_safe_float(shot.get("output_end"), 0.0)
-                      - _safe_float(shot.get("output_start"), 0.0))
-        _apply_speed_ramp_per_segment(
-            base, ramped, shot.get("speed_ramp") or {}, fps,
-            has_audio, target_dur=target_dur)
-        info = _probe_video_info(ramped)
-        dur_s = ((info.get("video_duration") or info["duration"])
-                 if info else 0.0)  # fix115
-        return idx, ramped, max(0.3, dur_s), has_audio, None
-    except Exception as exc:
-        import traceback
+    """fix138: a failed shot retries on a CPU-safe chain
+    (no NVDEC/NVENC/Vulkan libplacebo -- the montage_27
+    access-violation combo under parallel GPU workers).
+    Black placeholder fill is abolished: the caller
+    excludes a still-failing shot and recomposes."""
+    if not isinstance(shot, dict):
+        shot = {}
+    tmp_dir = Path(tmp_dir)
+    if shot.get("skip_render"):
         return (idx, None, 0.0, has_audio,
-                f"{type(exc).__name__}: {exc}\n"
-                f"{traceback.format_exc()[-400:]}")
+                f"skipped: {shot.get('skip_reason', 'unknown')}")
+    last_err = None
+    for attempt, cpu_safe in enumerate((False, True)):
+        try:
+            cfg_try = dict(cfg or {})
+            if cpu_safe:
+                cfg_try["_force_cpu_render"] = True
+            base = tmp_dir / f"base-{idx:03d}.mp4"
+            ramped = tmp_dir / f"shot-{idx:03d}.mp4"
+            _render_shot_base(shot, source_video, cfg_try,
+                              base, fps, source_duration,
+                              has_audio)
+            target_dur = (
+                _safe_float(shot.get("output_end"), 0.0)
+                - _safe_float(shot.get("output_start"), 0.0))
+            _apply_speed_ramp_per_segment(
+                base, ramped, shot.get("speed_ramp") or {},
+                fps, has_audio, target_dur=target_dur,
+                cfg=cfg_try)
+            info = _probe_video_info(ramped)
+            dur_s = ((info.get("video_duration")
+                      or info["duration"]) if info else 0.0)
+            if cpu_safe:
+                _safe_print(
+                    f"  [RENDER-RETRY] shot {idx + 1} "
+                    "recovered on CPU-safe chain")
+            return idx, ramped, max(0.3, dur_s), has_audio, None
+        except Exception as exc:
+            last_err = exc
+            _safe_print(
+                f"  [RENDER-RETRY] shot {idx + 1} attempt "
+                f"{attempt + 1} "
+                f"({'cpu-safe' if cpu_safe else 'gpu'}) "
+                f"failed: {str(exc)[:160]}")
+    import traceback
+    return (idx, None, 0.0, has_audio,
+            f"{type(last_err).__name__}: {last_err}\n"
+            f"{traceback.format_exc()[-400:]}")
 
 
 def _mix_bgm_with_game_audio(video_with_game, audio_file,
@@ -5679,6 +5769,9 @@ def _enc_args(final=False, cfg=None):
     or above the old crf14/medium; intermediate CQ12/p4.
     fix122: intermediate encode follows the measured bench
     winner; final stays NVENC for quality when available."""
+    if cfg and cfg.get("_force_cpu_render"):
+        return ["-c:v", "libx264", "-crf", "12",
+                "-preset", "fast"]
     if _gpu_state()["nvenc"]:
         if final:
             return ["-c:v", "h264_nvenc", "-rc", "vbr",
@@ -6489,34 +6582,30 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         progress(
                             f"  shot {idx + 1} FAILED: "
                             f"{(err_lines[0] if err_lines else '')[:160]}")
-                        placeholder = (
-                            _round_dir / f"shot-{idx:03d}-"
-                                   f"placeholder.mp4")
-                        try:
-                            _generate_placeholder_shot(
-                                shots[idx], cfg, placeholder)
-                            ph_dur = max(
-                                0.3,
-                                _safe_float(
-                                    shots[idx].get("output_end"),
-                                    0.0)
-                                - _safe_float(
-                                    shots[idx].get(
-                                        "output_start"), 0.0))
-                            rendered_by_idx[idx] = (
-                                placeholder, ph_dur)
-                            progress(
-                                f"  shot {idx + 1}: "
-                                f"placeholder ({ph_dur:.2f}s)")
-                        except Exception as pe:
-                            progress(
-                                f"  shot {idx + 1}: "
-                                f"placeholder FAILED: {pe}")
+                        # fix138: no black placeholder; the
+                        # shot is excluded below and the
+                        # montage recomposed without it.
                     else:
                         rendered_by_idx[idx] = (path, dur_s)
                         progress(
                             f"  shot {idx + 1}/{len(shots)} "
                             f"({dur_s:.2f}s)")
+            if len(rendered_by_idx) < len(shots):
+                _excluded = [
+                    shots[i].get("shot_id")
+                    for i in range(len(shots))
+                    if i not in rendered_by_idx]
+                progress(
+                    "  [RENDER-EXCLUDE] failed shots "
+                    f"excluded, recomposing: {_excluded}")
+                shots = [shots[i] for i in range(len(shots))
+                         if i in rendered_by_idx]
+                shot_plan["shots"] = shots
+                rendered_by_idx = {
+                    new_i: rendered_by_idx[old_i]
+                    for new_i, old_i in enumerate(
+                        sorted(rendered_by_idx))}
+                _prev_rendered = {}
             rendered = [
                 rendered_by_idx[i] for i in range(len(shots))
                 if i in rendered_by_idx]
@@ -6636,8 +6725,20 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"total={time.monotonic() - _t_round:.1f}s "
                 f"final_dur="
                 f"{(_final_info or {}).get('duration')}s")
-            if round_idx >= max_rounds and os.environ.get(
-                    "MONTAGE_RAW_FLICKER") == "1":
+            if round_idx >= max_rounds:
+                # fix138: final round is the output.  The old
+                # loop ran the critic again here, reselected
+                # 7 shots, then ended without re-rendering
+                # (montage_27) -- wasted inference and the
+                # reselect never reached the video.
+                _black = _black_shot_ids(final_path, shots)
+                if _black:
+                    raise RuntimeError(
+                        "黒画面のショットを検出したため完成扱い"
+                        f"にせず中止しました: {_black}")
+                if os.environ.get(
+                        "MONTAGE_RAW_FLICKER") != "1":
+                    break
                 _t_diag = time.monotonic()
                 _fl = measure_flicker(final_path)
                 _render_timings["flicker_diag"] = round(
@@ -6659,6 +6760,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                          "(target luma_jump_p95<=0.05)")
                 shot_plan["flicker"] = _fl
                 break
+            _black = _black_shot_ids(round_out, shots)
+            if _black:
+                raise RuntimeError(
+                    "黒画面のショットを検出したためcriticに"
+                    f"渡さず中止しました: {_black}")
             progress("  [CRITIC] evaluating rendered video...")
             _t_critic = time.monotonic()
             try:

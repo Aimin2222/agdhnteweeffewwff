@@ -21,7 +21,7 @@ VLM_URL = os.environ.get(
 VLM_MAX_SIDE = 448
 # fix96: 30秒ではコールドロード+推論に足りず実機で毎回 timeout。
 # 初回を120秒まで待ち、timeout 時は即中止して完成扱い (fix91)。
-VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "120"))
+VLM_TIMEOUT = int(os.environ.get("MONTAGE_VLM_TIMEOUT", "60"))
 
 BOOST_BLOOM = 0.08
 BOOST_CONTRAST = 0.12
