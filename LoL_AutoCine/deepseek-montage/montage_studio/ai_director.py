@@ -722,13 +722,50 @@ def neg_metrics(result):
 # by section; the full catalog stays available below.
 JANETTO_TIER1 = """\
 # janetto型モンタージュの原則（目標動画の技術書）
-1. 1戦闘ワンカット。カットは13-40秒に1回
+1. 1戦闘ワンカット。ショット尺は中央値20秒・通常12-30秒（最小6秒・上限45秒目安）。9-13キルなら4-6shotに束ねる
 2. カメラはワイド追走（占有5-12%）が基本。寄りは山場だけ
 3. 山場: 寄り（+20-35%/s、1-2.5s）＋俯角低下（56→20°）＋空が映る構図なら白い空＋スキルVFX発光
 4. キル瞬間の追加FXは原則不要。使わない場合はneg_*で明示する
-5. クリップ毎に支配色が変わる（赤→青→紫→ティール→橙）
+5. 支配色は赤/暖色主体+青の対比（janetto実測 赤44/青33/緑22%）。緑・teal/cyan固定にせず、クリップ毎に転ぶ
 6. フィナーレは余韻型。寄り直さず低彩度で終わる
-7. 「何もしない」も正当な選択（neg_*とcam_hold_still）"""
+7. 「何もしない」も正当な選択（neg_*とcam_hold_still）
+8. キルはショットの約75%位置（前:後=3:1）。リードインを長く、余韻は短く
+9. 構成比の目安 opening18/normal30/skillshot30/finale22%（学習フレーム抽出比のソフト目安。強制ではない）"""
+
+# fix133 unit-shot statistics (1,706 unit shots measured
+# 2026-12-21: janetto 606 / lolnam 1,064 / shorts 36).
+# Plan-layer techniques: guidance + soft scoring + metrics
+# only.  These are NOT techniques-field ids and never
+# hard-stop generation; completion-first keeps the
+# least-violating AI plan (same rule as diversity).
+# Category ratios are training-frame sampling ratios, so
+# they are soft guidance, not ground truth.  Peak position
+# assumes the emphasis (else last) kill of a group is the
+# shot peak.
+PLAN_TECHNIQUES = {
+    "plan_shot_length_target":
+        "ショット尺 中央値20秒・通常12-30秒・最小6秒・上限45秒目安",
+    "plan_peak_position_75":
+        "キルをショットの約75%位置に置く（前:後=3:1）",
+    "plan_color_palette_style":
+        "赤/暖色主体+青の対比。緑は22-35%以下、teal/cyan固定不適",
+    "plan_category_mix":
+        "opening18/normal30/skillshot30/finale22%のソフト目安",
+    "plan_internal_cut_budget":
+        "ショット内カットは原則なし（janetto平均0.15回/shot）",
+    "plan_min_shot_seconds":
+        "6秒未満のショットを作らない（janetto実測0.8%）",
+}
+UNIT_SHOT_GUIDANCE = (
+    "# plan層技法（単位ショット統計1,706件。ソフト目安で、"
+    "外れても停止しない。techniques欄には書かない）\n"
+    + "\n".join(f"- {k}: {v}"
+                for k, v in PLAN_TECHNIQUES.items())
+    + "\njanetto実測: 尺中央値20.2秒(p25-75=12.2-29.7)、"
+      "lolnam中央値27.2秒、ピーク位置中央値0.75、"
+      "支配色janetto赤44/青33/緑22%・lolnam緑59/赤34/青7%。"
+      "shot_groups/edit_plan/dominant_color_plan/"
+      "kill_order_rolesでこの配分に寄せる判断はあなたがする")
 
 NEG_CATALOG_TEXT = (
     "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
@@ -1112,7 +1149,7 @@ TECHNIQUE_DESCRIPTIONS = {
     "tr_dissolve": "ディゾルブで時間を溶かす繋ぎ",
     "tr_pixelize": "ピクセル遷移で崩して繋ぐ",
     "tr_hblur": "水平ブラー遷移で柔らかく繋ぐ",
-    "tr_cut": "ハードカット・13-40秒に1回だけ鋭く切る転換",
+    "tr_cut": "ハードカット・中央値20秒/通常12-30秒のショット間隔で鋭く切る転換",
     "aud_impact_duck": "キルでBGMを下げ衝撃を通す",
     "aud_beat_pulse": "ビートで音圧が脈打つドロップ",
     "aud_fade_out_finale": "長い音フェードで締める終盤",
@@ -1531,7 +1568,7 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix132-global-format-v1"
+DIVERSITY_SELECTION_POLICY = "fix133-unit-shot-stats-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -2269,7 +2306,158 @@ def composition_problems(result, n_shots=None):
                 problems.append(
                     f"cut_interval_avg<10s({avg:.1f}s,"
                     f"{len(groups)}shots/{n}kills)")
+    # fix133 soft statistical targets (never hard-stop)
+    problems += unit_shot_soft_problems(result)
     return problems
+
+
+
+def _percentile(values, q):
+    """Linear-interpolation percentile (q in 0..1)."""
+    vals = sorted(values)
+    if not vals:
+        return None
+    if len(vals) == 1:
+        return vals[0]
+    pos = q * (len(vals) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(vals) - 1)
+    return vals[lo] + (vals[hi] - vals[lo]) * (pos - lo)
+
+
+# fix133 colour buckets over VALID_DOMINANT_COLORS.
+# janetto measured red44/blue33/green22; our vocabulary has
+# no plain blue/green, so cyan counts as blue and teal as
+# green (documented mapping, metrics only).
+_COLOUR_BUCKETS = {
+    "warm_red": ("red", "orange", "gold"),
+    "blue": ("cyan", "violet"),
+    "green_teal": ("teal",),
+    "neutral": ("white", "mono"),
+}
+_CATEGORY_BY_ROLE = {
+    "intro": "opening", "build": "normal", "drop": "normal",
+    "climax": "skillshot", "outro": "finale",
+}
+UNIT_SHOT_TARGETS = {
+    "shot_length_median_s": 20.0,
+    "shot_length_typical_s": (12.0, 30.0),
+    "shot_length_min_s": 6.0,
+    "shot_length_max_s": 45.0,
+    "peak_position": 0.75,
+    "peak_position_range": (0.65, 0.85),
+    "green_teal_max_ratio": 0.35,
+    "category_mix": {"opening": 0.18, "normal": 0.30,
+                     "skillshot": 0.30, "finale": 0.22},
+}
+
+
+def _group_durations(result, groups):
+    edit = [e for e in (result.get("edit_plan") or [])
+            if isinstance(e, dict)]
+    durs = [_finite(e.get("shot_duration_seconds"), 0.0)
+            for e in edit]
+    return edit, durs, [
+        sum(durs[pos] for pos in g["kill_positions"]
+            if pos < len(durs)) for g in groups]
+
+
+def _kill_time_in_shot_ratios(result, groups):
+    """Peak-kill offset / group duration per shot.
+
+    Assumption (fix133): the peak kill is the last
+    emphasis_positions entry, else the group's last kill;
+    its moment is the durations before it inside the group
+    plus its own pre_kill_seconds.  janetto/lolnam unit
+    shots both measured peak position median 0.75."""
+    edit, durs, group_durs = _group_durations(result, groups)
+    ratios = []
+    for g, total in zip(groups, group_durs):
+        positions = g["kill_positions"]
+        if not positions or total <= 0:
+            continue
+        emph = [x for x in (g.get("emphasis_positions")
+                            or []) if x in positions]
+        peak = emph[-1] if emph else positions[-1]
+        offset = sum(durs[pos] for pos in positions
+                     if pos < peak and pos < len(durs))
+        if peak < len(edit):
+            offset += _finite(
+                edit[peak].get("pre_kill_seconds"), 0.0)
+        ratios.append(round(min(max(offset / total, 0.0),
+                                1.0), 3))
+    return ratios
+
+
+def unit_shot_soft_problems(result):
+    """fix133 statistical targets as soft problems.
+
+    Scoring/logging only: callers must not hard-stop or
+    correction-retry on these (completion-first).  Small
+    plans (<4 kills) are exempt from ratio terms."""
+    result = result if isinstance(result, dict) else {}
+    m = composition_metrics(result)
+    problems = []
+    n = m["kill_count"]
+    med = m["shot_length_median_s"]
+    if med is not None and n >= 4:
+        lo, hi = UNIT_SHOT_TARGETS["shot_length_typical_s"]
+        if not lo <= med <= hi:
+            problems.append(
+                f"plan_shot_length_target:median{med}s"
+                f" outside{lo:.0f}-{hi:.0f}s")
+    if (m["shot_length_min_s"] is not None
+            and m["shot_length_min_s"]
+            < UNIT_SHOT_TARGETS["shot_length_min_s"]):
+        problems.append(
+            f"plan_min_shot_seconds:"
+            f"{m['shot_length_min_s']}s<6s")
+    if (m["shot_length_max_s"] is not None
+            and m["shot_length_max_s"]
+            > UNIT_SHOT_TARGETS["shot_length_max_s"]):
+        problems.append(
+            f"plan_shot_length_target:max"
+            f"{m['shot_length_max_s']}s>45s")
+    peak = m["kill_time_in_shot_median"]
+    if peak is not None and n >= 4:
+        lo, hi = UNIT_SHOT_TARGETS["peak_position_range"]
+        if not lo <= peak <= hi:
+            problems.append(
+                f"plan_peak_position_75:median{peak}"
+                f" outside{lo}-{hi}")
+    green = (m["dominant_colour_ratios"] or {}).get(
+        "green_teal")
+    if (green is not None and n >= 6
+            and green > UNIT_SHOT_TARGETS[
+                "green_teal_max_ratio"]):
+        problems.append(
+            f"plan_color_palette_style:green_teal{green}"
+            f">{UNIT_SHOT_TARGETS['green_teal_max_ratio']}")
+    if n >= 6 and m["internal_cuts_per_shot"] is not None \
+            and m["internal_cuts_per_shot"] > 2.0:
+        problems.append(
+            f"plan_internal_cut_budget:"
+            f"{m['internal_cuts_per_shot']}/shot")
+    return problems
+
+
+def unit_shot_soft_score(result):
+    """Weighted soft-violation score (lower is closer to
+    the measured unit-shot distribution).  Used for
+    logging/metrics and least-violating comparison only."""
+    weights = {
+        "plan_shot_length_target": 3,
+        "plan_min_shot_seconds": 3,
+        "plan_peak_position_75": 2,
+        "plan_color_palette_style": 2,
+        "plan_internal_cut_budget": 1,
+    }
+    problems = unit_shot_soft_problems(result)
+    return {
+        "score": sum(weights.get(x.split(":")[0], 1)
+                     for x in problems),
+        "problems": problems,
+    }
 
 
 def composition_metrics(result):
@@ -2287,6 +2475,29 @@ def composition_metrics(result):
     durs = [_finite((e or {}).get("shot_duration_seconds"),
                     0.0) for e in edit if isinstance(e, dict)]
     total = sum(durs)
+    _e, _d, group_durs = _group_durations(result, groups)
+    group_durs = [d for d in group_durs if d > 0]
+    ratios = _kill_time_in_shot_ratios(result, groups)
+    colour_ratios = None
+    if plan:
+        colour_ratios = {
+            bucket: round(
+                sum(1 for c in plan if c in colours)
+                / len(plan), 3)
+            for bucket, colours in _COLOUR_BUCKETS.items()}
+    roles = [r.get("role") for r in
+             _normalized_kill_order_reasons(
+                 result, result.get("kill_order") or [])]
+    category_ratios = None
+    cats = [_CATEGORY_BY_ROLE[r] for r in roles
+            if r in _CATEGORY_BY_ROLE]
+    if cats:
+        category_ratios = {
+            c: round(cats.count(c) / len(cats), 3)
+            for c in ("opening", "normal", "skillshot",
+                      "finale")}
+    def _r(v):
+        return round(v, 2) if v is not None else None
     return {
         "kill_count": n,
         "shot_count": len(groups),
@@ -2300,6 +2511,37 @@ def composition_metrics(result):
                                   if plan else None),
         "finale_style": style,
         "finale_style_derived": sderived,
+        # fix133 unit-shot statistics (soft targets)
+        "shot_length_median_s": _r(_percentile(
+            group_durs, 0.5)),
+        "shot_length_min_s": _r(min(group_durs)
+                                if group_durs else None),
+        "shot_length_max_s": _r(max(group_durs)
+                                if group_durs else None),
+        "shot_length_p25_s": _r(_percentile(
+            group_durs, 0.25)),
+        "shot_length_p75_s": _r(_percentile(
+            group_durs, 0.75)),
+        "kills_per_shot": (round(n / len(groups), 2)
+                           if groups and n else None),
+        "kill_time_in_shot_ratios": ratios,
+        "kill_time_in_shot_median": (
+            round(_percentile(ratios, 0.5), 3)
+            if ratios else None),
+        "peak_position_assumption":
+            "emphasis-or-last kill at pre_kill offset",
+        "dominant_colour_ratios": colour_ratios,
+        "category_ratios": category_ratios,
+        "category_mix_note":
+            "training-frame sampling ratio, soft only",
+        "internal_cuts_per_shot": (
+            round(max(0, n - len(groups)) / len(groups), 2)
+            if groups and n else None),
+        "unit_shot_targets": {
+            "shot_length_median_s": 20.0,
+            "shot_length_typical_s": [12.0, 30.0],
+            "peak_position": 0.75,
+        },
     }
 
 
@@ -5630,6 +5872,14 @@ def validate_master_plan(result, analysis, kills, cfg):
             "dominant_color_plan":
                 result.get("dominant_color_plan"),
             "finale_style": result.get("finale_style")}),
+        "unit_shot_soft": unit_shot_soft_score({
+            "kill_order": order,
+            "kill_order_reasons":
+                result.get("kill_order_reasons"),
+            "edit_plan": edit,
+            "shot_groups": result.get("shot_groups"),
+            "dominant_color_plan":
+                result.get("dominant_color_plan")}),
         "model": AI_MODEL,
     }
 
@@ -5765,13 +6015,15 @@ def build_global_prompt(analysis, kills, cfg):
         "1グループ=1shotに束ねる判断はあなたがする。"
         "1グループ1〜4キル、emphasis_positionsも同じ"
         "位置の数字で指定）。1キル1shotも選べるが、"
-        "カット間隔平均10秒以上が目安（9キルなら"
-        "3〜5shot）。kill_order/edit_planは従来通り全キル分"
+        "ショット尺は中央値20秒・通常12-30秒が目安"
+        "（9-13キルなら4-6shot、最小6秒・上限45秒）。"
+        "kill_order/edit_planは従来通り全キル分"
         "返し、groupingはその上の構成判断",
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
         "white|mono）を先に配分。同色3連続禁止、全体で3色"
         "以上。クリップ毎に支配色が転ぶ構成にすること",
+        UNIT_SHOT_GUIDANCE,
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
@@ -6518,6 +6770,19 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         progress(
             f"  [COMPOSITION] metrics={_cmetrics} "
             f"problems={_cproblems}")
+        progress(
+            f"  [UNIT-SHOT] soft_score="
+            f"{unit_shot_soft_score(global_result)} "
+            f"shot_length_median_s="
+            f"{_cmetrics.get('shot_length_median_s')} "
+            f"kill_time_in_shot_median="
+            f"{_cmetrics.get('kill_time_in_shot_median')} "
+            f"kills_per_shot="
+            f"{_cmetrics.get('kills_per_shot')} "
+            f"colour_ratios="
+            f"{_cmetrics.get('dominant_colour_ratios')} "
+            f"category_ratios="
+            f"{_cmetrics.get('category_ratios')}")
         # ---- Phase 2: per-shot detail ----
         shots = []
         prev_choices = []
@@ -7041,6 +7306,7 @@ def apply_master_shots(shot_plan, master):
             "composition_metrics"),
         "composition_problems": master.get(
             "composition_problems"),
+        "unit_shot_soft": master.get("unit_shot_soft"),
         # fix131 neg declaration + verification metrics
         "neg_profile": master.get("neg_profile"),
         "neg_metrics": master.get("neg_metrics"),
