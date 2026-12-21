@@ -5087,9 +5087,11 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
         raise
 
 
-def _xfade_chain(clips_and_durations, out_path, fade_duration,
-                 transition="fade", fade_in=0.5, fade_out=1.0,
-                 has_audio=False, transitions=None, grade=None):
+def _xfade_chain_impl(clips_and_durations, out_path,
+                      fade_duration, transition="fade",
+                      fade_in=0.5, fade_out=1.0,
+                      has_audio=False, transitions=None,
+                      grade=None, cpu_safe=False):
     # fix113: grade=(cfg, beat_times, fps) applies final
     # grading inside this encode (final crf/preset), removing
     # the separate grading pass.  None = intermediate crf12/fast.
@@ -5119,12 +5121,28 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
     if grade is not None:
         _gcfg, _gbeats, _gfps = grade
         _grade_cfg = _sanitize_cfg(_gcfg)
+        if cpu_safe:
+            _grade_cfg = dict(_grade_cfg)
+            _grade_cfg["_force_cpu_render"] = True
         _grade_parts, _grade_label, _gbp = _grade_filter_parts(
             _grade_cfg, _gbeats, _gfps, "[vf]")
         if not _grade_parts:
             _grade_label = "[vf]"
-    _enc = _enc_args(final=_grade_cfg is not None,
-                     cfg=_grade_cfg)
+    if cpu_safe:
+        # fix143: CPU-safe final encode (libx264, no NVENC).
+        # Final keeps cfg crf/preset quality; intermediate
+        # keeps the crf12/fast contract.
+        if _grade_cfg is not None:
+            _enc = ["-c:v", "libx264",
+                    "-crf", str(_grade_cfg.get("crf", 14)),
+                    "-preset",
+                    str(_grade_cfg.get("preset", "medium"))]
+        else:
+            _enc = ["-c:v", "libx264", "-crf", "12",
+                    "-preset", "fast"]
+    else:
+        _enc = _enc_args(final=_grade_cfg is not None,
+                         cfg=_grade_cfg)
     if len(clips_and_durations) == 1:
         path, dur = clips_and_durations[0]
         fo_st = max(0.5, dur - fade_out)
@@ -5187,7 +5205,8 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         and abs(int(_inf["width"]) / int(_inf["height"])
                 - _nw / _nh) < 0.01
         for _inf in _clip_infos)
-    _scale_gpu = (_gpu_state()["nvenc"] and not _same_size
+    _scale_gpu = (not cpu_safe and _gpu_state()["nvenc"]
+                  and not _same_size
                   and _bench_block_choice()["scale"] == "gpu")
     inputs = []
     for path, _ in clips_and_durations:
@@ -5197,7 +5216,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         if _scale_gpu:
             inputs += [*_hwaccel_args(),
                        "-hwaccel_output_format", "cuda"]
-        elif _gpu_state()["nvenc"]:
+        elif not cpu_safe and _gpu_state()["nvenc"]:
             inputs += _hwaccel_args()
         inputs += ["-i", str(path)]
     shortest = min(d for _, d in clips_and_durations)
@@ -5413,6 +5432,45 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             cmd += _enc + ["-pix_fmt", "yuv420p",
                            str(out_path)]
             _run(cmd)
+
+
+
+def _xfade_chain(clips_and_durations, out_path, fade_duration,
+                 transition="fade", fade_in=0.5, fade_out=1.0,
+                 has_audio=False, transitions=None, grade=None):
+    """fix143: final xfade/grade GPU crash (ffmpeg access
+    violation 3221225477 in h264_nvenc, montage_30 retry)
+    must not kill the whole generation.  Shot renders got a
+    CPU-safe retry in fix138; the final chain had none.
+    On any failure of the GPU chain, retry once fully
+    CPU-safe (libx264, CPU scale/lut, no NVDEC/NVENC/
+    scale_cuda) and log [FINAL-RENDER-RETRY]."""
+    try:
+        return _xfade_chain_impl(
+            clips_and_durations, out_path, fade_duration,
+            transition=transition, fade_in=fade_in,
+            fade_out=fade_out, has_audio=has_audio,
+            transitions=transitions, grade=grade,
+            cpu_safe=False)
+    except Exception as exc:
+        _safe_print(
+            "  [FINAL-RENDER-RETRY] final xfade/grade "
+            f"failed ({str(exc)[:200]}); retrying CPU-safe "
+            "(libx264, no NVDEC/NVENC)")
+        try:
+            Path(str(out_path)).unlink(missing_ok=True)
+        except OSError:
+            pass
+        result = _xfade_chain_impl(
+            clips_and_durations, out_path, fade_duration,
+            transition=transition, fade_in=fade_in,
+            fade_out=fade_out, has_audio=has_audio,
+            transitions=transitions, grade=grade,
+            cpu_safe=True)
+        _safe_print(
+            "  [FINAL-RENDER-RETRY] recovered on CPU-safe "
+            "chain")
+        return result
 
 
 def _black_segments(path):
@@ -6926,7 +6984,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     "_prerender_executor", None)
                 shot_plan.pop("_prerender_futures", None)
                 if _pexec is not None:
-                    _pexec.shutdown(wait=False)
+                    # fix143: wait for prerender GPU work to
+                    # finish; shutdown(wait=False) left NVENC
+                    # workers running into the final xfade
+                    # encode (access-violation combo).
+                    _pexec.shutdown(wait=True)
             if _reused:
                 progress(f"  [RENDER] critic再利用: "
                          f"{_reused}/{len(shots)} shots "
