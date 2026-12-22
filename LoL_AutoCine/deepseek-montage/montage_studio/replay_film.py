@@ -1376,7 +1376,24 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     victim_track = ctx["victim_track"]
     out = Path(out_path); out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists():
-        out.unlink()
+        # fix173: a locked cache file (montage_42 shot-002,
+        # WinError 32, previous run/LoL still holding it)
+        # must not kill the generation.  Retry briefly,
+        # then film to an alternate name.
+        for _try in range(5):
+            try:
+                out.unlink()
+                break
+            except PermissionError:
+                time.sleep(1.0)
+        else:
+            alt = out.with_name(
+                out.stem + f"_r{int(time.time())}"
+                + out.suffix)
+            progress(
+                f"  [FILM] cache file locked, filming to "
+                f"{alt.name} instead of {out.name}")
+            out = alt
     seq = build_sequence(shot, target, focus_track=focus_track,
                          killer_track=killer_track,
                          victim_track=victim_track,

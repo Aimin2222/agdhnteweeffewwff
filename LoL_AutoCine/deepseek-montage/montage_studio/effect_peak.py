@@ -689,7 +689,9 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
         import video_critic as vc  # type: ignore
     model = cfg.get("vlm_model") or vc.VLM_MODEL
     url = cfg.get("ollama_url") or vc.VLM_URL
-    timeout = int(cfg.get("effect_peak_timeout", 120))
+    # fix173: 120s timed out on cold VLM load during
+    # filming (montage_42 shot-001); 240s budget.
+    timeout = int(cfg.get("effect_peak_timeout", 240))
     prompt = build_prompt(shot_info, candidates)
     problems = None
     with tempfile.TemporaryDirectory(

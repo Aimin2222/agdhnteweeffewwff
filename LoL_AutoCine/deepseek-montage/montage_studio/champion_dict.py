@@ -123,6 +123,69 @@ SKIN_THEMES = (
 )
 
 
+
+# fix173: live client returns Japanese championName
+# (montage_42: アフェリオス), so alias JP -> EN keys.
+JP_ALIASES = {
+    "ジンクス": "Jinx",
+    "カイ＝サ": "Kai'Sa",
+    "エズリアル": "Ezreal",
+    "ケイトリン": "Caitlyn",
+    "アッシュ": "Ashe",
+    "ヴァルス": "Varus",
+    "ザヤ": "Xayah",
+    "アフェリオス": "Aphelios",
+    "ジン": "Jhin",
+    "ミス・フォーチュン": "Miss Fortune",
+    "ルシアン": "Lucian",
+    "サミーラ": "Samira",
+    "ゼリ": "Zeri",
+    "カリスタ": "Kalista",
+    "ドレイヴン": "Draven",
+    "トリスターナ": "Tristana",
+    "ヴェイン": "Vayne",
+    "トゥイッチ": "Twitch",
+    "コグ＝マウ": "Kog'Maw",
+    "シヴィア": "Sivir",
+    "コーキ": "Corki",
+    "スモルダー": "Smolder",
+    "ユナラ": "Yunara",
+    "ニーラ": "Nilah",
+    "ヤスオ": "Yasuo",
+    "ヨネ": "Yone",
+    "アーリ": "Ahri",
+    "アカリ": "Akali",
+    "ゼド": "Zed",
+    "カタリナ": "Katarina",
+    "ラックス": "Lux",
+    "シンドラ": "Syndra",
+    "オリアナ": "Orianna",
+    "アジール": "Azir",
+    "ヴィクター": "Viktor",
+    "ルブラン": "LeBlanc",
+    "フィズ": "Fizz",
+    "リー・シン": "Lee Sin",
+    "ヴァイ": "Vi",
+    "ジャーヴァンIV": "Jarvan IV",
+    "セジュアニ": "Sejuani",
+    "キンドレッド": "Kindred",
+    "グレイブス": "Graves",
+    "スレッシュ": "Thresh",
+    "ノーチラス": "Nautilus",
+    "レオーナ": "Leona",
+    "ルル": "Lulu",
+    "レナータ・グラスク": "Renata Glasc",
+    "カルマ": "Karma",
+    "エイトロックス": "Aatrox",
+    "カミール": "Camille",
+    "フィオラ": "Fiora",
+    "ジャックス": "Jax",
+    "レネクトン": "Renekton",
+    "ナー": "Gnar",
+    "カ・サンテ": "K'Sante",
+}
+
+
 def _norm(name):
     return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
 
@@ -132,6 +195,7 @@ _NORM_INDEX = {_norm(k): k for k in CHAMPIONS}
 
 def lookup_champion(name):
     """Dictionary entry text for a champion name, or None."""
+    name = JP_ALIASES.get(str(name or "").strip(), name)
     key = _NORM_INDEX.get(_norm(name))
     if not key:
         return None
