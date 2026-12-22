@@ -193,6 +193,12 @@ def _run(cmd, timeout=_FFMPEG_TIMEOUT):
     if proc.returncode != 0:
         tail = (proc.stderr or b"").decode(
             "utf-8", errors="replace").strip().splitlines()
+        # fix144: frame=0 xfade failures were undiagnosable
+        # from the last 3 stderr lines.  Log the full command
+        # (filter_complex included) and the stderr tail.
+        _safe_print("  [FFMPEG-FAIL] cmd=" + " ".join(cmd))
+        for _ln in tail[-40:]:
+            _safe_print(f"  [FFMPEG-FAIL] {_ln}")
         detail = " / ".join(tail[-3:]) if tail else "(stderrなし)"
         raise RuntimeError(
             f"{cmd[0]} が終了コード {proc.returncode} で失敗: "
@@ -2679,14 +2685,15 @@ def _atempo_chain(speed):
 
 
 def _zoom_mode(cfg=None):
-    """fix140 zoompan alternative (Aimin decision): default
-    crop+scale; MONTAGE_ZOOM_MODE=zoompan or cfg
-    zoom_mode=zoompan restores old 2x zoompan for visual
-    comparison.  Both coexist."""
+    """fix144: default zoompan + 2x supersample (montage_30
+    crop integer-truncation shudder, lateral accel +14%,
+    20-25s +42%; DeepSeek agreed).  MONTAGE_ZOOM_MODE=crop
+    or cfg zoom_mode=crop keeps the fix140 crop path.
+    Both coexist."""
     mode = os.environ.get("MONTAGE_ZOOM_MODE") or (
         (cfg or {}).get("zoom_mode") if isinstance(cfg, dict)
-        else None) or "crop"
-    return "zoompan" if str(mode).lower() == "zoompan" else "crop"
+        else None) or "zoompan"
+    return "crop" if str(mode).lower() == "crop" else "zoompan"
 
 
 def _zoom_filter(z_expr, shake_x, shake_y, w, h, fps, cfg=None):
@@ -5221,6 +5228,42 @@ def _xfade_chain_impl(clips_and_durations, out_path,
         inputs += ["-i", str(path)]
     shortest = min(d for _, d in clips_and_durations)
     fade = max(0.01, min(fade_duration, shortest * 0.4))
+    # fix144: validate xfade inputs against ffprobe reality.
+    # Declared durations can exceed the real video stream
+    # (speed-ramp / sparse capture); offset+duration then
+    # overshoots and ffmpeg dies at frame=0 (4294967274,
+    # other-clip failure 2026-12-22, CPU retry also died
+    # because the filter, not the encoder, was invalid).
+    _xfade_bad = []
+    for _i, ((_p, _d), _inf) in enumerate(
+            zip(clips_and_durations, _clip_infos)):
+        _real = _safe_float((_inf or {}).get("video_duration"),
+                            0.0) or 0.0
+        _safe_print(
+            f"  [XFADE-CHECK] in{_i} declared={_d:.3f}s "
+            f"real_video={_real:.3f}s "
+            f"fps={(_inf or {}).get('fps')} "
+            f"size={(_inf or {}).get('width')}x"
+            f"{(_inf or {}).get('height')} "
+            f"audio={bool((_inf or {}).get('audio'))}")
+        if _real and _real < fade + 0.05:
+            _xfade_bad.append(_i)
+        elif _real and _d > _real + 0.25:
+            # clamp declared to reality; tpad clone fills
+            # only the small remainder
+            clips_and_durations[_i] = (_p, _real)
+    if has_audio and any(
+            not (_inf or {}).get("audio")
+            for _inf in _clip_infos):
+        _safe_print(
+            "  [XFADE_SKIP] has_audio=True but some input "
+            "has no audio stream; video-only join")
+        has_audio = False
+    if _xfade_bad:
+        _safe_print(
+            f"  [XFADE_SKIP] inputs {_xfade_bad} shorter than "
+            f"fade={fade:.3f}s; hard-cut concat fallback")
+        transitions = [("cut", 0.0)] * (len(clips_and_durations) - 1)
     n = len(clips_and_durations)
     vparts = []
     if _nw:
@@ -5659,6 +5702,12 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
     game_has_audio = _has_audio(video_with_game)
+    # fix144: montage_30 source audio=no and no log said why.
+    # Always log presence; absent = filmed replay source has
+    # no audio stream (BGM-only, warned, not silent).
+    progress(
+        f"  [GAME_AUDIO] present={str(game_has_audio).lower()} "
+        f"source={video_with_game}")
     if game_has_audio:
         progress(
             "  [GAME-AUDIO] game track mean="
@@ -5675,12 +5724,10 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"afade=t=in:st=0:d={_fade_in:.3f},"
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"{_skill_audio_volume_filter(cfg, bgm_vol)}[bgm];"
-            f"[0:a]{_anorm},"
-            # fix141: filmed game audio measured -52.9dB
-            # mean (montage_29) -- inaudible under BGM.
-            # loudnorm the game track to -18 LUFS, then
-            # apply the AI-chosen game_volume as relative.
-            f"loudnorm=I=-18:TP=-1.5:LRA=11,"
+            f"[0:a:0]{_anorm},"
+            # fix144: explicit 0:a:0 (never optional 0:a?);
+            # loudnorm moved after the mix (once), game
+            # track keeps AI game_volume as relative gain.
             f"volume={game_vol}[game];"
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
@@ -5691,6 +5738,7 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
              ("low", "medium", "strong") else
              f"[bgm][game]amix=inputs=2:duration=longest:") +
             f"dropout_transition=2,"
+            f"loudnorm=I=-14:TP=-1.5:LRA=11,"
             f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]"
         )
     else:
@@ -6093,14 +6141,17 @@ def _enc_args(final=False, cfg=None):
     if _gpu_state()["nvenc"]:
         if final:
             return ["-c:v", "h264_nvenc", "-rc", "vbr",
-                    "-cq", "13", "-b:v", "0", "-preset", "p5",
-                    "-tune", "hq"]
+                    "-cq", "16", "-b:v", "0",
+                    "-maxrate", "40M", "-bufsize", "80M",
+                    "-preset", "p5", "-tune", "hq"]  # fix144
         if _bench_block_choice()["encode"] == "cpu":
             return ["-c:v", "libx264", "-crf", "12",
                     "-preset", "fast"]
         return ["-c:v", "h264_nvenc", "-rc", "vbr",
-                "-cq", "12", "-b:v", "0", "-preset", "p2",
-                "-tune", "hq"]  # fix140 intermediate p4->p2, final p5
+                "-cq", "16", "-b:v", "0",
+                "-maxrate", "40M", "-bufsize", "80M",
+                "-preset", "p4",
+                "-tune", "hq"]  # fix144: p2 halved bitrate (22.4 vs 39.8Mbps montage_30)
     if final and cfg:
         return ["-c:v", "libx264", "-crf", str(cfg["crf"]),
                 "-preset", cfg["preset"]]
@@ -6732,10 +6783,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     _bench0 = _bench_block_choice(progress)
     progress(f"  [ENCODER] gpu_nvenc={_gs['nvenc']} "
              f"({_gs['reason']}), final="
-             f"{'h264_nvenc CQ13 p5' if _gs['nvenc'] else 'libx264 (CPU fallback)'}, "
+             f"{'h264_nvenc CQ16 p5 maxrate40M' if _gs['nvenc'] else 'libx264 (CPU fallback)'}, "
              "intermediate="
              f"{_bench0['encode']}"
-             f"({'h264_nvenc CQ12 p4' if _bench0['encode'] == 'gpu' else 'libx264 crf12 fast'}), "
+             f"({'h264_nvenc CQ16 p4 maxrate40M' if _bench0['encode'] == 'gpu' else 'libx264 crf12 fast'}), "
              f"shot_scale={_bench0['scale']}, "
              f"lut={_lut_bench_choice(progress)['lut']}, "
              "decode=NVDEC(cuda) if gpu, CPU filters remain: "

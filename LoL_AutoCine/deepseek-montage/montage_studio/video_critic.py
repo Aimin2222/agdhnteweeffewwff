@@ -1108,7 +1108,7 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
 # shot; only a successfully changed shot re-renders (existing
 # whole-shot hash reuse untouched); the evaluated=0 gate is
 # unchanged.  Old responses without removed_techniques still parse.
-RESELECT_EXCLUDED_TECHNIQUES = frozenset({"fx_mosaic_character","fx_pixel_dissolve","fx_background_desat"})  # fix140 Aimin: mosaic unnecessary
+RESELECT_EXCLUDED_TECHNIQUES = frozenset({"fx_mosaic_character","fx_pixel_dissolve","fx_background_desat","beat_pulse","beat_pulse_fx"})  # fix140 mosaic; fix144 critic forced beat_pulse 6/10 shots montage_30 (director-chosen beat_pulse stays)
 RESELECT_MAX_ADDED = 2
 RESELECT_MAX_REMOVED = 2
 RESELECT_TEMPERATURE = 0.6
@@ -1346,7 +1346,7 @@ def build_reselect_prompt(shot, evaluation, systems_map, conflicts,
         "再指定・外すidと追加idの重複は禁止です。\n"
         f"- 競合: {conflict_desc}。残る既存id・追加id同士とも競合"
         "させないでください。\n"
-        "- fx_mosaic_character/fx_pixel_dissolve/fx_background_desat は選択禁止。\n"
+        "- fx_mosaic_character/fx_pixel_dissolve/fx_background_desat/beat_pulse/beat_pulse_fx は選択禁止（critic強制追加禁止 fix144）。\n"
         "ありません（使うかどうか・何回使うかはAIの判断）。\n"
         "- このショットは撮影済みで、再描画で画素を変える系統"
         "（light/temporal/spatial/lens/masking/character_follow/"
