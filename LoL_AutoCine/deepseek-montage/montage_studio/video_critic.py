@@ -1108,7 +1108,7 @@ def _critic_round_impl(shot_plan, video_path, cfg, tmp_dir,
 # shot; only a successfully changed shot re-renders (existing
 # whole-shot hash reuse untouched); the evaluated=0 gate is
 # unchanged.  Old responses without removed_techniques still parse.
-RESELECT_EXCLUDED_TECHNIQUES = frozenset({"fx_mosaic_character","fx_pixel_dissolve","fx_background_desat","beat_pulse","beat_pulse_fx"})  # fix140 mosaic; fix144 critic forced beat_pulse 6/10 shots montage_30 (director-chosen beat_pulse stays)
+RESELECT_EXCLUDED_TECHNIQUES = frozenset({"fx_mosaic_character","fx_pixel_dissolve","fx_background_desat","beat_pulse","beat_pulse_fx","fx_skill_impact_ring"})  # fix149: impact ring excluded from presentation (cyan square frame, montage_32); critic/director reselect must not re-add it  # fix140 mosaic; fix144 critic forced beat_pulse 6/10 shots montage_30 (director-chosen beat_pulse stays)
 RESELECT_MAX_ADDED = 2
 RESELECT_MAX_REMOVED = 2
 RESELECT_TEMPERATURE = 0.6
