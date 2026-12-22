@@ -1445,6 +1445,53 @@ CAMERA_ALLOCATION_TEXT = (
     "意図があるなら同じでもよい。配分判断はあなたがする。")
 
 
+# fix170 janetto spec v3.1 material (Aimin 2026-12-22
+# 23:43): full measured spec (836 posts enumerated, 830
+# videos analysed, 438 valid LoL edits) presented compactly
+# as AI-choice material/candidates only.  Never forced
+# presets or program-chosen camera; monotony by genuine
+# AI judgment remains acceptable.  Kept compact on purpose
+# (generation-time item B): ~700 chars, not the 11.4KB spec.
+JANETTO_SPEC_V31_TEXT = (
+    "- janetto spec v3.1実測材料（判断はAI、強制なし、"
+    "無視してよい。数値は候補の目安）: 核は効果盛りでなく"
+    "カメラと色の対比。普段ワイド（占有4-8%・俯角50-65°・"
+    "全体の50-70%）で位置関係を見せ、スキル/キルの山場だけ"
+    "寄る（占有15-25%・通常ピーク10-22%・俯角25-40°）か"
+    "色相を転ばせ、終わったら引いて結果を見せる。"
+    "hero/flash級（占有25-50%・俯角15-30°）はウルト瞬間か"
+    "最終決定的1shotだけ、通常1動画1回。カメラはほぼ常に"
+    "動き、平行移動中央値8.1%幅/s、回り込み見かけ角速度"
+    "中央値2.1°/s（四分位0.8-3.9、目安上限2.5°/s）、"
+    "逆回転・高速回転なし。山場の寄り+20-35%/sを1-2.5s"
+    "（8%→18%を2s、6%→15%を3sが実物。6%→25%を1-2sは"
+    "速すぎ）、引き-20〜-47%/s、寄りと俯角低下は連動"
+    "（俯角基準56°→寄りで20°級）。寄りゼロ+放射ブラー/"
+    "発光1発も現在主流（寄りゼロ率33-53%、長尺・集団戦・"
+    "長射程・サポートは寄らないことが多い）。強調の優先順: "
+    "寄り>スキルVFX自体の発光>周辺ブラー/DoF>白フラッシュ/"
+    "放射ズームブラー。全面色転びは山場マーカー、"
+    "1shot=支配色相1つ。キル文字なし・HUDなし・HPバーのみ。"
+    "色: 茶/砂地面は低彩度に沈め、ティール/シアンの川・空・"
+    "スキル光は高彩度維持、白霧/ビネットで黒を持ち上げる。"
+    "一貫した淡い土台+山場だけ色相跳ね。撮影実測: FOV40固定、"
+    "寄り引きはズームでなくカメラ位置移動、Near Clip 50/"
+    "Far Clip 24250、主役距離DoF+深度/高さ霧。"
+    "プリセット候補16（名前は候補ラベル。camera_presetは"
+    "既存presetから選び、対応する動きを viewpoint/角度で"
+    "表現してよい）: janetto_wide_track, janetto_wide_only, "
+    "janetto_push_in, janetto_mid_peak, janetto_opening_hook, "
+    "janetto_hero_pullback, janetto_ult_punch, "
+    "janetto_blur_punch, janetto_multikill_punch, "
+    "janetto_finale_close_section, janetto_medium_fixed, "
+    "janetto_hero_linger, janetto_recall_linger, "
+    "janetto_fade_out, janetto_dof_follow, "
+    "janetto_color_warm_fog。"
+    "現行アプリは占有12-18%ワイド/25-35%キルでjanettoより"
+    "寄っている。ワイド寄り・効果盛りなし・1戦闘1カットが"
+    "janetto側の姿勢。採用するかは曲と場面であなたが判断。")
+
+
 def camera_allocation_material(prev_choices, index, n):
     """fix167: dynamic camera usage history as AI material.
 
@@ -8295,6 +8342,7 @@ def build_global_prompt(analysis, kills, cfg):
         BASE_GRADE_CANDIDATES_TEXT,
         MOTION_TARGET_TEXT,
         CAMERA_ALLOCATION_TEXT,
+        JANETTO_SPEC_V31_TEXT,
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
@@ -8630,6 +8678,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "の判断で、強制ではない",
         MOTION_TARGET_TEXT,
         CAMERA_ALLOCATION_TEXT,
+        JANETTO_SPEC_V31_TEXT,
         camera_allocation_material(prev_choices, index, n),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
