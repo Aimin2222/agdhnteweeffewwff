@@ -7916,6 +7916,29 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 source_duration=_src_dur, keep_alive=-1)
     _render_timings["effect_peak"] = round(
         time.monotonic() - _t_ep, 2)
+    # fix169: beat-sync measurement report (log +
+    # direction.json; measurement only, no edit change).
+    try:
+        from . import effect_peak as _ep169
+    except Exception:
+        import effect_peak as _ep169  # type: ignore
+    try:
+        _bsr = _ep169.beat_sync_report(
+            shots, music.get("beats") or [],
+            music.get("downbeats") or [])
+        shot_plan["beat_sync_report"] = _bsr
+        progress(
+            f"  [BEAT_SYNC_REPORT] ref={_bsr['reference']} "
+            f"kill mean_abs={_bsr['kill']['mean_abs_ms']}ms "
+            f"max_abs={_bsr['kill']['max_abs_ms']}ms "
+            f"(n={_bsr['kill']['count']}) "
+            f"peak mean_abs="
+            f"{_bsr['effect_peak']['mean_abs_ms']}ms "
+            f"max_abs={_bsr['effect_peak']['max_abs_ms']}ms "
+            f"(n={_bsr['effect_peak']['count']}) "
+            f"per_shot={[(r['shot_id'], r['kill_offset_ms'], r['peak_offset_ms']) for r in _bsr['shots']]}")
+    except Exception as _bsr_exc:
+        progress(f"  [BEAT_SYNC_REPORT] skipped: {_bsr_exc}")
     try:
         _tmp_ctx = tempfile.TemporaryDirectory(
             prefix="montage-", ignore_cleanup_errors=True)
@@ -9358,6 +9381,8 @@ def build_direction_record(plan, master, segment, outputs,
         "mood": (master or {}).get("mood")
                 if isinstance(master, dict) else None,
         "shots": shots,
+        # fix169 beat-sync measurement (kill/peak vs beat)
+        "beat_sync_report": plan.get("beat_sync_report"),
         "outputs": {k: str(v) for k, v in (outputs or {}).items()},
         "versions": {
             k: {"output": str(v.get("output")),

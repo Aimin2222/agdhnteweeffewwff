@@ -859,3 +859,86 @@ def measure_window_delta(video, peak_out_t, ffmpeg="ffmpeg"):
         return vals
     except Exception:
         return None
+
+
+# fix169: beat-sync measurement report (measurement only;
+# editing/AI judgment unchanged, no forced alignment).
+def _nearest_offset_ms(t, beats):
+    vals = [float(b) for b in (beats or [])
+            if isinstance(b, (int, float))]
+    if t is None or not vals:
+        return None
+    nearest = min(vals, key=lambda b: abs(b - t))
+    return round((t - nearest) * 1000.0, 1)
+
+
+def beat_sync_report(shots, beats, downbeats=None):
+    """Per-shot kill / AI-chosen effect-peak offset in ms
+    from the nearest intended beat (downbeats preferred,
+    matching measure_beat_sync's kill reference).  Kill
+    output time = output_start + pre_kill_seconds (same
+    basis as measure_beat_sync).  Peak output time maps
+    the AI-chosen peak through the shot speed ramp.
+    Pure measurement; never changes editing."""
+    ref = downbeats if downbeats else beats
+    rows = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        out_start = shot.get("output_start")
+        pre = shot.get("pre_kill_seconds")
+        if pre is None and isinstance(
+                shot.get("ai_edit"), dict):
+            pre = shot["ai_edit"].get("pre_kill_seconds")
+        kill_t = None
+        if isinstance(out_start, (int, float)) and \
+                isinstance(pre, (int, float)):
+            kill_t = float(out_start) + float(pre)
+        peak_t = None
+        peak_id = None
+        ep = shot.get("effect_peak") or {}
+        ai = ep.get("ai") or {}
+        if ai.get("peak_id") is not None:
+            peak_id = ai.get("peak_id")
+            for cand in ep.get("candidates") or []:
+                if cand.get("peak_id") == peak_id and \
+                        isinstance(out_start, (int, float)):
+                    src_t = float(cand.get("time") or 0.0) + \
+                        float(ep.get("pad_before") or 0.0)
+                    ramp = shot.get("speed_ramp") or {}
+                    segs = (ramp.get("segments")
+                            if isinstance(ramp, dict)
+                            else ramp) or []
+                    peak_t = float(out_start) + \
+                        map_source_to_output(src_t, segs)
+                    break
+        rows.append({
+            "shot_id": shot.get("shot_id"),
+            "kill_output_s": (round(kill_t, 3)
+                              if kill_t is not None
+                              else None),
+            "kill_offset_ms": _nearest_offset_ms(kill_t, ref),
+            "peak_id": peak_id,
+            "peak_output_s": (round(peak_t, 3)
+                              if peak_t is not None
+                              else None),
+            "peak_offset_ms": _nearest_offset_ms(peak_t, ref),
+        })
+
+    def _summary(key):
+        vals = [abs(r[key]) for r in rows
+                if r.get(key) is not None]
+        if not vals:
+            return {"count": 0, "mean_abs_ms": None,
+                    "max_abs_ms": None}
+        return {"count": len(vals),
+                "mean_abs_ms": round(
+                    sum(vals) / len(vals), 1),
+                "max_abs_ms": round(max(vals), 1)}
+
+    return {
+        "reference": "downbeats" if downbeats else "beats",
+        "shots": rows,
+        "kill": _summary("kill_offset_ms"),
+        "effect_peak": _summary("peak_offset_ms"),
+    }
