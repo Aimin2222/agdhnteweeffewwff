@@ -736,6 +736,39 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                                       ffmpeg, width=448)
                 if r:
                     frames.append(r)
+        # fix186: 9 separate images = 10744 prompt tokens
+        # (ollama server log, montage_43) and 240s timeouts
+        # under LoL+VLM VRAM contention.  One 3x3 contact
+        # sheet (rows=candidates, cols=before/peak/after)
+        # keeps all frames at ~1 image of tokens.
+        if len(frames) >= 3 and len(frames) % 3 == 0:
+            sheet = Path(tmp) / f"{sid}_sheet.jpg"
+            rows = len(frames) // 3
+            layout = "|".join(
+                f"{(i % 3) * 448}_{(i // 3) * 252}"
+                for i in range(len(frames)))
+            cmd = [str(ffmpeg), "-y", "-hide_banner",
+                   "-nostats"]
+            for fp in frames:
+                cmd += ["-i", str(fp)]
+            cmd += ["-filter_complex",
+                    f"xstack=inputs={len(frames)}:"
+                    f"layout={layout}[v]",
+                    "-map", "[v]", "-frames:v", "1",
+                    "-q:v", "3", str(sheet)]
+            try:
+                import subprocess as _sp
+                r = _sp.run(cmd, stdout=_sp.DEVNULL,
+                            stderr=_sp.PIPE, timeout=60)
+                if (r.returncode == 0 and sheet.is_file()
+                        and sheet.stat().st_size >= 200):
+                    frames = [sheet]
+                    prompt = (
+                        "添付画像は3x3コンタクトシートです。"
+                        "行=候補peak_id順、列=before/peak/after。"
+                        "\n" + prompt)
+            except Exception:
+                pass
         if not frames:
             record["status"] = "ai_failed"
             record["error"] = "frame extraction failed"
