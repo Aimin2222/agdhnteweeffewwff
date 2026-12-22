@@ -1515,6 +1515,126 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     return out
 
 
+
+def _capture_game_audio_1x(shot, out, start, end, offset_s,
+                           progress):
+    """fix177: separate 1x-speed game-audio pass.
+
+    Filming wall time is 3-4.5x game time (lossless recording
+    renders slower than realtime) but the captured audio is
+    at NORMAL pitch/tempo, just spaced out.  fix163 wrongly
+    asetrate-compressed it, raising pitch+tempo (Aimin ear
+    verdict montage_42: voices/SFX high and fast).  Instead,
+    after filming, seek back and play the segment once at
+    1.0x without recording, capturing LoL process-loopback
+    audio as-is; anchors map wall clock to game time for an
+    exact trim.  No tempo/pitch processing at all.
+    Returns (seg_path_or_None, rms, diag_updates)."""
+    diag = {"capture_1x": True, "pitch_preserved": True}
+    try:
+        from . import game_audio as _ga
+    except Exception as exc:
+        diag.update(mode="bgm_only",
+                    capture_error=f"import:{exc}")
+        return None, 0.0, diag
+    pid = _ga.find_lol_game_pid()
+    diag["pid"] = pid
+    if not pid or not _ga.capture_available():
+        diag.update(mode="bgm_only", anchor_missing=True)
+        progress(f"  [GAME_AUDIO] 1x pass unavailable pid={pid} "
+                 "mode=bgm_only WARNING")
+        return None, 0.0, diag
+    dur = max(0.1, end - start)
+    t0 = start + offset_s
+    t1 = end + offset_s
+    # Seek paused to segment start (retry once if landing off).
+    for _try in range(2):
+        _http("POST", "/replay/playback",
+              {"time": t0, "paused": True, "speed": 1.0},
+              timeout=5.0)
+        time.sleep(0.4)
+        try:
+            pb = _http("GET", "/replay/playback", timeout=2.0)
+            cur = pb.get("time") if isinstance(pb, dict) else None
+        except Exception:
+            cur = None
+        if isinstance(cur, (int, float)) and abs(cur - t0) < 0.75:
+            break
+    wav = out.with_name(out.stem + "_game.wav")
+    cap = _ga.ProcessLoopbackCapture(pid, wav, progress=progress)
+    if not cap.start():
+        diag.update(mode="bgm_only", anchor_missing=True,
+                    capture_error=cap.error)
+        progress(f"  [GAME_AUDIO] 1x capture failed "
+                 f"error={cap.error} mode=bgm_only WARNING")
+        return None, 0.0, diag
+    anchors = []
+    _http("POST", "/replay/playback",
+          {"paused": False, "speed": 1.0}, timeout=5.0)
+    deadline = time.monotonic() + dur + 15.0
+    last_t = None
+    while time.monotonic() < deadline:
+        try:
+            pb = _http("GET", "/replay/playback", timeout=1.0)
+            cur = pb.get("time") if isinstance(pb, dict) else None
+        except Exception:
+            cur = None
+        if isinstance(cur, (int, float)):
+            anchors.append((time.monotonic(), float(cur)))
+            last_t = float(cur)
+            if cur >= t1 - 0.02:
+                break
+        time.sleep(0.05)
+    try:
+        _http("POST", "/replay/playback", {"paused": True},
+              timeout=5.0)
+    except Exception:
+        pass
+    cdiag = cap.stop()
+    diag.update(
+        mode="process_loopback", source=str(wav),
+        capture_bytes=cdiag.get("bytes"),
+        capture_rms=cdiag.get("rms"),
+        capture_error=cdiag.get("error"),
+        session_volume_original=cdiag.get(
+            "session_volume_original"),
+        session_volume_raised=cdiag.get(
+            "session_volume_raised"),
+        session_volume_restored=cdiag.get(
+            "session_volume_restored"),
+        anchors_n=len(anchors),
+        playback_end_time=last_t)
+    wall0, ext0 = _wall_at_game_time_recover(anchors, t0)
+    wall1, ext1 = _wall_at_game_time_recover(anchors, t1)
+    if ext0 or ext1:
+        diag["anchor_extrapolated_start_s"] = ext0
+        diag["anchor_extrapolated_end_s"] = ext1
+    if wall0 is None or not cap.started_wall:
+        diag.update(mode="bgm_only", anchor_missing=True)
+        progress("  [GAME_AUDIO] 1x anchor missing "
+                 f"shot={shot.get('shot_id')} mode=bgm_only")
+        return None, 0.0, diag
+    trim_start = max(0.0, wall0 - cap.started_wall)
+    if wall1 is not None:
+        diag["wall_ratio"] = round((wall1 - wall0) / dur, 3)
+        diag["wall_minus_game_ms"] = round(
+            abs((wall1 - wall0) - dur) * 1000, 1)
+        diag["audio_sync_offset_ms"] = round(
+            ((wall1 - wall0) - dur) * 1000, 1)
+    diag["trim_start_s"] = round(trim_start, 3)
+    seg = out.with_name(out.stem + "_game_seg.wav")
+    ok, rms = _ga.trim_wav_segment(str(wav), seg, trim_start, dur)
+    if not ok:
+        diag.update(mode="bgm_only")
+        return None, rms, diag
+    progress(f"  [GAME_AUDIO] 1x pass done "
+             f"shot={shot.get('shot_id')} dur={dur:.2f}s "
+             f"wall_ratio={diag.get('wall_ratio')} "
+             f"sync_offset_ms={diag.get('audio_sync_offset_ms')} "
+             f"rms={rms:.1f}")
+    return seg, rms, diag
+
+
 def _record_sequence(shot, out, seq, start, end, timeout, progress):
     # fix121: fixed order with timestamps so the sequence is
     # fully applied before recording starts:
@@ -1559,62 +1679,16 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         _mode = f"error:{exc}"
     progress(f"  [CAM_SEND] {shot.get('shot_id')} "
              f"cameraMode_after_settle={_mode}")
-    # fix145: LoL-only game audio by PID (process loopback).
-    # Filming playback is 1.0x (below), so captured audio time
-    # matches replay time; anchors map wall clock to game time.
+    # fix177: no audio capture during filming (wall time is
+    # 3-4.5x game time; that audio must never be tempo/pitch
+    # compressed).  A separate 1x pass after filming captures
+    # LoL-only audio as-is; see _capture_game_audio_1x.
     _ga_cap = None
     _ga_diag = {"mode": "bgm_only", "pid": None,
                 "audio_sync_offset_ms": None,
                 "wall_minus_game_ms": None, "source": None}
     _anchors = []
     _anchor_stop = None
-    try:
-        from . import game_audio as _ga
-        _pid = _ga.find_lol_game_pid()
-        _ga_diag["pid"] = _pid
-        if _pid and _ga.capture_available():
-            _wav = out.with_name(out.stem + "_game.wav")
-            _cap = _ga.ProcessLoopbackCapture(
-                _pid, _wav, progress=progress)
-            if _cap.start():
-                _ga_cap = _cap
-                _ga_diag.update(
-                    mode="process_loopback", source=str(_wav))
-                progress(
-                    f"  [GAME_AUDIO] process_loopback pid={_pid} "
-                    f"shot={shot.get('shot_id')}")
-            else:
-                progress(
-                    f"  [GAME_AUDIO] capture unavailable "
-                    f"pid={_pid} error={_cap.error} "
-                    "mode=bgm_only WARNING")
-        else:
-            progress(
-                f"  [GAME_AUDIO] pid={_pid} capture_available="
-                f"{_ga.capture_available()} mode=bgm_only "
-                "WARNING (LoL process not found)")
-    except Exception as _exc:
-        progress(f"  [GAME_AUDIO] capture setup failed: {_exc} "
-                 "mode=bgm_only WARNING")
-        _ga_cap = None
-    if _ga_cap is not None:
-        import threading as _th
-        _anchor_stop = _th.Event()
-        def _anchor_poll():
-            while not _anchor_stop.is_set():
-                try:
-                    _pb = _http("GET", "/replay/playback",
-                                timeout=1.0)
-                    _t = _pb.get("time") if isinstance(
-                        _pb, dict) else None
-                    if isinstance(_t, (int, float)):
-                        _anchors.append(
-                            (time.monotonic(), float(_t)))
-                except Exception:
-                    pass
-                _anchor_stop.wait(0.05)
-        _th.Thread(target=_anchor_poll, daemon=True,
-                   name="game-audio-anchors").start()
     shot["game_audio"] = _ga_diag
     _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
     _stamp("playback_started")
@@ -1853,141 +1927,46 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     if _frames and _frames[2] < 50.0:
         progress(f"  [WARN] [FILM] {shot.get('shot_id')} 実効fps "
                  f"{_frames[2]}（60未満: 重複フレームでカクつきます）")
-    # fix145: finish PID capture, trim to the filmed window by
-    # replay-time anchors, mux into the clip.
+    # fix177: separate 1x-speed game-audio pass + mux.
     if _anchor_stop is not None:
         _anchor_stop.set()
-    if _ga_cap is not None:
-        try:
-            from . import game_audio as _ga
-            _diag = _ga_cap.stop()
-            _ga_diag.update(
-                capture_bytes=_diag.get("bytes"),
-                capture_rms=_diag.get("rms"),
-                capture_error=_diag.get("error"),
-                session_volume_original=_diag.get(
-                    "session_volume_original"),
-                session_volume_raised=_diag.get(
-                    "session_volume_raised"),
-                session_volume_restored=_diag.get(
-                    "session_volume_restored"))
-            # fix172: recover slightly out-of-range anchors
-            # by bounded extrapolation instead of muting.
-            _wall0, _ext0 = _wall_at_game_time_recover(
-                _anchors, start + _offset_s)
-            _wall1, _ext1 = _wall_at_game_time_recover(
-                _anchors, end + _offset_s)
-            if _ext0 or _ext1:
-                _ga_diag["anchor_extrapolated_start_s"] = _ext0
-                _ga_diag["anchor_extrapolated_end_s"] = _ext1
-                progress(
-                    "  [GAME_AUDIO] anchor recovered by "
-                    f"extrapolation start={_ext0}s "
-                    f"end={_ext1}s "
-                    f"shot={shot.get('shot_id')}")
-            if _wall0 is not None and _ga_cap.started_wall:
-                _trim_start = max(
-                    0.0, _wall0 - _ga_cap.started_wall)
-                # fix146: old sync_offset_ms was wall filming
-                # duration minus game segment duration (8-14s
-                # arithmetic, not sync error).  Name it
-                # honestly; audio_sync_offset_ms is the anchor
-                # drift over the segment.
-                _ga_diag["wall_minus_game_ms"] = round(
-                    abs((_wall1 - _wall0) - (end - start)) * 1000
-                    if _wall1 is not None else 0.0, 1)
-                _ga_diag["audio_sync_offset_ms"] = round(
-                    ((_wall1 - _wall0) - (end - start)) * 1000
-                    if _wall1 is not None else 0.0, 1)
-                _ga_diag["trim_start_s"] = round(_trim_start, 3)
-            else:
-                _trim_start = 0.0
-                _ga_diag["audio_sync_offset_ms"] = None
-                _ga_diag["anchor_missing"] = True
-                progress(
-                    "  [GAME_AUDIO] anchor missing, trimming "
-                    "from capture start (sync unverified)")
-            _seg = out.with_name(out.stem + "_game_seg.wav")
-            # fix163: filming wall time is ~3x game time
-            # (montage_40: 14.09s segment took 42s wall;
-            # lossless recording renders slower than realtime).
-            # Old code trimmed end-start wall seconds, i.e.
-            # only the first ~1/3 of the segment's audio,
-            # stretched -> game audio badly out of sync.
-            # Trim the full wall span, then time-compress
-            # (asetrate: tempo+pitch restored) to game time.
-            _wall_dur = ((_wall1 - _wall0)
-                         if (_wall0 is not None
-                             and _wall1 is not None)
-                         else (end - start))
-            _ratio = _wall_dur / max(0.1, end - start)
-            _ga_diag["wall_ratio"] = round(_ratio, 3)
-            _ok, _rms = _ga.trim_wav_segment(
-                _ga_diag["source"], _seg, _trim_start,
-                _wall_dur)
-            if _ok and not (0.95 <= _ratio <= 1.05):
-                import shutil as _sh
-                import subprocess as _sp2
-                _ff = _sh.which("ffmpeg") or "ffmpeg"
-                _tmp = out.with_name(
-                    out.stem + "_game_seg_c.wav")
-                _r = _sp2.run(
-                    [_ff, "-y", "-hide_banner", "-nostats",
-                     "-i", str(_seg), "-af",
-                     f"asetrate=48000*{_ratio:.6f},"
-                     "aresample=48000",
-                     "-c:a", "pcm_s16le", str(_tmp)],
-                    capture_output=True, text=True,
-                    timeout=120)
-                if _r.returncode == 0 and _tmp.exists() \
-                        and _tmp.stat().st_size > 1000:
-                    _tmp.replace(_seg)
-                    progress(
-                        f"  [GAME_AUDIO] wall_ratio={_ratio:.2f} "
-                        "compressed to game time "
-                        f"shot={shot.get('shot_id')}")
-                else:
-                    progress(
-                        "  [GAME_AUDIO] WARNING wall compress "
-                        f"failed ratio={_ratio:.2f}")
-            _ga_diag["segment_rms"] = round(_rms, 1)
+    try:
+        _seg, _rms, _upd = _capture_game_audio_1x(
+            shot, out, start, end, _offset_s, progress)
+        _ga_diag.update(_upd)
+        import math as _math
+        _ga_diag["segment_rms"] = round(_rms, 1)
+        _ga_diag["segment_rms_dbfs"] = round(
+            20 * _math.log10(max(_rms, 0.01) / 32768.0), 1)
+        if _seg is not None:
             _ga_diag["segment_source"] = str(_seg)
-            import math as _math
-            _ga_diag["segment_rms_dbfs"] = round(
-                20 * _math.log10(max(_rms, 0.01) / 32768.0), 1)
-            # fix146: quiet is not silent (montage_32 RMS
-            # 32-175 int16, Aimin: probably just quiet); the
-            # mix loudnorm raises it.  Only near-digital-zero
-            # counts as silent/muted.
-            if _ok and _rms < 8.0:
-                progress(
-                    "  [GAME_AUDIO] WARNING captured LoL audio "
-                    f"is silent (rms={_rms:.1f}); game volume "
-                    "0/muted? mode=bgm_only")
-                _ga_diag["mode"] = "bgm_only"
-                _ga_diag["silent"] = True
-            elif _ok and _mux_game_audio(out, _seg, progress):
-                progress(
-                    f"  [GAME_AUDIO] present=true "
-                    f"mode=process_loopback pid={_ga_diag['pid']} "
-                    f"audio_sync_offset_ms="
-                    f"{_ga_diag['audio_sync_offset_ms']} "
-                    f"wall_minus_game_ms="
-                    f"{_ga_diag['wall_minus_game_ms']} "
-                    f"rms={_rms:.1f} "
-                    f"rms_dbfs={_ga_diag['segment_rms_dbfs']} "
-                    f"shot={shot.get('shot_id')}")
-            else:
-                _ga_diag["mode"] = "bgm_only"
-                progress(
-                    "  [GAME_AUDIO] WARNING mux/trim failed, "
-                    "mode=bgm_only")
-            shot["game_audio"] = _ga_diag
-        except Exception as _exc:
-            progress(f"  [GAME_AUDIO] finish failed: {_exc} "
-                     "mode=bgm_only WARNING")
+        if _seg is not None and _rms < 8.0:
+            progress(
+                "  [GAME_AUDIO] WARNING 1x captured LoL audio "
+                f"is silent (rms={_rms:.1f}); mode=bgm_only")
             _ga_diag["mode"] = "bgm_only"
-            shot["game_audio"] = _ga_diag
+            _ga_diag["silent"] = True
+        elif _seg is not None and _mux_game_audio(
+                out, _seg, progress):
+            progress(
+                f"  [GAME_AUDIO] present=true "
+                f"mode=process_loopback pid={_ga_diag['pid']} "
+                f"audio_sync_offset_ms="
+                f"{_ga_diag['audio_sync_offset_ms']} "
+                f"wall_ratio={_ga_diag.get('wall_ratio')} "
+                f"rms={_rms:.1f} "
+                f"rms_dbfs={_ga_diag['segment_rms_dbfs']} "
+                f"shot={shot.get('shot_id')}")
+        else:
+            _ga_diag["mode"] = "bgm_only"
+            progress(
+                "  [GAME_AUDIO] WARNING 1x capture/mux failed, "
+                "mode=bgm_only")
+    except Exception as _exc:
+        progress(f"  [GAME_AUDIO] 1x finish failed: {_exc} "
+                 "mode=bgm_only WARNING")
+        _ga_diag["mode"] = "bgm_only"
+    shot["game_audio"] = _ga_diag
     return str(out)
 
 def resolve_rofl(replay_path, progress=print):
