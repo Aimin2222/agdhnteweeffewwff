@@ -107,7 +107,7 @@ def _scale_for_vlm(src, dst, ffmpeg, max_side=VLM_MAX_SIDE):
         return None
 
 
-def _extract_frame(video, t, out, ffmpeg):
+def _extract_frame(video, t, out, ffmpeg, width=960):
     # fix110: single kill frame.  The old 3-panel strip (960x180)
     # was then shrunk to the critic's 448px cap -> 448x84, an
     # unreadable sliver (montage_8 log).  A single 16:9 frame
@@ -116,7 +116,7 @@ def _extract_frame(video, t, out, ffmpeg):
     cmd = [
         str(ffmpeg), "-y", "-hide_banner", "-nostats",
         "-ss", f"{t:.3f}", "-i", str(video),
-        "-frames:v", "1", "-vf", "scale=960:-2",
+        "-frames:v", "1", "-vf", f"scale={int(width)}:-2",
         "-q:v", "3", str(out),
     ]
     p = subprocess.run(

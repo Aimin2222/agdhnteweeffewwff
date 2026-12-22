@@ -729,8 +729,11 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                     0.0, min(seg_dur - 0.05, c["time"] + dt))
                 fp = Path(tmp) / (
                     f"{sid}_p{c['peak_id']}_{label}.jpg")
+                # fix185: 448px (critic training size);
+                # 960px x9 frames timed out 240s on
+                # montage_43 (VRAM full with LoL+VLM).
                 r = vc._extract_frame(source_video, t, fp,
-                                      ffmpeg)
+                                      ffmpeg, width=448)
                 if r:
                     frames.append(r)
         if not frames:
