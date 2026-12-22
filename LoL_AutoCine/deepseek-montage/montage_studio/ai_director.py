@@ -6403,6 +6403,9 @@ def _loads_ai_json(text):
     return json.loads(cand)
 
 
+_LAST_OLLAMA_STATS = {}
+
+
 def _post_ollama(payload, url, timeout):
     """fix104: /api/chat + 空think prefill + streaming。
 
@@ -6426,6 +6429,7 @@ def _post_ollama(payload, url, timeout):
     import time as _time
     deadline = _time.monotonic() + timeout
     chunks, total = [], 0
+    _stats = {}
     # socket timeout は残り時間に合わせ、deadline で確実に切る
     with urllib.request.urlopen(req, timeout=timeout) as r:
         while True:
@@ -6445,6 +6449,8 @@ def _post_ollama(payload, url, timeout):
                     body, dict) else {}
                 chunks.append(msg.get("content")
                               or body.get("response") or "")
+                if isinstance(body, dict):
+                    _stats = body
                 break
             line = r.readline(1_000_001)
             if not line:
@@ -6463,7 +6469,31 @@ def _post_ollama(payload, url, timeout):
             if isinstance(piece, str):
                 chunks.append(piece)
             if body.get("done"):
+                _stats = body
                 break
+    # fix156: log Ollama's own timing counters (were
+    # discarded).  prompt_eval vs eval splits prefill and
+    # decode exactly; montage_34 ai_master 488s could only
+    # be inferred.  Durations are nanoseconds.
+    global _LAST_OLLAMA_STATS
+    _LAST_OLLAMA_STATS = {
+        k: _stats.get(k) for k in (
+            "prompt_eval_count", "prompt_eval_duration",
+            "eval_count", "eval_duration", "load_duration",
+            "total_duration")}
+    try:
+        print(
+            "  [OLLAMA] "
+            f"prompt_eval_count={_stats.get('prompt_eval_count')} "
+            "prompt_eval_s="
+            f"{(_stats.get('prompt_eval_duration') or 0) / 1e9:.2f} "
+            f"eval_count={_stats.get('eval_count')} "
+            f"eval_s={(_stats.get('eval_duration') or 0) / 1e9:.2f} "
+            f"load_s={(_stats.get('load_duration') or 0) / 1e9:.2f} "
+            f"total_s={(_stats.get('total_duration') or 0) / 1e9:.2f}",
+            flush=True)
+    except Exception:
+        pass
     response = "".join(chunks).strip()
     if not response:
         raise ValueError("ollama response is empty/not text")
@@ -9544,20 +9574,30 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     if _deadline and not _structural:
                         # fix153: structurally valid AI
                         # candidate; only monotony/deadline
-                        # problems.  Eligible immediately,
-                        # one named correction (best-of-2),
-                        # never attempts 2-4 for monotony.
+                        # problems.  Eligible immediately.
+                        # fix156: accept attempt 0 at once,
+                        # no deadline best-of-2 correction.
+                        # montage_34: 4 such corrections cost
+                        # 75.5s, all 4 answers were still
+                        # deadline-violating, 2 were discarded,
+                        # and the gate WARN-accepted the same
+                        # monotony.  The allocation note in
+                        # the attempt-0 prompt was the ask;
+                        # AI judgment stands (fix151).
                         _append_candidate(
                             cand, attempt, _deadline)
+                        _deadline_asked_dims |= \
+                            diversity_problem_dimensions(
+                                _deadline)
                         progress(
                             f"  [DEADLINE-CANDIDATE] shot-"
                             f"{i + 1:03d} attempt={attempt} "
                             f"deadline={_deadline} "
-                            "eligible (monotony alone does "
-                            "not stop completion)")
-                        if attempt >= 1:
-                            break
-                        continue
+                            "eligible, accepted immediately "
+                            "(fix156: no deadline best-of-2; "
+                            "monotony alone does not stop "
+                            "completion)")
+                        break
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
                         if "neg_" in p)

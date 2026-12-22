@@ -206,6 +206,75 @@ def _run(cmd, timeout=_FFMPEG_TIMEOUT):
     return proc
 
 
+# fix156: GPU shot-path crash circuit breaker.  montage_34:
+# 12/14 shot renders burned 4 doomed GPU attempts each
+# (exit 3221225477 access violation) before the CPU-safe
+# chain succeeded.  First such crash on the GPU shot path
+# disables GPU shot attempts for the rest of the run; shots
+# go straight to the same CPU-safe chain that succeeded.
+# Reset per generation in one_click_pipeline (covers
+# prerenders, both versions and critic rounds).
+_GPU_SHOT_CRASH = threading.Event()
+_GPU_SHOT_CRASH_LOCK = threading.Lock()
+_ACCESS_VIOLATION_CODES = ("3221225477", "-1073741819")
+
+
+def _is_access_violation(exc):
+    text = str(exc or "")
+    return any(code in text for code in _ACCESS_VIOLATION_CODES)
+
+
+def _gpu_shot_circuit_tripped():
+    return _GPU_SHOT_CRASH.is_set()
+
+
+def _trip_gpu_shot_circuit(reason=""):
+    with _GPU_SHOT_CRASH_LOCK:
+        first = not _GPU_SHOT_CRASH.is_set()
+        _GPU_SHOT_CRASH.set()
+    if first:
+        _safe_print(
+            "  [RENDER-CIRCUIT] GPU shot path access "
+            f"violation ({str(reason)[:120]}); GPU shot "
+            "attempts disabled for this run, CPU-safe direct")
+    return first
+
+
+def _reset_gpu_shot_circuit():
+    with _GPU_SHOT_CRASH_LOCK:
+        _GPU_SHOT_CRASH.clear()
+
+
+class _PrerenderGate:
+    """fix156: prerender concurrency gate.
+
+    Executor has 4 workers, but only 2 renders run while
+    filming (fix150: parallel prerenders slowed lossless
+    filming into timeouts).  open() after filming releases
+    2 more permits so the backlog drains with 4 workers
+    instead of blocking render_final_mp4 on 2.
+    """
+
+    def __init__(self, filming_workers=2, drain_workers=4):
+        self._sem = threading.Semaphore(max(1, filming_workers))
+        self._extra = max(0, drain_workers - filming_workers)
+        self._opened = False
+        self._lock = threading.Lock()
+
+    def open(self):
+        with self._lock:
+            if self._opened:
+                return False
+            self._opened = True
+        for _ in range(self._extra):
+            self._sem.release()
+        return True
+
+    def run(self, fn, *args, **kwargs):
+        with self._sem:
+            return fn(*args, **kwargs)
+
+
 def _pair(value, default):
     if isinstance(value, (list, tuple)) and len(value) >= 2:
         a = _safe_float(value[0], default[0])
@@ -2922,6 +2991,14 @@ def _beat_params(beat_times, strength=0.5):
     def _pulse(time_var):
         return _pulse_env_expr(time_var, first, period)
     _st = _clamp(strength, 0.0, 1.0, 0.5)
+    if _st <= 0.0:
+        # fix156: AI beat_pulse=0 is a true no-op; emitting
+        # eq brightness=0 + a full 2x-supersample zoompan
+        # breath over the whole montage wasted grade time
+        # (montage_34 xfade_grade 182s/2 rounds).
+        return {"period": period, "first": first,
+                "brightness_expr": None,
+                "zoom_breath_expr": None}
     brightness = f"{0.020 * _st:.4f}*{_pulse('t')}"
     breath = f"1.0+{0.012 * _st:.4f}*{_pulse('in_time')}"
     return {
@@ -3183,7 +3260,13 @@ def _grade_filter_parts(cfg, beat_times, fps, in_label,
                       cfg.get("ai_beat_pulse", 0.5))
     filters = []
     cur = in_label
-    if cfg.get("bloom_enabled", True):
+    # fix156: bloom_opacity=0 (montage_34: AI bloom 0.0 on
+    # every shot) still emitted the gbrp split/half-res
+    # gblur/screen-blend graph over the full montage.
+    # Opacity 0 blend is pixel-identical to no graph: skip.
+    if cfg.get("bloom_enabled", True) and _clamp(
+            cfg.get("bloom_opacity", 0.26), 0.0, 1.0,
+            0.26) > 0.0:
         sigma = cfg.get("bloom_sigma", 18)
         opacity = cfg.get("bloom_opacity", 0.26)
         # fix105: blend screen must run in RGB (gbrp).  In yuv420p
@@ -4745,7 +4828,17 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     if _safe_float(shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
-    filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
+    # fix156: skip a provably identity eq layer (flash 0,
+    # saturation 1, contrast 1, no pulse terms).  Any real
+    # AI value keeps the layer exactly as before.
+    _eq_identity = (
+        bright_expr in ("0", "0.000*exp(-pow((t-"
+                        f"{kill_rel:.3f})/{flash_width:.2f},2))")
+        and all(part in ("saturation='1.000'",
+                         "contrast=1.000")
+                for part in eq_parts[1:]))
+    if not _eq_identity:
+        filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     ca = int(_clamp(cfg["kill_ca_shift"], 0, 6,
                     DEFAULT_CONFIG["kill_ca_shift"]))
     if _ke_names and "ca_pulse" not in _ke_names:
@@ -4782,12 +4875,13 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)
-    filters.append(
-        f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
-        "color=black:t=fill")
-    filters.append(
-        f"drawbox=x=0:y=ih*{1 - bar}:w=iw:h=ih*{bar}:"
-        "color=black:t=fill")
+    if bar > 0.0:  # fix156: bar=0 drawbox pair is a no-op
+        filters.append(
+            f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
+            "color=black:t=fill")
+        filters.append(
+            f"drawbox=x=0:y=ih*{1 - bar}:w=iw:h=ih*{bar}:"
+            "color=black:t=fill")
     if cfg.get("vignette"):
         filters.append(f"vignette={cfg['vignette']}")
     # Film grain and all kill/SKILLSHOT text are abolished.  ai_text is
@@ -4969,6 +5063,12 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             except RuntimeError as exc:
                 if not _lut_gpu:
                     raise
+                if _is_access_violation(exc) and not _force_cpu:
+                    # fix156: crash is not libplacebo-specific
+                    # (montage_34 CPU-lut3d+NVENC crashed too);
+                    # trip the breaker, worker goes CPU-safe.
+                    _trip_gpu_shot_circuit(exc)
+                    raise
                 _safe_print(
                     f"  [GPU-LUT] libplacebo failed ({exc}); "
                     "CPU lut3d fallback")
@@ -4987,6 +5087,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         _run(cmd)
     except RuntimeError as exc:
         if not _lut_gpu:
+            raise
+        if _is_access_violation(exc) and not _force_cpu:
+            _trip_gpu_shot_circuit(exc)
             raise
         # fix129: GPU LUT failure never fails the render;
         # retry the same shot on the CPU lut3d segment.
@@ -5655,7 +5758,12 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
         return (idx, None, 0.0, has_audio,
                 f"skipped: {shot.get('skip_reason', 'unknown')}")
     last_err = None
-    for attempt, cpu_safe in enumerate((False, True)):
+    # fix156: breaker tripped -> CPU-safe directly (same
+    # successful path as the old 5th attempt).
+    _attempts = (True,) if _gpu_shot_circuit_tripped() \
+        else (False, True)
+    for attempt, cpu_safe in enumerate(_attempts):
+        _t_attempt = time.monotonic()
         try:
             cfg_try = dict(cfg or {})
             if cpu_safe:
@@ -5672,6 +5780,11 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
                     ramp=shot.get("speed_ramp") or {},
                     target_dur=target_dur)
             except Exception as _se_exc:
+                if not cpu_safe and _is_access_violation(_se_exc):
+                    # fix156: two-step GPU base crashed the
+                    # same way in montage_34; skip it.
+                    _trip_gpu_shot_circuit(_se_exc)
+                    raise
                 _safe_print(
                     f"  [SINGLE-ENCODE] shot {idx + 1} "
                     f"fallback two-step: "
@@ -5687,13 +5800,26 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
             info = _probe_video_info(ramped)
             dur_s = ((info.get("video_duration")
                       or info["duration"]) if info else 0.0)
-            if cpu_safe:
+            if cpu_safe and len(_attempts) > 1:
                 _safe_print(
                     f"  [RENDER-RETRY] shot {idx + 1} "
                     "recovered on CPU-safe chain")
+            _safe_print(
+                f"  [RENDER-ATTEMPT] shot {idx + 1} "
+                f"path={'cpu-safe' if cpu_safe else 'gpu'} "
+                f"result=ok "
+                f"elapsed_s={time.monotonic() - _t_attempt:.1f}")
             return idx, ramped, max(0.3, dur_s), has_audio, None
         except Exception as exc:
             last_err = exc
+            _safe_print(
+                f"  [RENDER-ATTEMPT] shot {idx + 1} "
+                f"path={'cpu-safe' if cpu_safe else 'gpu'} "
+                f"result=fail "
+                f"elapsed_s={time.monotonic() - _t_attempt:.1f} "
+                f"err={str(exc)[:100]}")
+            if not cpu_safe and _is_access_violation(exc):
+                _trip_gpu_shot_circuit(exc)
             _safe_print(
                 f"  [RENDER-RETRY] shot {idx + 1} attempt "
                 f"{attempt + 1} "
@@ -5739,21 +5865,171 @@ def _game_segment_path(shot):
     return None
 
 
+def _leveling_gain_db(mean_db, reference_db,
+                      max_boost_db=9.0, max_cut_db=6.0):
+    """fix156 per-shot leveling gain (pure).
+
+    Bring a shot's measured mean level toward the reference
+    (median of the run's shots), boost clamped at +9dB so a
+    near-silent segment is not amplified into noise, cut
+    clamped at -6dB.  Unmeasurable -> 0.
+    """
+    mean_db = _safe_float(mean_db)
+    reference_db = _safe_float(reference_db)
+    if mean_db is None or reference_db is None:
+        return 0.0
+    return max(-abs(max_cut_db),
+               min(abs(max_boost_db), reference_db - mean_db))
+
+
+def _game_balance(game_mean_db, bgm_mean_db, game_vol,
+                  bgm_vol):
+    """fix156 final game/BGM balance (pure).
+
+    montage_34 measured game RMS 5.6dB under BGM although
+    AI asked game 0.89 / bgm 0.58: the dynamic loudnorm on
+    the game track + amix normalisation ate the ratio.
+    Target game mean ~= BGM mean -2dB, shifted by the AI
+    game/bgm ratio direction (scaled 0.25, +-1dB), BGM cut
+    ~2dB (more when AI wants game louder, 0..4dB), extra
+    game gain clamped [-6, +9]dB.  Returns dict with
+    bgm_cut_db / game_extra_gain_db / target_offset_db /
+    ratio_db.  Unmeasurable levels -> BGM -2dB only.
+    """
+    game_vol = _clamp(game_vol, 0.01, 4.0, 0.9)
+    bgm_vol = _clamp(bgm_vol, 0.01, 4.0, 0.55)
+    ratio_db = 20.0 * math.log10(game_vol / bgm_vol)
+    bgm_cut = max(0.0, min(4.0, 2.0 + 0.25 * ratio_db))
+    target_offset = -2.0 + max(-1.0, min(1.0,
+                                         0.25 * ratio_db))
+    out = {"ratio_db": round(ratio_db, 2),
+           "bgm_cut_db": round(bgm_cut, 2),
+           "target_offset_db": round(target_offset, 2),
+           "game_extra_gain_db": 0.0}
+    gm = _safe_float(game_mean_db)
+    bm = _safe_float(bgm_mean_db)
+    if gm is None or bm is None:
+        return out
+    bgm_after = bm + 20.0 * math.log10(bgm_vol) - bgm_cut
+    game_after = gm + 20.0 * math.log10(game_vol)
+    extra = (bgm_after + target_offset) - game_after
+    extra = max(-6.0, min(9.0, extra))
+    if ratio_db >= 0:
+        # AI wants game at least as loud as BGM and Aimin
+        # asked game up / BGM down: never cut game here;
+        # the BGM cut alone closes the gap.
+        extra = max(0.0, extra)
+    out["game_extra_gain_db"] = round(extra, 2)
+    return out
+
+
+def _leading_silence_s(path, max_s=1.5, window_s=0.05):
+    """fix156: leading near-silence of a PCM16 WAV segment.
+
+    montage_34 shot-009: anchor missing -> trim from capture
+    start, segment began with 0.8s of digital silence and
+    the game audio ran ~0.8s late.  Returns seconds of
+    leading windows whose RMS is far below the segment's
+    own RMS (adaptive, capped).  Non-WAV/unreadable -> 0.
+    """
+    try:
+        import struct as _struct
+        import wave as _wave
+        with _wave.open(str(path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return 0.0
+            rate = wf.getframerate()
+            chans = max(1, wf.getnchannels())
+            n = wf.getnframes()
+            raw = wf.readframes(n)
+    except Exception:
+        return 0.0
+    if not rate or len(raw) < 4:
+        return 0.0
+    total = len(raw) // 2
+    vals = _struct.unpack("<%dh" % total, raw[:total * 2])
+    if not vals:
+        return 0.0
+    overall = (sum(v * v for v in vals) / len(vals)) ** 0.5
+    if overall <= 0:
+        return 0.0
+    # silence = RMS at least 25dB under the segment RMS,
+    # and under an absolute -70dBFS ceiling either way.
+    thresh = min(overall * 10 ** (-25.0 / 20.0),
+                 32768.0 * 10 ** (-70.0 / 20.0) * 4)
+    win = max(1, int(rate * chans * window_s))
+    lead = 0
+    while lead * win < len(vals):
+        chunk = vals[lead * win:(lead + 1) * win]
+        if not chunk:
+            break
+        rms = (sum(v * v for v in chunk) / len(chunk)) ** 0.5
+        if rms > thresh:
+            break
+        lead += 1
+        if lead * window_s >= max_s:
+            break
+    return round(min(max_s, lead * window_s), 3)
+
+
+def _effective_transition_overlap(transitions, i):
+    """fix156: video timeline shrink at boundary i (into
+    shot i+1), mirroring _xfade_chain_impl: cut = 0.01s
+    xfade floor, declared fade clamped 0.01..0.15, missing
+    = default 0.15.  All-cut runs take the concat path
+    (no shrink), so overlap is 0 there.  Game audio placed
+    with any other overlap drifts against the picture
+    (montage_34: +10ms/boundary on cuts)."""
+    rows = transitions if isinstance(
+        transitions, (list, tuple)) else []
+    if rows and all(
+            isinstance(r, (list, tuple)) and r
+            and r[0] == "cut" for r in rows):
+        return 0.0
+    if i >= len(rows):
+        return 0.0
+    row = rows[i]
+    if isinstance(row, (list, tuple)) and row:
+        if row[0] == "cut":
+            return 0.01
+        sec = _safe_float(row[1]) if len(row) > 1 else None
+        if sec is not None:
+            return max(0.01, min(XFADE_DURATION, sec))
+    return XFADE_DURATION
+
+
+def _audio_segment_mean_db(path, start_s, duration_s):
+    """fix156: volumedetect mean dB of one music segment."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats",
+             "-ss", f"{max(0.0, _safe_float(start_s, 0.0)):.3f}",
+             "-t", f"{max(0.1, _safe_float(duration_s, 0.1)):.3f}",
+             "-i", str(path), "-map", "0:a:0", "-af",
+             "volumedetect", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=300)
+        m = re.findall(r"mean_volume:\s*(-?[0-9.]+) dB",
+                       proc.stderr or "")
+        return float(m[-1]) if m else None
+    except Exception:
+        return None
+
+
 def _build_game_audio_track(shots, rendered, transitions,
                             out_wav, progress=print):
     """fix146: assemble per-shot LoL game audio into one track
-    aligned to the render timeline.
-
-    montage_32: PID capture worked per shot but shot render
-    stripped audio (-an) and the mix checked the video-only
-    intermediate, so the final was BGM only; level was also
-    -60..-45 dBFS (Aimin: probably just quiet).  Each segment
-    gets the shot's speed-ramp atempo segments, trim/pad to
-    the rendered shot duration, a short fade at xfade
-    boundaries, placement at the shot's timeline offset
-    (rendered durations minus xfade overlaps), then one
-    loudnorm to -16 LUFS.  Returns (path, diag) or (None, diag)
-    when no usable segment exists (explicit bgm_only)."""
+    aligned to the render timeline.  fix156: per-shot
+    leveling before the final mix, anchor-missing leading
+    silence trim, speed-ramp scaled to the shot slot (the
+    video path scales +-10%, audio did not: slow shots
+    leaked past their slot, montage_34 shot-009/010 +0.58s),
+    xfade-boundary offsets mirroring the video shrink, and
+    no dynamic loudnorm on the track (it ate the AI
+    game/bgm ratio: measured game 5.6dB under BGM).
+    Level is set by measured mean + clamped gains; the
+    final mix loudnorm/limiter is the only dynamics stage.
+    Returns (path, diag) or (None, diag) when no usable
+    segment exists (explicit bgm_only)."""
     entries = []
     offset = 0.0
     for i, shot in enumerate(shots or []):
@@ -5763,21 +6039,9 @@ def _build_game_audio_track(shots, rendered, transitions,
         seg = _game_segment_path(shot)
         if seg:
             entries.append((i, shot, seg, dur, offset))
-        overlap = 0.0
-        if i < len(transitions or []):
-            _t = transitions[i]
-            _sec = _t[1] if isinstance(_t, (list, tuple)) \
-                and len(_t) > 1 else None
-            overlap = _clamp(_sec, 0.0, XFADE_DURATION,
-                             XFADE_DURATION)
-            if isinstance(_t, (list, tuple)) and _t \
-                    and _t[0] == "cut":
-                overlap = 0.0
+        overlap = _effective_transition_overlap(transitions, i)
         offset += max(0.1, dur - overlap)
-    total = offset + (max(0.1, _safe_float(
-        rendered[-1][1], 0.1)) if rendered else 0.0)
-    # offset already advanced past last shot minus no overlap;
-    # recompute total as last start + last duration.
+    total = 0.0
     if entries:
         total = max(e[4] + e[3] for e in entries)
     diag = {"shots_with_audio": len(entries),
@@ -5787,71 +6051,124 @@ def _build_game_audio_track(shots, rendered, transitions,
                  "mode=bgm_only WARNING: no per-shot game "
                  "segment wav (LoL PID capture absent/silent)")
         return None, diag
-    inputs, parts, labels = [], [], []
+    out_path = Path(str(out_wav))
+    # Pass 1: warp each segment exactly like the video ramp
+    # (source window -> output slot), measure its mean.
+    warped = []
     for j, (i, shot, seg, dur, start) in enumerate(entries):
-        inputs += ["-i", seg]
-        ramp = shot.get("speed_ramp") or {}
-        segs = _ramp_segments(ramp, 0.0, None) \
-            if isinstance(ramp, dict) else []
+        ga = shot.get("game_audio") \
+            if isinstance(shot, dict) else None
+        anchor_missing = bool(
+            isinstance(ga, dict) and ga.get("anchor_missing"))
+        silence = _leading_silence_s(seg) \
+            if anchor_missing else 0.0
+        if silence < 0.15:
+            silence = 0.0
         src_dur = _audio_duration(seg)
+        ramp = shot.get("speed_ramp") or {}
+        # fix156: same target scaling as _render_shot_base
+        # (_ramp_segments(ramp, total_dur, target_dur)).
+        segs = _ramp_segments(ramp, src_dur, dur) \
+            if isinstance(ramp, dict) else []
         if not segs:
             segs = [{"start": 0.0,
                      "end": src_dur or dur, "speed": 1.0}]
-        sub = []
+        parts, sub = [], []
         for k, sg in enumerate(segs):
             parts.append(
-                f"[{j}:a]atrim=start={sg['start']:.3f}:"
-                f"end={sg['end']:.3f},asetpts=PTS-STARTPTS,"
-                f"aresample=48000,"
-                f"{_atempo_chain(sg['speed'])}[g{j}_{k}]")
-            sub.append(f"[g{j}_{k}]")
-        fade = min(0.08, dur / 4)
+                f"[0:a]atrim=start={sg['start'] + silence:.3f}:"
+                f"end={sg['end'] + silence:.3f},"
+                "asetpts=PTS-STARTPTS,aresample=48000,"
+                f"{_atempo_chain(sg['speed'])}[g{k}]")
+            sub.append(f"[g{k}]")
         parts.append(
             "".join(sub)
-            + f"concat=n={len(sub)}:v=0:a=1,"
-            f"apad,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+            + f"concat=n={len(sub)}:v=0:a=1[wout]")
+        wpath = out_path.with_name(
+            f"{out_path.stem}_shot{j:02d}.wav")
+        with _fc_args(";".join(parts)) as fc_args:
+            _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+                  "-i", seg, *fc_args, "-map", "[wout]",
+                  "-c:a", "pcm_f32le", str(wpath)])
+        wdur = _audio_duration(wpath)
+        mean_db = _audio_mean_db(wpath)
+        warped.append({
+            "index": i, "shot": shot, "path": wpath,
+            "dur": dur, "start": start, "mean_db": mean_db,
+            "warped_dur": wdur, "silence_trim_s": silence,
+            "overflow_ms": round(
+                max(0.0, (wdur or 0.0) - dur) * 1000.0, 1)})
+    means = sorted(w["mean_db"] for w in warped
+                   if w["mean_db"] is not None)
+    reference = means[len(means) // 2] if means else None
+    # Pass 2: leveling gain, slot fit (trim/fade at the slot
+    # boundary, never leak into the next shot), placement.
+    inputs, parts, labels = [], [], []
+    for j, w in enumerate(warped):
+        gain = _leveling_gain_db(w["mean_db"], reference)
+        w["leveling_gain_db"] = round(gain, 2)
+        fade = min(0.08, w["dur"] / 4)
+        inputs += ["-i", str(w["path"])]
+        parts.append(
+            f"[{j}:a]aresample=48000,"
+            f"volume={gain:.2f}dB,"
+            f"apad,atrim=0:{w['dur']:.3f},"
+            "asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d={fade:.3f},"
-            f"afade=t=out:st={max(0.0, dur - fade):.3f}:"
+            f"afade=t=out:st={max(0.0, w['dur'] - fade):.3f}:"
             f"d={fade:.3f},"
-            f"adelay={int(round(start * 1000))}|"
-            f"{int(round(start * 1000))}[gt{j}]")
+            f"adelay={int(round(w['start'] * 1000))}|"
+            f"{int(round(w['start'] * 1000))}[gt{j}]")
         labels.append(f"[gt{j}]")
+        progress(
+            f"  [GAME_AUDIO] shot={w['index'] + 1} "
+            f"offset_s={w['start']:.3f} slot_s={w['dur']:.3f} "
+            f"warped_s={w['warped_dur']} "
+            f"overflow_ms={w['overflow_ms']} "
+            f"silence_trim_s={w['silence_trim_s']} "
+            f"mean_db={w['mean_db']} "
+            f"leveling_gain_db={w['leveling_gain_db']}")
     parts.append(
         "".join(labels)
         + f"amix=inputs={len(labels)}:duration=longest:"
         "normalize=0,"
         f"apad,atrim=0:{total:.3f}[gout]")
-    fc = ";".join(parts)
-    _raw = Path(str(out_wav)).with_name(
-        Path(str(out_wav)).stem + "_raw.wav")
-    with _fc_args(fc) as fc_args:
+    _raw = out_path.with_name(out_path.stem + "_raw.wav")
+    with _fc_args(";".join(parts)) as fc_args:
         _run([FFMPEG, "-y", "-hide_banner", "-nostats",
               *inputs, *fc_args, "-map", "[gout]",
-              "-c:a", "pcm_s16le", str(_raw)])
-    # fix146: single-pass loudnorm cannot lift -55 dBFS
-    # material (below its -70 LUFS gate; measured output
-    # stayed -inf LUFS).  Measure, pre-gain to about
-    # -20 dB mean, then loudnorm to -16 LUFS.
+              "-c:a", "pcm_f32le", str(_raw)])
+    # Overall pre-gain to mean -20dB (float WAV: peaks may
+    # exceed 0dBFS here, the final limiter catches them;
+    # no dynamic loudnorm on the track any more).
     _raw_mean = _audio_mean_db(_raw)
     _gain = 0.0
-    if _raw_mean is not None and _raw_mean < -20.0:
-        _gain = min(60.0, -20.0 - _raw_mean)
+    if _raw_mean is not None:
+        _gain = max(-24.0, min(60.0, -20.0 - _raw_mean))
     _run([FFMPEG, "-y", "-hide_banner", "-nostats",
           "-i", str(_raw), "-af",
-          f"volume={_gain:.2f}dB,"
-          "loudnorm=I=-16:TP=-1.5:LRA=11",
-          "-c:a", "pcm_s16le", str(out_wav)])
+          f"volume={_gain:.2f}dB,aresample=48000",
+          "-c:a", "pcm_f32le", str(out_path)])
     diag["raw_mean_db"] = _raw_mean
     diag["pre_gain_db"] = round(_gain, 2)
-    mean_db = _audio_mean_db(out_wav)
-    diag.update(track=str(out_wav), mean_db=mean_db,
-                lufs_target=-16, duration=round(total, 3))
+    diag["leveling"] = [
+        {"shot": w["index"] + 1, "mean_db": w["mean_db"],
+         "gain_db": w["leveling_gain_db"],
+         "offset_s": round(w["start"], 3),
+         "silence_trim_s": w["silence_trim_s"],
+         "overflow_ms": w["overflow_ms"]}
+        for w in warped]
+    mean_db = _audio_mean_db(out_path)
+    diag.update(track=str(out_path), mean_db=mean_db,
+                duration=round(total, 3))
     progress(
         f"  [GAME_AUDIO] track built shots="
         f"{len(entries)}/{len(shots or [])} "
-        f"mean_db={mean_db} loudnorm=I=-16 "
+        f"mean_db={mean_db} pre_gain_db={_gain:.1f} "
+        f"reference_mean_db={reference} "
         f"duration={total:.2f}s")
-    return str(out_wav), diag
+    return str(out_path), diag
+
 
 
 def _game_track_cache_key(shots, rendered, transitions):
@@ -5872,8 +6189,12 @@ def _game_track_cache_key(shots, rendered, transitions):
         dur = None
         if i < len(rendered or []):
             dur = round(_safe_float(rendered[i][1], 0.0), 3)
+        _ga = shot.get("game_audio") \
+            if isinstance(shot, dict) else None
         parts.append((
             seg, stat, dur,
+            bool(isinstance(_ga, dict)
+                 and _ga.get("anchor_missing")),
             json.dumps(
                 (shot.get("speed_ramp")
                  if isinstance(shot, dict) else None),
@@ -5982,12 +6303,34 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         f"source={game_track if _track_ok else video_with_game}"
         + ("" if game_has_audio else
            " WARNING: game audio absent, BGM only"))
+    # fix156: measured balance.  Aimin: game too quiet ->
+    # raise game / lower BGM.  Target game mean ~= BGM-2dB
+    # (AI ratio direction scaled in), BGM cut ~2dB, extra
+    # game gain clamped +9dB, final TP limiter -1.5dB.
+    _bgm_eff_vol = bgm_vol
+    _game_eff_vol = game_vol
     if game_has_audio:
+        _game_mean = _audio_mean_db(
+            game_track if _track_ok else video_with_game)
+        _bgm_mean = _audio_segment_mean_db(
+            audio_file, m_start, m_dur)
+        _bal = _game_balance(_game_mean, _bgm_mean,
+                             game_vol, bgm_vol)
+        _bgm_eff_vol = bgm_vol * 10 ** (
+            -_bal["bgm_cut_db"] / 20.0)
+        _game_eff_vol = game_vol * 10 ** (
+            _bal["game_extra_gain_db"] / 20.0)
         progress(
-            "  [GAME-AUDIO] game track mean="
-            f"{_audio_mean_db(game_track if _track_ok else video_with_game)}dB "
-            f"loudnorm I=-16 -> AI game_volume={game_vol} "
-            f"bgm_volume={bgm_vol}")
+            "  [GAME_AUDIO] balance "
+            f"game_mean_db={_game_mean} "
+            f"bgm_mean_db={_bgm_mean} "
+            f"ai_ratio_db={_bal['ratio_db']} "
+            f"target_game_minus_bgm_db="
+            f"{_bal['target_offset_db']} "
+            f"bgm_cut_db={_bal['bgm_cut_db']} "
+            f"game_extra_gain_db={_bal['game_extra_gain_db']} "
+            f"game_volume={game_vol}->{_game_eff_vol:.3f} "
+            f"bgm_volume={bgm_vol}->{_bgm_eff_vol:.3f}")
     _anorm = ("aresample=48000,"
               "aformat=sample_fmts=fltp:channel_layouts=stereo")
     if game_has_audio:
@@ -5997,12 +6340,11 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"asetpts=PTS-STARTPTS,{_anorm},"
             f"afade=t=in:st=0:d={_fade_in:.3f},"
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
-            f"{_skill_audio_volume_filter(cfg, bgm_vol)}[bgm];"
+            f"{_skill_audio_volume_filter(cfg, round(_bgm_eff_vol, 4))}[bgm];"
             f"[{_game_input}]{_anorm},"
-            # fix144: explicit a:0 (never optional a?);
-            # loudnorm moved after the mix (once), game
-            # track keeps AI game_volume as relative gain.
-            f"volume={game_vol}[game];"
+            # fix144: explicit a:0 (never optional a?).
+            # fix156: measured-balance effective volume.
+            f"volume={_game_eff_vol:.4f}[game];"
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
             + (f"[bgm][game]sidechaincompress=threshold=0.02:"
@@ -6011,8 +6353,15 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
              if cfg.get("ai_sfx_ducking") in
              ("low", "medium", "strong") else
              f"[bgm][game]amix=inputs=2:duration=longest:") +
-            f"dropout_transition=2,"
+            # fix156: normalize=0 (amix default halved both
+            # inputs and dropout_transition warped levels
+            # when one input ended); loudnorm once, then a
+            # true-peak limiter at -1.5dB (0.841) and back
+            # to 48kHz (loudnorm upsamples to 192kHz).
+            f"normalize=0:dropout_transition=0,"
             f"loudnorm=I=-14:TP=-1.5:LRA=11,"
+            "alimiter=limit=0.841:level=0:latency=1,"
+            "aresample=48000,"
             f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]"
         )
     else:
@@ -7406,6 +7755,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                          f"reused={_reused}/{len(shots)}")
             if round_idx == 0:
                 _pf = shot_plan.get("_prerender_futures") or {}
+                _gate = shot_plan.pop("_prerender_gate", None)
+                if _gate is not None:
+                    _gate.open()
                 _pipe_used = 0
                 for _pi, _entry in list(_pf.items()):
                     if _pi in rendered_by_idx or \
@@ -8398,13 +8750,27 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
     # source assignment can still change the source).
     # MONTAGE_PIPELINE=0 disables; render_final_mp4 reuses
     # only on exact hash+source match, else normal path.
+    # fix156: breaker reset is per generation
+    # (one_click_pipeline), so a tripped breaker also
+    # covers the second version's shots.
     _pipe_ex = None
     _pipe_futures = {}
+    _pipe_gate = None
     if version_name == "replayonly" and \
             os.environ.get("MONTAGE_PIPELINE") != "0":
-        _pipe_ex = ThreadPoolExecutor(max_workers=2)
+        # fix156: 4 workers, gate keeps 2 concurrent while
+        # filming (fix150 filming timeout), opened after
+        # filming so the backlog drains with 4 (montage_34
+        # round-1 wait 648s on 2 workers, 4-worker pool idle).
+        _drain = max(1, min(4, int(_sanitize_cfg(
+            cfg or {})["parallel_workers"])))
+        _pipe_gate = _PrerenderGate(
+            filming_workers=min(2, _drain),
+            drain_workers=_drain)
+        _pipe_ex = ThreadPoolExecutor(max_workers=_drain)
         vplan["_prerender_executor"] = _pipe_ex
         vplan["_prerender_futures"] = _pipe_futures
+        vplan["_prerender_gate"] = _pipe_gate
     # fix150: filming retry with the SAME AI direction.  A
     # filming timeout (m33 shot-004: longest segment 7.39s,
     # lossless VP9 filming slowed by 2 parallel prerenders)
@@ -8608,6 +8974,7 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                 _pdir.mkdir(parents=True, exist_ok=True)
                 _pipe_futures[_i] = (
                     _pipe_ex.submit(
+                        _pipe_gate.run,
                         _render_one_shot_worker,
                         copy.deepcopy(shot), _i, clip, _pcfg,
                         _pdir, _pcfg["fps"],
@@ -8622,6 +8989,9 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                 progress(
                     f"  [PIPELINE] 開始失敗（通常render）: "
                     f"{_pex}")
+    if _pipe_gate is not None and _pipe_gate.open():
+        progress("  [PIPELINE] 撮影完了: prerender gate "
+                 "2->4 workers (backlog drain)")
     if version_name == "replayonly" and filmed == 0:
         raise RuntimeError("3D撮影できたショットがありません")
     progress(f"  [FILM] {version_name}: {filmed} shots filmed "
@@ -8783,6 +9153,9 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                        on_plan=None):
     cfg = _sanitize_cfg(config)
     progress = _wrap_progress(progress)
+    # fix156: one generation = one GPU crash-breaker run
+    # (both versions + prerenders + critic rounds).
+    _reset_gpu_shot_circuit()
     # fix91: recording is chosen as a folder. recording_dir (or
     # config["recording_dir"]) is the folder; the existing folder
     # handling below reads the whole DOR folder (JSON+clips+full).
