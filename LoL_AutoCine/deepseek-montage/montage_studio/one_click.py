@@ -4617,20 +4617,32 @@ def _effect_peak_enabled(cfg):
     return bool((cfg or {}).get("effect_peak_enabled", True))
 
 
-def _effect_peak_beat_info(shot, music, kill_rel):
-    """Beat material for the AI (measurement only)."""
+def _effect_peak_beat_info(shot, music, kill_rel,
+                           pad_before=0.0):
+    """Beat material for the AI (measurement only).
+
+    fix182: also carry downbeats + the output-time base of
+    candidate times so judge_shot can show each candidate's
+    peak-to-downbeat offset in ms as AI material."""
     beats = [b for b in ((music or {}).get("beats") or [])
              if isinstance(b, (int, float))]
+    downbeats = [b for b in
+                 ((music or {}).get("downbeats") or [])
+                 if isinstance(b, (int, float))] or beats
     out_start = _safe_float((shot or {}).get("output_start"),
                             0.0) or 0.0
     kill_out = out_start + float(kill_rel or 0.0)
+    base = {"kill_output_s": round(kill_out, 3),
+            "peak_base_output_s": round(
+                out_start + float(pad_before or 0.0), 3),
+            "downbeats": downbeats}
     if not beats:
-        return {"kill_output_s": round(kill_out, 3),
-                "nearest_beat_delta_s": None}
+        base["nearest_beat_delta_s"] = None
+        return base
     nearest = min(beats, key=lambda b: abs(b - kill_out))
-    return {"kill_output_s": round(kill_out, 3),
-            "nearest_beat_delta_s": round(
-                nearest - kill_out, 3)}
+    base["nearest_beat_delta_s"] = round(
+        nearest - kill_out, 3)
+    return base
 
 
 def _judge_effect_peak(shot, source_video, cfg, music,
@@ -4670,7 +4682,8 @@ def _judge_effect_peak(shot, source_video, cfg, music,
             shot, source_video, ss, dur,
             kill_rel - pad_before, _cfg, progress=progress,
             beat_info=_effect_peak_beat_info(
-                shot, music, kill_rel),
+                shot, music, kill_rel,
+                pad_before=pad_before),
             keep_alive=keep_alive)
         record["pad_before"] = round(pad_before, 3)
         record["segment_start"] = round(ss, 3)

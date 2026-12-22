@@ -590,13 +590,16 @@ def build_prompt(shot_info, candidates):
         "# 候補（測定値）:",
     ]
     for c in candidates:
+        _beat = c.get("beat_offset_ms")
         lines.append(
             f"- peak_id={c['peak_id']}: 時刻{c['time']}s "
             f"キル{c['kill_offset']:+.2f}s "
             f"色={c['color_name']} 強さ測定{c['strength']} "
             f"発光面積{c['glow_area']} 位置{c['position']} "
             f"持続{c['duration']}s "
-            f"音RMS比{c['audio_rms_ratio']}")
+            f"音RMS比{c['audio_rms_ratio']} "
+            f"最寄りダウンビート差="
+            f"{_beat if _beat is not None else '不明'}ms")
     lines += [
         "",
         "JSONだけを返してください:",
@@ -614,7 +617,12 @@ def build_prompt(shot_info, candidates):
         "戻す判断です。ショット尺と音楽同期はプログラムが"
         "補償しますがピークの拍位置がずれる場合があるため、"
         "拍材料を見て判断してください。速度を変えない判断も"
-        "正当です。",
+        "正当です。"
+        "各候補の最寄りダウンビート差msは材料です"
+        "(montage_42はピーク平均403msずれ)。slow_window/"
+        "restore_windowとslow_speedの組み合わせでピークを"
+        "拍へ寄せる判断も、寄せない判断もあなたの自由です。"
+        "プログラムは強制しません。",
     ]
     return "\n".join(lines)
 
@@ -656,6 +664,18 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
         candidates = []
         progress(f"  [EFFECT_PEAK] {sid} detection failed: "
                  f"{exc}")
+    # fix182: per-candidate peak-to-beat offset material.
+    _bi = beat_info if isinstance(beat_info, dict) else {}
+    _base = _bi.get("peak_base_output_s")
+    _downs = [b for b in (_bi.get("downbeats") or [])
+              if isinstance(b, (int, float))]
+    if isinstance(_base, (int, float)) and _downs:
+        for _c in candidates:
+            _peak_out = float(_base) + float(_c["time"])
+            _nearest = min(_downs,
+                           key=lambda b: abs(b - _peak_out))
+            _c["beat_offset_ms"] = round(
+                (_peak_out - _nearest) * 1000.0, 1)
     record = {
         "candidates": candidates,
         "ai": None,
