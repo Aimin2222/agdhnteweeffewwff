@@ -6349,7 +6349,10 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             # [game] label was consumed by sidechaincompress
             # and reused by amix, which ffmpeg 8.1 rejects,
             # so every mix attempt failed. Split when ducking.
-            + ("asplit=2[game][gameside];"
+            # fix158: montage_36 silent again - fix157 missed
+            # the comma before asplit (volume=1.2539asplit),
+            # ffmpeg rejected the whole mix graph.
+            + (",asplit=2[game][gameside];"
                if cfg.get("ai_sfx_ducking") in
                ("low", "medium", "strong") else "[game];")
             # fix104: duration=shortest + -shortest が映像を
