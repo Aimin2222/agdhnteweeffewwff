@@ -1294,6 +1294,37 @@ def fx_min_problem(row, role=None, is_finale=False):
     return "fx_min:climax_finale_needs_fx"
 
 
+# fix147: why ask_ai_master_plan last returned None, so the
+# UI error can name the real cause instead of always blaming
+# Ollama (montage_33 attempt: Ollama was up, shot-010 fx_min
+# was not satisfied in 3 attempts).
+LAST_AI_MASTER_ERROR = ""
+
+
+def _set_last_ai_master_error(reason):
+    global LAST_AI_MASTER_ERROR
+    LAST_AI_MASTER_ERROR = str(reason or "")
+
+
+def fx_min_eligible_ids(neg_profile=None, row=None):
+    """fx_* ids the AI may add to satisfy fx_min: catalog fx
+    minus presentation-excluded (impact ring / mosaic) minus
+    neg-blocked.  Named in the correction re-question so the
+    AI is not left guessing which ids count (fix147)."""
+    blocked = set(PRESENTATION_EXCLUDED_TECHNIQUES)
+    for neg in effective_neg(row or {}, neg_profile):
+        blocked |= set(_NEG_BLOCKED_TECHNIQUES.get(
+            neg, frozenset()))
+    preferred = (
+        "fx_background_desat", "fx_skill_color_wash",
+        "fx_skill_aura", "fx_skill_outline", "fx_glow_soft",
+        "fx_vignette", "fx_edge_pop", "fx_directional_blur",
+        "fx_sharpen_crisp", "fx_chromatic_aberration",
+        "fx_skill_release", "fx_ground_ripple")
+    return [t for t in preferred
+            if t in VALID_TECHNIQUES and t not in blocked]
+
+
 # fix131 Tier1 principles (janetto technique book): shown at
 # the head of every director prompt; Tier2 filters candidates
 # by section; the full catalog stays available below.
@@ -8008,6 +8039,19 @@ def ask_kill_preselect(analysis, kills, cfg, progress=print):
 
 
 
+def _fx_min_correction_text(problems, neg_profile=None):
+    """fix147: when fx_min is named, list concrete eligible
+    fx_* ids (impact ring excluded) instead of only saying
+    'add an fx_*'; the AI's go-to fx was the excluded ring."""
+    if not any("fx_min" in str(p) for p in problems or []):
+        return ""
+    ids = fx_min_eligible_ids(neg_profile)
+    return ("。fx_min必須: techniquesに次のfx_*から正確に1個"
+            "含めること（fx_skill_impact_ringは使用禁止）: "
+            + "/".join(ids)
+            + "。またはkill_effectをnone以外にすること。")
+
+
 def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     """Ask the AI to direct everything (fix112 split inference).
 
@@ -8020,6 +8064,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     (None; the ai_required main path stops, no rule fallback).
     """
     progress = _safe_progress(progress)
+    _set_last_ai_master_error("")
     cfg = cfg if isinstance(cfg, dict) else {}
     _fallback_note = "" if cfg.get("ai_required") else ", using rules"
     if not AI_DIRECTOR_ENABLED or not cfg.get("ai_director", True):
@@ -8252,6 +8297,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             progress(
                 f"  [NEG] gate_retry_count={_neg_gate_retries} "
                 "gate_raise_count=1 (global)")
+            _set_last_ai_master_error(
+                "global plan invalid after retries: "
+                + "; ".join(str(x) for x in problems[:8]))
             progress("  [AI-MASTER] global plan still invalid "
                      f"after retries{_fallback_note}")
             _unload_ollama(AI_MODEL, OLLAMA_URL)
@@ -8332,7 +8380,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # deep-copied into selection records and never
             # mutated by scoring/selection.
             _attempts_used = 0
-            for attempt in range(3):
+            for attempt in range(5):
+                # fix147: attempts 3-4 are correction-only
+                # headroom when NO valid candidate exists yet
+                # (montage_33 shot-010 burned 3 attempts on
+                # sequential single problems: colour, then
+                # camera_kill_moment, then fx_min).  With a
+                # candidate in hand the old budget stands, so
+                # diversity best-of-N cost does not grow.
+                if attempt >= 3 and (_candidates or not shot_problems):
+                    break
                 _attempts_used = attempt + 1
                 ask_prompt = shot_prompt
                 if attempt:
@@ -8369,7 +8426,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "(primary/secondary/intensity/timing)と"
                         "shake_intensityも必須。"
                         + (("。" + _correction_hint)
-                           if _correction_hint else ""))
+                           if _correction_hint else "")
+                        + _fx_min_correction_text(
+                            shot_problems,
+                            global_result.get("neg_profile")))
                 try:
                     _t0 = time.monotonic()
                     res = _ask_ollama(
@@ -8462,31 +8522,41 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # when no attempt satisfies it the shot raises
                 # like other AI-required fields (tradeoff: more
                 # hard stops, no silent fx-less climax/finale).
-                if not shot_problems:
-                    _fxp = fx_min_problem(
-                        cand,
-                        role=(_roles[i]
-                              if i < len(_roles) else None),
-                        is_finale=(i == n - 1))
-                    if _fxp:
-                        shot_problems = [
-                            f"shot-{i + 1:03d}:{_fxp}"]
-                    # fix145 master/per-shot colour consistency:
-                    # the per-shot dominant_color must follow the
-                    # global plan allocation (montage_31 master
-                    # red 10/10 vs per-shot cyan7/red2/orange1).
-                    _plan_colours, _pcp, _pcd = \
-                        normalize_dominant_color_plan(
-                            global_result.get(
-                                "dominant_color_plan"), n)
-                    if _plan_colours and i < len(_plan_colours) \
-                            and cand.get("dominant_color") \
-                            != _plan_colours[i]:
+                # fix147: fx_min / colour-plan problems are
+                # named on EVERY attempt, even alongside other
+                # problems.  Naming one problem at a time burned
+                # montage_33 shot-010's 3 attempts (colour ->
+                # camera_kill_moment -> fx_min) and hard-stopped
+                # a run Ollama had answered fine.
+                _fxp = fx_min_problem(
+                    cand,
+                    role=(_roles[i]
+                          if i < len(_roles) else None),
+                    is_finale=(i == n - 1))
+                if _fxp:
+                    _fx_name = f"shot-{i + 1:03d}:{_fxp}"
+                    if _fx_name not in shot_problems:
                         shot_problems = list(shot_problems) + [
-                            f"shot-{i + 1:03d}:"
-                            "dominant_color_plan_mismatch:"
-                            f"plan={_plan_colours[i]}"
-                            f",shot={cand.get('dominant_color')}"]
+                            _fx_name]
+                # fix145 master/per-shot colour consistency:
+                # the per-shot dominant_color must follow the
+                # global plan allocation (montage_31 master
+                # red 10/10 vs per-shot cyan7/red2/orange1).
+                _plan_colours, _pcp, _pcd = \
+                    normalize_dominant_color_plan(
+                        global_result.get(
+                            "dominant_color_plan"), n)
+                if _plan_colours and i < len(_plan_colours) \
+                        and cand.get("dominant_color") \
+                        != _plan_colours[i]:
+                    _col_name = (
+                        f"shot-{i + 1:03d}:"
+                        "dominant_color_plan_mismatch:"
+                        f"plan={_plan_colours[i]}"
+                        f",shot={cand.get('dominant_color')}")
+                    if _col_name not in shot_problems:
+                        shot_problems = list(shot_problems) + [
+                            _col_name]
                 if shot_problems:
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
@@ -8746,6 +8816,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     f"  [NEG] gate_retry_count="
                     f"{_neg_gate_retries} gate_raise_count=1 "
                     f"(shot-{i + 1:03d})")
+                _set_last_ai_master_error(
+                    f"shot-{i + 1:03d} invalid after "
+                    f"{_attempts_used} attempts: "
+                    + ", ".join(shot_problems[:10]))
                 progress(f"  [AI-MASTER] shot-{i + 1:03d} detail "
                          "invalid after retry: "
                          + ", ".join(shot_problems[:10])
@@ -8921,6 +8995,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 if not _gate_problems:
                     break
             if _gate_problems:
+                _set_last_ai_master_error(
+                    "camera diversity gate: "
+                    + "; ".join(str(x)
+                                for x in _gate_problems[:8]))
                 progress(
                     "  [CAMERA-GATE] still violating after "
                     f"re-question: {_gate_problems}; stopping "
@@ -9129,6 +9207,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                  f"{min(fasts):.2f}-{max(fasts):.2f}")
         return plan
     except Exception as exc:
+        _set_last_ai_master_error(
+            f"{type(exc).__name__}: {exc}")
         progress(f"  [AI-MASTER] FAILED "
                  f"({type(exc).__name__}: {exc}){_fallback_note}")
         _unload_ollama(AI_MODEL, OLLAMA_URL)

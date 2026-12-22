@@ -8863,10 +8863,23 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     # ルールfallbackで完成扱い禁止。production (UI/CLI) は
     # ai_required=True でここでエラー停止する (撮影/描画前)。
     if cfg.get("ai_required") and not master:
+        # fix147: name the real cause (validation gate vs
+        # Ollama down); montage_33 blamed Ollama while it was
+        # up and shot-010 fx_min had failed validation.
+        _ai_reason = ""
+        try:
+            from . import ai_director as _ad
+            _ai_reason = _ad.LAST_AI_MASTER_ERROR
+        except Exception:
+            _ai_reason = ""
         raise RuntimeError(
             "AI演出 (AI-MASTER) を取得できなかったため、"
-            "クリップを作成せず中止しました。Ollamaが起動して"
-            f"{_default_ai_model}が使えるか確認して、もう一度生成してください。"
+            "クリップを作成せず中止しました。"
+            + (f"原因: {_ai_reason}。"
+               if _ai_reason else
+               f"Ollamaが起動して{_default_ai_model}が"
+               "使えるか確認してください。")
+            + "もう一度生成してください。"
             "（ルールfallbackでは作りません）")
     t1 = time.monotonic()
     if master:
