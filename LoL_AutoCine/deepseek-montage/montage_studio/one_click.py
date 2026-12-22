@@ -6344,10 +6344,17 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"[{_game_input}]{_anorm},"
             # fix144: explicit a:0 (never optional a?).
             # fix156: measured-balance effective volume.
-            f"volume={_game_eff_vol:.4f}[game];"
+            f"volume={_game_eff_vol:.4f}"
+            # fix157: montage_35 shipped video-only. The
+            # [game] label was consumed by sidechaincompress
+            # and reused by amix, which ffmpeg 8.1 rejects,
+            # so every mix attempt failed. Split when ducking.
+            + ("asplit=2[game][gameside];"
+               if cfg.get("ai_sfx_ducking") in
+               ("low", "medium", "strong") else "[game];")
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
-            + (f"[bgm][game]sidechaincompress=threshold=0.02:"
+            + (f"[bgm][gameside]sidechaincompress=threshold=0.02:"
              f"ratio={ {'low':2,'medium':4,'strong':8}.get(cfg.get('ai_sfx_ducking'), 0) }:attack=5:release=200[bgmduck];"
              f"[bgmduck][game]amix=inputs=2:duration=longest:"
              if cfg.get("ai_sfx_ducking") in
@@ -6423,6 +6430,14 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                     f"{alt} に保存しました ({exc})")
                 return str(alt)
             except Exception:
+                # fix157: montage_35 left _1.._9 0-byte files
+                # when the mix itself (not a file lock) failed
+                # on every alt name. Remove failed alts.
+                try:
+                    if alt.exists() and alt.stat().st_size == 0:
+                        alt.unlink()
+                except OSError:
+                    pass
                 continue
         # BGMミックス自体が失敗しても映像だけは残す
         progress(f"  [WARN] BGMミックス失敗、映像のみ保存: {exc}")
