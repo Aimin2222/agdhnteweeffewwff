@@ -1412,6 +1412,70 @@ MOTION_TARGET_TEXT = (
     "通常shotは土台の色・速度・カメラを保ち、山場との"
     "対比を作る。曲や場面に合わなければ無視してよい。")
 
+
+# fix167 camera allocation material (Aimin 2026-12-22
+# 「全部して」C): shot-role camera candidates + usage
+# history + janetto unit-shot statistics, given to the
+# director AI as reference material only.  The program
+# never forces a camera; diversity re-questioning and
+# WARN-accept-AI-judgment behaviour are unchanged, and
+# monotony by genuine AI judgment remains acceptable.
+CAMERA_ALLOCATION_TEXT = (
+    "- カメラ配分材料（判断はAI、強制なし、無視してよい）: "
+    "役割候補の例: 導入=intro wide（ワイドで位置関係を見せる）、"
+    "中盤=low-angle/orbit（低角度・回り込みで視点を変える）、"
+    "山場=push-in（寄り+俯角低下でVFX発光を見せる）、"
+    "フィナーレ=hold/pull-back（余韻）。これは候補であり、"
+    "曲・場面・キル内容に合わせて自由に配分・無視してよい。"
+    "janetto単位ショット統計（1,706件）: 尺中央値20.2秒、"
+    "ピーク位置中央値0.75、寄りは山場だけ+20-35%/s・1-2.5s、"
+    "俯角56→20°、ワイド追走が基本で占有5-12%。"
+    "同じpreset/viewpointの連続は単調に見えやすいが、"
+    "意図があるなら同じでもよい。配分判断はあなたがする。")
+
+
+def camera_allocation_material(prev_choices, index, n):
+    """fix167: dynamic camera usage history as AI material.
+
+    Measurement/presentation of past AI choices only; the
+    next choice remains entirely the AI's.
+    """
+    prev = [c for c in (prev_choices or [])
+            if isinstance(c, dict)]
+    presets = {}
+    combos = {}
+    for c in prev:
+        p = c.get("camera_preset")
+        if p:
+            presets[p] = presets.get(p, 0) + 1
+        key = "->".join(c.get("viewpoint_sequence") or [])
+        if key:
+            combos[key] = combos.get(key, 0) + 1
+    if index == 0:
+        role_candidates = "導入候補: intro wide / wide追走"
+    elif index >= max(0, n - 1):
+        role_candidates = ("フィナーレ候補: push-in山場 or "
+                           "hold/pull-back余韻")
+    elif index >= max(1, int(n * 0.7)):
+        role_candidates = ("山場候補: push-in / low-angle / "
+                           "orbit sweep")
+    else:
+        role_candidates = ("中盤候補: low-angle / orbit / "
+                           "wide追走の切り替え")
+    preset_text = ", ".join(
+        f"{k}x{v}" for k, v in sorted(
+            presets.items(), key=lambda kv: -kv[1])) or "なし"
+    combo_text = ", ".join(
+        f"{k}x{v}" for k, v in sorted(
+            combos.items(), key=lambda kv: -kv[1])) or "なし"
+    return (
+        f"- カメラ配分履歴（材料。判断はAI）: "
+        f"位置={index + 1}/{n} {role_candidates}。"
+        f"preset使用回数: {preset_text}。"
+        f"viewpoint組み合わせ: {combo_text}。"
+        f"未使用preset/viewpointは新鮮だが、使う義務はない。")
+
+
 NEG_CATALOG_TEXT = (
     "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
     + "\n".join(f"- {t}: {NEG_DESCRIPTIONS[t]}"
@@ -8219,6 +8283,7 @@ def build_global_prompt(analysis, kills, cfg):
         UNIT_SHOT_GUIDANCE,
         BASE_GRADE_CANDIDATES_TEXT,
         MOTION_TARGET_TEXT,
+        CAMERA_ALLOCATION_TEXT,
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
@@ -8546,6 +8611,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
          "- dominant_color は全体計画の配分に合わせること"),
         color_base_note(global_plan),
         MOTION_TARGET_TEXT,
+        CAMERA_ALLOCATION_TEXT,
+        camera_allocation_material(prev_choices, index, n),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
         f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "
