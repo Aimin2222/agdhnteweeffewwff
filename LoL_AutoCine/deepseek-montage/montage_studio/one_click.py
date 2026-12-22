@@ -9287,6 +9287,20 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
             shots_total=len(_ga_diags))
         progress(f"  [GAME_AUDIO] filming diag="
                  f"{vplan['game_audio']}")
+        # fix172: anchor success rate + per-shot measured
+        # offset report (montage_40 muted 2/8 anchorless).
+        _ga_anchor_ok = [d for d in _ga_diags
+                         if not d.get("anchor_missing")]
+        _ga_extrap = [d for d in _ga_diags
+                      if d.get("anchor_extrapolated_start_s")
+                      or d.get("anchor_extrapolated_end_s")]
+        progress(
+            "  [GAME_AUDIO_ANCHOR] "
+            f"success={len(_ga_anchor_ok)}/{len(_ga_diags)} "
+            f"extrapolated={len(_ga_extrap)} "
+            f"muted={len(_ga_diags) - len(_ga_anchor_ok)} "
+            "offsets_ms="
+            f"{[d.get('audio_sync_offset_ms') for d in _ga_diags]}")
     return filmed
 
 
@@ -9302,6 +9316,8 @@ _DIRECTION_SHOT_FIELDS = (
     "source_kind", "filmed_3d",
     # fix164 effect-peak candidates + AI choice + QA
     "effect_peak",
+    # fix172 per-shot game-audio anchor diag
+    "game_audio",
     # fix130 composition execution record
     "shot_group_id", "group_kill_positions",
     "group_emphasis_positions", "group_kill_times",

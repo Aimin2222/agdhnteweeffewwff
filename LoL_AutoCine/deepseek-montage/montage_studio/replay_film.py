@@ -1254,6 +1254,64 @@ def _wall_at_game_time(samples, game_t):
     return None
 
 
+def _wall_at_game_time_recover(samples, game_t,
+                               max_extrapolate_game_s=2.0):
+    """fix172: anchor recovery for anchorless shots.
+
+    montage_40 muted 2/8 shots because the segment start
+    (or end) fell outside the sampled anchor range (first
+    poll already past the start, or polling stopped before
+    the end), so _wall_at_game_time returned None.  Recover
+    by extrapolating with the local wall/game slope from
+    the nearest two distinct samples, but only within
+    max_extrapolate_game_s of game time and a sane slope
+    (0.2..10 wall s per game s; filming runs slower than
+    realtime, ~3x in montage_40).  Beyond that the anchor
+    stays missing and the shot is muted rather than
+    shipping audibly out-of-sync game audio.
+    Returns (wall, extrapolated_game_s) or (None, None);
+    extrapolated_game_s is 0.0 for plain interpolation."""
+    wall = _wall_at_game_time(samples, game_t)
+    if wall is not None:
+        return wall, 0.0
+    pts = [(float(w), float(g)) for w, g in (samples or [])
+           if isinstance(w, (int, float))
+           and isinstance(g, (int, float))]
+    if len(pts) < 2:
+        return None, None
+    if game_t < pts[0][1]:
+        w0, g0 = pts[0]
+        w1 = g1 = None
+        for w, g in pts[1:]:
+            if g > g0:
+                w1, g1 = w, g
+                break
+        if g1 is None:
+            return None, None
+        dist = g0 - game_t
+        slope = (w1 - w0) / (g1 - g0)
+        if dist > max_extrapolate_game_s or \
+                not (0.2 <= slope <= 10.0):
+            return None, None
+        return w0 - dist * slope, round(dist, 3)
+    if game_t > pts[-1][1]:
+        w1, g1 = pts[-1]
+        w0 = g0 = None
+        for w, g in reversed(pts[:-1]):
+            if g < g1:
+                w0, g0 = w, g
+                break
+        if g0 is None:
+            return None, None
+        dist = game_t - g1
+        slope = (w1 - w0) / (g1 - g0)
+        if dist > max_extrapolate_game_s or \
+                not (0.2 <= slope <= 10.0):
+            return None, None
+        return w1 + dist * slope, round(dist, 3)
+    return None, None
+
+
 def _mux_game_audio(out, wav_path, progress):
     """Mux captured LoL audio into the filmed clip (video copy,
     opus audio for webm / aac otherwise).  Returns True on
@@ -1682,10 +1740,20 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                     "session_volume_raised"),
                 session_volume_restored=_diag.get(
                     "session_volume_restored"))
-            _wall0 = _wall_at_game_time(
+            # fix172: recover slightly out-of-range anchors
+            # by bounded extrapolation instead of muting.
+            _wall0, _ext0 = _wall_at_game_time_recover(
                 _anchors, start + _offset_s)
-            _wall1 = _wall_at_game_time(
+            _wall1, _ext1 = _wall_at_game_time_recover(
                 _anchors, end + _offset_s)
+            if _ext0 or _ext1:
+                _ga_diag["anchor_extrapolated_start_s"] = _ext0
+                _ga_diag["anchor_extrapolated_end_s"] = _ext1
+                progress(
+                    "  [GAME_AUDIO] anchor recovered by "
+                    f"extrapolation start={_ext0}s "
+                    f"end={_ext1}s "
+                    f"shot={shot.get('shot_id')}")
             if _wall0 is not None and _ga_cap.started_wall:
                 _trim_start = max(
                     0.0, _wall0 - _ga_cap.started_wall)
