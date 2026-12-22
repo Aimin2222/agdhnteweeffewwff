@@ -1629,8 +1629,15 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         # exists at all 12s after recording finished, fail
         # fast so the caller refilms immediately.  A file
         # that exists (flushing) still gets the full grace.
+        # fix175: long segments (montage_42 shot-005,
+        # 13.7s) need longer before the file appears;
+        # 12s fail-fast killed all 3 attempts.  Scale the
+        # threshold with segment duration (still below
+        # the full grace).
+        _failfast_s = max(12.0, min(45.0, (end - start) * 3.0))
         if _recording_done_at is not None and size < 0 \
-                and time.monotonic() - _recording_done_at > 12.0:
+                and time.monotonic() - _recording_done_at \
+                > _failfast_s:
             try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
             except Exception: pass
             if _anchor_stop is not None:
@@ -1639,10 +1646,12 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                 _ga_cap.stop()
             progress(
                 f"  [FILM-GRACE-FAILFAST] {shot.get('shot_id')} "
-                f"recording done but no file after 12s "
+                f"recording done but no file after "
+                f"{_failfast_s:.0f}s "
                 f"(grace was {_file_grace_s:.0f}s); refilming")
             raise ReplayFilmError(
-                f"{shot.get('shot_id')}: 撮影終了後12秒経っても"
+                f"{shot.get('shot_id')}: 撮影終了後"
+                f"{_failfast_s:.0f}秒経っても"
                 f"ファイルが出現しません（再撮影します）"
                 f" start={start:.1f} end={end:.1f}")
         # fix150: recording never reported and currentTime not
