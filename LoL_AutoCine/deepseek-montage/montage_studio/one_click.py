@@ -4675,6 +4675,39 @@ def _judge_effect_peak(shot, source_video, cfg, music,
         record["pad_before"] = round(pad_before, 3)
         record["segment_start"] = round(ss, 3)
         shot["effect_peak"] = record
+        # fix165: execute the AI's speed coupling judgment
+        # on the director's ramp (duration preserved inside
+        # build_speed_segments; game audio follows via the
+        # existing atempo segment path).
+        _ai = record.get("ai") or {}
+        if record.get("status") == "ai_selected" and \
+                _ai.get("speed_mode") == "slow_into_peak":
+            _cand = next(
+                (c for c in record.get("candidates") or []
+                 if c.get("peak_id") == _ai.get("peak_id")),
+                None)
+            if _cand:
+                _existing = (shot.get("speed_ramp") or {}).get(
+                    "segments")
+                _segs, _info = _ep.build_speed_segments(
+                    _existing, _total,
+                    float(_cand["time"]) + pad_before, _ai)
+                record["speed_curve"] = _info
+                if _segs:
+                    shot["speed_ramp_before_peak"] = \
+                        shot.get("speed_ramp")
+                    shot["speed_ramp"] = {"segments": _segs}
+                    progress(
+                        f"  [EFFECT_PEAK_SPEED] "
+                        f"{shot.get('shot_id')} "
+                        f"slow={_info['slow_speed']}x"
+                        f"{_info['slow_window']} "
+                        f"restore={_info['restore_speed']}x"
+                        f"{_info['restore_window']} "
+                        f"duration_delta="
+                        f"{_info['duration_delta_s']}s "
+                        f"peak_shift="
+                        f"{_info['peak_output_shift_s']}s")
     except Exception as exc:
         shot["effect_peak"] = {
             "candidates": [], "ai": None,

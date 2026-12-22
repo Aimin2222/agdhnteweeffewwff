@@ -33,6 +33,11 @@ EMPHASIS_TYPES = ("color_bloom", "color_only", "light_only",
 STRENGTH_RANGE = (0.0, 1.0)
 WINDOW_BEFORE_RANGE = (0.05, 0.40)
 WINDOW_AFTER_RANGE = (0.10, 0.60)
+# fix165 speed coupling caps: existing execution caps
+# (slow floor 0.50 janetto-scale, fast cap 1.12 fix105).
+SPEED_SLOW_RANGE = (0.50, 0.95)
+SPEED_FAST_RANGE = (1.0, 1.12)
+SPEED_WINDOW_RANGE = (0.10, 1.20)
 
 _HUE_NAMES = (
     (15, "赤"), (45, "橙"), (75, "黄"), (150, "緑"),
@@ -341,6 +346,15 @@ def validate_ai_choice(obj, candidates):
     reason = obj.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         problems.append("reason: 日本語の理由が必須")
+    # fix165: speed coupling is part of the same AI judgment.
+    speed = None
+    if "speed_mode" in obj:
+        speed, sprob = validate_speed_choice(obj)
+        problems.extend(sprob)
+        if peak_id is None and speed and \
+                speed.get("speed_mode") not in (None, "none"):
+            problems.append(
+                "speed_mode: peak_id=nullならnone")
     if problems:
         return None, problems
     choice = {
@@ -353,8 +367,175 @@ def validate_ai_choice(obj, candidates):
         "dim_before": bool(dim),
         "reason": reason.strip(),
     }
+    if speed is not None:
+        choice.update(speed)
     return choice, []
 
+
+
+
+def validate_speed_choice(obj):
+    """fix165: validate AI speed-coupling fields."""
+    problems = []
+    mode = obj.get("speed_mode")
+    if mode not in ("none", "slow_into_peak"):
+        problems.append(
+            f"speed_mode: none/slow_into_peak"
+            f"（現在 {mode!r}）")
+        return None, problems
+    if mode == "none":
+        return {"speed_mode": "none"}, []
+    slow = _f(obj.get("slow_speed"))
+    if slow is None or not (SPEED_SLOW_RANGE[0] <= slow
+                            <= SPEED_SLOW_RANGE[1]):
+        problems.append(
+            f"slow_speed: {SPEED_SLOW_RANGE[0]}-"
+            f"{SPEED_SLOW_RANGE[1]}（現在 "
+            f"{obj.get('slow_speed')!r}）")
+    fast = _f(obj.get("restore_speed"))
+    if fast is None or not (SPEED_FAST_RANGE[0] <= fast
+                            <= SPEED_FAST_RANGE[1]):
+        problems.append(
+            f"restore_speed: {SPEED_FAST_RANGE[0]}-"
+            f"{SPEED_FAST_RANGE[1]}（現在 "
+            f"{obj.get('restore_speed')!r}）")
+    sw = _f(obj.get("slow_window"))
+    if sw is None or not (SPEED_WINDOW_RANGE[0] <= sw
+                          <= SPEED_WINDOW_RANGE[1]):
+        problems.append(
+            f"slow_window: {SPEED_WINDOW_RANGE[0]}-"
+            f"{SPEED_WINDOW_RANGE[1]}秒（現在 "
+            f"{obj.get('slow_window')!r}）")
+    rw = _f(obj.get("restore_window"))
+    if rw is None or not (SPEED_WINDOW_RANGE[0] <= rw
+                          <= SPEED_WINDOW_RANGE[1]):
+        problems.append(
+            f"restore_window: {SPEED_WINDOW_RANGE[0]}-"
+            f"{SPEED_WINDOW_RANGE[1]}秒（現在 "
+            f"{obj.get('restore_window')!r}）")
+    if problems:
+        return None, problems
+    return {
+        "speed_mode": mode,
+        "slow_speed": round(slow, 3),
+        "restore_speed": round(fast, 3),
+        "slow_window": round(sw, 3),
+        "restore_window": round(rw, 3),
+    }, []
+
+
+def _split_segments(segments, points):
+    """Split speed segments at the given source times."""
+    out = []
+    for seg in segments:
+        start = _f(seg.get("start"), 0.0)
+        end = _f(seg.get("end"), start)
+        speed = _f(seg.get("speed"), 1.0)
+        cuts = [start] + sorted(
+            p for p in points if start < p < end) + [end]
+        for a, b in zip(cuts, cuts[1:]):
+            if b - a >= 0.01:
+                out.append({"start": round(a, 3),
+                            "end": round(b, 3),
+                            "speed": speed})
+    return out
+
+
+def _segments_output_duration(segments):
+    return sum((s["end"] - s["start"]) / max(0.05, s["speed"])
+               for s in segments)
+
+
+def build_speed_segments(existing, total_dur, peak_t, choice):
+    """fix165: execute the AI's speed coupling judgment.
+
+    Slow just before the AI-chosen peak, restore at/after
+    impact, on top of the director's existing ramp.  Total
+    output duration is preserved (music sync / shot length)
+    by compensating in a lead-in window before the slow
+    window and, if needed, the restore window, all inside
+    the existing safety caps (0.50 slow floor, 1.12 fast
+    cap).  Game audio follows the same segments via atempo
+    in the existing render.  Returns (segments, info) or
+    (None, info) when the AI judged no speed change.
+    """
+    info = {"mode": (choice or {}).get("speed_mode")}
+    if not choice or choice.get("speed_mode") != \
+            "slow_into_peak":
+        return None, info
+    total = max(0.1, _f(total_dur, 0.1))
+    peak = max(0.0, min(total, _f(peak_t, 0.0)))
+    segs = [dict(s) for s in (existing or [])
+            if isinstance(s, dict)]
+    if not segs:
+        segs = [{"start": 0.0, "end": total, "speed": 1.0}]
+    orig_out = _segments_output_duration(segs)
+    orig_peak_out = map_source_to_output(peak, segs)
+    slow_start = max(0.0, peak - choice["slow_window"])
+    restore_end = min(total, peak + choice["restore_window"])
+    lead_start = max(0.0, slow_start - choice["slow_window"])
+    segs = _split_segments(
+        segs, [lead_start, slow_start, peak, restore_end])
+    for seg in segs:
+        mid = (seg["start"] + seg["end"]) / 2.0
+        if slow_start <= mid < peak:
+            seg["speed"] = choice["slow_speed"]
+        elif peak <= mid < restore_end:
+            seg["speed"] = choice["restore_speed"]
+    # Duration compensation: spread the slow window's extra
+    # time thinly over every segment outside the slow/
+    # restore windows (common speed factor, cap 1.12), so
+    # total output duration and music sync are preserved
+    # without a concentrated fast-forward stretch.  If the
+    # cap cannot absorb it, the remaining delta is logged
+    # in info, never hidden.
+    delta = _segments_output_duration(segs) - orig_out
+    if delta > 0.001:
+        pool = []
+        for seg in segs:
+            mid = (seg["start"] + seg["end"]) / 2.0
+            if slow_start <= mid < restore_end:
+                continue
+            pool.append(seg)
+        if pool:
+            lo_f, hi_f = 1.0, 1.30
+            for _ in range(40):
+                mid_f = (lo_f + hi_f) / 2.0
+                trial = [dict(sg) for sg in segs]
+                for sg in trial:
+                    m2 = (sg["start"] + sg["end"]) / 2.0
+                    if slow_start <= m2 < restore_end:
+                        continue
+                    sg["speed"] = min(
+                        SPEED_FAST_RANGE[1],
+                        sg["speed"] * mid_f)
+                if _segments_output_duration(trial) > orig_out:
+                    lo_f = mid_f
+                else:
+                    hi_f = mid_f
+            factor = (lo_f + hi_f) / 2.0
+            for seg in pool:
+                seg["speed"] = round(min(
+                    SPEED_FAST_RANGE[1],
+                    seg["speed"] * factor), 3)
+    new_out = _segments_output_duration(segs)
+    info.update({
+        "peak_source_t": round(peak, 3),
+        "slow_window": [round(slow_start, 3),
+                        round(peak, 3)],
+        "restore_window": [round(peak, 3),
+                           round(restore_end, 3)],
+        "slow_speed": choice["slow_speed"],
+        "restore_speed": choice["restore_speed"],
+        "orig_output_dur": round(orig_out, 3),
+        "new_output_dur": round(new_out, 3),
+        "duration_delta_s": round(new_out - orig_out, 3),
+        "peak_output_shift_s": round(
+            map_source_to_output(peak, segs)
+            - orig_peak_out, 3),
+        "segments": segs,
+    })
+    return segs, info
 
 
 AI_SCHEMA = {
@@ -367,11 +548,19 @@ AI_SCHEMA = {
         "window_before": {"type": "number"},
         "window_after": {"type": "number"},
         "dim_before": {"type": "boolean"},
+        "speed_mode": {"type": "string",
+                       "enum": ["none", "slow_into_peak"]},
+        "slow_speed": {"type": "number"},
+        "restore_speed": {"type": "number"},
+        "slow_window": {"type": "number"},
+        "restore_window": {"type": "number"},
         "reason": {"type": "string"},
     },
     "required": ["peak_id", "emphasis", "strength",
                  "window_before", "window_after",
-                 "dim_before", "reason"],
+                 "dim_before", "speed_mode", "slow_speed",
+                 "restore_speed", "slow_window",
+                 "restore_window", "reason"],
 }
 
 
@@ -384,12 +573,12 @@ def build_prompt(shot_info, candidates):
         "ピーク直後」の順です。",
         "プログラムが映像から測ったスキル/スキン"
         "エフェクトの発光候補を提示します。どれを強調するか、"
-        "強調しないか、強さ、窓の長さ、直前を淡く抑えるかは"
-        "全てあなたの判断です。",
+        "強調しないか、強さ、窓の長さ、直前を淡く抑えるか、"
+        "速度を連動させるかは全てあなたの判断です。",
         "敵や味方のエフェクト、カメラ移動、画面遷移など"
         "主人公の見せ場でない候補は選ばないでください。"
-        "全候補が不適なら peak_id=null, emphasis=none "
-        "が正当な判断です。",
+        "全候補が不適なら peak_id=null, emphasis=none, "
+        "speed_mode=none が正当な判断です。",
         "山場shotは強く、通常shotは軽くか無し、という配分も"
         "あなたの判断です。プログラムは強制しません。",
         "",
@@ -411,7 +600,17 @@ def build_prompt(shot_info, candidates):
         '"emphasis": "color_bloom|color_only|light_only|none", '
         '"strength": 0.0-1.0, "window_before": 0.05-0.40, '
         '"window_after": 0.10-0.60, "dim_before": true/false, '
-        '"reason": "日本語の理由"}', 
+        '"speed_mode": "none|slow_into_peak", '
+        '"slow_speed": 0.50-0.95, "restore_speed": 1.0-1.12, '
+        '"slow_window": 0.10-1.20, '
+        '"restore_window": 0.10-1.20, '
+        '"reason": "日本語の理由"}',
+        "speed_mode=slow_into_peakは選んだピーク直前を"
+        "slow_speedでスローにしピーク直後をrestore_speedで"
+        "戻す判断です。ショット尺と音楽同期はプログラムが"
+        "補償しますがピークの拍位置がずれる場合があるため、"
+        "拍材料を見て判断してください。速度を変えない判断も"
+        "正当です。",
     ]
     return "\n".join(lines)
 
@@ -539,6 +738,7 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
         f"emphasis={ai.get('emphasis')} "
         f"strength={ai.get('strength')} "
         f"dim_before={ai.get('dim_before')} "
+        f"speed={ai.get('speed_mode')} "
         f"reason={ai.get('reason')}")
     return record
 
