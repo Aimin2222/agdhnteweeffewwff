@@ -88,6 +88,258 @@ def resolve_game_audio_mode(recording_has_audio=False, pid=None,
     return "bgm_only"
 
 
+def _session_volume_interface(pid):
+    """ISimpleAudioVolume for pid's render session, or None.
+
+    fix162: Aimin asked to raise LoL audio only while filming
+    without changing his settings permanently.  The Windows
+    per-app session volume (volume mixer) can be raised to 1.0
+    for the filming shot and restored afterwards; his LoL
+    in-game volumes (game.cfg Master/Sfx/Voice) are untouched.
+    comtypes only, no new dependency.  Returns (volume_iface,
+    keepalive_list) or (None, []).
+    """
+    if os.name != "nt":
+        return None, []
+    import ctypes
+    from ctypes import POINTER, byref, c_int, c_uint32, c_void_p
+    import comtypes
+    from comtypes import GUID, IUnknown
+
+    class IMMDevice(IUnknown):
+        _iid_ = GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "Activate",
+                (["in"], POINTER(GUID), "iid"),
+                (["in"], c_uint32, "dwClsCtx"),
+                (["in"], c_void_p, "pActivationParams"),
+                (["out"], POINTER(POINTER(IUnknown)),
+                 "ppInterface")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "OpenPropertyStore",
+                (["in"], c_uint32, "stgmAccess"),
+                (["out"], POINTER(POINTER(IUnknown)),
+                 "ppProperties")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetId",
+                (["out"], POINTER(ctypes.c_wchar_p), "ppstrId")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetState",
+                (["out"], POINTER(c_uint32), "pdwState")),
+        ]
+
+    class IMMDeviceEnumerator(IUnknown):
+        _iid_ = GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "EnumAudioEndpoints",
+                (["in"], c_int, "dataFlow"),
+                (["in"], c_uint32, "dwStateMask"),
+                (["out"], POINTER(POINTER(IUnknown)),
+                 "ppDevices")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetDefaultAudioEndpoint",
+                (["in"], c_int, "dataFlow"),
+                (["in"], c_int, "role"),
+                (["out"], POINTER(POINTER(IMMDevice)),
+                 "ppEndpoint")),
+        ]
+
+    class IAudioSessionControl(IUnknown):
+        _iid_ = GUID("{F4B1A599-7266-4319-A8CA-E70ACB11E8CD}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetState",
+                (["out"], POINTER(c_int), "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetDisplayName",
+                (["out"], POINTER(ctypes.c_wchar_p),
+                 "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "SetDisplayName",
+                (["in"], ctypes.c_wchar_p, "value"),
+                (["in"], c_void_p, "eventContext")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetIconPath",
+                (["out"], POINTER(ctypes.c_wchar_p),
+                 "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "SetIconPath",
+                (["in"], ctypes.c_wchar_p, "value"),
+                (["in"], c_void_p, "eventContext")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetGroupingParam",
+                (["out"], POINTER(GUID), "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "SetGroupingParam",
+                (["in"], POINTER(GUID), "override"),
+                (["in"], c_void_p, "eventContext")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT,
+                "RegisterAudioSessionNotification",
+                (["in"], POINTER(IUnknown), "newNotifications")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT,
+                "UnregisterAudioSessionNotification",
+                (["in"], POINTER(IUnknown), "newNotifications")),
+        ]
+
+    class IAudioSessionControl2(IAudioSessionControl):
+        _iid_ = GUID("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetSessionIdentifier",
+                (["out"], POINTER(ctypes.c_wchar_p),
+                 "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetSessionInstanceIdentifier",
+                (["out"], POINTER(ctypes.c_wchar_p),
+                 "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetProcessId",
+                (["out"], POINTER(c_uint32), "pRetVal")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "IsSystemSoundsSession"),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "SetDuckingPreference",
+                (["in"], c_int, "optOut")),
+        ]
+
+    class IAudioSessionEnumerator(IUnknown):
+        _iid_ = GUID("{E2F5BB11-0570-40CA-ACDD-3AA01277DEE8}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetCount",
+                (["out"], POINTER(c_int), "sessionCount")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetSession",
+                (["in"], c_int, "sessionCount"),
+                (["out"], POINTER(POINTER(
+                    IAudioSessionControl)), "session")),
+        ]
+
+    class IAudioSessionManager2(IUnknown):
+        _iid_ = GUID("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetAudioSessionControl",
+                (["in"], POINTER(GUID), "audioSessionGuid"),
+                (["in"], c_uint32, "streamFlags"),
+                (["out"], POINTER(POINTER(
+                    IAudioSessionControl)), "sessionControl")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetSimpleAudioVolume",
+                (["in"], POINTER(GUID), "audioSessionGuid"),
+                (["in"], c_uint32, "streamFlags"),
+                (["out"], POINTER(POINTER(IUnknown)),
+                 "audioVolume")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetSessionEnumerator",
+                (["out"], POINTER(POINTER(
+                    IAudioSessionEnumerator)), "sessionEnum")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT,
+                "RegisterSessionNotification",
+                (["in"], POINTER(IUnknown),
+                 "sessionNotification")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT,
+                "UnregisterSessionNotification",
+                (["in"], POINTER(IUnknown),
+                 "sessionNotification")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "RegisterDuckNotification",
+                (["in"], ctypes.c_wchar_p, "sessionID"),
+                (["in"], POINTER(IUnknown), "duckNotification")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT,
+                "UnregisterDuckNotification",
+                (["in"], POINTER(IUnknown), "duckNotification")),
+        ]
+
+    class ISimpleAudioVolume(IUnknown):
+        _iid_ = GUID("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")
+        _methods_ = [
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "SetMasterVolume",
+                (["in"], ctypes.c_float, "level"),
+                (["in"], c_void_p, "eventContext")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetMasterVolume",
+                (["out"], POINTER(ctypes.c_float), "level")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "SetMute",
+                (["in"], c_int, "mute"),
+                (["in"], c_void_p, "eventContext")),
+            comtypes.COMMETHOD(
+                [], comtypes.HRESULT, "GetMute",
+                (["out"], POINTER(c_int), "mute")),
+        ]
+
+    try:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+    except OSError:
+        pass  # already initialized (STA) on this thread
+    keep = []
+    try:
+        enum = comtypes.CoCreateInstance(
+            GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"),
+            IMMDeviceEnumerator,
+            comtypes.CLSCTX_INPROC_SERVER)
+        keep.append(enum)
+        device = enum.GetDefaultAudioEndpoint(0, 0)  # render/console
+        keep.append(device)
+        mgr_unknown = device.Activate(
+            byref(IAudioSessionManager2._iid_),
+            comtypes.CLSCTX_ALL, None)
+        mgr = mgr_unknown.QueryInterface(IAudioSessionManager2)
+        keep.append(mgr)
+        sessions = mgr.GetSessionEnumerator()
+        keep.append(sessions)
+        for i in range(sessions.GetCount()):
+            ctrl = sessions.GetSession(i)
+            keep.append(ctrl)
+            try:
+                ctrl2 = ctrl.QueryInterface(
+                    IAudioSessionControl2)
+            except Exception:
+                continue
+            keep.append(ctrl2)
+            if int(ctrl2.GetProcessId()) == int(pid):
+                vol = ctrl.QueryInterface(ISimpleAudioVolume)
+                keep.append(vol)
+                return vol, keep
+        return None, keep
+    except Exception:
+        return None, keep
+
+
+def read_session_volume(pid):
+    """(volume, mute) for pid's session, or (None, None)."""
+    vol, _keep = _session_volume_interface(pid)
+    if vol is None:
+        return None, None
+    try:
+        return float(vol.GetMasterVolume()), bool(vol.GetMute())
+    except Exception:
+        return None, None
+
+
+def set_session_volume(pid, level, mute=None):
+    """Set pid session volume; True when applied."""
+    vol, _keep = _session_volume_interface(pid)
+    if vol is None:
+        return False
+    try:
+        vol.SetMasterVolume(float(level), None)
+        if mute is not None:
+            vol.SetMute(1 if mute else 0, None)
+        return True
+    except Exception:
+        return False
+
+
 def capture_available():
     """True when the process-loopback backend can run here."""
     if os.name != "nt":
@@ -133,6 +385,12 @@ class ProcessLoopbackCapture:
         self._rms_sum = 0.0
         self._rms_n = 0
         self._dropped = 0
+        # fix162: session volume raised only while filming.
+        self.session_volume_original = None
+        self.session_mute_original = None
+        self.session_volume_raised = None
+        self.session_volume_restored = None
+        self._volume_thread = None
 
     def start(self):
         if os.name != "nt":
@@ -154,6 +412,13 @@ class ProcessLoopbackCapture:
             name="game-audio-capture")
         self._writer_thread.start()
         self._capture_thread.start()
+        # fix162: raise LoL session volume to 1.0 for this shot
+        # only (restored in stop()).  The session may not exist
+        # until playback unpauses, so retry briefly in background.
+        self._volume_thread = threading.Thread(
+            target=self._raise_session_volume, daemon=True,
+            name="game-audio-volume")
+        self._volume_thread.start()
         # Give activation a moment to fail fast so the caller can
         # log bgm_only instead of filming in false hope.
         deadline = time.monotonic() + 3.0
@@ -169,11 +434,82 @@ class ProcessLoopbackCapture:
             return False
         return True
 
+    def _raise_session_volume(self):
+        # fix162: save original, raise to 1.0/unmute for filming.
+        deadline = time.monotonic() + 8.0
+        while not self._stop.is_set() and \
+                time.monotonic() < deadline:
+            try:
+                vol, mute = read_session_volume(self.pid)
+            except Exception:
+                vol, mute = None, None
+            if vol is not None:
+                self.session_volume_original = round(vol, 4)
+                self.session_mute_original = bool(mute)
+                if vol < 0.999 or mute:
+                    if set_session_volume(self.pid, 1.0,
+                                          mute=False):
+                        self.session_volume_raised = 1.0
+                else:
+                    self.session_volume_raised = round(vol, 4)
+                try:
+                    self.progress(
+                        "  [GAME_AUDIO] session volume "
+                        f"pid={self.pid} "
+                        f"original={self.session_volume_original} "
+                        f"mute={self.session_mute_original} "
+                        f"raised={self.session_volume_raised} "
+                        "(filming only, restored after)")
+                except Exception:
+                    pass
+                return
+            time.sleep(0.25)
+        try:
+            self.progress(
+                "  [GAME_AUDIO] session volume not found "
+                f"pid={self.pid} (no raise; in-game volume "
+                "unchanged)")
+        except Exception:
+            pass
+
+    def _restore_session_volume(self):
+        # fix162: always restore Aimin's original session volume.
+        if self.session_volume_original is None:
+            self.session_volume_restored = None
+            return
+        ok = False
+        for _ in range(10):
+            if set_session_volume(
+                    self.pid, self.session_volume_original,
+                    mute=self.session_mute_original):
+                ok = True
+                break
+            time.sleep(0.25)
+        self.session_volume_restored = ok
+        try:
+            self.progress(
+                "  [GAME_AUDIO] session volume restored="
+                f"{ok} pid={self.pid} "
+                f"level={self.session_volume_original} "
+                f"mute={self.session_mute_original}")
+        except Exception:
+            pass
+
     def stop(self):
         # fix150: audio capture must never block filming.
         # Bounded join (2s/thread, daemon threads); a hung
         # capture is reported and filming continues bgm_only.
         self._stop.set()
+        # fix162: restore session volume even if capture hung.
+        try:
+            if self._volume_thread is not None:
+                self._volume_thread.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self._restore_session_volume()
+        except Exception:
+            pass
         for t in (self._capture_thread, self._writer_thread):
             if t is not None:
                 t.join(timeout=2.0)
@@ -203,6 +539,13 @@ class ProcessLoopbackCapture:
             # fix146: quiet (-60..-45 dBFS, montage_32) is
             # not silent; loudnorm in the mix raises it.
             "silent": bool(self._bytes and rms < 8.0),
+            # fix162
+            "session_volume_original":
+                self.session_volume_original,
+            "session_mute_original": self.session_mute_original,
+            "session_volume_raised": self.session_volume_raised,
+            "session_volume_restored":
+                self.session_volume_restored,
         }
 
     # -- writer thread: bounded queue -> WAV, silence-filled --

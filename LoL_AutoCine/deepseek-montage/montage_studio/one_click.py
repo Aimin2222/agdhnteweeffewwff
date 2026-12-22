@@ -503,7 +503,7 @@ DEFAULT_CONFIG = {
     "post_kill_seconds": 1.2,
     "min_shot_seconds": 1.6,
     "pre_roll_freeze_max": 5.0,
-    "cinema_bar_fraction": 0.125,
+    "cinema_bar_fraction": 0.037037,  # fix162: 40px@1080 fixed
     "vignette": None,
     "film_grain": 0,
     "zoom_into_kill": (1.00, 1.07),
@@ -4605,17 +4605,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shot = {}
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
-    # fix110: cinema bar is an AI decision (required field).
-    _bar = shot.get("ai_cinema_bar_fraction") \
-        if isinstance(shot, dict) else None
-    if cfg.get("ai_required") and not isinstance(
-            _bar, (int, float)):
-        raise RuntimeError(
-            f"{shot.get('shot_id')}: ai_cinema_bar_fractionが"
-            "無いため描画しません（演出判断はAI必須）")
-    bar = (max(0.0, min(0.15, float(_bar)))
-           if isinstance(_bar, (int, float))
-           else cfg["cinema_bar_fraction"])
+    # fix162: Aimin fixed cinema bars at ~40px (1080p),
+    # scaled proportionally by height; no per-shot variation.
+    bar = 40.0 / 1080.0
     ss, dur, kill_rel, pad_before, total_dur = \
         _prepare_shot_timing(shot, source_duration, cfg)
     # fix125: the measured scale winner now drives the main
@@ -6038,6 +6030,17 @@ def _build_game_audio_track(shots, rendered, transitions,
             break
         dur = max(0.1, _safe_float(rendered[i][1], 0.1))
         seg = _game_segment_path(shot)
+        _ga0 = shot.get("game_audio") \
+            if isinstance(shot, dict) else None
+        if seg and isinstance(_ga0, dict) and \
+                _ga0.get("anchor_missing"):
+            # fix162: sync cannot be guaranteed without anchors;
+            # mute game audio for this shot only (log it) rather
+            # than shipping offset sound.  BGM continues.
+            progress(
+                f"  [GAME_AUDIO] shot={i + 1} anchor_missing "
+                "muted (sync unverified; BGM only for shot)")
+            seg = None
         if seg:
             entries.append((i, shot, seg, dur, offset))
         overlap = _effective_transition_overlap(transitions, i)
@@ -9841,6 +9844,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"source_assign={timings.get('source_assign')}s "
         f"render={timings.get('render')}s "
         f"critic={timings.get('ai_critic')}s "
+        f"render_detail={_chosen_plan.get('render_timings')} "
         "(targets total<=1200 ai_master<=250 "
         "source_assign<=280)")
     # fix100: save the AI direction record next to the outputs
@@ -9923,10 +9927,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     _vulkan_device_args() to the ffmpeg command and keep a
     CPU-segment fallback retry.
     """
-    _bar = shot.get("ai_cinema_bar_fraction")
-    bar = (max(0.0, min(0.15, float(_bar)))
-           if isinstance(_bar, (int, float))
-           else cfg["cinema_bar_fraction"])
+    bar = 40.0 / 1080.0  # fix162 fixed ~40px@1080
     w, h = cfg["resolution"]
     filters = []
     lut = _select_lut(shot, cfg)  # fix109: AI choice only

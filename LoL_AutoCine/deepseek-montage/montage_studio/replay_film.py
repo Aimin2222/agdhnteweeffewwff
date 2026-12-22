@@ -1652,7 +1652,13 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             _ga_diag.update(
                 capture_bytes=_diag.get("bytes"),
                 capture_rms=_diag.get("rms"),
-                capture_error=_diag.get("error"))
+                capture_error=_diag.get("error"),
+                session_volume_original=_diag.get(
+                    "session_volume_original"),
+                session_volume_raised=_diag.get(
+                    "session_volume_raised"),
+                session_volume_restored=_diag.get(
+                    "session_volume_restored"))
             _wall0 = _wall_at_game_time(
                 _anchors, start + _offset_s)
             _wall1 = _wall_at_game_time(

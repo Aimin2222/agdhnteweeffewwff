@@ -1403,7 +1403,14 @@ MOTION_TARGET_TEXT = (
     "具体策の例: wide静止で終わらせず寄り/引きの振幅を大きく、"
     "orbit sweepや高さ変化で視点を動かす、kill前後で"
     "speed_ramp_fast/slowの差を大きく振る、climaxで"
-    "push_in/pull_backを切り替える。静かな場面は静かでよい。")
+    "push_in/pull_backを切り替える。静かな場面は静かでよい。"
+    "山場材料（判断はAI、強制なし）: climax/finaleだけ"
+    "cameraを低角度push_inやorbit sweepに振り、speedは"
+    "kill直前slow(0.4-0.7)→kill瞬間fast(1.3-2.0)の差、"
+    "色は土台と違う支配色相を1shotだけ、技法は未使用の"
+    "fx/cam/spd系を山場に集中させると差が立つ。"
+    "通常shotは土台の色・速度・カメラを保ち、山場との"
+    "対比を作る。曲や場面に合わなければ無視してよい。")
 
 NEG_CATALOG_TEXT = (
     "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
@@ -7289,11 +7296,10 @@ def _validate_and_apply(shot_plan, ai_result):
         if _profile["_clamped_fields"]:
             shot["ai_push_profile_clamped_fields"] = \
                 _profile["_clamped_fields"]
-        bar = ai.get("cinema_bar_fraction")
-        if _is_number(bar):
-            shot["ai_cinema_bar_fraction"] = round(
-                max(0.0, min(0.15, bar)), 3)
-            applied += 1
+        # fix162: cinema bars fixed ~40px@1080 (Aimin),
+        # not an AI per-shot decision anymore.
+        shot["ai_cinema_bar_fraction"] = round(40.0 / 1080.0, 6)
+        applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
             if not isinstance(reasons, list):
