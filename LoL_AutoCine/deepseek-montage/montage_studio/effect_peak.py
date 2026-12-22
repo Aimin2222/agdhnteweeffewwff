@@ -727,7 +727,9 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                 obj = vc._ask_vlm(
                     ask, frames, model, url, timeout,
                     progress=progress, keep_alive=keep_alive,
-                    schema=AI_SCHEMA, num_ctx=8192,
+                    # fix174: 9 frames+prompt=10185 tokens > 8192
+                    # (montage_42 shot-001 HTTP400); use 16384.
+                    schema=AI_SCHEMA, num_ctx=16384,
                     num_predict=400, temperature=0.2)
             except Exception as exc:
                 record["status"] = "ai_failed"
