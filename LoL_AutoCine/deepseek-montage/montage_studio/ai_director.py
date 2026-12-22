@@ -4105,9 +4105,11 @@ def system_diversity_problems(shots):
             problems.append(
                 f"technique_id_dominant:{tid}"
                 f"({cnt}/{len(rows)})")
-    # fix149 conditional: all-none passes, one kind only is
-    # the monotony (matches the hard gate).
-    if len(rows) >= 6 and m["kill_effect_unique"] == 1:
+    # fix152 conditional: all-none and 1-2 non-none shots
+    # pass; >=3 non-none shots of one kind owe unique>=2
+    # (matches the hard gate).
+    if len(rows) >= 6 and m["kill_effect_unique"] == 1 \
+            and _kill_effect_gate_state(rows)[1] >= 3:
         problems.append(
             f"kill_effect_unique<2({m['kill_effect_unique']})")
     # fix130 camera diversity gates apply only to plans that
@@ -4524,7 +4526,8 @@ def candidate_violation_score(prev_choices, cand,
         _ke = {eff for r in rows
                for eff in _row_effective_kill_effects(r)
                if eff and eff != "none"}
-        if len(_ke) == 1:
+        if len(_ke) == 1 and _kill_effect_gate_state(
+                rows)[1] >= 3:
             _shortfall(
                 "projected_kill_effect_shortfall",
                 "effective_kill_effect_unique", len(_ke), 2,
@@ -4864,7 +4867,8 @@ def diversity_correction_hint(prev_choices, cand, score_info,
         _ke = sorted({eff for r in rows
                       for eff in _row_effective_kill_effects(r)
                       if eff and eff != "none"})
-        if len(_ke) == 1:
+        if len(_ke) == 1 and _kill_effect_gate_state(
+                rows)[1] >= 3:
             _declared_ke = sorted(
                 {d for d in (_row_declared_kill_effect(r)
                              for r in rows)
@@ -5173,6 +5177,38 @@ def _row_effect_kinds(row):
             if e and e != "none"}
 
 
+def _kill_effect_gate_state(rows):
+    """fix152 (DeepSeek round2, option b): kill_effect
+    diversity is owed only once effects are actually used
+    on >=3 shots.  0-2 non-none shots pass (all-none is a
+    legitimate janetto-style choice; 1-2 shots of one kind
+    is a soft note, not a stopper).  >=3 non-none shots of
+    a single kind still owe a second kind."""
+    kinds = set()
+    non_none = 0
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        k = _row_effect_kinds(r)
+        if k:
+            non_none += 1
+            kinds |= k
+    return kinds, non_none
+
+
+def diversity_soft_notes(rows):
+    """fix152: [DIVERSITY-SOFT] notes that never stop
+    completion (AI judgment accepted, Aimin: all AI)."""
+    kinds, non_none = _kill_effect_gate_state(rows)
+    if len(kinds) == 1 and 1 <= non_none <= 2:
+        return [
+            "[DIVERSITY-SOFT] kill_effect single kind "
+            f"{sorted(kinds)} on {non_none} non-none shot(s) "
+            "(<3: pass, AI judgment; >=3 would owe "
+            "unique>=2)"]
+    return []
+
+
 CAMERA_PRESET_NAMES = (
     "orbit_left", "orbit_right", "push_in", "pull_back",
     "low_hero", "high_crane", "close_quarter",
@@ -5237,10 +5273,8 @@ def camera_gate_severity(rows, skillshot_count=None):
             combos[i] == combos[i - 1] else 1
         if run > 3:
             severity += 1
-    kinds = set()
-    for r in rows:
-        kinds |= _row_effect_kinds(r)
-    if len(kinds) == 1:
+    kinds, _ke_non_none = _kill_effect_gate_state(rows)
+    if len(kinds) == 1 and _ke_non_none >= 3:
         severity += 1
     if _skillshot_color_applies(rows, skillshot_count):
         colors = {r.get("skillshot_color") for r in rows
@@ -5317,12 +5351,11 @@ def camera_diversity_hard_gate(rows, skillshot_count=None):
                     f"viewpoint_combo_consecutive>{3}@{i}")
             if (run - 4) % 4 == 0:
                 offending.append(i)
-    kinds = set()
-    for r in rows:
-        kinds |= _row_effect_kinds(r)
-    if len(kinds) == 1:
+    kinds, _ke_non_none = _kill_effect_gate_state(rows)
+    if len(kinds) == 1 and _ke_non_none >= 3:
         problems.append(
-            f"kill_effect_unique={len(kinds)}<2")
+            f"kill_effect_unique={len(kinds)}<2"
+            f"(non_none_shots={_ke_non_none}>=3)")
         # one more distinct kind: prefer a none shot (adds a
         # kind), else a shot repeating the sole kind.
         pool = [i for i, r in enumerate(rows)
@@ -5398,10 +5431,8 @@ def diversity_deadline_problems(prev_choices, cand, index,
             if isinstance(r, dict)]
     remaining = max(0, total - int(index) - 1)
     problems = []
-    kinds = set()
-    for r in prev:
-        kinds |= _row_effect_kinds(r)
-    kinds |= _row_effect_kinds(cand)
+    kinds, _ke_non_none = _kill_effect_gate_state(
+        prev + [cand])
     # fix151 early allocation: name the deficit while one
     # spare shot still exists (remaining<=1), not only at
     # remaining==0.  montage_33 shot-010 had FOUR dimensions
@@ -5411,10 +5442,13 @@ def diversity_deadline_problems(prev_choices, cand, index,
     # was named earlier, and the AI fixed subsets per attempt
     # while regressing others (attempt3 left only
     # kill_effect, attempt4 regressed to three problems).
-    if len(kinds) == 1 and remaining <= 1:
+    if len(kinds) == 1 and _ke_non_none >= 3 \
+            and remaining <= 1:
         problems.append(
             "kill_effect_diversity_deadline:"
-            f"unique={len(kinds)}<2,remaining={remaining}")
+            f"unique={len(kinds)}<2,"
+            f"non_none_shots={_ke_non_none}>=3,"
+            f"remaining={remaining}")
     combos = {_row_combo(r) for r in prev if _row_combo(r)}
     cand_combo = _row_combo(cand)
     if cand_combo:
@@ -5484,19 +5518,23 @@ def diversity_allocation_note(prev_choices, index, total):
     prev = [r for r in (prev_choices or [])
             if isinstance(r, dict)]
     opportunities = max(1, total - int(index))
-    kinds = set()
-    for r in prev:
-        kinds |= _row_effect_kinds(r)
+    kinds, _ke_non_none = _kill_effect_gate_state(prev)
     combos = {_row_combo(r) for r in prev if _row_combo(r)}
     slow = sum(1 for r in prev if _row_is_slow(r))
     from collections import Counter as _C
     presets = _C([r.get("camera_preset") for r in prev
                   if r.get("camera_preset")])
     needs = []
-    if len(kinds) == 1:
+    if len(kinds) == 1 and _ke_non_none >= 3:
         needs.append(
-            f"kill_effect新種1つ(現在{sorted(kinds)}のみ、"
+            f"kill_effect新種1つ(現在{sorted(kinds)}のみ"
+            f"non-none{_ke_non_none}ショット、"
             f"残り{opportunities}ショットで1回必須)")
+    elif len(kinds) == 1:
+        needs.append(
+            f"kill_effect現在{sorted(kinds)}のみ"
+            f"(non-none{_ke_non_none}ショット<3は可、"
+            "3ショット以上使うなら新種も検討)")
     if len(combos) < 3:
         needs.append(
             f"viewpoint新組み合わせ{3 - len(combos)}つ"
@@ -5521,7 +5559,8 @@ def diversity_allocation_note(prev_choices, index, total):
     # from mid shots so violations never pile onto the
     # final shot (montage_33 shot-010 owed four at once).
     _deficit = (
-        (1 if len(kinds) == 1 else 0)
+        (1 if len(kinds) == 1 and _ke_non_none >= 3
+         else 0)
         + max(0, 3 - len(combos))
         + max(0, _slow_target(total) - slow)
         + (1 if presets and presets.most_common(1)[0][1]
@@ -8286,7 +8325,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "- 系統多様性必須: 系統4種以上、appearance系統4種以上、"
         "同じ系統3連続禁止、light系有効kill_effect半分以下、"
         "cam_orbit_sweep3割以下、同じid半分超・3回以上使用禁止、"
-        "有効kill_effect3種・色2種以上、キル時カメラ技法"
+        "有効kill_effectは使うなら散らす(non-none3ショット以上で2種以上)、色2種以上、キル時カメラ技法"
         "unique_camera_techniques4種以上・hold比率0.4以下・"
         "同じprimary3連続禁止（hold自体は減点しない）",
         "- techniquesは2-6個。未知id・7個以上・kill_effect"
@@ -10254,6 +10293,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # AI choices itself).
             progress("  [AI-MASTER] WARN diversity shortfall: "
                      + ", ".join(_div))
+        for _soft in diversity_soft_notes(shots):
+            progress(f"  {_soft}")
         progress(
             f"  [CATALOG_DIVERSITY] "
             f"{catalog_diversity_metrics(shots)}")
