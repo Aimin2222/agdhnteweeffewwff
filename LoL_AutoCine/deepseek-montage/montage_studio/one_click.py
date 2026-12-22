@@ -7501,6 +7501,41 @@ def _render_cache_store(cache, index, shot, cfg, path, dur):
         cache[key] = (path, dur)
 
 
+
+def _glitch_cache_path(out_mp4):
+    return Path(str(out_mp4)).parent / \
+        ".montage_glitch_cache.json"
+
+
+def _glitch_cache_key(src):
+    try:
+        st = Path(str(src)).stat()
+        return (f"{Path(str(src)).resolve()}|{st.st_size}|"
+                f"{st.st_mtime_ns}")
+    except OSError:
+        return None
+
+
+def _glitch_cache_load(out_mp4):
+    try:
+        data = json.loads(_glitch_cache_path(out_mp4)
+                          .read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _glitch_cache_store(out_mp4, cache):
+    try:
+        # keep the cache bounded; newest entries last
+        items = list(cache.items())[-64:]
+        _glitch_cache_path(out_mp4).write_text(
+            json.dumps(dict(items), ensure_ascii=False),
+            encoding="utf-8")
+    except Exception:
+        pass
+
+
 def render_final_mp4(shot_plan, source_video, audio_file,
                      out_mp4, cfg, progress=print):
     cfg = _sanitize_cfg(cfg)
@@ -7706,15 +7741,35 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         # intermediate (fix122).  fix124: effective cap 400
         # (strong+promoted first, weak fills the rest;
         # montage_19's 311 candidates ~= 140s at 0.45s/frame).
+        # fix166: glitch classification cache across runs
+        # (montage_39/40 both spent 37-43s classifying the
+        # same cached film files with 0 repairs).  Keyed by
+        # path+size+mtime; identical file = identical
+        # classification, so quality/AI judgment unchanged.
+        _glitch_cache = _glitch_cache_load(out_mp4)
+        _glitch_hits = [0]
+
         def _classify_one(_src):
+            _key = _glitch_cache_key(_src)
+            if _key and _key in _glitch_cache:
+                _hit = _glitch_cache[_key]
+                _glitch_hits[0] += 1
+                return _src, _hit["cls"], _hit["frames"]
             _frames = _small_gray_frames(_src)
-            return _src, classify_isolated_frames(_frames), \
-                len(_frames)
+            _cls = classify_isolated_frames(_frames)
+            if _key:
+                _glitch_cache[_key] = {
+                    "cls": _cls, "frames": len(_frames)}
+            return _src, _cls, len(_frames)
         _classified = []
         if _raw_srcs:
             with ThreadPoolExecutor(max_workers=4) as _ex:
                 _classified = list(_ex.map(_classify_one,
                                            _raw_srcs))
+            _glitch_cache_store(out_mp4, _glitch_cache)
+            progress(
+                f"  [GLITCH-CACHE] hits={_glitch_hits[0]}/"
+                f"{len(_raw_srcs)}")
         _selected, _dropped = select_glitch_repair(
             [_cls for _s, _cls, _n in _classified])
         def _glitch_one(_item):

@@ -1547,6 +1547,29 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         last_size = size
         if size > 0 and ((recording is False and seen) or stable >= 4):
             break
+        # fix166: montage_40 filmed three >=14s segments
+        # twice: recording finished past end but the file
+        # never appeared (size=-1), burning the full 56s
+        # grace each time (~300s with refilms).  If no file
+        # exists at all 12s after recording finished, fail
+        # fast so the caller refilms immediately.  A file
+        # that exists (flushing) still gets the full grace.
+        if _recording_done_at is not None and size < 0 \
+                and time.monotonic() - _recording_done_at > 12.0:
+            try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
+            except Exception: pass
+            if _anchor_stop is not None:
+                _anchor_stop.set()
+            if _ga_cap is not None:
+                _ga_cap.stop()
+            progress(
+                f"  [FILM-GRACE-FAILFAST] {shot.get('shot_id')} "
+                f"recording done but no file after 12s "
+                f"(grace was {_file_grace_s:.0f}s); refilming")
+            raise ReplayFilmError(
+                f"{shot.get('shot_id')}: 撮影終了後12秒経っても"
+                f"ファイルが出現しません（再撮影します）"
+                f" start={start:.1f} end={end:.1f}")
         # fix150: recording never reported and currentTime not
         # advancing for 20s = recording did not start; fail
         # fast so the caller can retry instead of burning the
