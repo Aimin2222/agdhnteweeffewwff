@@ -520,7 +520,8 @@ DEFAULT_CONFIG = {
     "lut_dir": "luts",
     "luts": {"warm": "warm.cube",
              "greencut": "greencut.cube",
-             "sun": "sun.cube"},
+             "sun": "sun.cube",
+             "haze": "haze.cube"},
     # fix110: crf18 through 4+ re-encodes read as bad quality
     # (montage_8).  Final crf14, intermediates crf12.
     "crf": 14,
@@ -2659,7 +2660,7 @@ def audit_luts(cfg, progress=print):
     luts = cfg.get("luts") if isinstance(cfg.get("luts"), dict) else {}
     lut_dir = cfg.get("lut_dir", "luts")
     out = {}
-    for name in ("warm", "greencut", "sun"):
+    for name in ("warm", "greencut", "sun", "haze"):
         fname = luts.get(name)
         if not fname:
             continue
@@ -2948,6 +2949,13 @@ def _build_lut_curves(lut_name):
                 "r='0/0 0.4/0.43 0.8/0.83 1/1':"
                 "g='0/0 0.4/0.41 0.8/0.81 1/1':"
                 "b='0/0 0.4/0.39 0.8/0.79 1/0.98'")
+    if lut_name == "haze":
+        # fix160 white-haze candidate (AI-chosen only):
+        # lifted blacks + brighter mids, slight cool top.
+        return ("curves="
+                "r='0/0.03 0.4/0.45 0.8/0.84 1/1':"
+                "g='0/0.03 0.4/0.46 0.8/0.85 1/1':"
+                "b='0/0.04 0.4/0.47 0.8/0.86 1/1'")
     return None
 
 
@@ -4655,7 +4663,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # cube LUT (regenerated neutral-safe in fix110) plus AI
     # saturation/contrast.  No program tint/colorbalance layer.
     if cfg.get("ai_required") and shot.get("ai_lut") not in (
-            "warm", "greencut", "sun"):
+            "warm", "greencut", "sun", "haze"):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_lutが無い/不正なため"
             "描画しません（演出判断はAI必須）")

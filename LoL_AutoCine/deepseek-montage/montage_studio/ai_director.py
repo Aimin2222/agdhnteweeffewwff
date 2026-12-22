@@ -101,7 +101,10 @@ def _safe_progress(progress):
     return emit
 
 VALID_TIERS = ("quiet", "medium", "hot")
-VALID_LUTS = ("warm", "greencut", "sun")
+# fix160: haze = brighter/paler/white-haze base candidate
+# (janetto latest-30 material). Candidate only: the AI
+# may ignore it; program never selects a LUT.
+VALID_LUTS = ("warm", "greencut", "sun", "haze")
 # fix116: executable xfade transitions (Premiere/Resolve names)
 VALID_TRANSITIONS = ("cut", "fade", "fadeblack", "fadewhite",
                      "wipeleft", "wiperight", "wipeup",
@@ -165,7 +168,8 @@ VALID_TECHNIQUES = (
     # speed
     "speed_up", "slow_motion", "hit_stop", "punch_in",
     # color
-    "lut_warm", "lut_greencut", "lut_sun", "saturation_boost",
+    "lut_warm", "lut_greencut", "lut_sun", "lut_haze",
+    "saturation_boost",
     "contrast_boost", "cinema_bars",
     # effect
     "flash", "chromatic_aberration", "bloom_glow",
@@ -370,6 +374,7 @@ for _sys, _ids in {
                  "motion_blur_fx", "fx_skill_slow",
                  "fx_time_dilation"),
     "color": ("lut_warm", "lut_greencut", "lut_sun",
+              "lut_haze",
               "saturation_boost", "contrast_boost",
               "cinema_bars", "col_teal_orange",
               "col_bleach_bypass", "col_cool_blue",
@@ -1375,6 +1380,31 @@ UNIT_SHOT_GUIDANCE = (
       "shot_groups/edit_plan/dominant_color_plan/"
       "kill_order_rolesでこの配分に寄せる判断はあなたがする")
 
+# fix160 (Aimin: proposals 1+3 only, NOT 2; all presentation
+# is AI judgment): janetto latest-30 measured material given
+# to the AI as reference candidates.  Soft only: no program
+# selection, no hard gate, AI may ignore.  Proposal 2
+# (length/scene-count distribution) is deliberately absent.
+BASE_GRADE_CANDIDATES_TEXT = (
+    "- base_grade候補材料（janetto最新30本実測、判断はAI、"
+    "無視してよい）: janetto核24本 中央値 彩度0.34/輝度0.41、"
+    "montage_37は彩度0.51/輝度0.28で濃く暗い。"
+    "明るく淡い土台の具体例: (A) lut=haze + family=white/teal、"
+    "通常shot saturation0.95-1.02 contrast0.98-1.04、白霧で"
+    "地面を沈めず空/霧を抜く。 (B) lut=sun + family=white/gold、"
+    "saturation0.98-1.05、明るい暖色土台。 (C) lut=greencut + "
+    "family=teal/white、saturation0.95-1.03、淡い青緑土台。"
+    "climaxだけ彩度/色相を跳ねさせると土台との差で山が立つ。"
+    "濃い土台が曲/場面に合うならwarm等を自由に選んでよい。")
+MOTION_TARGET_TEXT = (
+    "- 動き量材料（janetto最新30本実測、判断はAI、無視してよい）: "
+    "フレーム差分動き量 janetto中央値0.118（p90 0.15）、"
+    "montage_37は0.075で緩い。0.118級は目標材料であり必須ではない。"
+    "具体策の例: wide静止で終わらせず寄り/引きの振幅を大きく、"
+    "orbit sweepや高さ変化で視点を動かす、kill前後で"
+    "speed_ramp_fast/slowの差を大きく振る、climaxで"
+    "push_in/pull_backを切り替える。静かな場面は静かでよい。")
+
 NEG_CATALOG_TEXT = (
     "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
     + "\n".join(f"- {t}: {NEG_DESCRIPTIONS[t]}"
@@ -1726,6 +1756,7 @@ TECHNIQUE_DESCRIPTIONS = {
     "lut_warm": "暖色LUTで夕景・フィナーレの温度",
     "lut_greencut": "緑を抑え肌とスキル色を残す通常",
     "lut_sun": "陽光LUTで明るく派手なスキル戦",
+    "lut_haze": "白霧LUTで明るく淡く低彩度、janetto土台候補",
     "saturation_boost": "彩度を上げスキル色を立てる山場",
     "contrast_boost": "コントラストで締める決め画",
     "cinema_bars": "上下黒帯で映画的に締めるフィナーレ",
@@ -1927,7 +1958,7 @@ TECHNIQUE_TRANSITION = {
 }
 TECHNIQUE_LUT = {
     "lut_warm": "warm", "lut_greencut": "greencut",
-    "lut_sun": "sun",
+    "lut_sun": "sun", "lut_haze": "haze",
 }
 _TECHNIQUE_FIELD_ROUTES = {}
 for _ids, _route in (
@@ -2238,7 +2269,7 @@ def featured_catalog_text(prev_choices=None, banned=None,
     # usage ascending so unused ids are read first.
     featured = sorted(featured, key=lambda t: counts.get(t, 0))
     lines = [
-        "# 技術カタログ（全164件選択可。説明付きfeatured"
+        "# 技術カタログ（全165件選択可。説明付きfeatured"
         "35件を優先検討、残りはIDのみだが選んでよい。"
         "2-6個、kill_effect変換id最大2、衝突ペア禁止、"
         "cam_hold_still=何もしないも正当）",
@@ -6218,7 +6249,7 @@ def _build_prompt(shot_plan):
         '    {',
         '      "shot_id": "shot-001",',
         '      "tier": "quiet|medium|hot",',
-        '      "lut": "warm|greencut|sun",',
+        '      "lut": "warm|greencut|sun|haze",',
         f'      "camera_preset": "{preset_names}",',
         '      "camera_distance_mult": 1.25,',
         '      "camera_yaw_offset_deg": 0,',
@@ -7743,7 +7774,7 @@ def build_master_prompt(analysis, kills, cfg):
         '  "shots": [',
         '    {',
         '      "tier": "quiet|medium|hot",',
-        '      "lut": "warm|greencut|sun",',
+        '      "lut": "warm|greencut|sun|haze",',
         f'      "camera_preset": "{preset_names}",',
         '      "camera_distance_mult": 1.25,',
         '      "camera_yaw_offset_deg": 0,',
@@ -8146,7 +8177,7 @@ def build_global_prompt(analysis, kills, cfg):
         "動画全体のベースグレードを1つ決めること。"
         "土台の色味自体はAI自由で好きな色味でよい"
         "（土色系に寄せる必要なし）。base_gradeに"
-        "lut（warm|greencut|sun）とdominant_family"
+        "lut（warm|greencut|sun|haze）とdominant_family"
         "（ベース色系統1〜2色）を宣言し、通常ショットは"
         "その色味を維持する。色味をショットごとに"
         "バラバラにしない。差し色はclimax/hot/finaleだけ",
@@ -8161,6 +8192,8 @@ def build_global_prompt(analysis, kills, cfg):
         "差し色(climax),ベースA,ベースB,差し色(finale),"
         "ベースA,ベースB のようにベース系統+山場アクセント構成",
         UNIT_SHOT_GUIDANCE,
+        BASE_GRADE_CANDIDATES_TEXT,
+        MOTION_TARGET_TEXT,
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
@@ -8217,7 +8250,7 @@ def build_global_prompt(analysis, kills, cfg):
         'kill_order位置>], "emphasis_positions": [<強調する'
         '位置>], "reason": "同じ戦闘として束ねる理由"}],',
         f'  "dominant_color_plan": [<支配色 x{n}件>],',
-        '  "base_grade": {"lut": "warm|greencut|sun", '
+        '  "base_grade": {"lut": "warm|greencut|sun|haze", '
         '"dominant_family": [<ベース色1〜2件>], '
         '"reason": "全体の色味の理由"},',
         '  "finale_style": '
@@ -8487,6 +8520,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
          if _alloc_colour else
          "- dominant_color は全体計画の配分に合わせること"),
         color_base_note(global_plan),
+        MOTION_TARGET_TEXT,
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
         f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "
@@ -8638,7 +8672,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "# 出力形式（JSONのみ。shotsは1件だけ）",
         '{"shots": [{',
         '  "tier": "quiet|medium|hot",',
-        '  "lut": "warm|greencut|sun",',
+        '  "lut": "warm|greencut|sun|haze",',
         f'  "camera_preset": "{preset_names}",',
         '  "camera_distance_mult": 1.25,',
         '  "camera_yaw_offset_deg": 0,',
