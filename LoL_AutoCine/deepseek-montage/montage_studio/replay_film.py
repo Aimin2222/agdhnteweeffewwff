@@ -1227,6 +1227,49 @@ def _build_kill_context(shot, progress=print):
     return ctx
 
 
+def _wall_at_game_time(samples, game_t):
+    """Interpolate wall-clock time when replay time == game_t
+    from (wall, game_time) anchor samples; None if unbracketed."""
+    prev = None
+    for wall, gt in samples or []:
+        if prev is not None and prev[1] <= game_t <= gt \
+                and gt > prev[1]:
+            u = (game_t - prev[1]) / (gt - prev[1])
+            return prev[0] + u * (wall - prev[0])
+        prev = (wall, gt)
+    return None
+
+
+def _mux_game_audio(out, wav_path, progress):
+    """Mux captured LoL audio into the filmed clip (video copy,
+    opus audio for webm / aac otherwise).  Returns True on
+    success; failure keeps the video-only clip (logged)."""
+    import shutil
+    import subprocess as _sp
+    ffmpeg = shutil.which("ffmpeg") or "ffmpeg"
+    tmp_out = out.with_name(out.stem + "_ga" + out.suffix)
+    codec = "libopus" if out.suffix.lower() == ".webm" else "aac"
+    try:
+        r = _sp.run(
+            [ffmpeg, "-y", "-hide_banner", "-nostats",
+             "-i", str(out), "-i", str(wav_path),
+             "-map", "0:v:0", "-map", "1:a:0",
+             "-c:v", "copy", "-c:a", codec, "-b:a", "160k",
+             "-shortest", str(tmp_out)],
+            capture_output=True, text=True, timeout=120)
+        if r.returncode != 0 or not tmp_out.exists() \
+                or tmp_out.stat().st_size <= 1000:
+            progress(
+                f"  [GAME_AUDIO] mux failed rc={r.returncode} "
+                f"{(r.stderr or '')[-300:]}")
+            return False
+        tmp_out.replace(out)
+        return True
+    except Exception as exc:
+        progress(f"  [GAME_AUDIO] mux failed: {exc}")
+        return False
+
+
 def film_shot(shot, out_path, progress=print, timeout=None):
     """Film one shot from the currently-open replay. Returns path or raises.
 
@@ -1316,6 +1359,62 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         _mode = f"error:{exc}"
     progress(f"  [CAM_SEND] {shot.get('shot_id')} "
              f"cameraMode_after_settle={_mode}")
+    # fix145: LoL-only game audio by PID (process loopback).
+    # Filming playback is 1.0x (below), so captured audio time
+    # matches replay time; anchors map wall clock to game time.
+    _ga_cap = None
+    _ga_diag = {"mode": "bgm_only", "pid": None,
+                "sync_offset_ms": None, "source": None}
+    _anchors = []
+    _anchor_stop = None
+    try:
+        from . import game_audio as _ga
+        _pid = _ga.find_lol_game_pid()
+        _ga_diag["pid"] = _pid
+        if _pid and _ga.capture_available():
+            _wav = out.with_name(out.stem + "_game.wav")
+            _cap = _ga.ProcessLoopbackCapture(
+                _pid, _wav, progress=progress)
+            if _cap.start():
+                _ga_cap = _cap
+                _ga_diag.update(
+                    mode="process_loopback", source=str(_wav))
+                progress(
+                    f"  [GAME_AUDIO] process_loopback pid={_pid} "
+                    f"shot={shot.get('shot_id')}")
+            else:
+                progress(
+                    f"  [GAME_AUDIO] capture unavailable "
+                    f"pid={_pid} error={_cap.error} "
+                    "mode=bgm_only WARNING")
+        else:
+            progress(
+                f"  [GAME_AUDIO] pid={_pid} capture_available="
+                f"{_ga.capture_available()} mode=bgm_only "
+                "WARNING (LoL process not found)")
+    except Exception as _exc:
+        progress(f"  [GAME_AUDIO] capture setup failed: {_exc} "
+                 "mode=bgm_only WARNING")
+        _ga_cap = None
+    if _ga_cap is not None:
+        import threading as _th
+        _anchor_stop = _th.Event()
+        def _anchor_poll():
+            while not _anchor_stop.is_set():
+                try:
+                    _pb = _http("GET", "/replay/playback",
+                                timeout=1.0)
+                    _t = _pb.get("time") if isinstance(
+                        _pb, dict) else None
+                    if isinstance(_t, (int, float)):
+                        _anchors.append(
+                            (time.monotonic(), float(_t)))
+                except Exception:
+                    pass
+                _anchor_stop.wait(0.05)
+        _th.Thread(target=_anchor_poll, daemon=True,
+                   name="game-audio-anchors").start()
+    shot["game_audio"] = _ga_diag
     _http("POST", "/replay/playback", {"paused": False, "speed": 1.0}, timeout=5.0)
     _stamp("playback_started")
     _offset_s, _offset_src = _effective_record_offset_s(shot)
@@ -1377,6 +1476,10 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             else:
                 try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
                 except Exception: pass
+                if _anchor_stop is not None:
+                    _anchor_stop.set()
+                if _ga_cap is not None:
+                    _ga_cap.stop()
                 try: out.unlink()
                 except Exception: pass
                 raise ReplayFilmError(
@@ -1387,6 +1490,10 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     else:
         try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
         except Exception: pass
+        if _anchor_stop is not None:
+            _anchor_stop.set()
+        if _ga_cap is not None:
+            _ga_cap.stop()
         try: out.unlink()
         except Exception: pass
         raise ReplayFilmError(f"{shot.get('shot_id')}: 撮影タイムアウト（{timeout:.0f}s）")
@@ -1421,6 +1528,64 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     if _frames and _frames[2] < 50.0:
         progress(f"  [WARN] [FILM] {shot.get('shot_id')} 実効fps "
                  f"{_frames[2]}（60未満: 重複フレームでカクつきます）")
+    # fix145: finish PID capture, trim to the filmed window by
+    # replay-time anchors, mux into the clip.
+    if _anchor_stop is not None:
+        _anchor_stop.set()
+    if _ga_cap is not None:
+        try:
+            from . import game_audio as _ga
+            _diag = _ga_cap.stop()
+            _ga_diag.update(
+                capture_bytes=_diag.get("bytes"),
+                capture_rms=_diag.get("rms"),
+                capture_error=_diag.get("error"))
+            _wall0 = _wall_at_game_time(
+                _anchors, start + _offset_s)
+            _wall1 = _wall_at_game_time(
+                _anchors, end + _offset_s)
+            if _wall0 is not None and _ga_cap.started_wall:
+                _trim_start = max(
+                    0.0, _wall0 - _ga_cap.started_wall)
+                _ga_diag["sync_offset_ms"] = round(
+                    abs((_wall1 - _wall0) - (end - start)) * 1000
+                    if _wall1 is not None else 0.0, 1)
+            else:
+                _trim_start = 0.0
+                _ga_diag["sync_offset_ms"] = None
+                progress(
+                    "  [GAME_AUDIO] anchor missing, trimming "
+                    "from capture start (sync unverified)")
+            _seg = out.with_name(out.stem + "_game_seg.wav")
+            _ok, _rms = _ga.trim_wav_segment(
+                _ga_diag["source"], _seg, _trim_start,
+                end - start)
+            _ga_diag["segment_rms"] = round(_rms, 1)
+            if _ok and _rms < 1.0:
+                progress(
+                    "  [GAME_AUDIO] WARNING captured LoL audio "
+                    f"is silent (rms={_rms:.1f}); game volume "
+                    "0/muted? mode=bgm_only")
+                _ga_diag["mode"] = "bgm_only"
+                _ga_diag["silent"] = True
+            elif _ok and _mux_game_audio(out, _seg, progress):
+                progress(
+                    f"  [GAME_AUDIO] present=true "
+                    f"mode=process_loopback pid={_ga_diag['pid']} "
+                    f"sync_offset_ms="
+                    f"{_ga_diag['sync_offset_ms']} "
+                    f"rms={_rms:.1f} shot={shot.get('shot_id')}")
+            else:
+                _ga_diag["mode"] = "bgm_only"
+                progress(
+                    "  [GAME_AUDIO] WARNING mux/trim failed, "
+                    "mode=bgm_only")
+            shot["game_audio"] = _ga_diag
+        except Exception as _exc:
+            progress(f"  [GAME_AUDIO] finish failed: {_exc} "
+                     "mode=bgm_only WARNING")
+            _ga_diag["mode"] = "bgm_only"
+            shot["game_audio"] = _ga_diag
     return str(out)
 
 def resolve_rofl(replay_path, progress=print):

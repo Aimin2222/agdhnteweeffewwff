@@ -3304,6 +3304,36 @@ def split_infeasible_groups(result, kills):
     return result, actions
 
 
+def dominant_color_gate_problems(plan):
+    """fix145 hard gate (montage_31: master plan red 10/10,
+    unique=1, soft warning only): >=3 colours, no colour over
+    40%, never 3 in a row.  The program never picks colours;
+    violations are named for director correction retry and the
+    plan is rejected when retries cannot fix it.  Plans of
+    fewer than 3 shots cannot satisfy unique>=3 / ratio<=0.4
+    and are exempt."""
+    plan = [c for c in (plan or []) if c]
+    n = len(plan)
+    if n < 3:
+        return []
+    problems = []
+    if len(set(plan)) < 3:
+        problems.append(
+            f"dominant_color_unique<3({len(set(plan))})")
+    for colour in sorted(set(plan)):
+        ratio = plan.count(colour) / n
+        if ratio > 0.4:
+            problems.append(
+                f"dominant_color_max_ratio:{colour}="
+                f"{ratio:.2f}>0.40")
+    for i in range(2, n):
+        if plan[i] == plan[i - 1] == plan[i - 2]:
+            problems.append(
+                f"dominant_color_3inrow:{plan[i]}@{i}")
+            break
+    return problems
+
+
 def composition_problems(result, n_shots=None):
     """Named composition violations (scoring/hint level,
     except structural breaks which the caller also treats as
@@ -3326,14 +3356,7 @@ def composition_problems(result, n_shots=None):
         result.get("finale_style"))
     problems += sprob
     if plan:
-        for i in range(2, len(plan)):
-            if plan[i] == plan[i - 1] == plan[i - 2]:
-                problems.append(
-                    f"dominant_color_3inrow:{plan[i]}@{i}")
-                break
-        if n >= 6 and len(set(plan)) < 3:
-            problems.append(
-                f"dominant_color_unique<3({len(set(plan))})")
+        problems += dominant_color_gate_problems(plan)
     if not gderived and not gprob and n >= 6:
         edit = result.get("edit_plan") or []
         durs = [_finite((e or {}).get(
@@ -5086,6 +5109,10 @@ def missing_master_fields(result, n_shots):
     _plan, _cprob, _cd = normalize_dominant_color_plan(
         result.get("dominant_color_plan"), n_shots)
     missing += _cprob
+    # fix145: dominant colour diversity is a hard gate, not a
+    # soft warning (montage_31 red 10/10 reached the video).
+    if _plan:
+        missing += dominant_color_gate_problems(_plan)
     _style, _sd, _sprob = normalize_finale_style(
         result.get("finale_style"))
     missing += _sprob
@@ -5626,6 +5653,55 @@ def _ask_ollama(prompt, model, url, timeout, num_predict=None,
                     "num_ctx": 12288}
                 return _post_ollama(payload, url, timeout)
             raise
+
+
+def director_choose_reselect_techniques(shot, adjustments,
+                                        candidates, cfg=None,
+                                        progress=print):
+    """fix145: director (text AI) re-chooses techniques from the
+    critic's abstract adjustments.
+
+    The critic no longer picks technique ids (montage_30/31:
+    forced beat_pulse, then chromatic/freeze mass-addition).
+    It returns abstract adjustments only; which technique ids
+    realise them is the director's decision, made after the
+    critic VLM has been unloaded (never both models resident).
+    Returns the raw AI answer dict; validation is the caller's.
+    Raises on inference failure (caller keeps the original)."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    current = [t for t in (shot.get("ai_techniques") or [])
+               if isinstance(t, str)]
+    cand_lines = "\n".join(
+        f"- {c.get('id')} ({c.get('system')}): "
+        f"{c.get('description')}"
+        for c in (candidates or []) if isinstance(c, dict))
+    prompt = (
+        "あなたはLoLモンタージュの演出家（director）です。"
+        "批評AI（critic）がこのショットに抽象的な調整指示を"
+        "出しました。技法idの選択はあなたの仕事です。\n"
+        f"- shot: {shot.get('shot_id')} "
+        f"tier={shot.get('ai_tier')} "
+        f"skillshot={bool(shot.get('skillshot'))}\n"
+        f"- 現在のtechniques: {current}\n"
+        f"- criticの抽象adjustment: {list(adjustments or [])}\n"
+        "- 候補（この中から1-2個だけ選ぶ。現在の系統と違う"
+        "系統を優先）:\n"
+        f"{cand_lines or '- (候補なし)'}\n"
+        "- 色収差系（chromatic）を安易に選ばないこと。"
+        "同じ系統を連続ショットで繰り返さないこと。\n"
+        "JSONのみ: {\"techniques\": [候補id 1-2個], "
+        "\"removed_techniques\": [外す現在id 最大2個], "
+        "\"reason\": \"日本語で理由\"}")
+    model = cfg.get("ai_model") or AI_MODEL
+    url = cfg.get("ollama_url") or OLLAMA_URL
+    timeout = cfg.get("ai_timeout") or AI_TIMEOUT
+    answer = _ask_ollama(prompt, model, url, timeout,
+                         num_predict=400, temperature=0.6)
+    progress(
+        f"  [DIRECTOR-RESELECT] {shot.get('shot_id')} "
+        f"adjustments={list(adjustments or [])} "
+        f"answer={str(answer)[:300]}")
+    return answer
 
 
 def _apply_skill_speed_techniques(shot, techniques):
@@ -8192,6 +8268,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "camera_pitch_degを範囲内"
                         "(low 25-35/mid 35-50/high 50-65)"
                         "に必ず合わせること。"
+                        "dominant_colorは全体計画の配分"
+                        "（構成配分のdominant_color）と必ず一致"
+                        "させること。fx_minならfx_*を最低1個入れる"
+                        "こと（無しは不可）。"
                         "techniquesは上のカタログのidを2-6個、"
                         "系統を散らして選ぶこと。未知id・7個以上・"
                         "kill_effect変換id3個以上・衝突ペアは"
@@ -8285,34 +8365,38 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         f"shot-{i + 1:03d} attempt={attempt} "
                         f"actions={_nacts}")
                 # fix139 fx_min: climax/finale needs fx.
-                # Named correction once (attempt 0 -> 1);
-                # after that completion-first keeps the
-                # least-violating AI candidate (no invented
-                # effect, no hard stop for this alone).
+                # fix145: the [FX-MIN-KEEP] completion-first
+                # bypass is removed (montage_31 shot-010 kept
+                # an fx-less candidate silently).  fx_min is a
+                # named correction problem on EVERY attempt;
+                # when no attempt satisfies it the shot raises
+                # like other AI-required fields (tradeoff: more
+                # hard stops, no silent fx-less climax/finale).
                 if not shot_problems:
                     _fxp = fx_min_problem(
                         cand,
                         role=(_roles[i]
                               if i < len(_roles) else None),
                         is_finale=(i == n - 1))
-                    if _fxp and attempt == 0:
+                    if _fxp:
                         shot_problems = [
                             f"shot-{i + 1:03d}:{_fxp}"]
-                        _neg_gate_retries += 0
-                        _reconcile_candidates.append(
-                            (1, attempt, copy.deepcopy(cand),
-                             list(shot_problems)))
-                        progress(
-                            f"  [AI-MASTER] shot-{i + 1:03d} "
-                            f"attempt{attempt} problems="
-                            f"{shot_problems} techniques="
-                            f"{cand.get('techniques')!r}")
-                        continue
-                    elif _fxp:
-                        progress(
-                            f"  [FX-MIN-KEEP] shot-{i + 1:03d} "
-                            f"attempt={attempt} fxなし候補を"
-                            "完成優先で保持")
+                    # fix145 master/per-shot colour consistency:
+                    # the per-shot dominant_color must follow the
+                    # global plan allocation (montage_31 master
+                    # red 10/10 vs per-shot cyan7/red2/orange1).
+                    _plan_colours, _pcp, _pcd = \
+                        normalize_dominant_color_plan(
+                            global_result.get(
+                                "dominant_color_plan"), n)
+                    if _plan_colours and i < len(_plan_colours) \
+                            and cand.get("dominant_color") \
+                            != _plan_colours[i]:
+                        shot_problems = list(shot_problems) + [
+                            f"shot-{i + 1:03d}:"
+                            "dominant_color_plan_mismatch:"
+                            f"plan={_plan_colours[i]}"
+                            f",shot={cand.get('dominant_color')}"]
                 if shot_problems:
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
@@ -8473,6 +8557,23 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     _recheck = [p for p in _recheck
                                 if ":technique_conflict:"
                                 not in p]
+                    # fix145: reconcile must not resurrect an
+                    # fx-less climax/finale or a colour that
+                    # contradicts the global plan.
+                    if fx_min_problem(
+                            _fixed,
+                            role=(_roles[i]
+                                  if i < len(_roles) else None),
+                            is_finale=(i == n - 1)):
+                        continue
+                    _plan_colours, _pcp, _pcd = \
+                        normalize_dominant_color_plan(
+                            global_result.get(
+                                "dominant_color_plan"), n)
+                    if _plan_colours and i < len(_plan_colours) \
+                            and _fixed.get("dominant_color") \
+                            != _plan_colours[i]:
+                        continue
                     if _recheck:
                         continue
                     progress(

@@ -3764,7 +3764,7 @@ def _technique127_filters(shot, kill_rel, cfg=None,
                 fade_out=0.25))
         elif t == "fx_chromatic_burst":
             out.append(
-                f"rgbashift=rh=14:bh=-14:"
+                f"rgbashift=rh=8:bh=-8:"
                 f"enable='lt(abs(t-{center:.3f}),0.18)'")
         elif t == "fx_impact_frame":
             # High-contrast inverted flash at the kill, but
@@ -3906,7 +3906,7 @@ def _fx130_fragment(tid, shot, kill_rel, w, h, tag):
     cx, cy = _target_center_norm(shot)
     if tid == "fx_rgb_split":
         return _overlay_graph_130(
-            tag, "rgbashift=rh=10:gh=4:bh=-10:rv=2:bv=-2",
+            tag, "rgbashift=rh=6:gh=3:bh=-6:rv=2:bv=-2",
             kill_rel, 0.85, 0.08, 0.04, 0.16)
     if tid == "fx_anamorphic_streak":
         return _overlay_graph_130(
@@ -4418,7 +4418,28 @@ def _technique_extra_filters(shot, kill_rel, cfg=None,
         elif t == "fx_directional_shake":
             out.append(f"rotate=angle=0.02*sin(t*70):ow=iw:oh=ih:{kw}")
         elif t == "fx_freeze_frame":
-            out.append(f"tmix=frames=2:weights='1 1':{kw}")
+            # fix145 colour bug: tmix with enable posterised
+            # ~0.75s around the kill (montage_31 3.0-3.75s /
+            # 43.75-44.5s, reproduced on m29).  Freeze is now a
+            # still frame of the kill moment alpha-faded over
+            # the untouched base (overlay+tpad clone); no tmix,
+            # no enable-gated temporal filter.
+            _fs = max(0.0, kill_rel - 0.35)
+            _fe = kill_rel + 0.35
+            out.append(
+                f"split[frzbase][frzsrc];"
+                f"[frzsrc]trim=start={kill_rel:.3f}"
+                f":end={kill_rel + 1.0:.3f},"
+                f"setpts=PTS-STARTPTS,select='eq(n,0)',"
+                f"setpts=N/(60*TB),"
+                f"tpad=stop_mode=clone:stop_duration=0.7,"
+                f"setpts=PTS+{_fs:.3f}/TB,format=yuva420p,"
+                f"fade=t=in:st={_fs:.3f}:d=0.10:alpha=1,"
+                f"fade=t=out:st={max(_fs, _fe - 0.10):.3f}"
+                f":d=0.10:alpha=1[frzfx];"
+                f"[frzbase][frzfx]overlay=0:0:format=auto"
+                f":enable='between(t,{_fs:.3f},{_fe:.3f})',"
+                f"format=yuv420p")
         elif t == "col_teal_orange":
             out.append("colorbalance=rs=0.08:gs=-0.04:bs=-0.10:rh=-0.06:bh=0.10")
         elif t == "col_cool_blue":
@@ -4696,7 +4717,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         eq_parts.append("contrast={:.3f}".format(_clamp(
             shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
-    ca = int(_clamp(cfg["kill_ca_shift"], 0, 32,
+    ca = int(_clamp(cfg["kill_ca_shift"], 0, 6,
                     DEFAULT_CONFIG["kill_ca_shift"]))
     if _ke_names and "ca_pulse" not in _ke_names:
         ca = 0
@@ -4704,11 +4725,11 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         # fix130: cfg kill_ca_shift is forced 0 (fix101), so
         # an AI-chosen ca_pulse never executed; execution
         # amplitude when the AI actually chose it
-        ca = 8
+        ca = 6  # fix145 chromatic clamp <=6px
     if ca > 0:
         # Event CA only (never a constant CA layer outside the impact).
         # A short gate at the kill; no between() and no full-shot shift.
-        ca_val = min(20, ca + (4 if is_skill else 0)
+        ca_val = min(6, ca + (2 if is_skill else 0)
                      + (_ss_pulse[2] if _ss_pulse else 0))
         ca_width = 0.18 if is_skill else 0.12
         filters.append(
@@ -5702,12 +5723,19 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
     game_has_audio = _has_audio(video_with_game)
-    # fix144: montage_30 source audio=no and no log said why.
-    # Always log presence; absent = filmed replay source has
-    # no audio stream (BGM-only, warned, not silent).
+    # fix145: mode is resolved at filming time (LoL PID process
+    # loopback / dor_sync / explicit bgm_only) and carried in
+    # cfg; never check video_only intermediates as the source.
+    _ga = cfg.get("game_audio_diag") or {}
+    _ga_mode = _ga.get("mode") or (
+        "dor_sync" if game_has_audio else "bgm_only")
     progress(
         f"  [GAME_AUDIO] present={str(game_has_audio).lower()} "
-        f"source={video_with_game}")
+        f"mode={_ga_mode} pid={_ga.get('pid')} "
+        f"sync_offset_ms={_ga.get('sync_offset_ms')} "
+        f"source={_ga.get('source') or video_with_game}"
+        + ("" if game_has_audio else
+           " WARNING: game audio absent, BGM only"))
     if game_has_audio:
         progress(
             "  [GAME-AUDIO] game track mean="
@@ -6688,6 +6716,27 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     except OSError:
         pass
     fps = cfg["fps"]
+    # fix145: game-audio diag from filming (PID process
+    # loopback / dor_sync / bgm_only) rides in cfg for the mix.
+    if isinstance(shot_plan.get("game_audio"), dict):
+        cfg = dict(cfg)
+        cfg["game_audio_diag"] = shot_plan["game_audio"]
+    # fix145 [COLOR_AUDIT]: per-shot lut/dominant/fx/chroma so
+    # colour bugs are diagnosable from the log alone.
+    for _sh in shots:
+        _tech = [t for t in (_sh.get("ai_techniques") or [])
+                 if isinstance(t, str)]
+        _chroma = 8 if "fx_chromatic_burst" in _tech else (
+            6 if any(t in _tech for t in (
+                "fx_chromatic_aberration",
+                "chromatic_aberration", "fx_rgb_split"))
+            else 0)
+        progress(
+            f"  [COLOR_AUDIT] {_sh.get('shot_id')}: "
+            f"lut={_sh.get('ai_lut')} "
+            f"dominant={_sh.get('ai_dominant_color')} "
+            f"fx={[t for t in _tech if t.startswith('fx_')]} "
+            f"chroma_shift_px={_chroma}")
     # fix111: measured beat grid for AI beat_effect execution
     _bs = measure_beat_sync(
         shots, music.get("beats") or [],
@@ -6967,6 +7016,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     # critic 無効/0ラウンドでは批評も再レンダリングもしない
     max_rounds = (int(cfg.get("critic_max_rounds", 1))
                   if cfg.get("critic_enabled") else 0)
+    # fix145: one extra partial round may run when post-rerender
+    # evaluation reverts non-improved reselects.
+    _final_round = max_rounds
+    _revert_checked = False
     if max_rounds <= 0:
         shot_plan["critic"] = {
             "enabled": False, "model": cfg.get("vlm_model"),
@@ -6983,7 +7036,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         tmp = Path(tmp)
         final_path = out_mp4
         _prev_rendered = {}
-        for round_idx in range(max_rounds + 1):
+        for round_idx in range(max_rounds + 2):
             _t_round = time.monotonic()
             progress(
                 f"  [RENDER] round {round_idx + 1}/"
@@ -7178,7 +7231,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"{(_joined or {}).get('duration')}s "
                 f"segment_dur={music.get('duration')}s")
             round_out = (
-                out_mp4 if round_idx == max_rounds
+                out_mp4 if round_idx == _final_round
                 else str(tmp / f"critic_r{round_idx}.mp4"))
             _t_mix = time.monotonic()
             if audio_file:
@@ -7222,7 +7275,42 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"total={time.monotonic() - _t_round:.1f}s "
                 f"final_dur="
                 f"{(_final_info or {}).get('duration')}s")
-            if round_idx >= max_rounds:
+            if round_idx >= _final_round:
+                # fix145: evaluate reselected shots on the
+                # rerendered video; revert non-improved ones and
+                # run one extra partial round (hash reuse).
+                _reselected = [
+                    sh for sh in shots
+                    if sh.get("critic_reselected")]
+                if _reselected and not _revert_checked:
+                    _revert_checked = True
+                    try:
+                        from . import video_critic as _vc
+                        _t_ev = time.monotonic()
+                        _ev_after = _vc.evaluate_shots_only(
+                            shot_plan, final_path, cfg, tmp,
+                            progress=progress)
+                        _render_timings["critic_revert_eval"] = \
+                            round(time.monotonic() - _t_ev, 2)
+                        _reverted, _imp = \
+                            _vc.revert_non_improved_reselects(
+                                shot_plan, _ev_after,
+                                progress=progress)
+                        if isinstance(
+                                shot_plan.get("critic"), dict):
+                            shot_plan["critic"][
+                                "vividness_improvement_rate"] = _imp
+                            shot_plan["critic"]["reverted_shots"] = \
+                                _reverted
+                        if _reverted:
+                            _final_round += 1
+                            progress(
+                                "  [CRITIC-REVERT] extra partial "
+                                f"round for {_reverted}")
+                            continue
+                    except Exception as _exc:
+                        progress(
+                            f"  [CRITIC-REVERT] skipped ({_exc})")
                 # fix138: final round is the output.  The old
                 # loop ran the critic again here, reselected
                 # 7 shots, then ended without re-rendering
@@ -7316,6 +7404,22 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 _render_timings.get("critic", 0.0)
                 + time.monotonic() - _t_critic, 2)
             shots = new_shots
+            # fix145: critic gave abstract adjustments only;
+            # director (text AI, VLM now unloaded) re-chooses
+            # technique ids.  Failure keeps originals.
+            try:
+                from . import video_critic as _vc2
+                _dir_changed, _dir_diag = \
+                    _vc2.apply_director_reselect(
+                        shot_plan, cfg, progress=progress)
+                if _dir_changed:
+                    changed += _dir_changed
+                    shots = shot_plan.get("shots") or shots
+                if isinstance(shot_plan.get("critic"), dict):
+                    shot_plan["critic"].update(_dir_diag)
+            except Exception as _exc:
+                progress(
+                    f"  [DIRECTOR-RESELECT] skipped ({_exc})")
             if changed == 0:
                 if isinstance(shot_plan.get("critic"), dict):
                     shot_plan["critic"]["rerender"] = False
@@ -7952,7 +8056,7 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                         if isinstance(e, dict) and e.get("killer")), "")
         key = (round(float(shot.get("start") or 0), 3), round(float(shot.get("end") or 0), 3),
                str((shot.get("camera") or {}).get("preset") or ""),
-               _killer, "fix105-wide",
+               _killer, "fix145-pid-audio",
                shot.get("ai_camera_yaw_offset_deg"),
                shot.get("ai_camera_pitch_deg"),
                shot.get("ai_camera_distance_mult"),
@@ -8103,6 +8207,19 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         raise RuntimeError("3D撮影できたショットがありません")
     progress(f"  [FILM] {version_name}: {filmed} shots filmed "
              f"film_timings={_film_timings}")
+    # fix145: aggregate LoL PID game-audio diag for the mix log
+    _ga_diags = [sh.get("game_audio") for sh in shots
+                 if isinstance(sh, dict)
+                 and isinstance(sh.get("game_audio"), dict)]
+    if _ga_diags:
+        _ga_ok = [d for d in _ga_diags
+                  if d.get("mode") == "process_loopback"]
+        vplan["game_audio"] = dict(
+            _ga_ok[0] if _ga_ok else _ga_diags[0],
+            shots_with_audio=len(_ga_ok),
+            shots_total=len(_ga_diags))
+        progress(f"  [GAME_AUDIO] filming diag="
+                 f"{vplan['game_audio']}")
     return filmed
 
 
@@ -8905,6 +9022,17 @@ def one_click_pipeline(replay_path=None, recording_path=None,
               for v in version_results.values()
               if isinstance(v, dict)), 2)
     progress(f"  Timings: {timings}")
+    # fix145 speed visibility (targets for montage_32; quality
+    # is never traded for speed): ai_master<=250 source_assign
+    # (filming)<=280 round2<=150 total<=1200.
+    progress(
+        f"  [SPEED] total={timings.get('total')}s "
+        f"ai_master={timings.get('ai_master')}s "
+        f"source_assign={timings.get('source_assign')}s "
+        f"render={timings.get('render')}s "
+        f"critic={timings.get('ai_critic')}s "
+        "(targets total<=1200 ai_master<=250 "
+        "source_assign<=280)")
     # fix100: save the AI direction record next to the outputs
     _direction_json = write_direction_json(
         build_direction_record(
@@ -9081,14 +9209,14 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     if "ca_pulse" in _ke_names:
         # fix130: ca_pulse as second effect also executes
         # here (main path already had the CA layer)
-        _ca = int(_clamp(cfg.get("kill_ca_shift"), 0, 32,
+        _ca = int(_clamp(cfg.get("kill_ca_shift"), 0, 6,
                          DEFAULT_CONFIG["kill_ca_shift"]))
         if _ca <= 0:
-            _ca = 8  # fix130: AI chose ca_pulse, execute it
+            _ca = 6  # fix145 chromatic clamp <=6px
         if _ca > 0:
             filters.append(
-                f"rgbashift=rh={min(20, _ca)}"
-                f":bh=-{min(20, _ca)}:"
+                f"rgbashift=rh={min(6, _ca)}"
+                f":bh=-{min(6, _ca)}:"
                 f"enable='lt(abs(t-{kill_rel:.3f}),0.12)'")
     filters.extend(_kill_effect_filters(
         _effs, shot, kill_rel, w, h, cfg=cfg,

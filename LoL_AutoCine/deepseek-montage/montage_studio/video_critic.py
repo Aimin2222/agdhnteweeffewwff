@@ -1706,81 +1706,287 @@ def _reselect_ask(shot, evaluation, cfg, image_paths,
     return result  # pragma: no cover - loop always returns
 
 
+def reselect_trigger(evaluation):
+    """fix145 reselect trigger.
+
+    montage_31: vividness=3 on 9/10 shots (score_average=4.0,
+    decision=score_ok on 6 of them) force-reselected 9/10 and
+    mass-added chromatic/freeze techniques; re-evaluation
+    vividness stayed 3.  Now: vividness<=2 AND
+    score_average<3.5, score_ok shots always excluded.
+    Readability<=2 keeps its fix130 trigger (character cannot
+    be read), also excluding score_ok.  Returns trigger label
+    or None."""
+    ev = evaluation if isinstance(evaluation, dict) else {}
+    if ev.get("decision") == "score_ok":
+        return None
+    vivid = ev.get("vividness")
+    avg = ev.get("score_average")
+    read = ev.get("readability")
+    if (isinstance(vivid, (int, float))
+            and not isinstance(vivid, bool) and vivid <= 2
+            and isinstance(avg, (int, float))
+            and not isinstance(avg, bool) and avg < 3.5):
+        return f"vividness={vivid}<=2&score={avg}<3.5"
+    if (isinstance(read, (int, float))
+            and not isinstance(read, bool) and read <= 2):
+        return f"readability={read}<=2"
+    return None
+
+
+CHROMATIC_TECHNIQUES = frozenset({
+    "fx_chromatic_aberration", "chromatic_aberration",
+    "fx_chromatic_burst", "fx_rgb_split"})
+
+
 def apply_critic_reselect(shot_plan, evaluations, cfg,
                           frames_by_shot=None, progress=print):
-    """Reselect for every evaluated shot with vividness <= 3.
+    """fix145: critic records ABSTRACT adjustments only.
 
-    Independent of the average-score boost: a shot can be vividness
-    <= 3 while its average is > 3 and still gets a reselect call.
-    A shot already reselected in an earlier round is not reselected
-    again (no technique pile-up across critic rounds); a failed
-    reselect may be retried next round.  After a reselect timeout
-    the remaining reselects this round are skipped -- the VLM is
-    presumably stuck, and each extra call would burn a full
-    timeout -- but the round still completes with originals kept.
-    Returns (shot_plan, reselect diagnostics dict).
-    """
+    Technique ids are no longer chosen by the critic (that path
+    produced forced beat_pulse in montage_30 and chromatic/
+    freeze mass-addition in montage_31).  Triggered shots get
+    critic_pending_adjustments; the director re-chooses ids in
+    apply_director_reselect after the VLM is unloaded.
+    Returns (shot_plan, diagnostics)."""
     cfg = cfg if isinstance(cfg, dict) else {}
     diag = {"reselect_attempted": 0, "reselect_succeeded": 0,
-            "reselect_failed": 0, "reselected_shots": []}
+            "reselect_failed": 0, "reselected_shots": [],
+            "pending_shots": []}
     if not cfg.get("critic_reselect_enabled", True):
         return shot_plan, diag
-    frames_by_shot = frames_by_shot or {}
-    timed_out = False
     for shot in (shot_plan.get("shots") or []):
         sid = shot.get("shot_id")
         ev = (evaluations or {}).get(sid)
         if not isinstance(ev, dict):
             continue
-        vivid = ev.get("vividness")
-        _vivid_low = (isinstance(vivid, (int, float))
-                      and not isinstance(vivid, bool)
-                      and vivid <= 3)
-        # fix130 readability: a shot the character cannot be
-        # read in also gets a reselect (the critic AI can
-        # remove blur/glow techniques), even when vivid.
-        _read = ev.get("readability")
-        _read_low = (isinstance(_read, (int, float))
-                     and not isinstance(_read, bool)
-                     and _read <= 2)
-        if not _vivid_low and not _read_low:
+        trigger = reselect_trigger(ev)
+        if not trigger:
             continue
-        # fix130: make the forced trigger explicit in the log
-        # (montage_26 had vividness=3 on 7/9 shots; whether the
-        # reselect even fired must be readable from the log).
-        _trigger = (f"vividness={vivid}<=3" if _vivid_low
-                    else f"readability={_read}<=2")
-        progress(f"  [CRITIC] {sid} {_trigger}: "
-                 f"forced reselect attempt "
-                 f"(vividness={vivid} readability={_read})")
-        if shot.get("critic_reselected"):
+        if shot.get("critic_reselected") or \
+                shot.get("critic_pending_adjustments"):
             ev["reselect"] = {"attempted": False,
                               "succeeded": False, "added": [],
                               "removed": [],
                               "error": "already_reselected"}
             continue
-        if timed_out:
-            ev["reselect"] = {"attempted": False,
-                              "succeeded": False, "added": [],
-                              "removed": [],
-                              "error": "skipped_after_timeout"}
-            progress(f"  [CRITIC] {sid} reselect skipped "
-                     f"(earlier reselect timed out)")
-            continue
+        adjustments = [a for a in (ev.get("adjustments") or [])
+                       if a in _VALID_ADJUSTMENTS]
+        shot["critic_pending_adjustments"] = {
+            "adjustments": adjustments,
+            "vividness": ev.get("vividness"),
+            "score_average": ev.get("score_average"),
+            "readability": ev.get("readability"),
+            "trigger": trigger,
+            "reason": str(ev.get("reason", ""))[:200],
+        }
         diag["reselect_attempted"] += 1
-        outcome = reselect_shot_techniques(
-            shot, ev, cfg,
-            frames=frames_by_shot.get(sid), progress=progress)
-        ev["reselect"] = outcome
-        if outcome.get("succeeded"):
-            diag["reselect_succeeded"] += 1
-            diag["reselected_shots"].append(sid)
-        else:
-            diag["reselect_failed"] += 1
-            if str(outcome.get("error", "")).startswith(
-                    "TimeoutError"):
-                timed_out = True
+        diag["pending_shots"].append(sid)
+        ev["reselect"] = {"attempted": True, "succeeded": False,
+                          "added": [], "removed": [],
+                          "adjustments": adjustments,
+                          "error": "pending_director"}
+        progress(
+            f"  [CRITIC] {sid} {trigger}: abstract adjustments "
+            f"{adjustments} -> director re-choice pending")
     return shot_plan, diag
+
+
+def apply_director_reselect(shot_plan, cfg, progress=print):
+    """fix145: director AI re-chooses technique ids for shots
+    with critic_pending_adjustments (VLM already unloaded).
+
+    System limits (program safety caps, not creative choices):
+    no added system two shots in a row, at most 3 additions of
+    one system across the montage, chromatic additions capped
+    at 20% of shots.  Director failure/invalid answer keeps
+    the original shot; no technique is program-invented.
+    Returns (changed_count, diagnostics)."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    shots = [s for s in (shot_plan.get("shots") or [])
+             if isinstance(s, dict)]
+    diag = {"director_reselect_attempted": 0,
+            "director_reselect_succeeded": 0,
+            "director_reselect_failed": 0,
+            "reselected_shots": []}
+    pending = [s for s in shots
+               if s.get("critic_pending_adjustments")]
+    if not pending:
+        return 0, diag
+    from . import ai_director
+    systems_map, conflicts = _technique_catalog()
+    descriptions = _technique_descriptions()
+    chromatic_cap = max(1, int(0.2 * len(shots)))
+    chromatic_added = 0
+    system_added = {}
+    prev_added_systems = set()
+    changed = 0
+    for shot in shots:
+        pend = shot.pop("critic_pending_adjustments", None)
+        if not pend:
+            prev_added_systems = set()
+            continue
+        sid = shot.get("shot_id")
+        diag["director_reselect_attempted"] += 1
+        candidates = build_reselect_candidates(
+            shot.get("ai_techniques"), systems_map, conflicts,
+            descriptions)
+        candidates = [
+            c for c in candidates
+            if c["system"] not in prev_added_systems
+            and system_added.get(c["system"], 0) < 3
+            and not (c["id"] in CHROMATIC_TECHNIQUES
+                     and chromatic_added >= chromatic_cap)]
+        if not candidates:
+            diag["director_reselect_failed"] += 1
+            progress(f"  [DIRECTOR-RESELECT] {sid} no candidate "
+                     "within system limits, keeping original")
+            prev_added_systems = set()
+            continue
+        try:
+            answer = ai_director.\
+                director_choose_reselect_techniques(
+                    shot, pend.get("adjustments"), candidates,
+                    cfg, progress=progress)
+        except Exception as exc:
+            diag["director_reselect_failed"] += 1
+            progress(f"  [DIRECTOR-RESELECT] {sid} failed, "
+                     f"keeping original: {exc}")
+            prev_added_systems = set()
+            continue
+        raw_ids, raw_removed, error = \
+            _parse_reselect_answer(answer)
+        added = removed = None
+        if not error:
+            cand_ids = {c["id"] for c in candidates}
+            if any(t not in cand_ids for t in raw_ids
+                   if isinstance(t, str)):
+                error = "director_picked_outside_candidates"
+        if not error:
+            added, removed, error = _validate_reselect(
+                raw_ids, raw_removed,
+                shot.get("ai_techniques"),
+                systems_map, conflicts)
+        if error:
+            diag["director_reselect_failed"] += 1
+            progress(f"  [DIRECTOR-RESELECT] {sid} rejected "
+                     f"({error}), keeping original")
+            prev_added_systems = set()
+            continue
+        current = [t for t in (shot.get("ai_techniques") or [])
+                   if isinstance(t, str)]
+        shot["critic_reselect_original"] = list(current)
+        shot["ai_techniques"] = [
+            t for t in current if t not in removed] + added
+        shot["critic_boosted"] = True
+        shot["critic_reselected"] = True
+        shot["critic_reselect"] = {
+            "added": list(added), "removed": list(removed),
+            "systems": [systems_map[t] for t in added],
+            "adjustments": pend.get("adjustments"),
+            "vividness_before": pend.get("vividness"),
+            "trigger": pend.get("trigger"),
+            "reason": str(answer.get("reason", ""))[:200],
+            "chosen_by": "director"}
+        shot.setdefault("ai_reasons", []).append(
+            f"critic抽象指示{pend.get('adjustments')}->"
+            f"director再選出: +{', '.join(added)}"
+            + (f" -{', '.join(removed)}" if removed else ""))
+        for t in added:
+            system_added[systems_map[t]] = \
+                system_added.get(systems_map[t], 0) + 1
+            if t in CHROMATIC_TECHNIQUES:
+                chromatic_added += 1
+        prev_added_systems = {systems_map[t] for t in added}
+        diag["director_reselect_succeeded"] += 1
+        diag["reselected_shots"].append(sid)
+        changed += 1
+        progress(f"  [DIRECTOR-RESELECT] {sid} +{added} "
+                 f"-{removed}")
+    n = max(1, len(shots))
+    diag["reselect_rate"] = round(
+        diag["director_reselect_succeeded"] / n, 3)
+    diag["chromatic_rate"] = round(chromatic_added / n, 3)
+    progress(
+        f"  [CRITIC-METRICS] reselect_rate="
+        f"{diag['reselect_rate']} chromatic_rate="
+        f"{diag['chromatic_rate']} "
+        f"(targets reselect<=0.3 chromatic<=0.2)")
+    return changed, diag
+
+
+def revert_non_improved_reselects(shot_plan, evaluations_after,
+                                  progress=print):
+    """fix145: revert director-added techniques when the
+    post-rerender vividness did not improve (montage_31: 9/9
+    unchanged after a 424s rerender).  Returns (reverted_ids,
+    vividness_improvement_rate)."""
+    reverted, improved, checked = [], 0, 0
+    for shot in (shot_plan.get("shots") or []):
+        if not isinstance(shot, dict) or \
+                not shot.get("critic_reselected"):
+            continue
+        info = shot.get("critic_reselect") or {}
+        before = info.get("vividness_before",
+                          info.get("vividness"))
+        ev = (evaluations_after or {}).get(shot.get("shot_id"))
+        after = ev.get("vividness") if isinstance(ev, dict) \
+            else None
+        if not isinstance(before, (int, float)) or \
+                not isinstance(after, (int, float)):
+            continue
+        checked += 1
+        if after > before:
+            improved += 1
+            progress(
+                f"  [CRITIC-REVERT] {shot.get('shot_id')} "
+                f"vividness {before}->{after} improved, keep")
+            continue
+        original = shot.get("critic_reselect_original")
+        if isinstance(original, list):
+            shot["ai_techniques"] = list(original)
+        shot["critic_reselected"] = False
+        shot["critic_reselect_reverted"] = True
+        reverted.append(shot.get("shot_id"))
+        progress(
+            f"  [CRITIC-REVERT] {shot.get('shot_id')} "
+            f"vividness {before}->{after} not improved, "
+            "reverted to round1 techniques")
+    rate = round(improved / checked, 3) if checked else None
+    progress(
+        f"  [CRITIC-METRICS] vividness_improvement_rate={rate} "
+        f"checked={checked} reverted={reverted}")
+    return reverted, rate
+
+
+def evaluate_shots_only(shot_plan, video_path, cfg, tmp_dir,
+                        progress=print):
+    """Evaluation-only critic pass (no boost/reselect), used
+    after the rerender to decide reverts.  VLM unloaded after."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    shots = [s for s in (shot_plan.get("shots") or [])
+             if isinstance(s, dict)]
+    evaluations = {}
+    with MODEL_LOCK:
+        try:
+            ffmpeg = cfg.get("ffmpeg", "ffmpeg")
+            batch = extract_all_shot_frames(
+                video_path, shots, tmp_dir, ffmpeg)
+            for shot in shots:
+                sid = shot.get("shot_id")
+                frames = batch.get(sid) or extract_shot_frames(
+                    video_path, shot, tmp_dir, ffmpeg)
+                if not frames:
+                    continue
+                ev = evaluate_shot(shot, frames, cfg, progress)
+                if ev:
+                    evaluations[sid] = _normalise_evaluation(ev)
+        finally:
+            try:
+                _unload_vlm(cfg, progress)
+            except Exception:
+                pass
+    return evaluations
 
 
 def select_capture_pass(shot, pass_clips, cfg, progress=print):
