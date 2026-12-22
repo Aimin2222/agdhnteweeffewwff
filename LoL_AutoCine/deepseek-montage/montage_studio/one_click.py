@@ -503,7 +503,7 @@ DEFAULT_CONFIG = {
     "post_kill_seconds": 1.2,
     "min_shot_seconds": 1.6,
     "pre_roll_freeze_max": 5.0,
-    "cinema_bar_fraction": 0.037037,  # fix162: 40px@1080 fixed
+    "cinema_bar_fraction": 0.060185,  # fix163: 65px@1080 fixed
     "vignette": None,
     "film_grain": 0,
     "zoom_into_kill": (1.00, 1.07),
@@ -3303,9 +3303,19 @@ def _grade_filter_parts(cfg, beat_times, fps, in_label,
                 bp['zoom_breath_expr'], "0", "0",
                 w, h, fps, cfg) + "[p3]")
         cur = "[p3]"
-    if filters and cur != out_label:
-        filters.append(f"{cur}null{out_label}")
-        cur = out_label
+    # fix163: cinema bars redrawn LAST, fixed 65px@1080.
+    # Per-shot bars sit before bloom; final bloom screen-blend,
+    # beat-pulse eq and zoom_breath zoompan all acted on the
+    # bars afterwards (montage_40: edge luminance oscillated
+    # with the beat, bar thickness scaled with zoom breath,
+    # so the fixed bars looked like they were moving).
+    _bar = 65.0 / 1080.0
+    filters.append(
+        f"{cur}drawbox=x=0:y=0:w=iw:h=ih*{_bar}:"
+        "color=black:t=fill,"
+        f"drawbox=x=0:y=ih*{1 - _bar}:w=iw:h=ih*{_bar}:"
+        f"color=black:t=fill{out_label}")
+    cur = out_label
     return filters, cur, bp
 
 
@@ -4605,9 +4615,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shot = {}
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
-    # fix162: Aimin fixed cinema bars at ~40px (1080p),
+    # fix163: Aimin fixed cinema bars at 65px (1080p),
     # scaled proportionally by height; no per-shot variation.
-    bar = 40.0 / 1080.0
+    bar = 65.0 / 1080.0
     ss, dur, kill_rel, pad_before, total_dur = \
         _prepare_shot_timing(shot, source_duration, cfg)
     # fix125: the measured scale winner now drives the main
@@ -6275,7 +6285,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"({vid_dur:.2f}s)より短い → "
             f"映像を{effective_bgm:.2f}sに切り詰めます")
     _fade_in = _clamp(cfg.get("fade_in_seconds"), 0.0, 1.5, 0.5)
-    _fade_out = _clamp(cfg.get("fade_out_seconds"), 0.3, 2.5, 1.0)
+    # fix163: fade-out floor 2.0s so the music never cuts
+    # abruptly mid-phrase (Aimin, montage_40).
+    _fade_out = _clamp(cfg.get("fade_out_seconds"), 2.0, 3.5, 2.2)
     fo_st = max(0.5, m_dur - _fade_out)
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
@@ -9927,7 +9939,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     _vulkan_device_args() to the ffmpeg command and keep a
     CPU-segment fallback retry.
     """
-    bar = 40.0 / 1080.0  # fix162 fixed ~40px@1080
+    bar = 65.0 / 1080.0  # fix163 fixed 65px@1080
     w, h = cfg["resolution"]
     filters = []
     lut = _select_lut(shot, cfg)  # fix109: AI choice only

@@ -412,13 +412,15 @@ class ProcessLoopbackCapture:
             name="game-audio-capture")
         self._writer_thread.start()
         self._capture_thread.start()
-        # fix162: raise LoL session volume to 1.0 for this shot
-        # only (restored in stop()).  The session may not exist
-        # until playback unpauses, so retry briefly in background.
-        self._volume_thread = threading.Thread(
-            target=self._raise_session_volume, daemon=True,
-            name="game-audio-volume")
-        self._volume_thread.start()
+        # fix163: Aimin handles volume himself; record as-is.
+        # fix162 filming-only session-volume raise disabled
+        # (code kept coexisting, never started).
+        try:
+            self.progress(
+                "  [GAME_AUDIO] session volume untouched "
+                "(record as-is, fix163)")
+        except Exception:
+            pass
         # Give activation a moment to fail fast so the caller can
         # log bgm_only instead of filming in false hope.
         deadline = time.monotonic() + 3.0
@@ -840,7 +842,22 @@ class ProcessLoopbackCapture:
                     data, frames, flags, _dev, _qpc = \
                         capture.GetBuffer()
                     try:
+                        # fix163: QPC timestamp = first frame
+                        # time (100ns units; monotonic is QPC
+                        # based on Windows).  Old code stamped
+                        # GetBuffer return time and wrote the
+                        # packet after it, shifting audio late
+                        # by the packet duration (~200ms buf).
                         ts = time.monotonic()
+                        try:
+                            _q = float(_qpc) / 10_000_000.0
+                            if abs(_q - ts) < 5.0:
+                                ts = _q
+                            elif frames:
+                                ts -= frames / SAMPLE_RATE
+                        except Exception:
+                            if frames:
+                                ts -= frames / SAMPLE_RATE
                         if frames:
                             raw = ctypes.string_at(
                                 cast(data, c_void_p).value,

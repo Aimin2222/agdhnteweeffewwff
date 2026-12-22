@@ -7296,9 +7296,9 @@ def _validate_and_apply(shot_plan, ai_result):
         if _profile["_clamped_fields"]:
             shot["ai_push_profile_clamped_fields"] = \
                 _profile["_clamped_fields"]
-        # fix162: cinema bars fixed ~40px@1080 (Aimin),
+        # fix163: cinema bars fixed 65px@1080 (Aimin),
         # not an AI per-shot decision anymore.
-        shot["ai_cinema_bar_fraction"] = round(40.0 / 1080.0, 6)
+        shot["ai_cinema_bar_fraction"] = round(65.0 / 1080.0, 6)
         applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
@@ -7529,6 +7529,11 @@ def summarize_music_analysis(analysis):
         "beats": len(beats),
         "downbeats_at": [round(float(d), 1)
                          for d in downbeats[:60]],
+        # fix163: phrase boundaries (every 4 downbeats) as AI
+        # material; music segment should start/end on a phrase
+        # boundary, never cut mid-lyric/mid-phrase (Aimin).
+        "phrase_boundaries_at": [round(float(d), 1) for d in
+                                 downbeats[::4][:40]],
         "energy_peaks_at": peaks,
         "quiet_at": quiet,
         "climax_candidate_at": climax_t,
@@ -7912,6 +7917,20 @@ def validate_master_plan(result, analysis, kills, cfg):
         near = min(grid, key=lambda b: abs(b - start))
         if abs(near - start) <= 0.6:
             start = float(near)
+    # fix163: end on a phrase boundary (every 4 downbeats).
+    # Shift start (duration/edit sum preserved) by <=4s so
+    # start+duration lands on a phrase boundary instead of
+    # cutting mid-lyric (montage_40 ended mid-phrase).
+    _phrases = [float(b) for b in
+                (analysis.get("downbeats") or [])[::4]
+                if _is_number(b)]
+    if _phrases:
+        _end = start + duration
+        _near_end = min(_phrases, key=lambda b: abs(b - _end))
+        _shift = _near_end - _end
+        if 0.05 < abs(_shift) <= 4.0 and \
+                0.0 <= start + _shift <= total - duration:
+            start = start + _shift
     order_raw = result.get("kill_order")
     if not isinstance(order_raw, list) or not order_raw:
         return None

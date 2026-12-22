@@ -1686,9 +1686,48 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                     "  [GAME_AUDIO] anchor missing, trimming "
                     "from capture start (sync unverified)")
             _seg = out.with_name(out.stem + "_game_seg.wav")
+            # fix163: filming wall time is ~3x game time
+            # (montage_40: 14.09s segment took 42s wall;
+            # lossless recording renders slower than realtime).
+            # Old code trimmed end-start wall seconds, i.e.
+            # only the first ~1/3 of the segment's audio,
+            # stretched -> game audio badly out of sync.
+            # Trim the full wall span, then time-compress
+            # (asetrate: tempo+pitch restored) to game time.
+            _wall_dur = ((_wall1 - _wall0)
+                         if (_wall0 is not None
+                             and _wall1 is not None)
+                         else (end - start))
+            _ratio = _wall_dur / max(0.1, end - start)
+            _ga_diag["wall_ratio"] = round(_ratio, 3)
             _ok, _rms = _ga.trim_wav_segment(
                 _ga_diag["source"], _seg, _trim_start,
-                end - start)
+                _wall_dur)
+            if _ok and not (0.95 <= _ratio <= 1.05):
+                import shutil as _sh
+                import subprocess as _sp2
+                _ff = _sh.which("ffmpeg") or "ffmpeg"
+                _tmp = out.with_name(
+                    out.stem + "_game_seg_c.wav")
+                _r = _sp2.run(
+                    [_ff, "-y", "-hide_banner", "-nostats",
+                     "-i", str(_seg), "-af",
+                     f"asetrate=48000*{_ratio:.6f},"
+                     "aresample=48000",
+                     "-c:a", "pcm_s16le", str(_tmp)],
+                    capture_output=True, text=True,
+                    timeout=120)
+                if _r.returncode == 0 and _tmp.exists() \
+                        and _tmp.stat().st_size > 1000:
+                    _tmp.replace(_seg)
+                    progress(
+                        f"  [GAME_AUDIO] wall_ratio={_ratio:.2f} "
+                        "compressed to game time "
+                        f"shot={shot.get('shot_id')}")
+                else:
+                    progress(
+                        "  [GAME_AUDIO] WARNING wall compress "
+                        f"failed ratio={_ratio:.2f}")
             _ga_diag["segment_rms"] = round(_rms, 1)
             _ga_diag["segment_source"] = str(_seg)
             import math as _math
