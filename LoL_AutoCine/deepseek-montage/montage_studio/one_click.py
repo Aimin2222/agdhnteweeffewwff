@@ -5441,8 +5441,11 @@ def _xfade_chain_impl(clips_and_durations, out_path,
     # slow dissolve, not a beat cut).  Anything larger is clamped.
     fade_duration = _clamp(
         fade_duration, 0.0, XFADE_DURATION, XFADE_DURATION)
-    fade_in = _clamp(fade_in, 0.0, 10.0, 0.5)
-    fade_out = _clamp(fade_out, 0.0, 10.0, 1.0)
+    # fix183: montage_42 black segments were only the
+    # head fade-in (0.117s) + tail fade-out (0.35s);
+    # cap them shorter so no long pure-black head/tail.
+    fade_in = _clamp(fade_in, 0.0, 0.30, 0.30)
+    fade_out = _clamp(fade_out, 0.0, 0.60, 0.60)
     _grade_parts, _grade_label, _grade_cfg = [], "[vf]", None
     if grade is not None:
         _gcfg, _gbeats, _gfps = grade
@@ -5835,7 +5838,21 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         return result
 
 
-def _black_segments(path):
+def _classify_black_segments(segs, duration):
+    """fix183: head/tail fade black vs middle defect black."""
+    head, tail, middle = [], [], []
+    for st, en in segs or []:
+        if st <= 0.05:
+            head.append((st, en))
+        elif duration and en >= duration - 0.05:
+            tail.append((st, en))
+        else:
+            middle.append((st, en))
+    return {"head_fade": head, "tail_fade": tail,
+            "middle": middle}
+
+
+def _black_segments(path, min_dur=0.5):
     """fix138: ffmpeg blackdetect segments [(start,end)].
     The critic scored montage_27 black shots readability=5;
     black is detected programmatically before the critic."""
@@ -5855,7 +5872,7 @@ def _black_segments(path):
         proc = subprocess.run(
             [FFMPEG, "-hide_banner", "-nostats", *_hw, "-i",
              str(path), "-vf",
-             "scale=320:-2,blackdetect=d=0.5:pix_th=0.10",
+             f"scale=320:-2,blackdetect=d={min_dur}:pix_th=0.10",
              "-an", "-f", "null", "-"],
             capture_output=True, text=True, timeout=300)
     except Exception:
@@ -8311,6 +8328,29 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 # (montage_27) -- wasted inference and the
                 # reselect never reached the video.
                 _finalize_pending_mix()
+                # fix183: classify black segments (head/tail
+                # fade is intentional; middle is a defect).
+                try:
+                    _bsegs = _black_segments(
+                        final_path, min_dur=0.05)
+                    _bdur = _safe_float(
+                        (_probe_video_info(final_path)
+                         or {}).get("duration"), 0.0)
+                    _bcls = _classify_black_segments(
+                        _bsegs, _bdur)
+                    shot_plan["black_segments"] = {
+                        k: [list(x) for x in v]
+                        for k, v in _bcls.items()}
+                    progress(
+                        f"  [BLACK_SEGMENTS] {_bcls}")
+                    if _bcls["middle"]:
+                        progress(
+                            "  [BLACK_SEGMENTS] WARNING "
+                            "middle black segments "
+                            f"{_bcls['middle']}")
+                except Exception as _bexc:
+                    progress(
+                        f"  [BLACK_SEGMENTS] skipped {_bexc}")
                 _black = _black_shot_ids(final_path, shots)
                 if _black:
                     raise RuntimeError(
