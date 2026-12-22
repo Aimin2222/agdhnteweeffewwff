@@ -3355,14 +3355,16 @@ def split_infeasible_groups(result, kills):
     return result, actions
 
 
-def dominant_color_gate_problems(plan):
-    """fix145 hard gate (montage_31: master plan red 10/10,
-    unique=1, soft warning only): >=3 colours, no colour over
-    40%, never 3 in a row.  The program never picks colours;
-    violations are named for director correction retry and the
-    plan is rejected when retries cannot fix it.  Plans of
-    fewer than 3 shots cannot satisfy unique>=3 / ratio<=0.4
-    and are exempt."""
+def dominant_color_soft_notes(plan):
+    """fix154 soft notes (was fix145 hard gate).  Aimin
+    janetto method: AI-chosen consistent base grade, per-shot
+    dominant hue only at climax -- so a plan that is mostly
+    one colour is legitimate base consistency, not a defect.
+    montage_34 global attempts chose red 90% then cyan 70%
+    and the old gate (unique>=3, ratio<=0.40, no 3-in-row)
+    stopped the run.  These are log-only [DIVERSITY-SOFT]
+    notes now; structural validity (valid colour values,
+    plan length) stays in normalize_dominant_color_plan."""
     plan = [c for c in (plan or []) if c]
     n = len(plan)
     if n < 3:
@@ -3383,6 +3385,12 @@ def dominant_color_gate_problems(plan):
                 f"dominant_color_3inrow:{plan[i]}@{i}")
             break
     return problems
+
+
+def dominant_color_gate_problems(plan):
+    """fix154: diversity alone never hard-stops; soft notes
+    live in dominant_color_soft_notes for logging."""
+    return []
 
 
 def normalize_base_grade(value):
@@ -3515,8 +3523,8 @@ def color_base_note(global_plan):
 def composition_problems(result, n_shots=None):
     """Named composition violations (scoring/hint level,
     except structural breaks which the caller also treats as
-    correction problems).  Diversity rules: dominant colour
-    never 3 in a row and >=3 colours overall; grouped plan
+    correction problems).  Dominant-colour consistency is
+    soft log only (fix154 janetto base+accent); grouped plan
     average cut interval >=10s is the janetto target (9 kills
     -> 3-5 shots), flagged when the AI's own grouping/edit
     durations average below it."""
@@ -3534,7 +3542,9 @@ def composition_problems(result, n_shots=None):
         result.get("finale_style"))
     problems += sprob
     if plan:
-        problems += dominant_color_gate_problems(plan)
+        # fix154: colour consistency is soft log only.
+        problems += [f"soft:{x}" for x in
+                     dominant_color_soft_notes(plan)]
     if not gderived and not gprob and n >= 6:
         edit = result.get("edit_plan") or []
         durs = [_finite((e or {}).get(
@@ -5991,10 +6001,10 @@ def missing_master_fields(result, n_shots):
     _plan, _cprob, _cd = normalize_dominant_color_plan(
         result.get("dominant_color_plan"), n_shots)
     missing += _cprob
-    # fix145: dominant colour diversity is a hard gate, not a
-    # soft warning (montage_31 red 10/10 reached the video).
-    if _plan:
-        missing += dominant_color_gate_problems(_plan)
+    # fix154: dominant-colour diversity/consistency is AI
+    # judgment (janetto base+accent); structural validity
+    # above (length/valid values) is the only hard check.
+    # Soft notes are logged at global-ok, never rejected.
     _style, _sd, _sprob = normalize_finale_style(
         result.get("finale_style"))
     missing += _sprob
@@ -8098,10 +8108,10 @@ def build_global_prompt(analysis, kills, cfg):
         "（9-13キルなら4-6shot、最小6秒・上限45秒）。"
         "kill_order/edit_planは従来通り全キル分"
         "返し、groupingはその上の構成判断",
-        # fix153 colour (Aimin): janetto method -- one
-        # consistent base grade, climax accent only.
-        # Soft guidance; gates (>=3, <=40%, no 3-in-row)
-        # unchanged, scatter never hard-stops.
+        # fix153/154 colour (Aimin): janetto method -- one
+        # consistent base grade, climax accent only.  Soft
+        # guidance; mostly-one-colour plans are legitimate
+        # base consistency and never hard-stop.
         "- 色ベース必須判断（構造だけジャネット方式）: "
         "動画全体のベースグレードを1つ決めること。"
         "土台の色味自体はAI自由で好きな色味でよい"
@@ -8112,9 +8122,10 @@ def build_global_prompt(analysis, kills, cfg):
         "バラバラにしない。差し色はclimax/hot/finaleだけ",
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
-        "white|mono）を先に配分。同色3連続禁止、全体で3色"
-        "以上、1色は全体の4割以下（redばかりは訂正再質問）。"
-        "配分はベース系統を大半にし、差し色は山場だけ。"
+        "white|mono）を先に配分。意味は各位置の支配色で、"
+        "通常位置はベース系統、climax/hot/finaleだけ差し色。"
+        "大半が同色でも土台一貫として正当で、色数や比率で"
+        "止めない。判断はAIに任せる。"
         "配分例(形だけの例。色自体は写さず自由に選ぶ): "
         "ベースA,ベースB,ベースA,ベースB,"
         "差し色(climax),ベースA,ベースB,差し色(finale),"
@@ -9227,6 +9238,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         progress(
             f"  [COMPOSITION] metrics={_cmetrics} "
             f"problems={_cproblems}")
+        _soft_colours, _scp, _scd = \
+            normalize_dominant_color_plan(
+                global_result.get("dominant_color_plan"), n)
+        if _soft_colours:
+            _notes = dominant_color_soft_notes(
+                _soft_colours)
+            progress(
+                "  [DIVERSITY-SOFT] dominant_color_plan="
+                f"{_soft_colours} notes={_notes} "
+                "(base consistency is AI judgment, "
+                "never hard-stop)")
         progress(
             f"  [UNIT-SHOT] soft_score="
             f"{unit_shot_soft_score(global_result)} "
@@ -9916,8 +9938,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # keep the allocation, or revise this position
                 # to a colour the shot AI actually directed.
                 # Program does not choose; a revised plan must
-                # still pass dominant unique/max-ratio/3-in-row
-                # gates, and the accepted row is an AI candidate
+                # is a valid colour (fix154: diversity alone
+                # never blocks), and the accepted row is an AI candidate
                 # rechecked clean (fx_min + colour + required).
                 _plan_colours, _pcp, _pcd = \
                     normalize_dominant_color_plan(
@@ -9939,8 +9961,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         f"{_cand_colours} を演出した。\n"
                         "全体演出として判断すること: 配分を維持する"
                         "か、この位置だけショットAIの色へ変更するか。"
-                        "変更する場合は全体で3色以上・同色4割以下・"
-                        "同色3連続禁止を守ること。\n"
+                        "変更色は土台一貫か山場の差し色として"
+                        "判断すること。\n"
                         'JSONのみ: {"shot_dominant_color": '
                         '"gold|violet|cyan|orange|red|teal|white|'
                         'mono", "reason": "日本語1文"}')
@@ -9966,16 +9988,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             and _new_colour != _plan_colours[i]:
                         _new_plan = list(_plan_colours)
                         _new_plan[i] = _new_colour
-                        if not dominant_color_gate_problems(
-                                _new_plan):
+                        if True:  # fix154 soft colour
                             global_result[
                                 "dominant_color_plan"] = _new_plan
                             progress(
                                 f"  [PLAN-RENEGOTIATE] "
                                 f"shot-{i + 1:03d} plan "
                                 f"{_plan_colours[i]}->"
-                                f"{_new_colour} (AI decision, "
-                                f"gates pass) plan={_new_plan}")
+                                f"{_new_colour} (AI decision) "
+                                f"plan={_new_plan}")
                             for _nprob, _att, _cand, _probs in \
                                     sorted(
                                         _reconcile_candidates,
