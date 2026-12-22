@@ -1467,6 +1467,16 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     last_cur, last_progress_at, nudges = None, time.monotonic(), 0
     _last_wait_log = _wait_t0
     _last_cur_seen = None
+    # fix155: montage_34 runaway.  A 15s segment finished
+    # recording (recording=False past endTime) but playback
+    # kept running, currentTime advanced for 361s, and the
+    # fix150 progress extension kept pushing the deadline
+    # while no file ever appeared (size=-1, game-audio wav
+    # growing unbounded).  Progress only counts while the
+    # recorder is actually recording inside the segment.
+    _end_margin = 2.0
+    _recording_done_at = None
+    _file_grace_s = min(120.0, max(30.0, (end - start) * 4.0))
     while time.monotonic() < deadline:
         recording, cur = None, None
         try:
@@ -1483,9 +1493,32 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
         if cur is not None and (last_cur is None or cur > last_cur + 0.05):
             last_cur, last_progress_at = cur, time.monotonic()
             _last_cur_seen = cur
-            # alive and advancing: extend (bounded by hard cap)
-            deadline = min(_hard_cap, max(
-                deadline, time.monotonic() + 30.0))
+            # fix155: extend ONLY while recording inside the
+            # segment; playback runaway past endTime is not
+            # progress and must never extend the deadline.
+            if recording is True and cur <= end + _end_margin:
+                deadline = min(_hard_cap, max(
+                    deadline, time.monotonic() + 30.0))
+        # fix155: recording finished and playback is past the
+        # segment: pause playback immediately (stops runaway
+        # and unbounded game-audio capture), then only wait a
+        # bounded grace for the file to flush.
+        if seen and recording is False and cur is not None \
+                and cur >= end - 0.5:
+            if _recording_done_at is None:
+                _recording_done_at = time.monotonic()
+                progress(
+                    f"  [FILM-DONE] {shot.get('shot_id')} "
+                    f"recording=False currentTime={cur:.1f} "
+                    f"end={end:.1f} pausing playback, "
+                    f"file grace={_file_grace_s:.0f}s")
+                try:
+                    _http("POST", "/replay/playback",
+                          {"paused": True}, timeout=3.0)
+                except Exception:
+                    pass
+            deadline = min(
+                deadline, _recording_done_at + _file_grace_s)
         if time.monotonic() - _last_wait_log >= 10.0:
             _last_wait_log = time.monotonic()
             progress(
@@ -1521,7 +1554,9 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                 f"start={start:.1f} end={end:.1f}）")
         # Stuck (paused / currentTime frozen): re-send play a few
         # times, then fail fast with evidence instead of 81s.
-        if seen and time.monotonic() - last_progress_at > 4.0:
+        if seen and _recording_done_at is None \
+                and recording is not False \
+                and time.monotonic() - last_progress_at > 4.0:
             if nudges < 3:
                 nudges += 1
                 last_progress_at = time.monotonic()
