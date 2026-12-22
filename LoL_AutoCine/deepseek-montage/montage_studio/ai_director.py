@@ -1516,6 +1516,36 @@ JANETTO_SPEC_V31_TEXT = (
     "janetto側の姿勢。採用するかは曲と場面であなたが判断。")
 
 
+
+# fix178: compact per-shot material.  Full texts stay in the
+# global prompt; per-shot prompts repeat them 9+ times and
+# montage_42 shot prompts were 14.7-15.5k chars (ai ~80-100s
+# per shot).  Same measured numbers, shorter framing.
+JANETTO_TIER1_COMPACT = (
+    "# janetto原則(要約、全文は全体計画で提示済み): "
+    "1戦闘ワンカット/ワイド追走が基本・寄りは山場だけ"
+    "(+20-35%/s・1-2.5s・俯角56→20°)。"
+    "シェイク/文字/全面ブラー/白フラッシュ無し(neg_*明示)、"
+    "山場はfx_*最低1個。色は1ベース維持・差し色は山場だけ。"
+    "フィナーレ余韻型。何もしないも正当。"
+    "キルはショット約75%位置。")
+MOTION_TARGET_COMPACT = (
+    "- 動き量材料(判断はAI): janetto中央値0.118、"
+    "montage_42実測0.050で緩い。寄り/引き振幅・orbit sweep・"
+    "高さ変化・kill前後speed差・climaxでpush/pull切替が候補。"
+    "静かな場面は静かでよい。山場だけ低角度push/orbit、"
+    "slow0.4-0.7→fast1.3-2.0、支配色相1shot跳ね、"
+    "未使用fx/cam/spd集中で対比。合わなければ無視可。")
+JANETTO_SPEC_COMPACT = (
+    "- janetto spec要約(判断はAI、全文は全体計画で提示済み): "
+    "普段ワイド占有4-8%・俯角50-65°、山場だけ占有15-25%・"
+    "俯角25-40°へ寄るか色相転ばせ、終わったら引く。"
+    "hero級25-50%は1動画1回。回り込み中央値2.1°/s・上限目安"
+    "2.5°/s、寄り+20-35%/s・1-2.5s、引き-20〜-47%/s。"
+    "強調優先: 寄り>VFX発光>ブラー/DoF>白フラッシュ。"
+    "淡い一貫土台+山場だけ色相跳ね、1shot支配色相1つ。"
+    "プリセット候補16名は全体計画の材料参照。")
+
 def camera_allocation_material(prev_choices, index, n):
     """fix167: dynamic camera usage history as AI material.
 
@@ -8659,7 +8689,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
     lines = [
         # fix131 Tier1 principles at the head, then the
         # fix130 usage-count table (attempt 0).
-        JANETTO_TIER1, "",
+        JANETTO_TIER1_COMPACT, "",
         technique_usage_table(prev_choices, banned=_banned), "",
         # fix136 budget: style doc dropped from Phase 2
         # (Tier1 principles + Tier2 + few-shot carry it;
@@ -8701,9 +8731,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "輝度-29%）。通常shotは土台維持、climax/finaleだけ"
         "色相/彩度を跳ねさせる構造。寄せるかどうかはあなた"
         "の判断で、強制ではない",
-        MOTION_TARGET_TEXT,
-        CAMERA_ALLOCATION_TEXT,
-        JANETTO_SPEC_V31_TEXT,
+        MOTION_TARGET_COMPACT,
+        JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
         camera_allocation_material(prev_choices, index, n),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
