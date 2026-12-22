@@ -1399,18 +1399,21 @@ BASE_GRADE_CANDIDATES_TEXT = (
     # fix168: numeric gap vs the latest measured output, so
     # the AI can judge how far to move (material only; haze
     # or any grade is never forced).
-    "数値ギャップ材料: montage_39実測 彩度0.478/輝度0.294は"
-    "janetto中央値0.34/0.41と比べて彩度+0.138（+41%濃い）・"
-    "輝度-0.117（-29%暗い）。montage_40でも土台は濃く暗い側。"
-    "janetto側へ寄せる判断をするなら、通常shotのsaturationを"
-    "下げる・contrastを緩める・haze/sun系lutで輝度を上げる"
-    "方向が候補になる。逆に濃く暗い土台が曲に合うと判断"
-    "するならそのままでよい。シネマ枠と一貫した土台は維持し、"
-    "色相の跳ねはclimax/finaleだけ、という構造は不変。")
+    "数値ギャップ材料: 最新montage_42実測 彩度0.467/輝度0.243は"
+    "janetto中央値0.34/0.41と比べて彩度+37%濃く輝度-41%暗い。"
+    "材料を渡しても寄らなかった実績があるので候補を比較表で置く: "
+    "(A)haze+white/teal=sat0.95-1.00/contrast0.98-1.02、最も淡く明るい。"
+    "(B)sun+white/gold=sat0.98-1.03、明るい暖色。"
+    "(C)greencut+teal/white=sat0.95-1.02、淡い青緑。"
+    "(D)warm系=sat1.05以上、濃く暗い側(montage_42の姿)。"
+    "通常shotのsaturation/contrast数値そのものが土台を決めるので、"
+    "lut名だけでなく数値も候補表の範囲で判断すること。"
+    "濃く暗い土台が曲に合うなら(D)でよい。シネマ枠と一貫した"
+    "土台は維持し、色相の跳ねはclimax/finaleだけ、という構造は不変。")
 MOTION_TARGET_TEXT = (
     "- 動き量材料（janetto最新30本実測、判断はAI、無視してよい）: "
     "フレーム差分動き量 janetto中央値0.118（p90 0.15）、"
-    "montage_37は0.075で緩い。0.118級は目標材料であり必須ではない。"
+    "最新montage_42は0.050でjanettoの半分以下。0.118級は目標材料であり必須ではない。"
     "具体策の例: wide静止で終わらせず寄り/引きの振幅を大きく、"
     "orbit sweepや高さ変化で視点を動かす、kill前後で"
     "speed_ramp_fast/slowの差を大きく振る、climaxで"
@@ -8727,10 +8730,12 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         # fix168: per-shot saturation/contrast choices get
         # the same numeric gap material (AI judgment only).
         "- 色数値材料（判断はAI）: janetto中央値 彩度0.34/"
-        "輝度0.41、montage_39実測0.478/0.294（彩度+41%・"
-        "輝度-29%）。通常shotは土台維持、climax/finaleだけ"
-        "色相/彩度を跳ねさせる構造。寄せるかどうかはあなた"
-        "の判断で、強制ではない",
+        "輝度0.41、最新montage_42実測0.467/0.243（彩度+37%・"
+        "輝度-41%で濃く暗い）。候補比較: haze+white/teal"
+        " sat0.95-1.00=最も淡い / sun+white/gold sat0.98-1.03 / "
+        "greencut+teal/white sat0.95-1.02 / warm sat1.05以上=濃い側。"
+        "通常shotは土台維持、climax/finaleだけ色相/彩度を跳ねさせる。"
+        "寄せるかどうかと数値はあなたの判断で、強制ではない",
         MOTION_TARGET_COMPACT,
         JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
