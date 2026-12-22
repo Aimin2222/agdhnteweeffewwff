@@ -1334,7 +1334,7 @@ JANETTO_TIER1 = """\
 2. カメラはワイド追走（占有5-12%）が基本。寄りは山場だけ
 3. 山場: 寄り（+20-35%/s、1-2.5s）＋俯角低下（56→20°）＋空が映る構図なら白い空＋スキルVFX発光
 4. シェイク/文字/全面ブラー/白フラッシュ無し（neg_*明示）。VFX発光・寄り・色・chromatic fxは使う。山場/フィナーレはfx_*最低1個
-5. 支配色は赤/暖色主体+青の対比（janetto実測 赤44/青33/緑22%）。緑・teal/cyan固定にせず、クリップ毎に転ぶ
+5. 色は全体で1つのベースを維持し差し色は山場だけ（土台は自由、実測 赤44/青33/緑22%は参考。teal/cyan固定にせず転ばさない）
 6. フィナーレは余韻型。寄り直さず低彩度で終わる
 7. 「何もしない」も正当な選択（neg_*とcam_hold_still）
 8. キルはショットの約75%位置（前:後=3:1）。リードインを長く、余韻は短く
@@ -2381,7 +2381,9 @@ CACHE_VERSION = 17  # fix122: new-id minimum removed (Aimin 2026-12-20)
 # fix130: effective-effect scoring + novelty + new catalog;
 # old cached plans must re-ask (policy + fingerprint in key,
 # CACHE_VERSION itself stays 17; see test_fix122).
-DIVERSITY_SELECTION_POLICY = "fix139-neg4-fxmin-v1"
+# fix153: deadline/gate caps + colour-base prompt;
+# cached plans must re-ask.
+DIVERSITY_SELECTION_POLICY = "fix153-deadline-gate-colorbase-v1"
 # fix127: catalog fingerprint in the cache key, so adding
 # techniques re-asks the AI instead of replaying a cached
 # plan that could never have chosen the new ids.
@@ -3381,6 +3383,133 @@ def dominant_color_gate_problems(plan):
                 f"dominant_color_3inrow:{plan[i]}@{i}")
             break
     return problems
+
+
+def normalize_base_grade(value):
+    """fix153 colour (Aimin, janetto method): the global
+    AI chooses ONE base grade for the whole video
+    (base LUT + dominant-colour family); per-shot hue
+    shifts are climax accents only.  Soft guidance:
+    absent/invalid base_grade never stops a run and is
+    never invented by the program."""
+    if isinstance(value, str) and value in VALID_LUTS:
+        return {"lut": value, "dominant_family": [],
+                "reason": ""}
+    if not isinstance(value, dict):
+        return None
+    lut = value.get("lut") or value.get("base_lut")
+    family = value.get("dominant_family") or \
+        value.get("family") or []
+    if isinstance(family, str):
+        family = [family]
+    family = [c for c in (family or [])
+              if c in VALID_DOMINANT_COLORS][:3]
+    if lut not in VALID_LUTS and not family:
+        return None
+    return {"lut": lut if lut in VALID_LUTS else None,
+            "dominant_family": family,
+            "reason": str(value.get("reason") or "")[:200]}
+
+
+def _colour_row_value(row, *keys):
+    if not isinstance(row, dict):
+        return None
+    for key in keys:
+        if row.get(key):
+            return row.get(key)
+    direction = row.get("ai_direction")
+    if isinstance(direction, dict):
+        for key in keys:
+            if direction.get(key):
+                return direction.get(key)
+    return None
+
+
+def color_base_metrics(rows, base_grade=None,
+                       dominant_plan=None):
+    """fix153 soft colour-scatter measurement ([COLOR_BASE]).
+
+    Accepts director rows (lut/dominant_color), one_click
+    shots (ai_lut/ai_dominant_color) and direction shots
+    (ai_direction.*).  scatter_soft is a log flag only:
+    colour scatter never hard-stops (AI judgment final,
+    dominant_color gates unchanged).  montage_33
+    (LUT sun5/greencut3/warm2, dominant 7 unique) flags
+    soft; a janetto-style base+accent plan does not."""
+    from collections import Counter as _C
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    base = normalize_base_grade(base_grade)
+    luts = [v for v in (_colour_row_value(
+        r, "lut", "ai_lut") for r in rows)
+        if v in VALID_LUTS]
+    doms = [v for v in (_colour_row_value(
+        r, "dominant_color", "ai_dominant_color")
+        for r in rows) if v in VALID_DOMINANT_COLORS]
+    if not doms and dominant_plan:
+        doms = [c for c in dominant_plan
+                if c in VALID_DOMINANT_COLORS]
+    lut_counts = dict(_C(luts))
+    dom_counts = dict(_C(doms))
+    base_lut = (base or {}).get("lut")
+    if not base_lut and lut_counts:
+        base_lut = _C(luts).most_common(1)[0][0]
+    base_ratio = (lut_counts.get(base_lut, 0) / len(luts)
+                  if luts and base_lut else None)
+    family = (base or {}).get("dominant_family") or []
+    accent_ratio = None
+    if family and doms:
+        accent_ratio = sum(
+            1 for c in doms if c not in family) / len(doms)
+    reasons = []
+    if len(lut_counts) >= 3:
+        reasons.append(f"lut_unique={len(lut_counts)}>=3")
+    if base_ratio is not None and len(luts) >= 4 \
+            and base_ratio < 0.6:
+        reasons.append(
+            f"base_lut_ratio={base_ratio:.2f}<0.60")
+    if len(dom_counts) >= 5:
+        reasons.append(
+            f"dominant_unique={len(dom_counts)}>=5")
+    if accent_ratio is not None and accent_ratio > 0.4:
+        reasons.append(
+            f"accent_ratio={accent_ratio:.2f}>0.40")
+    bars = [v for v in (_colour_row_value(
+        r, "cinema_bar_fraction",
+        "ai_cinema_bar_fraction") for r in rows)
+        if _is_number(v)]
+    return {
+        "base_grade": base, "base_lut": base_lut,
+        "lut_counts": lut_counts,
+        "lut_unique": len(lut_counts),
+        "base_lut_ratio": (round(base_ratio, 3)
+                           if base_ratio is not None
+                           else None),
+        "dominant_counts": dom_counts,
+        "dominant_unique": len(dom_counts),
+        "accent_ratio": (round(accent_ratio, 3)
+                         if accent_ratio is not None
+                         else None),
+        "cinema_bar_mean": (round(sum(bars) / len(bars), 3)
+                            if bars else None),
+        "scatter_soft": bool(reasons),
+        "scatter_reasons": reasons,
+    }
+
+
+def color_base_note(global_plan):
+    """fix153 shot-prompt colour guidance (soft, AI final)."""
+    base = normalize_base_grade(
+        (global_plan or {}).get("base_grade"))
+    if base:
+        head = (f"base_lut={base.get('lut')} "
+                f"base_family={base.get('dominant_family')}")
+    else:
+        head = "base_grade未宣言（全体で1つの色味に寄せる）"
+    return ("- 色ベース（全体統一）: "
+            f"{head}。通常はlutをベースに維持し色味を"
+            "バラバラにしない。差し色はclimax/hot/finaleだけ。"
+            "シネマ枠はおしゃれさのため通常維持"
+            "（目安0.06前後）")
 
 
 def composition_problems(result, n_shots=None):
@@ -4696,6 +4825,11 @@ def choose_best_candidate(candidates):
         return (_finite(c.get("score"), 0.0)
                 + _finite(c.get("novelty_bonus"), 0.0))
     return min(cands, key=lambda c: (
+        # fix153: fewer deadline problems wins first; a
+        # deadline-clean candidate always beats a
+        # deadline-carrying one (records without the
+        # field default to 0, old ranking unchanged).
+        int(_finite(c.get("deadline_problem_count"), 0)),
         _finite(c.get("violation_score", c.get("score")), 0.0),
         _ranking(c),
         int(_finite(c.get("attempt"), 0)),
@@ -5246,6 +5380,80 @@ def _skillshot_color_applies(rows, skillshot_count=None):
     return True
 
 
+# fix153: deadline/monotony problems are NOT structural
+# invalidity.  montage_33 burned attempts 2-4 on shots
+# 007-010 (226s) because deadline problems kept the
+# candidate out of _candidates, then CAMERA-GATE re-asked
+# the same dimensions (133s) and WARN-accepted anyway.
+# Aimin: all presentation is AI judgment, monotony alone
+# must not stop completion.  Deadline-only candidates are
+# eligible (best-of-2 cap); attempts >=2 are spent only
+# when a structural problem (missing/unknown/fx_min/
+# colour-plan/neg/bands) remains.
+_DEADLINE_DIMENSION_MARKS = (
+    ("kill_effect", ("kill_effect_diversity_deadline",
+                     "kill_effect_unique")),
+    ("viewpoint_combo", ("viewpoint_combo_diversity_deadline",
+                         "viewpoint_combo_consecutive",
+                         "viewpoint_combo_unique")),
+    ("skillshot_color", ("skillshot_color_diversity_deadline",
+                         "skillshot_color_unique")),
+    ("slow", ("slow_usage_deadline", "slow_usage=")),
+    ("camera_preset", ("camera_preset_concentration",
+                       "camera_preset_max")),
+)
+
+
+def diversity_problem_dimensions(problems):
+    """fix153: diversity dimensions named by deadline or
+    assembled-gate problems (for gate re-question dedup)."""
+    dims = set()
+    for prob in problems or []:
+        text = str(prob)
+        for dim, marks in _DEADLINE_DIMENSION_MARKS:
+            if any(m in text for m in marks):
+                dims.add(dim)
+    return dims
+
+
+def is_deadline_problem(problem):
+    """fix153: True for diversity-deadline/monotony
+    problems only (never structural invalidity)."""
+    return bool(diversity_problem_dimensions([problem])) \
+        and any(m in str(problem) for m in (
+            "diversity_deadline", "slow_usage_deadline",
+            "camera_preset_concentration",
+            "viewpoint_combo_consecutive"))
+
+
+def split_deadline_problems(problems):
+    """fix153: (structural, deadline) split of shot
+    problems.  Structural = everything that is not a
+    diversity deadline (missing/unknown/fx_min/colour/
+    neg/bands/inference)."""
+    structural, deadline = [], []
+    for prob in problems or []:
+        (deadline if is_deadline_problem(prob)
+         else structural).append(prob)
+    return structural, deadline
+
+
+def camera_gate_requestion_plan(gate_problems, asked_dims):
+    """fix153: (rounds, dims) for the assembled gate.
+
+    0 rounds when every gate dimension was already named
+    in a per-shot correction (montage_33: shots 008/009
+    burned 5 attempts each, then CAMERA-GATE re-asked the
+    same concentration/combo problems for 133s and
+    WARN-accepted).  Otherwise exactly 1 round, one
+    attempt per offending shot, no allocation escape.
+    WARN-accept of AI judgment stands either way."""
+    dims = diversity_problem_dimensions(gate_problems)
+    if gate_problems and dims and dims <= set(asked_dims or ()):
+        return 0, dims
+    return (1 if gate_problems else 0), dims
+
+
 def camera_gate_severity(rows, skillshot_count=None):
     """fix149: total diversity deficit (0 = gate satisfied).
     Used to accept only re-question answers that actually
@@ -5482,7 +5690,12 @@ def diversity_deadline_problems(prev_choices, cand, index,
                 f"unique={len(colors)}<2,remaining={remaining}")
     slow_count = sum(1 for r in prev if _row_is_slow(r)) \
         + (1 if _row_is_slow(cand) else 0)
-    if slow_count + remaining <= _slow_target(total):
+    # fix153: slow already at target must not be named
+    # (montage_33 shot-010 logged slow=3<3 remaining=0;
+    # 3 meets >=3).  Name only a real deficit that every
+    # remaining shot must cover.
+    if slow_count < _slow_target(total) and \
+            slow_count + remaining <= _slow_target(total):
         problems.append(
             f"slow_usage_deadline:slow={slow_count}"
             f"<{_slow_target(total)},remaining={remaining}")
@@ -5594,9 +5807,13 @@ def catalog_use_note(prev_choices, neg_profile=None):
                          "speed_ramp_fast", "speed_ramp_slow",
                          "fx_skill_slow", "fx_time_dilation")
              if t not in banned]
+    # fix153 prompt trim: the unused-id list duplicated
+    # the usage table (未使用優先id) + featured/rest
+    # catalog; keep the count + accel/slow dictionary.
     return ("- 技術カタログ活用: 全演出はあなたの判断でよい。"
             "既存の技術書（カタログ）をたくさん使うこと。"
-            f"未使用id {len(unused)}件（例: {unused[:24]}）。"
+            f"未使用id {len(unused)}件（使用回数表の未使用優先id"
+            "とカタログ参照）。"
             "同じidの繰り返しより未使用idを優先検討し、"
             "系統を散らすこと。加速も含め緩急を付けること: "
             f"速度系候補={speed}（加速spd_ramp_up/"
@@ -5629,17 +5846,13 @@ def _diversity_correction_text(problems, other_rows,
         # fix151: montage_33 shot-010 fixed subsets per
         # attempt and regressed the rest (attempt3: only
         # kill_effect left; attempt4: three problems back).
+        # fix153 trim: same instruction, shorter prose
+        # (dictionary values below are unchanged).
         parts.append(
-            f"同時充足必須: 次の{len(_dims)}条件"
-            f"{_dims}を1回の回答で全部同時に満たすこと。"
-            "1つ直して他を戻すのは不可。既に満たしている"
-            "条件（preset・viewpoint・slow・kill_effectの"
-            "現在値）も維持したまま不足分だけ変えること。"
-            "優先順位: camera_presetとviewpoint_sequence"
-            "（画角）を先に決め、次にspeed_ramp_slow、"
-            "最後にkill_effectを宣言フィールドで合わせる。"
-            "全部同時に直せない場合も、直した条件を"
-            "次attemptで戻さないこと")
+            f"同時充足必須: {_dims}を1回の回答で全部同時に"
+            "満たすこと。満た済み条件は維持し不足分だけ変える。"
+            "順序: preset/viewpoint→speed_ramp_slow→"
+            "kill_effect宣言")
     if "kill_effect" in text:
         used = set()
         for r in rows:
@@ -5651,16 +5864,13 @@ def _diversity_correction_text(problems, other_rows,
             for eff in unused if eff in tech)
         if used:
             parts.append(
-                "kill_effect必須: 有効kill_effectは現在"
-                f"{sorted(used)}の1種だけ。全体で2種以上に"
-                "するため、このショットはkill_effect=none"
-                "禁止。未使用の次から正確に1つ選ぶこと: "
-                f"{unused}。techniquesにkill_effect変換idを"
-                "入れる場合はその変換先が有効kill_effectに"
-                "なる（宣言だけ変えても無効）ので、選んだ値と"
-                f"変換idを一致させること。変換id対応: "
-                f"{tech_text or 'なし'}。変換idを入れなければ"
-                "宣言kill_effectがそのまま有効になる")
+                "kill_effect必須: 現在"
+                f"{sorted(used)}の1種だけ。このショットは"
+                "none禁止、未使用から正確に1つ選ぶこと: "
+                f"{unused}。変換idを入れる場合は変換先が"
+                "有効になるので選んだ値と一致させること。"
+                f"変換id対応: {tech_text or 'なし'}。"
+                "変換id無しなら宣言が有効")
         else:
             parts.append(
                 "kill_effect必須: 全ショットnoneなら可だが、"
@@ -5673,7 +5883,7 @@ def _diversity_correction_text(problems, other_rows,
                        if _row_combo(r)})
         examples = [
             list(c) for c in VIEWPOINT_COMBO_EXAMPLES
-            if "->".join(c) not in used][:6]
+            if "->".join(c) not in used][:4]
         parts.append(
             "viewpoint_sequence必須: 全体で組み合わせ3種以上・"
             f"同じ組み合わせ4連続禁止。使用済み={used}。"
@@ -5699,11 +5909,11 @@ def _diversity_correction_text(problems, other_rows,
         from collections import Counter as _C
         counts = _C([r.get("camera_preset") for r in rows
                      if r.get("camera_preset")])
+        # fix153 trim: preset names already in output format.
         parts.append(
             "camera_preset必須: 同じpresetが全体の半分を"
-            f"超えないこと。現在の使用回数={dict(counts)}。"
-            "このショットは使用回数の少ないpresetを"
-            f"{list(CAMERA_PRESET_NAMES)}から選ぶこと")
+            f"超えないこと。使用回数={dict(counts)}。"
+            "使用回数の少ないpresetを選ぶこと")
     if neg:
         extra = []
         if "neg_no_shake" in neg:
@@ -7696,6 +7906,11 @@ def validate_master_plan(result, analysis, kills, cfg):
         "shot_groups_derived": _gderived,
         "dominant_color_plan": _color_plan,
         "dominant_color_plan_derived": _cderived,
+        # fix153: AI-chosen base grade (soft, may be None).
+        "base_grade": normalize_base_grade(
+            result.get("base_grade")),
+        "color_base": color_base_metrics(
+            shots, result.get("base_grade"), _color_plan),
         "finale_style": _finale_style,
         "finale_style_derived": _fderived,
         # fix131 negative-technique declaration + metrics
@@ -7883,12 +8098,27 @@ def build_global_prompt(analysis, kills, cfg):
         "（9-13キルなら4-6shot、最小6秒・上限45秒）。"
         "kill_order/edit_planは従来通り全キル分"
         "返し、groupingはその上の構成判断",
+        # fix153 colour (Aimin): janetto method -- one
+        # consistent base grade, climax accent only.
+        # Soft guidance; gates (>=3, <=40%, no 3-in-row)
+        # unchanged, scatter never hard-stops.
+        "- 色ベース必須判断（構造だけジャネット方式）: "
+        "動画全体のベースグレードを1つ決めること。"
+        "土台の色味自体はAI自由で好きな色味でよい"
+        "（土色系に寄せる必要なし）。base_gradeに"
+        "lut（warm|greencut|sun）とdominant_family"
+        "（ベース色系統1〜2色）を宣言し、通常ショットは"
+        "その色味を維持する。色味をショットごとに"
+        "バラバラにしない。差し色はclimax/hot/finaleだけ",
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
         "white|mono）を先に配分。同色3連続禁止、全体で3色"
         "以上、1色は全体の4割以下（redばかりは訂正再質問）。"
-        "配分例(写さず場面で選ぶ): orange,red,violet,cyan,"
-        "gold,red,teal,violet,orange,mono のように転ぶ構成",
+        "配分はベース系統を大半にし、差し色は山場だけ。"
+        "配分例(形だけの例。色自体は写さず自由に選ぶ): "
+        "ベースA,ベースB,ベースA,ベースB,"
+        "差し色(climax),ベースA,ベースB,差し色(finale),"
+        "ベースA,ベースB のようにベース系統+山場アクセント構成",
         UNIT_SHOT_GUIDANCE,
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
@@ -7946,6 +8176,9 @@ def build_global_prompt(analysis, kills, cfg):
         'kill_order位置>], "emphasis_positions": [<強調する'
         '位置>], "reason": "同じ戦闘として束ねる理由"}],',
         f'  "dominant_color_plan": [<支配色 x{n}件>],',
+        '  "base_grade": {"lut": "warm|greencut|sun", '
+        '"dominant_family": [<ベース色1〜2件>], '
+        '"reason": "全体の色味の理由"},',
         '  "finale_style": '
         '"climax|lingering|hero_hold|pull_back_fade",',
         '  "neg_profile": ["neg_no_shake", "neg_no_flash", '
@@ -8192,7 +8425,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f"multi_kill={max(1, min(99, int(_finite(k.get('multi_kill_count'), 1))))}, "
         f"killer={str(k.get('killer') or '?')[:48]}, "
         f"victim={str(k.get('victim') or '?')[:48]}",
-        f"- 編集計画: {erow}",
+        # fix153 trim: group positions + dominant_color
+        # are repeated in the 構成配分 line below.
+        f"- 編集計画: "
+        f"{ {k: v for k, v in erow.items() if k not in ('group_kill_positions', 'group_emphasis_positions', 'dominant_color')} if isinstance(erow, dict) else erow}",
         f"- 構成配分（全体計画であなたが決めた分）: "
         f"shot_group={erow.get('group_kill_positions') if isinstance(erow, dict) else None} "
         f"emphasis_positions={erow.get('group_emphasis_positions') if isinstance(erow, dict) else None} "
@@ -8209,6 +8445,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
          f"（neg_profile で禁止されたものは除く））"
          if _alloc_colour else
          "- dominant_color は全体計画の配分に合わせること"),
+        color_base_note(global_plan),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
         f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "
@@ -8218,6 +8455,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f"中央値比エネルギー={ctx['energy_vs_median']}、"
         f"山場まで={ctx['climax_distance_s']}秒、"
         f"残り{ctx['remaining_shots']}ショット "
+        # fix153 trim: section/trend/climax already above.
         f"[section_key={ctx['section_key']} "
         f"energy_at={ctx['energy_at']} "
         f"energy_trend={ctx['energy_trend']} "
@@ -8227,21 +8465,14 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "- エネルギー整合必須: climax/dropでtier=quiet・"
         "emphasis<0.4禁止、quiet/introでhot+emphasis>0.85禁止、"
         "finaleはhot必須。energy_at高=寄る・強く、低=引く・控えめ",
-        "- 緩急の付け方（目安、最終判断はあなた）: エネルギーが高い/"
-        "山場/ドロップでは寄る（distance_mult小・pitch低）・回転・"
-        "kill_effect強め・skillshot_emphasis高め・beat_effect=both。"
-        "静かな区間/導入/余韻では引く（distance_mult大・pitch高）・"
-        "wide_establish・effect控えめ・emphasis低め。"
-        "全ショット同じ強さにしない。音の流れに合わせて"
-        "視点の組み合わせも変えること",
-        "- 高さ（fix115）: camera_pitch_degは25〜65で、山場/"
-        "ドロップ/スキルキルは25-35まで降りる、導入/静か/余韻は"
-        "55-65まで上がる、通常40-48。42前後に全ショット固めない。"
-        "出力形式の例の数値を写さないこと。高さの変化自体が演出",
+        "- 緩急（目安、最終判断はあなた）: 高エネルギー/山場は"
+        "寄る・回転・kill_effect強・emphasis高・beat=both、"
+        "静か/導入/余韻は引く・effect控えめ・emphasis低。"
+        "全ショット同じ強さにせず視点組み合わせも変えること",
+        "- 高さ: pitch25〜65、山場/スキルキル25-35、導入/静か/"
+        "余韻55-65、通常40-48。42前後に固めず例の数値を写さない",
         f"- 使用済みviewpoint組み合わせ: {_combo_note or 'なし'}。"
-        "同じ組み合わせの連続・全体の偏りは避け、"
-        "orbit/push_in/pull_back/high_crane/wide_establish等を"
-        "セクションに合わせて組み替えること",
+        "同じ組み合わせの連続・全体の偏りは避けること",
         f"- 前ショットまでの選択: {prev or 'なし'}",
         f"- バンド使用状況: distance使用済み={_used_db} "
         f"pitch使用済み={_used_pb} 前ショット="
@@ -8249,10 +8480,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f"{_prev_band.get('pitch_band')}。全体でdistance_band・"
         "pitch_bandとも2種以上、3連続同じバンド禁止、"
         "height_transitionが全ショットnoneも禁止",
-        "- capture_passes: このキルを撮るパターン1〜3件をあなたが"
-        "決める（全体予算内）。山場/フィナーレは2件以上でうち"
-        "1件はdistance_band=close。パターンごとにpresetと"
-        "distance_band/pitch_bandを変え、criticが採用を選ぶ",
+        "- capture_passes: 撮るパターン1〜3件をあなたが決める"
+        "（全体予算内）。山場/フィナーレは2件以上でうち1件は"
+        "distance_band=close。preset/bandを変えcriticが選ぶ",
         tier2_candidates(ctx['section_key']),
         f"- 全体neg_profile（あなたが全体計画で宣言済み）: "
         f"{global_plan.get('neg_profile')}。このショット個別の"
@@ -8260,8 +8490,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "追加宣言できる。有効宣言=和集合、矛盾は名前付き訂正",
         # fix139 budget: compact neg line in shot prompt
         # (full catalog text stays in the global prompt).
+        # fix153 trim: short gloss (full text in global).
         "- neg_*: " + " ".join(
-            f"{t}={NEG_DESCRIPTIONS[t]}"
+            f"{t}={NEG_DESCRIPTIONS[t].split('（')[0]}"
             for t in NEG_TECHNIQUES),
         neg_usage_text(prev_choices, _neg_profile),
         neg_few_shot(index),
@@ -8304,15 +8535,12 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
             "数えない。全noneも可だが、使うなら全体で2種"
             "以上必須）。未使用で選べる"
             f"kill_effect: {eligible_kill_effects(_neg_profile, _kinds)}。"
-            f"skillshot_color現在{len(_cols)}種{sorted(_cols)}"
-            "（全体2種以上）、viewpoint組み合わせ現在"
-            f"{len(_combos)}種（全体3種以上・同じ組み合わせ"
-            "4連続禁止）。スロー（speed_ramp_slow<=0.65か"
-            "spd_slow_kill）は全体の3割以上、同じ"
-            "camera_presetは全体の半分以下。残りショットで"
-            "届かなくなる場合はこのショットで未使用の値を"
-            "必ず選ぶこと。camera_presetを3ショット連続で"
-            "同じにしない"))(
+            f"skillshot_color現在{len(_cols)}種{sorted(_cols)}、"
+            "viewpoint組み合わせ現在"
+            f"{len(_combos)}種。全体条件（色2種以上・組み合わせ"
+            "3種以上/4連続禁止・スロー3割以上・preset半分以下・"
+            "preset3連続禁止）に残りで届かなくなる場合は"
+            "このショットで未使用の値を選ぶこと"))(
             {e for c in (prev_choices or [])
              for e in _row_effect_kinds(c)},
             {c.get("skillshot_color")
@@ -8324,9 +8552,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         catalog_use_note(prev_choices, _neg_profile),
         "- 系統多様性必須: 系統4種以上、appearance系統4種以上、"
         "同じ系統3連続禁止、light系有効kill_effect半分以下、"
-        "cam_orbit_sweep3割以下、同じid半分超・3回以上使用禁止、"
-        "有効kill_effectは使うなら散らす(non-none3ショット以上で2種以上)、色2種以上、キル時カメラ技法"
-        "unique_camera_techniques4種以上・hold比率0.4以下・"
+        "cam_orbit_sweep3割以下、同じid半分超・3回以上禁止、"
+        "キル時カメラ技法unique4種以上・hold比率0.4以下・"
         "同じprimary3連続禁止（hold自体は減点しない）",
         "- techniquesは2-6個。未知id・7個以上・kill_effect"
         "変換id3個以上・衝突ペアは名前付き訂正になる。"
@@ -8344,19 +8571,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "speed_ramp_slowは shallow=0.75〜0.85 / deep=0.50〜0.65 "
         "から選ぶ。全ショット等速（fast約1.0・slow約0.85）に"
         "しない。キル前加速→キル瞬間スローの落差を作る",
-        "- 速度例(spd_ramp、コピー禁止): quiet=1.01/0.80+"
-        "spd_ramp_down、build=1.07/0.70+spd_ramp_up、climax="
-        "1.11/0.58+spd_slow_kill、outro=1.03/0.62+spd_ramp_down。"
-        "fast1.0±0.1横並び・slow横並びは訂正再質問。"
-        "neg_no_shakeはシェイクだけ禁止でスロー"
-        "(spd_slow_kill)は許可。緩急・回り込み・離れて寄るを"
-        "場面で選ぶこと",
-        "- motion_blurはstrongでも実行側で上限がかかる。"
-        "滑らかさ優先で、通常はnone/low、山場だけmedium/strong",
-        "- shakeは0〜1.5、shake_intensityはweak/medium/"
-        "strong。キル時カメラはシェイク必須ではなく、"
-        "camera_kill_momentのprimaryにcam_hold_still等の"
-        "非シェイク技法も場面で選ぶこと（何もしないも正当）",
+        "- 速度例(コピー禁止): quiet=1.01/0.80+spd_ramp_down、"
+        "build=1.07/0.70+spd_ramp_up、climax=1.11/0.58+"
+        "spd_slow_kill、outro=1.03/0.62+spd_ramp_down。"
+        "fast/slow横並び禁止。neg_no_shakeでもスローは許可",
+        "- motion_blurは滑らかさ優先で通常none/low、山場だけ"
+        "medium/strong。shake0〜1.5、キル時カメラはシェイク"
+        "必須ではなくcam_hold_still等も正当",
         "- 構成必須: subject_occupancy_target_pct（画面高比%、"
         "ワイド6/追走10/山場18/ヒーロー35目安、あなたが選ぶ）、"
         "emphasis_primary（push_in|color|shake|blur|glow|none、"
@@ -8366,10 +8587,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "push_in_duration_s 1〜2.5、push_in_curve "
         "accelerate|ease_in_out|linear、pull_back_after_push"
         "（寄ったら引くのが基本true）",
-        "- 占有率と俯角は連動: 占有6%→pitch約55、18%→30、"
-        "35%→20（実行は25〜65クランプ優先）。distance_multも"
-        "占有に合わせる（6%≈1.35/10%≈1.14/18%≈0.94/35%≈0.75）。"
-        "寄り区間はonset集中区間（音の山）に重ねること",
+        "- 占有率と俯角は連動: 6%→pitch約55、18%→30、35%→20。"
+        "distance_multも占有に合わせる（6%≈1.35/18%≈0.94）。"
+        "寄りはonset集中区間に重ねること",
         "",
         "# カメラプリセット",
         preset_options,
@@ -9026,6 +9246,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         diversity_selection = []
         _attempt_counts = []
         _adopted_at_0 = 0
+        # fix153: diversity dimensions already named in a
+        # per-shot correction; CAMERA-GATE must not
+        # re-question the same dimensions (double jeopardy).
+        _deadline_asked_dims = set()
         _roles = [r.get("role") for r in
                   _normalized_kill_order_reasons(
                       global_result, order)]
@@ -9055,6 +9279,37 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # deep-copied into selection records and never
             # mutated by scoring/selection.
             _attempts_used = 0
+
+            def _append_candidate(_cand, _attempt,
+                                  _deadline_problems=()):
+                _score = candidate_violation_score(
+                    prev_choices, _cand, total_shots=n,
+                    shot_index=i, energy_context=_energy_ctx)
+                _candidates.append({
+                    "attempt": _attempt,
+                    "row": copy.deepcopy(_cand),
+                    "score": _score["score"],
+                    "violation_score":
+                        _score["violation_score"],
+                    "ranking_score": _score["ranking_score"],
+                    "novelty_bonus": _score["novelty_bonus"],
+                    "raw_count": _score["raw_count"],
+                    "violations": list(
+                        _score["violation_names"]),
+                    "declared_kill_effect":
+                        _score["declared_kill_effect"],
+                    "effective_kill_effects": list(
+                        _score["effective_kill_effects"]),
+                    # fix153: deadline-only candidates are
+                    # eligible; count ranks them below
+                    # deadline-clean candidates.
+                    "deadline_problem_count":
+                        len(_deadline_problems or ()),
+                    "deadline_problems":
+                        list(_deadline_problems or ()),
+                })
+                return _score
+
             for attempt in range(5):
                 # fix147: attempts 3-4 are correction-only
                 # headroom when NO valid candidate exists yet
@@ -9065,23 +9320,36 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # diversity best-of-N cost does not grow.
                 if attempt >= 3 and (_candidates or not shot_problems):
                     break
+                # fix153: attempts >=2 only for structural
+                # problems.  With an eligible candidate and
+                # only deadline/scored-diversity problems
+                # left, best-of-2 already ran; stop.
+                if attempt >= 2 and _candidates:
+                    _struct_left, _dl_left = \
+                        split_deadline_problems(shot_problems)
+                    if not [x for x in _struct_left
+                            if not str(x).startswith(
+                                "diversity:")]:
+                        progress(
+                            f"  [DEADLINE-CAP] shot-"
+                            f"{i + 1:03d} attempt={attempt} "
+                            "deadline-only, best-of-2 stop "
+                            f"problems={shot_problems[:4]}")
+                        break
+                if attempt:
+                    _deadline_asked_dims |= \
+                        diversity_problem_dimensions(
+                            shot_problems)
                 _attempts_used = attempt + 1
                 ask_prompt = shot_prompt
                 if attempt:
                     ask_prompt = shot_prompt + (
                         "\n\n# 訂正\n前回の不足/不正: "
                         + ", ".join(shot_problems[:16])
+                        # fix153 trim: concrete dictionaries
+                        # below carry the field mechanics.
                         + "。shots 1件に全必須フィールドを入れて"
                         "JSONのみ返してください。"
-                        "多様性の訂正では、camera_presetは"
-                        "push_in/pull_back/high_crane/"
-                        "wide_establish/orbit_left等、"
-                        "kill_effectは宣言済みneg_profileに"
-                        "矛盾しないもの（neg_no_flashならflash/"
-                        "bloom_burst/monochrome_flash禁止、"
-                        "fx_minならfx_*を1個追加）、"
-                        "viewpoint_sequenceは前回と違う"
-                        "組み合わせを必ず選ぶこと。"
                         "distance_band_mismatchなら"
                         "camera_distance_multをバンド範囲内"
                         "(close 0.75-1.0/mid 1.0-1.2/"
@@ -9089,17 +9357,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "pitch_band_mismatchなら"
                         "camera_pitch_degを範囲内"
                         "(low 25-35/mid 35-50/high 50-65)"
-                        "に必ず合わせること。"
-                        "dominant_colorは全体計画の配分"
-                        "（構成配分のdominant_color）と必ず一致"
-                        "させること。fx_minならfx_*を最低1個入れる"
-                        "こと（無しは不可）。"
-                        "techniquesは上のカタログのidを2-6個、"
-                        "系統を散らして選ぶこと。未知id・7個以上・"
-                        "kill_effect変換id3個以上・衝突ペアは"
-                        "落とすこと。camera_kill_moment"
-                        "(primary/secondary/intensity/timing)と"
-                        "shake_intensityも必須。"
+                        "に合わせること。"
+                        "techniquesはカタログidを2-6個、系統を"
+                        "散らすこと。未知id・7個以上・kill_effect"
+                        "変換id3個以上・衝突ペアは落とすこと。"
+                        "camera_kill_momentとshake_intensityも必須。"
                         + (("。" + _correction_hint)
                            if _correction_hint else "")
                         + _fx_min_correction_text(
@@ -9127,6 +9389,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             f"shot-{i + 1:03d}", ask_prompt))
                 except Exception as exc:
                     shot_problems = [f"inference failed: {exc}"]
+                    if _candidates and attempt >= 1:
+                        break
                     continue
                 # Accept {"shots":[row]} or a bare row object.
                 cand = None
@@ -9138,6 +9402,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         cand = res
                 if not isinstance(cand, dict):
                     shot_problems = ["shots[0]が無い"]
+                    if _candidates and attempt >= 1:
+                        break
                     continue
                 # Work on a copy: validation/derivation must
                 # never mutate the AI's answer object itself.
@@ -9251,6 +9517,25 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         shot_problems = list(shot_problems) + [
                             _col_name]
                 if shot_problems:
+                    _structural, _deadline = \
+                        split_deadline_problems(shot_problems)
+                    if _deadline and not _structural:
+                        # fix153: structurally valid AI
+                        # candidate; only monotony/deadline
+                        # problems.  Eligible immediately,
+                        # one named correction (best-of-2),
+                        # never attempts 2-4 for monotony.
+                        _append_candidate(
+                            cand, attempt, _deadline)
+                        progress(
+                            f"  [DEADLINE-CANDIDATE] shot-"
+                            f"{i + 1:03d} attempt={attempt} "
+                            f"deadline={_deadline} "
+                            "eligible (monotony alone does "
+                            "not stop completion)")
+                        if attempt >= 1:
+                            break
+                        continue
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
                         if "neg_" in p)
@@ -9270,14 +9555,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     # fix140: attempt2 only for major
                     # (neg/structural) problems; with a valid
                     # candidate in hand, stop at best-of-2.
+                    # fix153: deadline/monotony is not
+                    # major; only structural problems
+                    # justify attempt 2+.
                     _major = any(
                         "neg_conflict" in p
                         or "unknown" in p
                         or "camera_kill_moment" in p
-                        or "diversity_deadline" in p
-                        or "viewpoint_combo_consecutive4" in p
-                        or "slow_usage_deadline" in p
-                        or "camera_preset_concentration" in p
                         for p in shot_problems)
                     if attempt == 1 and _candidates \
                             and not _major:
@@ -9318,25 +9602,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     prev_choices) and _combo == tuple(
                         prev_choices[-1].get(
                             "viewpoint_sequence") or [])
-                _score = candidate_violation_score(
-                    prev_choices, cand, total_shots=n,
-                    shot_index=i, energy_context=_energy_ctx)
-                _candidates.append({
-                    "attempt": attempt,
-                    "row": copy.deepcopy(cand),
-                    "score": _score["score"],
-                    "violation_score":
-                        _score["violation_score"],
-                    "ranking_score": _score["ranking_score"],
-                    "novelty_bonus": _score["novelty_bonus"],
-                    "raw_count": _score["raw_count"],
-                    "violations": list(
-                        _score["violation_names"]),
-                    "declared_kill_effect":
-                        _score["declared_kill_effect"],
-                    "effective_kill_effects": list(
-                        _score["effective_kill_effects"]),
-                })
+                _score = _append_candidate(cand, attempt)
                 progress(
                     f"  [DIVERSITY] shot-{i + 1:03d} "
                     f"attempt={attempt} score={_score['score']} "
@@ -9423,12 +9689,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                   if i < len(_roles) else None),
                             is_finale=(i == n - 1)):
                         continue
-                    # fix149: reconcile must not resurrect a
-                    # diversity-deadline violation either.
-                    if diversity_deadline_problems(
-                            prev_choices, _fixed, i, n,
-                            skillshot_count=_skillshot_count):
-                        continue
+                    # fix153: a reconciled row whose only
+                    # remaining problems are deadline/
+                    # monotony is eligible (structural
+                    # recheck below still hard-gates).
+                    _dl_probs = diversity_deadline_problems(
+                        prev_choices, _fixed, i, n,
+                        skillshot_count=_skillshot_count)
                     _plan_colours, _pcp, _pcd = \
                         normalize_dominant_color_plan(
                             global_result.get(
@@ -9467,6 +9734,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             _score["declared_kill_effect"],
                         "effective_kill_effects": list(
                             _score["effective_kill_effects"]),
+                        "deadline_problem_count":
+                            len(_dl_probs),
+                        "deadline_problems": list(_dl_probs),
                     }
                     break
             if _chosen is None and _neg_only_candidates:
@@ -9508,7 +9778,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         != _plan_colours[i]:
                     _recheck = list(_recheck) + [
                         "dominant_color_plan_mismatch"]
-                if not _recheck:
+                # fix153: deadline-only recheck is eligible.
+                _recheck_struct, _recheck_dl = \
+                    split_deadline_problems(_recheck)
+                if not _recheck_struct:
                     progress(
                         f"  [NEG-RECONCILE] shot-{i + 1:03d} "
                         f"attempt={_neg_only_candidates[0][1]} "
@@ -9536,6 +9809,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             _score["declared_kill_effect"],
                         "effective_kill_effects": list(
                             _score["effective_kill_effects"]),
+                        "deadline_problem_count":
+                            len(_recheck_dl),
+                        "deadline_problems":
+                            list(_recheck_dl),
                     }
             if _chosen is None and _reconcile_candidates:
                 # fix151 multi-shot escape: a shot whose only
@@ -9721,16 +9998,14 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                             "neg_profile"))
                                     if ":technique_conflict:"
                                     not in x]
+                                # fix153: deadline-only
+                                # remainder is eligible.
                                 if _recheck or fx_min_problem(
                                         _fixed,
                                         role=(_roles[i]
                                               if i < len(_roles)
                                               else None),
-                                        is_finale=(i == n - 1)) \
-                                        or diversity_deadline_problems(
-                                            prev_choices,
-                                            _fixed, i, n,
-                                            skillshot_count=_skillshot_count):
+                                        is_finale=(i == n - 1)):
                                     continue
                                 _score = candidate_violation_score(
                                     prev_choices, _fixed,
@@ -9797,6 +10072,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "effective_kill_effects": list(
                     _chosen.get("effective_kill_effects")
                     or []),
+                "deadline_problem_count":
+                    _chosen.get("deadline_problem_count", 0),
             })
             progress(
                 f"  [DIVERSITY-SELECT] shot-{i + 1:03d} "
@@ -9850,18 +10127,14 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         # for the offending shots only (program chooses
         # nothing); still violating after re-asks = stop, no
         # rule fallback.
-        # fix149: montage_33 attempt3 showed the re-question
-        # itself was unsatisfiable (kill_effect unique=0<3
-        # but only 2 shots re-asked once, generic correction,
-        # invalid answer ended that shot, non-improving
-        # effect=none answer accepted).  Now: offending covers
-        # the deficit, correction carries the concrete unused
-        # dictionary, each shot gets a second attempt with
-        # the invalid/no-improvement reason named, only
-        # severity-improving answers are accepted, dominant
-        # allocation + fx_min are rechecked, and if a round
-        # still fails the global AI allocates exact values
-        # once (plan-renegotiation style) for a final round.
+        # fix153: at most one re-question round (one
+        # attempt per offending shot, concrete unused
+        # dictionary, severity-improving answers only,
+        # dominant allocation + fx_min rechecked), skipped
+        # when the same dimensions were already named in
+        # per-shot corrections; still violating = WARN
+        # accept AI judgment (fix151), never a hard stop
+        # for monotony alone.
         _gate_problems, _gate_offending = \
             camera_diversity_hard_gate(
             shots, skillshot_count=_skillshot_count)
@@ -9871,132 +10144,29 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 f"{_gate_problems} offending="
                 f"{[i + 1 for i in _gate_offending]} "
                 "named re-question to AI")
-            _allocations = {}
-            for _gate_round in range(2):
+            # fix153: one gate round max, skipped entirely
+            # when the same dimensions were already
+            # re-questioned in the per-shot loop.  The
+            # fix149 global-allocation escape round is
+            # removed: montage_33 spent 6 calls/133s there
+            # and still WARN-accepted AI monotony.
+            _gate_rounds, _gate_dims = \
+                camera_gate_requestion_plan(
+                    _gate_problems, _deadline_asked_dims)
+            if _gate_rounds == 0:
+                progress(
+                    "  [CAMERA-GATE] skip re-question: "
+                    f"dimensions {sorted(_gate_dims)} "
+                    "already named in per-shot corrections "
+                    f"(asked={sorted(_deadline_asked_dims)}); "
+                    "WARN-accept AI judgment (fix153)")
+            for _gate_round in range(_gate_rounds):
                 if not _gate_problems:
                     break
-                if _gate_round == 1 and not _allocations:
-                    # Global-AI allocation escape: shot AI
-                    # could not diversify spontaneously, so
-                    # the global AI assigns exact distinct
-                    # values to the offending shots (like
-                    # dominant_color_plan).  Program only
-                    # validates that the allocation would
-                    # satisfy the gate; it chooses nothing.
-                    _summary = [
-                        {"shot": j + 1,
-                         "view": _row_combo(r),
-                         "effect": sorted(
-                             _row_effect_kinds(r)) or ["none"],
-                         "color": r.get("skillshot_color")}
-                        for j, r in enumerate(shots)]
-                    _alloc_prompt = (
-                        "# 多様性配分の再交渉\n"
-                        f"全体計画の多様性違反: {_gate_problems}\n"
-                        f"現在の各ショット: {_summary}\n"
-                        f"再配分対象ショット番号: "
-                        f"{[i + 1 for i in _gate_offending]}\n"
-                        "全体演出として、対象ショットへ互いに"
-                        "異なる未使用の値を配分すること。"
-                        "viewpoint_sequence組み合わせ3種以上・"
-                        "同じ組み合わせ4連続禁止・有効"
-                        "kill_effectは全none可だが使うなら"
-                        "2種以上（noneは種に数えない）・"
-                        "skillshot_color2種以上・スロー"
-                        "3割以上・同じcamera_preset半分以下を"
-                        "全体で満たす配分にすること。\n"
-                        + _diversity_correction_text(
-                            _gate_problems, shots,
-                            global_result.get("neg_profile"))
-                        + '\nJSONのみ: {"allocations": '
-                        '[{"shot": 番号, "kill_effect": "値", '
-                        '"skillshot_color": "値", '
-                        '"camera_preset": "値", '
-                        '"speed_ramp_slow": 0.6, '
-                        '"viewpoint_sequence": ["preset", '
-                        '"preset"]}], "reason": "日本語1文"}'
-                        "（違反に関係ない欄は省略可）")
-                    try:
-                        _alloc_res = _ask_ollama(
-                            _alloc_prompt, AI_MODEL,
-                            OLLAMA_URL, AI_TIMEOUT,
-                            num_predict=500, keep_alive="5m",
-                            temperature=0.7)
-                    except Exception as _aexc:
-                        _alloc_res = None
-                        progress(
-                            "  [CAMERA-GATE] allocation ask "
-                            f"failed: {_aexc}")
-                    _cand_alloc = {}
-                    if isinstance(_alloc_res, dict):
-                        for _a in (_alloc_res.get(
-                                "allocations") or []):
-                            if not isinstance(_a, dict):
-                                continue
-                            _ai = _a.get("shot")
-                            if not _is_number(_ai):
-                                continue
-                            _ai = int(_ai) - 1
-                            if _ai not in _gate_offending:
-                                continue
-                            _entry = {}
-                            if _a.get("kill_effect") in \
-                                    eligible_kill_effects(
-                                        global_result.get(
-                                            "neg_profile")):
-                                _entry["kill_effect"] = \
-                                    _a["kill_effect"]
-                            if _a.get("skillshot_color") in \
-                                    VALID_SS_COLORS:
-                                _entry["skillshot_color"] = \
-                                    _a["skillshot_color"]
-                            if _a.get("camera_preset") in \
-                                    CAMERA_PRESET_NAMES:
-                                _entry["camera_preset"] = \
-                                    _a["camera_preset"]
-                            _slow_v = _a.get(
-                                "speed_ramp_slow")
-                            if _is_number(_slow_v) and \
-                                    0.5 <= float(_slow_v) <= 0.65:
-                                _entry["speed_ramp_slow"] = \
-                                    float(_slow_v)
-                            _vp = _a.get("viewpoint_sequence")
-                            if isinstance(_vp, list) and \
-                                    1 <= len(_vp) <= 3 and all(
-                                        isinstance(v, str)
-                                        for v in _vp):
-                                _entry["viewpoint_sequence"] = \
-                                    list(_vp)
-                            if _entry:
-                                _cand_alloc[_ai] = _entry
-                    if _cand_alloc:
-                        _sim = copy.deepcopy(shots)
-                        for _ai, _entry in _cand_alloc.items():
-                            if "kill_effect" in _entry:
-                                _sim[_ai]["techniques"] = [
-                                    t for t in _row_techniques(
-                                        _sim[_ai])
-                                    if t not in
-                                    TECHNIQUE_KILL_EFFECT]
-                            _sim[_ai].update(_entry)
-                        _sim_problems, _sim_off = \
-                            camera_diversity_hard_gate(
-                            _sim,
-                            skillshot_count=_skillshot_count)
-                        if not _sim_problems:
-                            _allocations = _cand_alloc
-                            progress(
-                                "  [CAMERA-GATE] global AI "
-                                "allocation accepted: "
-                                f"{ {i + 1: v for i, v in _allocations.items()} }")
-                        else:
-                            progress(
-                                "  [CAMERA-GATE] global AI "
-                                "allocation rejected (would "
-                                f"still violate {_sim_problems})")
                 for _gi in list(_gate_offending[:8]):
                     _feedback = ""
-                    for _gatt in range(2):
+                    # fix153: one attempt per shot.
+                    for _gatt in range(1):
                         _gate_problems, _gate_offending = \
                             camera_diversity_hard_gate(
             shots, skillshot_count=_skillshot_count)
@@ -10009,7 +10179,6 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             global_result, kills, _gi, _others,
                             analysis=analysis,
                             progress=progress)
-                        _alloc = _allocations.get(_gi) or {}
                         _gprompt += (
                             "\n\n# 訂正（カメラ多様性hard gate）\n"
                             "全体計画が多様性条件を満たして"
@@ -10025,9 +10194,6 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                  if j != _gi],
                                 global_result.get(
                                     "neg_profile"))
-                            + (f"全体AIの配分（必須・正確に"
-                               f"そのまま出力）: {_alloc}。"
-                               if _alloc else "")
                             + "回り込み・離れて寄る・緩急・"
                             "スロー(spd_slow_kill)も選択肢です。"
                             "neg_no_shakeはシェイクだけ禁止で、"
@@ -10036,11 +10202,24 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                f"{_feedback}。必ず直すこと。"
                                if _feedback else ""))
                         try:
+                            # fix153: gate calls were
+                            # invisible in timing logs.
+                            _gt0 = time.monotonic()
                             _gres = _ask_ollama(
                                 _gprompt, AI_MODEL, OLLAMA_URL,
                                 AI_TIMEOUT, num_predict=800,
                                 keep_alive="5m",
                                 temperature=0.85)
+                            progress(
+                                f"  [AI-PROMPT] phase="
+                                f"camera-gate-shot-{_gi + 1:03d} "
+                                f"attempt={_gatt} "
+                                f"chars={prompt_stats(_gprompt)['chars']} "
+                                f"elapsed_s="
+                                f"{time.monotonic() - _gt0:.1f} "
+                                + prompt_budget_note(
+                                    f"camera-gate-shot-"
+                                    f"{_gi + 1:03d}", _gprompt))
                         except Exception as _gexc:
                             progress(
                                 "  [CAMERA-GATE] re-question "
@@ -10093,12 +10272,6 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                 is_finale=(_gi == n - 1)):
                             _gprobs.append(
                                 "fx_min:climax_finale_needs_fx")
-                        for _ak, _av in _alloc.items():
-                            if _gcand.get(_ak) != _av:
-                                _gprobs.append(
-                                    f"allocation_mismatch:"
-                                    f"{_ak}={_gcand.get(_ak)}"
-                                    f"!={_av}")
                         if _gprobs:
                             progress(
                                 "  [CAMERA-GATE] re-question "
@@ -10223,6 +10396,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             else:
                 progress("  [CAMERA-GATE] hard gate satisfied "
                          "after AI re-question")
+        # fix153 soft colour-scatter log (never a stop).
+        progress(
+            "  [COLOR_BASE] "
+            f"{color_base_metrics(shots, global_result.get('base_grade'), global_result.get('dominant_color_plan'))} "
+            "soft_only=true (AI judgment final)")
         _unload_ollama(AI_MODEL, OLLAMA_URL)
         result = dict(global_result)
         result["neg_gate_retry_count"] = _neg_gate_retries
@@ -10514,6 +10692,8 @@ def apply_master_shots(shot_plan, master):
             "shot_groups_derived"),
         "dominant_color_plan": master.get(
             "dominant_color_plan"),
+        "base_grade": master.get("base_grade"),
+        "color_base": master.get("color_base"),
         "finale_style": master.get("finale_style"),
         "finale_style_derived": master.get(
             "finale_style_derived"),

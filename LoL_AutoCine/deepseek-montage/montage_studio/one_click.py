@@ -1909,6 +1909,35 @@ def _has_audio(path):
     return bool(info and info.get("audio"))
 
 
+def _has_audio_stream(path):
+    """fix153: audio-stream presence for ANY media file,
+    including audio-only wav.  _probe_video_info returns
+    None when there is no video stream, so _has_audio
+    could never pass for the assembled game track
+    (montage_33: track built 9/10, present=false,
+    BGM-only final, corr 0.9976).  Probe the audio
+    stream directly; missing file / ffprobe failure /
+    no audio stream -> False (explicit bgm_only)."""
+    if not path:
+        return False
+    try:
+        if not Path(str(path)).is_file():
+            return False
+    except (OSError, ValueError):
+        return False
+    try:
+        proc = subprocess.run(
+            [FFPROBE, "-v", "quiet", "-select_streams", "a",
+             "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, timeout=30,
+            encoding="utf-8", errors="replace")
+    except Exception:
+        return False
+    return any(line.strip() == "audio"
+               for line in (proc.stdout or "").splitlines())
+
+
 def _parse_fps(rate_str):
     if isinstance(rate_str, str) and "/" in rate_str:
         num_s, _, den_s = rate_str.partition("/")
@@ -5825,6 +5854,73 @@ def _build_game_audio_track(shots, rendered, transitions,
     return str(out_wav), diag
 
 
+def _game_track_cache_key(shots, rendered, transitions):
+    """fix153: identity of everything the assembled game
+    track depends on (segment files + speed ramps +
+    rendered durations + xfade overlaps)."""
+    parts = []
+    for i, shot in enumerate(shots or []):
+        seg = _game_segment_path(shot) \
+            if isinstance(shot, dict) else None
+        stat = None
+        if seg:
+            try:
+                _st = os.stat(seg)
+                stat = (_st.st_mtime_ns, _st.st_size)
+            except OSError:
+                stat = None
+        dur = None
+        if i < len(rendered or []):
+            dur = round(_safe_float(rendered[i][1], 0.0), 3)
+        parts.append((
+            seg, stat, dur,
+            json.dumps(
+                (shot.get("speed_ramp")
+                 if isinstance(shot, dict) else None),
+                sort_keys=True, default=str)))
+    trans = []
+    for _t in transitions or []:
+        if isinstance(_t, (list, tuple)):
+            trans.append(tuple(
+                round(_safe_float(x, 0.0), 3)
+                if isinstance(x, (int, float)) else str(x)
+                for x in _t))
+        else:
+            trans.append(str(_t))
+    return (tuple(parts), tuple(trans))
+
+
+def _build_game_audio_track_cached(cache, shots, rendered,
+                                   transitions, out_wav,
+                                   progress=print):
+    """fix153: reuse the assembled game track across
+    render rounds (montage_33 rebuilt the identical
+    9/10, mean -20.1dB track 3x).  Cache lives for one
+    render_final_mp4 call; key covers segment identity,
+    durations and transitions, so a changed shot or
+    segment rebuilds."""
+    if not isinstance(cache, dict):
+        return _build_game_audio_track(
+            shots, rendered, transitions, out_wav,
+            progress=progress)
+    key = _game_track_cache_key(shots, rendered, transitions)
+    hit = cache.get(key)
+    if hit is not None:
+        path, diag = hit
+        if path is None or Path(str(path)).is_file():
+            progress(
+                "  [GAME_AUDIO] track cache reuse "
+                f"shots={diag.get('shots_with_audio')}/"
+                f"{diag.get('shots_total')} "
+                f"mean_db={diag.get('mean_db')}")
+            return path, dict(diag)
+    path, diag = _build_game_audio_track(
+        shots, rendered, transitions, out_wav,
+        progress=progress)
+    cache[key] = (path, dict(diag))
+    return path, diag
+
+
 def _mix_bgm_with_game_audio(video_with_game, audio_file,
                               out_mp4, cfg, music, progress=print,
                               game_track=None):
@@ -5863,7 +5959,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     # design and must never be the presence check (montage_32
     # present=false bug).  Recording/dor audio embedded in
     # the video remains the fallback path.
-    _track_ok = bool(game_track) and _has_audio(game_track)
+    # fix153: game_track is an audio-only wav; the video
+    # probe (_has_audio) always returned False for it.
+    _track_ok = bool(game_track) and _has_audio_stream(game_track)
     game_has_audio = _track_ok or _has_audio(video_with_game)
     _game_input = "2:a:0" if _track_ok else "0:a:0"
     _ga = cfg.get("game_audio_diag") or {}
@@ -6841,6 +6939,42 @@ def _shot_render_hash(shot, cfg):
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _render_cache_key(index, shot, cfg):
+    """fix153: shot-render cache key.  Hash covers shot
+    presentation + cfg; render_source is explicit so a
+    replaced source file never reuses stale pixels."""
+    _h = _shot_render_hash(shot, cfg)
+    if not _h:
+        return None
+    return (int(index), _h,
+            str((shot or {}).get("render_source")))
+
+
+def _render_cache_lookup(cache, index, shot, cfg):
+    """fix153: (path, dur) for an identical earlier
+    render in ANY round, else None.  Reverting a shot
+    to round-1 techniques reuses the round-1 file
+    (montage_33 round 3 re-rendered shot-005 for 105s
+    because only the previous round was retained)."""
+    if not isinstance(cache, dict):
+        return None
+    key = _render_cache_key(index, shot, cfg)
+    if key is None:
+        return None
+    hit = cache.get(key)
+    if hit and Path(str(hit[0])).exists():
+        return (hit[0], hit[1])
+    return None
+
+
+def _render_cache_store(cache, index, shot, cfg, path, dur):
+    if not isinstance(cache, dict) or not path:
+        return
+    key = _render_cache_key(index, shot, cfg)
+    if key is not None:
+        cache[key] = (path, dur)
+
+
 def render_final_mp4(shot_plan, source_video, audio_file,
                      out_mp4, cfg, progress=print):
     cfg = _sanitize_cfg(cfg)
@@ -6887,6 +7021,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             f"dominant={_sh.get('ai_dominant_color')} "
             f"fx={[t for t in _tech if t.startswith('fx_')]} "
             f"chroma_shift_px={_chroma}")
+    # fix153 [COLOR_BASE] soft scatter log (janetto
+    # method: one base grade + climax accent; cinema
+    # bars kept).  Log only, never a stop/rewrite.
+    try:
+        from .ai_director import color_base_metrics as _cbm
+        _am = shot_plan.get("ai_master") or {}
+        progress(
+            "  [COLOR_BASE] "
+            f"{_cbm(shots, _am.get('base_grade'), _am.get('dominant_color_plan'))} "
+            "soft_only=true cinema_bars=kept")
+    except Exception as _cb_exc:
+        progress(f"  [COLOR_BASE] skipped ({_cb_exc})")
     # fix111: measured beat grid for AI beat_effect execution
     _bs = measure_beat_sync(
         shots, music.get("beats") or [],
@@ -7185,7 +7331,59 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     with _tmp_ctx as tmp:
         tmp = Path(tmp)
         final_path = out_mp4
-        _prev_rendered = {}
+        # fix153 P5: shot-render cache retained across ALL
+        # rounds (was previous-round only; reverting to
+        # round-1 techniques re-rendered, montage_33
+        # round 3 shot-005 = 105s).
+        _render_cache = {}
+        # fix153 P1: assembled game track cache across rounds.
+        _game_track_cache = {}
+        # fix153 P4: audio mix deferred until a round is
+        # known final.  Intermediate rounds feed only the
+        # critic / revert evaluation, which extract frames;
+        # _mix_bgm_with_game_audio copies the video stream
+        # (-c:v copy), so graded frames are identical to
+        # the mixed file's frames.  xfade/grade still run
+        # every round (critic visual input unchanged).
+        _pending_mix = None
+
+        def _finalize_pending_mix():
+            nonlocal _pending_mix, final_path
+            if _pending_mix is None:
+                return final_path
+            _pm = _pending_mix
+            _pending_mix = None
+            _t_mix = time.monotonic()
+            progress("  mixing BGM + game audio...")
+            _mcfg = dict(_pm["cfg"])
+            _game_track = None
+            try:
+                _game_track, _gt_diag = \
+                    _build_game_audio_track_cached(
+                        _game_track_cache, _pm["shots"],
+                        _pm["rendered"], _pm["transitions"],
+                        tmp / f"game_track_r{_pm['round']}.wav",
+                        progress=progress)
+                _diag = dict(
+                    _mcfg.get("game_audio_diag") or {})
+                _diag.update(_gt_diag)
+                if _game_track:
+                    _diag["mode"] = _diag.get("mode") or \
+                        "process_loopback"
+                _mcfg["game_audio_diag"] = _diag
+            except Exception as _gt_exc:
+                progress(
+                    "  [GAME_AUDIO] track build failed: "
+                    f"{_gt_exc} mode=bgm_only WARNING")
+            final_path = _mix_bgm_with_game_audio(
+                _pm["graded"], audio_file, out_mp4, _mcfg,
+                music, progress=progress,
+                game_track=_game_track)
+            _render_timings["bgm_mix"] = round(
+                _render_timings.get("bgm_mix", 0.0)
+                + time.monotonic() - _t_mix, 2)
+            return final_path
+
         for round_idx in range(max_rounds + 2):
             _t_round = time.monotonic()
             progress(
@@ -7196,11 +7394,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             _round_dir.mkdir(exist_ok=True)
             _reused = 0
             for i, shot in enumerate(shots):
-                _h = _shot_render_hash(shot, cfg)
-                _prev = _prev_rendered.get(i)
-                if (_h and _prev and _prev[2] == _h
-                        and Path(str(_prev[0])).exists()):
-                    rendered_by_idx[i] = (_prev[0], _prev[1])
+                _hit = _render_cache_lookup(
+                    _render_cache, i, shot, cfg)
+                if _hit:
+                    rendered_by_idx[i] = _hit
                     _reused += 1
             if round_idx > 0:
                 progress("  [ROUND2] "
@@ -7296,12 +7493,19 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     new_i: rendered_by_idx[old_i]
                     for new_i, old_i in enumerate(
                         sorted(rendered_by_idx))}
-                _prev_rendered = {}
+                # indices shifted; cached keys are stale.
+                _render_cache = {}
             rendered = [
                 rendered_by_idx[i] for i in range(len(shots))
                 if i in rendered_by_idx]
             if not rendered:
                 raise RuntimeError("全ショットが失敗しました。")
+            for _ci in rendered_by_idx:
+                if _ci < len(shots):
+                    _render_cache_store(
+                        _render_cache, _ci, shots[_ci], cfg,
+                        rendered_by_idx[_ci][0],
+                        rendered_by_idx[_ci][1])
             _t_shots = time.monotonic() - _t_round
             _render_timings["shots"] = round(
                 _render_timings.get("shots", 0.0) + _t_shots, 2)
@@ -7380,12 +7584,13 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 f"joined_dur="
                 f"{(_joined or {}).get('duration')}s "
                 f"segment_dur={music.get('duration')}s")
-            round_out = (
-                out_mp4 if round_idx == _final_round
-                else str(tmp / f"critic_r{round_idx}.mp4"))
-            _t_mix = time.monotonic()
+            # fix153 P4: critic / black-check / revert
+            # evaluation read the graded video directly
+            # (identical video stream; mix is -c:v copy).
+            # The BGM+game mix runs once, when the round
+            # is known final (_finalize_pending_mix).
+            round_out = str(graded)
             if audio_file:
-                progress("  mixing BGM + game audio...")
                 _op = shot_plan.get("ai_output_plan") \
                     if isinstance(
                         shot_plan.get("ai_output_plan"), dict) else {}
@@ -7399,50 +7604,30 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                                "fade_out_seconds"):
                         if _safe_float(_op.get(_k)) is not None:
                             cfg[_k] = _op[_k]
-                # fix127: aud_skill_duck/accent events from
-                # the AI techniques on each shot.
                 cfg = dict(cfg)
                 cfg["ai_skill_audio_events"] = \
                     _skill_audio_events(shots)
-                # fix146: assemble per-shot LoL game audio
-                # into one timeline track for the mix (shot
-                # renders are video-only; audio must not be
-                # checked on the joined intermediate).
-                _game_track = None
-                try:
-                    _game_track, _gt_diag = \
-                        _build_game_audio_track(
-                            shots, rendered, _transitions,
-                            tmp / f"game_track_r{round_idx}.wav",
-                            progress=progress)
-                    cfg = dict(cfg)
-                    _diag = dict(
-                        cfg.get("game_audio_diag") or {})
-                    _diag.update(_gt_diag)
-                    if _game_track:
-                        _diag["mode"] = _diag.get("mode") or \
-                            "process_loopback"
-                    cfg["game_audio_diag"] = _diag
-                except Exception as _gt_exc:
-                    progress(
-                        "  [GAME_AUDIO] track build failed: "
-                        f"{_gt_exc} mode=bgm_only WARNING")
-                # ロック時の代替保存先を最終パスとして受け取る
-                final_path = _mix_bgm_with_game_audio(
-                    graded, audio_file, round_out, cfg, music,
-                    progress=progress,
-                    game_track=_game_track)
+                _pending_mix = {
+                    "graded": str(graded),
+                    "cfg": dict(cfg),
+                    "shots": copy.deepcopy(shots),
+                    "rendered": list(rendered),
+                    "transitions": list(_transitions),
+                    "round": round_idx,
+                }
+                final_path = str(graded)
+                progress(
+                    "  [RENDER] audio mix deferred "
+                    f"(round {round_idx + 1}; critic uses "
+                    "graded frames, mix once at final)")
             else:
-                if not _is_same_path(graded, round_out):
-                    shutil.copyfile(str(graded), round_out)
-                final_path = round_out
-            _render_timings["bgm_mix"] = round(
-                _render_timings.get("bgm_mix", 0.0)
-                + time.monotonic() - _t_mix, 2)
-            _prev_rendered = {
-                i: (rendered_by_idx[i][0], rendered_by_idx[i][1],
-                    _shot_render_hash(shots[i], cfg))
-                for i in rendered_by_idx if i < len(shots)}
+                _pending_mix = None
+                if round_idx >= _final_round:
+                    if not _is_same_path(graded, out_mp4):
+                        shutil.copyfile(str(graded), out_mp4)
+                    final_path = out_mp4
+                else:
+                    final_path = round_out
             _final_info = _probe_video_info(final_path)
             progress(
                 f"  [RENDER_TIMING] round={round_idx + 1} "
@@ -7490,6 +7675,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 # 7 shots, then ended without re-rendering
                 # (montage_27) -- wasted inference and the
                 # reselect never reached the video.
+                _finalize_pending_mix()
                 _black = _black_shot_ids(final_path, shots)
                 if _black:
                     raise RuntimeError(
@@ -7598,6 +7784,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 if isinstance(shot_plan.get("critic"), dict):
                     shot_plan["critic"]["rerender"] = False
                 progress("  [CRITIC] no shots boosted")
+                # fix153: this round is final after all;
+                # run the deferred mix now (never ship the
+                # video-only graded file).
+                _finalize_pending_mix()
                 if not _is_same_path(final_path, out_mp4):
                     try:
                         Path(out_mp4).parent.mkdir(
