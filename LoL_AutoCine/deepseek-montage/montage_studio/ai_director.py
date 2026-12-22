@@ -1395,7 +1395,18 @@ BASE_GRADE_CANDIDATES_TEXT = (
     "saturation0.98-1.05、明るい暖色土台。 (C) lut=greencut + "
     "family=teal/white、saturation0.95-1.03、淡い青緑土台。"
     "climaxだけ彩度/色相を跳ねさせると土台との差で山が立つ。"
-    "濃い土台が曲/場面に合うならwarm等を自由に選んでよい。")
+    "濃い土台が曲/場面に合うならwarm等を自由に選んでよい。"
+    # fix168: numeric gap vs the latest measured output, so
+    # the AI can judge how far to move (material only; haze
+    # or any grade is never forced).
+    "数値ギャップ材料: montage_39実測 彩度0.478/輝度0.294は"
+    "janetto中央値0.34/0.41と比べて彩度+0.138（+41%濃い）・"
+    "輝度-0.117（-29%暗い）。montage_40でも土台は濃く暗い側。"
+    "janetto側へ寄せる判断をするなら、通常shotのsaturationを"
+    "下げる・contrastを緩める・haze/sun系lutで輝度を上げる"
+    "方向が候補になる。逆に濃く暗い土台が曲に合うと判断"
+    "するならそのままでよい。シネマ枠と一貫した土台は維持し、"
+    "色相の跳ねはclimax/finaleだけ、という構造は不変。")
 MOTION_TARGET_TEXT = (
     "- 動き量材料（janetto最新30本実測、判断はAI、無視してよい）: "
     "フレーム差分動き量 janetto中央値0.118（p90 0.15）、"
@@ -8610,6 +8621,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
          if _alloc_colour else
          "- dominant_color は全体計画の配分に合わせること"),
         color_base_note(global_plan),
+        # fix168: per-shot saturation/contrast choices get
+        # the same numeric gap material (AI judgment only).
+        "- 色数値材料（判断はAI）: janetto中央値 彩度0.34/"
+        "輝度0.41、montage_39実測0.478/0.294（彩度+41%・"
+        "輝度-29%）。通常shotは土台維持、climax/finaleだけ"
+        "色相/彩度を跳ねさせる構造。寄せるかどうかはあなた"
+        "の判断で、強制ではない",
         MOTION_TARGET_TEXT,
         CAMERA_ALLOCATION_TEXT,
         camera_allocation_material(prev_choices, index, n),
