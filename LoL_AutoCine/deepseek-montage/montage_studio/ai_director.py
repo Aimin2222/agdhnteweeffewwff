@@ -4891,6 +4891,9 @@ def diversity_correction_hint(prev_choices, cand, score_info,
     if "dominant_color_mismatch" in kinds:
         lines.append(
             "dominant_colorとskillshot_colorを一致させること"
+            "（ただし全体計画の配分色が優先。配分が"
+            "mono/teal/whiteならdominant_colorは配分通りで"
+            "skillshot_colorと違ってよい）"
             f"（現在 dominant={cand.get('dominant_color')}, "
             f"skillshot={cand.get('skillshot_color')}）")
     if "pitch_occupancy_mismatch" in kinds:
@@ -7599,6 +7602,18 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
     _no_shake = "neg_no_shake" in _neg_profile
     _no_fx = "neg_no_extra_fx" in _neg_profile
     _no_flash = "neg_no_flash" in _neg_profile
+    # fix148: the shot prompt showed dominant_color from the
+    # edit_plan row, which never carries that field, so the AI
+    # was told "match the allocation" without ever seeing the
+    # allocated value (montage_33 shot-010 plan=mono, AI kept
+    # answering dominant_color=cyan copied from skillshot_color
+    # for 5 attempts and hard-stopped).  Show the exact
+    # dominant_color_plan[index] value the gate checks.
+    _alloc_colours, _acp, _acd = normalize_dominant_color_plan(
+        global_plan.get("dominant_color_plan"), n)
+    _alloc_colour = (_alloc_colours[index]
+                     if _alloc_colours
+                     and index < len(_alloc_colours) else None)
     lines = [
         # fix131 Tier1 principles at the head, then the
         # fix130 usage-count table (attempt 0).
@@ -7620,8 +7635,19 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f"- 構成配分（全体計画であなたが決めた分）: "
         f"shot_group={erow.get('group_kill_positions') if isinstance(erow, dict) else None} "
         f"emphasis_positions={erow.get('group_emphasis_positions') if isinstance(erow, dict) else None} "
-        f"dominant_color={erow.get('dominant_color') if isinstance(erow, dict) else None} "
+        f"dominant_color={_alloc_colour} "
         f"finale_style={global_plan.get('finale_style')}",
+        (f"- 必須: dominant_color は全体計画の配分通り "
+         f'"{_alloc_colour}" を正確にそのまま出力すること'
+         f"（skillshot_color のコピー禁止。skillshot_color は"
+         f"別フィールドで、配分が mono/teal/white の時は"
+         f"skillshot_color と違ってよい。mono の実現方法: "
+         f"techniques に col_noir / fx_background_desat / "
+         f"fx_monochrome_flash / col_bleach_bypass の"
+         f"いずれか1つ以上を含めること"
+         f"（neg_profile で禁止されたものは除く））"
+         if _alloc_colour else
+         "- dominant_color は全体計画の配分に合わせること"),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
         f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "
@@ -8052,6 +8078,46 @@ def _fx_min_correction_text(problems, neg_profile=None):
             + "。またはkill_effectをnone以外にすること。")
 
 
+MONO_TECHNIQUE_IDS = ("col_noir", "fx_background_desat",
+                      "fx_monochrome_flash",
+                      "col_bleach_bypass")
+
+
+def _dominant_color_correction_text(problems, neg_profile=None):
+    """fix148: name the exact required dominant_color value.
+
+    montage_33 shot-010 burned 5 attempts on plan=mono vs
+    shot=cyan: the correction only said "match the allocation"
+    while the diversity hint said dominant must equal
+    skillshot_color, so the AI kept copying cyan.  State the
+    exact string to output and that skillshot_color is a
+    separate field (mono/teal/white are not skillshot colours).
+    The program does not choose: the allocation is the AI's own
+    global plan, this only makes it copyable."""
+    import re as _re
+    for p in problems or []:
+        m = _re.search(
+            r"dominant_color_plan_mismatch:plan=([a-z]+),shot=",
+            str(p))
+        if m:
+            plan = m.group(1)
+            _banned = neg_banned_techniques(neg_profile or [])
+            _mono_ids = [t for t in MONO_TECHNIQUE_IDS
+                         if t not in _banned
+                         and t not in
+                         PRESENTATION_EXCLUDED_TECHNIQUES]
+            extra = ("。mono の実現方法: techniques に "
+                     + " / ".join(_mono_ids)
+                     + " のいずれか1つ以上を含めること"
+                     if plan == "mono" and _mono_ids else "")
+            return (f"。dominant_color必須: "
+                    f'dominant_color="{plan}" を正確にそのまま'
+                    f"出力すること（全体計画の配分。skillshot_color"
+                    f"のコピー禁止、skillshot_color は別に選んでよい"
+                    f"{extra}）")
+    return ""
+
+
 def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     """Ask the AI to direct everything (fix112 split inference).
 
@@ -8429,6 +8495,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                            if _correction_hint else "")
                         + _fx_min_correction_text(
                             shot_problems,
+                            global_result.get("neg_profile"))
+                        + _dominant_color_correction_text(
+                            shot_problems,
                             global_result.get("neg_profile")))
                 try:
                     _t0 = time.monotonic()
@@ -8782,6 +8851,25 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     allow_derived_camera_kill_moment=True,
                     neg_profile=global_result.get(
                         "neg_profile"))
+                # fix148: same fx_min / colour-plan recheck as
+                # the reconcile path above; without it
+                # montage_32 shot-010 slipped through neg-only
+                # reconcile with dominant=cyan vs plan=mono.
+                if fx_min_problem(
+                        _fixed,
+                        role=(_roles[i]
+                              if i < len(_roles) else None),
+                        is_finale=(i == n - 1)):
+                    _recheck = list(_recheck) + ["fx_min"]
+                _plan_colours, _pcp, _pcd = \
+                    normalize_dominant_color_plan(
+                        global_result.get(
+                            "dominant_color_plan"), n)
+                if _plan_colours and i < len(_plan_colours) \
+                        and _fixed.get("dominant_color") \
+                        != _plan_colours[i]:
+                    _recheck = list(_recheck) + [
+                        "dominant_color_plan_mismatch"]
                 if not _recheck:
                     progress(
                         f"  [NEG-RECONCILE] shot-{i + 1:03d} "
@@ -8811,6 +8899,131 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "effective_kill_effects": list(
                             _score["effective_kill_effects"]),
                     }
+            if _chosen is None and any(
+                    "dominant_color_plan_mismatch" in str(x)
+                    for x in shot_problems):
+                # fix148 plan renegotiation (DeepSeek): the shot
+                # AI could not realise the global allocation
+                # (montage_33 shot-010 mono vs cyan, 5 attempts).
+                # Re-question the global AI once for this shot:
+                # keep the allocation, or revise this position
+                # to a colour the shot AI actually directed.
+                # Program does not choose; a revised plan must
+                # still pass dominant unique/max-ratio/3-in-row
+                # gates, and the accepted row is an AI candidate
+                # rechecked clean (fx_min + colour + required).
+                _plan_colours, _pcp, _pcd = \
+                    normalize_dominant_color_plan(
+                        global_result.get(
+                            "dominant_color_plan"), n)
+                _cand_colours = sorted({
+                    c[2].get("dominant_color")
+                    for c in _reconcile_candidates
+                    if c[2].get("dominant_color")
+                    in VALID_DOMINANT_COLORS})
+                if _plan_colours and _cand_colours:
+                    _reneg_prompt = (
+                        "# 色配分の再交渉\n"
+                        f"全体計画 dominant_color_plan="
+                        f"{_plan_colours}\n"
+                        f"shot-{i + 1:03d} の配分は "
+                        f"{_plan_colours[i]} だが、ショット演出AIは"
+                        f"複数回試しても実現できず "
+                        f"{_cand_colours} を演出した。\n"
+                        "全体演出として判断すること: 配分を維持する"
+                        "か、この位置だけショットAIの色へ変更するか。"
+                        "変更する場合は全体で3色以上・同色4割以下・"
+                        "同色3連続禁止を守ること。\n"
+                        'JSONのみ: {"shot_dominant_color": '
+                        '"gold|violet|cyan|orange|red|teal|white|'
+                        'mono", "reason": "日本語1文"}')
+                    try:
+                        _reneg = _ask_ollama(
+                            _reneg_prompt, AI_MODEL, OLLAMA_URL,
+                            AI_TIMEOUT, num_predict=200,
+                            keep_alive="5m", temperature=0.7)
+                    except Exception as _exc:
+                        _reneg = None
+                        progress(
+                            f"  [PLAN-RENEGOTIATE] shot-{i + 1:03d} "
+                            f"inference failed: {_exc}")
+                    _new_colour = (_reneg.get(
+                        "shot_dominant_color")
+                        if isinstance(_reneg, dict) else None)
+                    progress(
+                        f"  [PLAN-RENEGOTIATE] shot-{i + 1:03d} "
+                        f"plan={_plan_colours[i]} "
+                        f"candidates={_cand_colours} "
+                        f"ai_answer={_new_colour}")
+                    if _new_colour in VALID_DOMINANT_COLORS \
+                            and _new_colour != _plan_colours[i]:
+                        _new_plan = list(_plan_colours)
+                        _new_plan[i] = _new_colour
+                        if not dominant_color_gate_problems(
+                                _new_plan):
+                            global_result[
+                                "dominant_color_plan"] = _new_plan
+                            progress(
+                                f"  [PLAN-RENEGOTIATE] "
+                                f"shot-{i + 1:03d} plan "
+                                f"{_plan_colours[i]}->"
+                                f"{_new_colour} (AI decision, "
+                                f"gates pass) plan={_new_plan}")
+                            for _nprob, _att, _cand, _probs in \
+                                    sorted(
+                                        _reconcile_candidates,
+                                        key=lambda c: (c[0], c[1])):
+                                if _cand.get(
+                                        "dominant_color") \
+                                        != _new_colour:
+                                    continue
+                                _fixed, _actions = \
+                                    reconcile_shot_candidate(
+                                        _cand,
+                                        global_result.get(
+                                            "neg_profile"))
+                                _recheck = [
+                                    x for x in
+                                    missing_required_ai_fields(
+                                        {"shots": [_fixed]}, 1,
+                                        allow_derived_camera_kill_moment=True,
+                                        neg_profile=global_result.get(
+                                            "neg_profile"))
+                                    if ":technique_conflict:"
+                                    not in x]
+                                if _recheck or fx_min_problem(
+                                        _fixed,
+                                        role=(_roles[i]
+                                              if i < len(_roles)
+                                              else None),
+                                        is_finale=(i == n - 1)):
+                                    continue
+                                _score = candidate_violation_score(
+                                    prev_choices, _fixed,
+                                    total_shots=n, shot_index=i,
+                                    energy_context=_energy_ctx)
+                                _chosen = {
+                                    "attempt": _att,
+                                    "row": _fixed,
+                                    "score": _score["score"],
+                                    "violation_score":
+                                        _score["violation_score"],
+                                    "ranking_score":
+                                        _score["ranking_score"],
+                                    "novelty_bonus":
+                                        _score["novelty_bonus"],
+                                    "raw_count":
+                                        _score["raw_count"],
+                                    "violations": list(
+                                        _score["violation_names"]),
+                                    "declared_kill_effect":
+                                        _score[
+                                            "declared_kill_effect"],
+                                    "effective_kill_effects": list(
+                                        _score[
+                                            "effective_kill_effects"]),
+                                }
+                                break
             if _chosen is None:
                 progress(
                     f"  [NEG] gate_retry_count="
