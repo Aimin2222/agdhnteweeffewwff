@@ -5838,7 +5838,12 @@ def _audio_mean_db(path):
             [FFMPEG, "-hide_banner", "-nostats", "-i",
              str(path), "-map", "0:a:0", "-af",
              "volumedetect", "-vn", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=300)
+            # fix159: ffmpeg stderr carries Japanese lyric
+            # metadata; text=True alone decodes as cp932 on
+            # this PC and the reader thread dies, returning
+            # no stderr (montage_37 bgm_mean_db=None).
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300)
         m = re.findall(r"mean_volume:\s*(-?[0-9.]+) dB",
                        proc.stderr or "")
         return float(m[-1]) if m else None
@@ -5883,42 +5888,59 @@ def _leveling_gain_db(mean_db, reference_db,
 
 
 def _game_balance(game_mean_db, bgm_mean_db, game_vol,
-                  bgm_vol):
-    """fix156 final game/BGM balance (pure).
+                  bgm_vol, ducking=None):
+    """fix159 final game/BGM balance (pure).
 
-    montage_34 measured game RMS 5.6dB under BGM although
-    AI asked game 0.89 / bgm 0.58: the dynamic loudnorm on
-    the game track + amix normalisation ate the ratio.
-    Target game mean ~= BGM mean -2dB, shifted by the AI
-    game/bgm ratio direction (scaled 0.25, +-1dB), BGM cut
-    ~2dB (more when AI wants game louder, 0..4dB), extra
-    game gain clamped [-6, +9]dB.  Returns dict with
-    bgm_cut_db / game_extra_gain_db / target_offset_db /
-    ratio_db.  Unmeasurable levels -> BGM -2dB only.
+    Aimin montage_37: game too loud, BGM must be louder.
+    Measured basis: game track mean is normalised to
+    -20dB, BGM segment raw mean -9.0dB, AI game 0.81 /
+    bgm 0.54 with the fix156 bgm_cut 2.88dB already put
+    the *mean* game level 4.6dB under BGM, yet it still
+    sounded game-dominant: game SFX are transients (mean
+    understates perceived level) and strong sidechain
+    ducking (threshold 0.02, ratio 8) pushed BGM down
+    under every kill.  A literal mean target of BGM-2dB
+    (fix156) therefore overshoots, and even BGM-4.5dB on
+    raw means would boost game once bgm_mean is actually
+    measured (fix159 encoding fix).
+
+    fix159: perceived target game ~= BGM -4.5dB, AI
+    game/bgm ratio direction capped to +-0.5dB (was
+    +-1dB), bgm_cut reduced to 0..1dB (was 0..4dB), and
+    a ducking/transient allowance (low 1.0 / medium 1.75
+    / strong 2.5dB) is subtracted from the mean target
+    so the *perceived* balance lands near -4.5dB with
+    BGM clearly louder.  Extra game gain clamped
+    [-9, +6]dB; the fix156 never-cut-game rule is gone
+    (it blocked lowering an over-loud game).  Per-shot
+    leveling is unchanged.  Unmeasurable levels -> small
+    bgm_cut plus a conservative -2dB game trim, never a
+    game boost.  Returns dict with bgm_cut_db /
+    game_extra_gain_db / target_offset_db /
+    ducking_allowance_db / ratio_db.
     """
     game_vol = _clamp(game_vol, 0.01, 4.0, 0.9)
     bgm_vol = _clamp(bgm_vol, 0.01, 4.0, 0.55)
     ratio_db = 20.0 * math.log10(game_vol / bgm_vol)
-    bgm_cut = max(0.0, min(4.0, 2.0 + 0.25 * ratio_db))
-    target_offset = -2.0 + max(-1.0, min(1.0,
-                                         0.25 * ratio_db))
+    bgm_cut = max(0.0, min(1.0, 0.5 + 0.1 * ratio_db))
+    target_offset = -4.5 + max(-0.5, min(0.5,
+                                         0.15 * ratio_db))
+    allowance = {"low": 1.0, "medium": 1.75,
+                 "strong": 2.5}.get(ducking, 0.0)
     out = {"ratio_db": round(ratio_db, 2),
            "bgm_cut_db": round(bgm_cut, 2),
            "target_offset_db": round(target_offset, 2),
-           "game_extra_gain_db": 0.0}
+           "ducking_allowance_db": allowance,
+           "game_extra_gain_db": -2.0}
     gm = _safe_float(game_mean_db)
     bm = _safe_float(bgm_mean_db)
     if gm is None or bm is None:
         return out
     bgm_after = bm + 20.0 * math.log10(bgm_vol) - bgm_cut
     game_after = gm + 20.0 * math.log10(game_vol)
-    extra = (bgm_after + target_offset) - game_after
-    extra = max(-6.0, min(9.0, extra))
-    if ratio_db >= 0:
-        # AI wants game at least as loud as BGM and Aimin
-        # asked game up / BGM down: never cut game here;
-        # the BGM cut alone closes the gap.
-        extra = max(0.0, extra)
+    extra = (bgm_after + target_offset - allowance) \
+        - game_after
+    extra = max(-9.0, min(6.0, extra))
     out["game_extra_gain_db"] = round(extra, 2)
     return out
 
@@ -5999,7 +6021,12 @@ def _effective_transition_overlap(transitions, i):
 
 
 def _audio_segment_mean_db(path, start_s, duration_s):
-    """fix156: volumedetect mean dB of one music segment."""
+    """fix156: volumedetect mean dB of one music segment.
+
+    fix159: decode ffmpeg stderr as utf-8/replace; the
+    cp932 default killed the reader thread on Japanese
+    lyric metadata and bgm_mean_db came back None on
+    montage_37, disabling the measured balance."""
     try:
         proc = subprocess.run(
             [FFMPEG, "-hide_banner", "-nostats",
@@ -6007,7 +6034,8 @@ def _audio_segment_mean_db(path, start_s, duration_s):
              "-t", f"{max(0.1, _safe_float(duration_s, 0.1)):.3f}",
              "-i", str(path), "-map", "0:a:0", "-af",
              "volumedetect", "-vn", "-f", "null", "-"],
-            capture_output=True, text=True, timeout=300)
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300)
         m = re.findall(r"mean_volume:\s*(-?[0-9.]+) dB",
                        proc.stderr or "")
         return float(m[-1]) if m else None
@@ -6303,10 +6331,11 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         f"source={game_track if _track_ok else video_with_game}"
         + ("" if game_has_audio else
            " WARNING: game audio absent, BGM only"))
-    # fix156: measured balance.  Aimin: game too quiet ->
-    # raise game / lower BGM.  Target game mean ~= BGM-2dB
-    # (AI ratio direction scaled in), BGM cut ~2dB, extra
-    # game gain clamped +9dB, final TP limiter -1.5dB.
+    # fix159: measured balance.  Aimin montage_37: game
+    # too loud, BGM must be louder.  Perceived target
+    # game ~= BGM-4.5dB (AI ratio capped +-0.5dB), bgm_cut
+    # <=1dB, ducking/transient allowance in _game_balance,
+    # final TP limiter -1.5dB.
     _bgm_eff_vol = bgm_vol
     _game_eff_vol = game_vol
     if game_has_audio:
@@ -6314,8 +6343,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             game_track if _track_ok else video_with_game)
         _bgm_mean = _audio_segment_mean_db(
             audio_file, m_start, m_dur)
-        _bal = _game_balance(_game_mean, _bgm_mean,
-                             game_vol, bgm_vol)
+        _bal = _game_balance(
+            _game_mean, _bgm_mean, game_vol, bgm_vol,
+            ducking=cfg.get("ai_sfx_ducking"))
         _bgm_eff_vol = bgm_vol * 10 ** (
             -_bal["bgm_cut_db"] / 20.0)
         _game_eff_vol = game_vol * 10 ** (
@@ -6328,6 +6358,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"target_game_minus_bgm_db="
             f"{_bal['target_offset_db']} "
             f"bgm_cut_db={_bal['bgm_cut_db']} "
+            f"ducking={cfg.get('ai_sfx_ducking')} "
+            f"ducking_allowance_db="
+            f"{_bal['ducking_allowance_db']} "
             f"game_extra_gain_db={_bal['game_extra_gain_db']} "
             f"game_volume={game_vol}->{_game_eff_vol:.3f} "
             f"bgm_volume={bgm_vol}->{_bgm_eff_vol:.3f}")
@@ -6357,8 +6390,14 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                ("low", "medium", "strong") else "[game];")
             # fix104: duration=shortest + -shortest が映像を
             # ゲーム音声長まで切り詰めていた (計画26.4s->23.0s)。
-            + (f"[bgm][gameside]sidechaincompress=threshold=0.02:"
-             f"ratio={ {'low':2,'medium':4,'strong':8}.get(cfg.get('ai_sfx_ducking'), 0) }:attack=5:release=200[bgmduck];"
+            # fix159: ducking softened (threshold 0.02->0.04,
+            # ratio low/medium/strong 2/4/8 -> 1.5/2/3).
+            # Synthetic check: sidechain sine amp 0.4 ducked
+            # BGM mean -6.6dB at 0.02/8, only -1.3dB at
+            # 0.04/3; montage_37 BGM was being pushed under
+            # the game on every kill.
+            + (f"[bgm][gameside]sidechaincompress=threshold=0.04:"
+             f"ratio={ {'low':1.5,'medium':2,'strong':3}.get(cfg.get('ai_sfx_ducking'), 0) }:attack=5:release=200[bgmduck];"
              f"[bgmduck][game]amix=inputs=2:duration=longest:"
              if cfg.get("ai_sfx_ducking") in
              ("low", "medium", "strong") else
