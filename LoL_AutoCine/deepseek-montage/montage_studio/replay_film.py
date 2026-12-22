@@ -1342,7 +1342,7 @@ def _mux_game_audio(out, wav_path, progress):
         return False
 
 
-def film_shot(shot, out_path, progress=print, timeout=None):
+def _film_shot_once(shot, out_path, progress=print, timeout=None):
     """Film one shot from the currently-open replay. Returns path or raises.
 
     fix94 (real-machine evidence 2026-12-16): the old flow seeked to
@@ -1409,6 +1409,111 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     finally:
         _restore_near_clip(saved_clip, progress)
         _restore_hud(saved_hud, progress)
+
+def film_shot(shot, out_path, progress=print, timeout=None):
+    """fix176: chunked filming for long segments.
+
+    Lossless VP9 recording of >~12s segments repeatedly
+    never produced a file (montage_41 shot-005 14.6s,
+    montage_42 shot-005 13.4s / shot-009 12.4s, all
+    attempts, file size=-1 after recording done), while
+    <=~7s segments film reliably.  Split segments longer
+    than 8s into <=6.5s chunks filmed with the same
+    camera sequence, then concat-copy them (same codec
+    params) and extract the joined game audio as the
+    segment source.  Short segments take the original
+    single-shot path unchanged."""
+    start, end = float(shot["start"]), float(shot["end"])
+    dur = end - start
+    if dur <= 8.0:
+        return _film_shot_once(shot, out_path, progress,
+                               timeout)
+    import copy as _copy
+    import shutil as _sh
+    import subprocess as _sp
+    n = int(dur // 6.5) + 1
+    bounds = [start + dur * i / n for i in range(n + 1)]
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    chunk_paths = []
+    diags = []
+    progress(
+        f"  [FILM-CHUNK] {shot.get('shot_id')} segment "
+        f"{dur:.1f}s split into {n} chunks "
+        f"({dur / n:.1f}s each)")
+    for i in range(n):
+        cshot = _copy.deepcopy(shot)
+        cshot["start"] = bounds[i]
+        cshot["end"] = bounds[i + 1]
+        # Camera keyframe t is shot-relative; shift by the
+        # chunk offset so absolute key times (and thus the
+        # AI camera motion) are identical to single-shot
+        # filming across chunk boundaries.
+        _off = bounds[i] - start
+        _cam = cshot.get("camera")
+        if isinstance(_cam, dict) and isinstance(
+                _cam.get("scene_keyframes"), list):
+            for _k in _cam["scene_keyframes"]:
+                if isinstance(_k, dict) and isinstance(
+                        _k.get("t"), (int, float)):
+                    _k["t"] = float(_k["t"]) - _off
+        cpath = out.with_name(
+            f"{out.stem}_chunk{i}{out.suffix}")
+        chunk_paths.append(
+            _film_shot_once(cshot, cpath, progress,
+                            timeout))
+        if isinstance(cshot.get("game_audio"), dict):
+            diags.append(cshot["game_audio"])
+    ffmpeg = _sh.which("ffmpeg") or "ffmpeg"
+    list_path = out.with_name(out.stem + "_chunks.txt")
+    list_path.write_text(
+        "".join(f"file '{Path(c).as_posix()}'\n"
+                for c in chunk_paths), encoding="utf-8")
+    if out.exists():
+        try:
+            out.unlink()
+        except PermissionError:
+            out = out.with_name(
+                out.stem + f"_r{int(time.time())}"
+                + out.suffix)
+    r = _sp.run(
+        [ffmpeg, "-y", "-hide_banner", "-nostats",
+         "-f", "concat", "-safe", "0", "-i", str(list_path),
+         "-c", "copy", str(out)],
+        capture_output=True, text=True, timeout=300)
+    if r.returncode != 0 or not out.exists() \
+            or out.stat().st_size < 10000:
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: chunk concat failed "
+            f"{(r.stderr or '')[-300:]}")
+    # Joined game audio as segment source for the mix.
+    seg_wav = out.with_name(out.stem + "_game_seg.wav")
+    r = _sp.run(
+        [ffmpeg, "-y", "-hide_banner", "-nostats",
+         "-i", str(out), "-map", "0:a:0",
+         "-c:a", "pcm_s16le", "-ar", "48000", str(seg_wav)],
+        capture_output=True, text=True, timeout=300)
+    diag = dict(diags[0]) if diags else {}
+    diag.update(
+        chunked=n,
+        anchor_missing=any(d.get("anchor_missing")
+                           for d in diags) or None,
+        audio_sync_offset_ms=[
+            d.get("audio_sync_offset_ms") for d in diags],
+        segment_source=(str(seg_wav)
+                        if r.returncode == 0
+                        and seg_wav.exists() else None),
+        source=None)
+    if not diag["anchor_missing"]:
+        diag.pop("anchor_missing", None)
+    shot["game_audio"] = diag
+    progress(
+        f"  [FILM-CHUNK] {shot.get('shot_id')} joined "
+        f"{n} chunks -> {out.name} "
+        f"({out.stat().st_size} bytes) "
+        f"anchor_missing={diag.get('anchor_missing')}")
+    return out
+
 
 def _record_sequence(shot, out, seq, start, end, timeout, progress):
     # fix121: fixed order with timestamps so the sequence is
