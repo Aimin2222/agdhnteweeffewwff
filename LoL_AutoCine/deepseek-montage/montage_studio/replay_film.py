@@ -1290,7 +1290,13 @@ def film_shot(shot, out_path, progress=print, timeout=None):
         raise ReplayFilmError("Replay API が起動していません。LoLでリプレイを開いてください")
     start, end = float(shot["start"]), float(shot["end"])
     dur = end - start
-    timeout = timeout or (dur * 4 + 60)
+    # fix150: lossless VP9 enforceFrameRate filming runs ~5-7x
+    # segment duration in wall time (m32/m33 evidence: 4.5s shot
+    # = 28-35s wall), and parallel prerenders can slow it more.
+    # dur*4+60 gave the longest shot (7.39s) only 90s and it
+    # timed out.  Base budget dur*8+60; the wait loop extends
+    # further while currentTime is actually advancing.
+    timeout = timeout or (dur * 8 + 60)
     ctx = _build_kill_context(shot, progress)
     target = ctx["target"]
     focus_track = ctx["focus_track"]
@@ -1438,9 +1444,29 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             _http("POST", "/replay/recording", req, timeout=5.0)
     _stamp("recording_posted")
     progress(f"  [FILM] {shot.get('shot_id')} {start:.1f}..{end:.1f}s 撮影中...")
-    deadline = time.monotonic() + timeout
+    # fix150 diagnostics: per-phase elapsed + disk free, so a
+    # timeout log shows which phase consumed the budget.
+    try:
+        import shutil as _sh
+        _free_gb = _sh.disk_usage(str(out.parent)).free / 1e9
+    except Exception:
+        _free_gb = -1.0
+    progress(
+        f"  [FILM-PHASE] {shot.get('shot_id')} "
+        f"setup_elapsed={time.monotonic() - _t0:.2f}s "
+        f"segment={end - start:.2f}s timeout={timeout:.0f}s "
+        f"disk_free_gb={_free_gb:.1f} phase=wait_recording")
+    # fix150: progress-extended deadline.  While recording
+    # currentTime advances the shot is alive (just slow under
+    # parallel-render load), so extend up to a hard cap instead
+    # of killing a progressing recording at a fixed timeout.
+    _wait_t0 = time.monotonic()
+    _hard_cap = _wait_t0 + max(timeout, (end - start) * 16 + 120)
+    deadline = _wait_t0 + timeout
     seen, last_size, stable = False, -1, 0
     last_cur, last_progress_at, nudges = None, time.monotonic(), 0
+    _last_wait_log = _wait_t0
+    _last_cur_seen = None
     while time.monotonic() < deadline:
         recording, cur = None, None
         try:
@@ -1456,11 +1482,43 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             seen = True
         if cur is not None and (last_cur is None or cur > last_cur + 0.05):
             last_cur, last_progress_at = cur, time.monotonic()
+            _last_cur_seen = cur
+            # alive and advancing: extend (bounded by hard cap)
+            deadline = min(_hard_cap, max(
+                deadline, time.monotonic() + 30.0))
+        if time.monotonic() - _last_wait_log >= 10.0:
+            _last_wait_log = time.monotonic()
+            progress(
+                f"  [FILM-WAIT] {shot.get('shot_id')} "
+                f"elapsed={time.monotonic() - _wait_t0:.0f}s "
+                f"recording={recording} currentTime={cur} "
+                f"size={out.stat().st_size if out.exists() else -1} "
+                f"deadline_in={deadline - time.monotonic():.0f}s "
+                f"phase=wait_recording")
         size = out.stat().st_size if out.exists() else -1
         stable = stable + 1 if size > 0 and size == last_size else 0
         last_size = size
         if size > 0 and ((recording is False and seen) or stable >= 4):
             break
+        # fix150: recording never reported and currentTime not
+        # advancing for 20s = recording did not start; fail
+        # fast so the caller can retry instead of burning the
+        # full timeout in silence (m33 shot-004 had no log at
+        # all during its 90s).
+        if not seen and time.monotonic() - _wait_t0 > 20.0 \
+                and time.monotonic() - last_progress_at > 20.0:
+            try: _http("POST", "/replay/recording", {"recording": False}, timeout=2.0)
+            except Exception: pass
+            if _anchor_stop is not None:
+                _anchor_stop.set()
+            if _ga_cap is not None:
+                _ga_cap.stop()
+            try: out.unlink()
+            except Exception: pass
+            raise ReplayFilmError(
+                f"{shot.get('shot_id')}: 撮影が開始しません"
+                f"（recording={recording} currentTime={cur} "
+                f"start={start:.1f} end={end:.1f}）")
         # Stuck (paused / currentTime frozen): re-send play a few
         # times, then fail fast with evidence instead of 81s.
         if seen and time.monotonic() - last_progress_at > 4.0:
@@ -1497,7 +1555,12 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             _ga_cap.stop()
         try: out.unlink()
         except Exception: pass
-        raise ReplayFilmError(f"{shot.get('shot_id')}: 撮影タイムアウト（{timeout:.0f}s）")
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: 撮影タイムアウト"
+            f"（{timeout:.0f}s, elapsed="
+            f"{time.monotonic() - _wait_t0:.0f}s "
+            f"last_currentTime={_last_cur_seen} "
+            f"start={start:.1f} end={end:.1f}）")
     try: _http("POST", "/replay/sequence", {}, timeout=2.0)
     except Exception: pass
     if not out.exists() or out.stat().st_size <= 1000:

@@ -170,10 +170,22 @@ class ProcessLoopbackCapture:
         return True
 
     def stop(self):
+        # fix150: audio capture must never block filming.
+        # Bounded join (2s/thread, daemon threads); a hung
+        # capture is reported and filming continues bgm_only.
         self._stop.set()
         for t in (self._capture_thread, self._writer_thread):
             if t is not None:
-                t.join(timeout=5.0)
+                t.join(timeout=2.0)
+                if t.is_alive():
+                    self.error = (self.error or
+                                  f"stop_join_timeout:{t.name}")
+                    try:
+                        self.progress(
+                            "  [GAME_AUDIO] stop join timeout "
+                            f"thread={t.name} (continuing)")
+                    except Exception:
+                        pass
         self.stopped_wall = time.monotonic()
         dur = 0.0
         if self.started_wall is not None:

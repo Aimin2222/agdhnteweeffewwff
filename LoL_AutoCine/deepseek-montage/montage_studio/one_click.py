@@ -8215,6 +8215,61 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         _pipe_ex = ThreadPoolExecutor(max_workers=2)
         vplan["_prerender_executor"] = _pipe_ex
         vplan["_prerender_futures"] = _pipe_futures
+    # fix150: filming retry with the SAME AI direction.  A
+    # filming timeout (m33 shot-004: longest segment 7.39s,
+    # lossless VP9 filming slowed by 2 parallel prerenders)
+    # must not kill the whole run.  Between attempts, drain
+    # the prerender pipeline so the retry films without CPU
+    # competition, and reset replay state (stop recording,
+    # clear sequence, pause).  Shot exclusion is NOT done
+    # silently: after 3 attempts the error propagates.
+    def _film_with_retry(_shot, _out):
+        from .replay_film import ReplayFilmError, _http as _rf_http
+        _last_exc = None
+        for _attempt in range(1, 4):
+            try:
+                return film_shot(_shot, _out, progress)
+            except ReplayFilmError as _exc:
+                _last_exc = _exc
+                progress(
+                    f"  [FILM-RETRY] {_shot.get('shot_id')} "
+                    f"attempt={_attempt}/3 failed: {_exc}")
+                if _attempt >= 3:
+                    break
+                if _pipe_futures:
+                    progress(
+                        "  [FILM-RETRY] 並行render完了を待って"
+                        "から再撮影します")
+                    for _fut, _h, _c in list(
+                            _pipe_futures.values()):
+                        try:
+                            _fut.result(timeout=600)
+                        except Exception:
+                            pass
+                # fresh wav next attempt: delete failed take
+                try:
+                    Path(str(_out).replace(
+                        ".webm", "_game.wav")).unlink(
+                        missing_ok=True)
+                except Exception:
+                    pass
+                from .replay_film import is_api_alive as _alive
+                progress(
+                    f"  [FILM-RETRY] api_alive={_alive()} "
+                    f"next_attempt={_attempt + 1}")
+                for _path, _payload in (
+                        ("/replay/recording",
+                         {"recording": False}),
+                        ("/replay/sequence", {}),
+                        ("/replay/playback",
+                         {"paused": True, "speed": 1.0})):
+                    try:
+                        _rf_http("POST", _path, _payload,
+                                 timeout=2.0)
+                    except Exception:
+                        pass
+                time.sleep(2.0)
+        raise _last_exc
     for _i, shot in enumerate(shots):
         if not isinstance(shot, dict):
             continue
@@ -8280,7 +8335,7 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                         f"{_pd.get('preset')}_"
                         f"{_pd.get('distance_band')}_"
                         f"{_pd.get('pitch_band')}")
-                    _pclip = film_shot(
+                    _pclip = _film_with_retry(
                         _pshot,
                         out_dir / f"{shot.get('shot_id','shot')}"
                         f"_{key[0]:.0f}_pass{_pi}_{_tag}.webm",
@@ -8335,7 +8390,7 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
             clip = _FILM_CACHE.get(key)
             if not clip or not Path(clip).is_file():
                 _state["actually_filmed"] = True
-                clip = film_shot(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm", progress)
+                clip = _film_with_retry(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm")
                 _FILM_CACHE[key] = clip
             else:
                 progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
