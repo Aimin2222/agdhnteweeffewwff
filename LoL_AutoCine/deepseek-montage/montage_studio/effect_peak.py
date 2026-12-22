@@ -580,7 +580,11 @@ def build_prompt(shot_info, candidates):
         "全候補が不適なら peak_id=null, emphasis=none, "
         "speed_mode=none が正当な判断です。",
         "山場shotは強く、通常shotは軽くか無し、という配分も"
-        "あなたの判断です。プログラムは強制しません。",
+        "あなたの判断です。プログラムは強制しません。"
+        "前回montage_42は全shot dim_before=falseで強調の"
+        "実測差が弱かった。ピーク直前を淡く抑えるdim_before=trueは"
+        "発光を跳ねとして見せるjanetto型の対比で、山場では"
+        "有力候補。使うかどうかはあなたの判断です。",
         "",
         f"# shot材料: {json.dumps(shot_info, ensure_ascii=False)}",
         "# 候補（測定値）:",
@@ -805,16 +809,16 @@ def emphasis_filters(shot):
         # peak so the flash reads as a jump, not a level.
         dim_env = _gauss("t", peak - wb - 0.10, 0.16)
         filters.append(
-            f"eq=saturation='1-{0.20 * strength:.3f}*{dim_env}'"
-            f":brightness='{-0.025 * strength:.3f}*{dim_env}'"
+            f"eq=saturation='1-{0.28 * strength:.3f}*{dim_env}'"
+            f":brightness='{-0.035 * strength:.3f}*{dim_env}'"
             ":eval=frame")
     emphasis = ai.get("emphasis")
     sat_lift = 0.0
     bright_lift = 0.0
     if emphasis in ("color_bloom", "color_only"):
-        sat_lift = 0.38 * strength
+        sat_lift = 0.55 * strength  # fix181: m42 QA weak
     if emphasis in ("color_bloom", "light_only"):
-        bright_lift = 0.07 * strength
+        bright_lift = 0.10 * strength  # fix181
     parts = []
     if sat_lift:
         parts.append(f"saturation='1+{sat_lift:.3f}*{env}'")
@@ -827,7 +831,7 @@ def emphasis_filters(shot):
         mx = max(rgb) or 1.0
         for name, comp in zip(("gamma_r", "gamma_g",
                                "gamma_b"), rgb):
-            push = 0.16 * strength * (comp / mx - 0.35)
+            push = 0.22 * strength * (comp / mx - 0.35)  # fix181
             if abs(push) < 0.01:
                 continue
             parts.append(
@@ -867,11 +871,19 @@ def measure_window_delta(video, peak_out_t, ffmpeg="ffmpeg"):
             if frames is None or len(frames) == 0:
                 return None
             m = _frame_metrics(frames[:1])
+            # fix181: local glow metrics too (full-frame mean
+            # dilutes a local flash; montage_42 QA read weak).
             vals[label] = {
                 "saturation": round(
                     float(m["mean_sat"][0]), 4),
                 "luminance": round(
                     float(m["mean_luma"][0]), 4),
+                "glow_area": round(
+                    float(m["hi_area"][0]), 4),
+                "bright_area": round(
+                    float(m["bright_area"][0]), 4),
+                "centre_glow": round(
+                    float(m["centre"][0]), 4),
             }
         vals["delta_saturation"] = round(
             vals["peak"]["saturation"]
@@ -879,6 +891,9 @@ def measure_window_delta(video, peak_out_t, ffmpeg="ffmpeg"):
         vals["delta_luminance"] = round(
             vals["peak"]["luminance"]
             - vals["before"]["luminance"], 4)
+        for _k in ("glow_area", "bright_area", "centre_glow"):
+            vals[f"delta_{_k}"] = round(
+                vals["peak"][_k] - vals["before"][_k], 4)
         return vals
     except Exception:
         return None
