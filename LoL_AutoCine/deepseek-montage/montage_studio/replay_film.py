@@ -281,7 +281,8 @@ def _target_from_shot(shot, render=None):
             return (float(p[0]), float(p[1]), float(p[2]))
     return None
 
-# --- fix97: HUD hide (main-app hud.py flag set, hp bars OFF default) ---
+# --- fix97 HUD flags; fix161: HP bars ONLY (Aimin) ---
+# healthBarChampions=True, every interface*/other flag False.
 HUD_FLAGS = [
     "interfaceAll", "interfaceReplay", "interfaceScore",
     "interfaceScoreboard", "interfaceFrames", "interfaceMinimap",
@@ -293,8 +294,14 @@ HUD_FLAGS = [
     "floatingText", "outlineSelect", "outlineHover",
 ]
 
+def hud_hp_only_values():
+    """fix161: champion HP bars only, rest of HUD hidden."""
+    return {k: k == "healthBarChampions" for k in HUD_FLAGS}
+
+
 def hud_hide_values():
-    return {k: False for k in HUD_FLAGS}
+    # Kept name for callers/tests; semantics are HP-only now.
+    return hud_hp_only_values()
 
 def _hide_hud(progress=print):
     """Hide HUD, verify by read-back; return saved values or None.
@@ -323,7 +330,14 @@ def _hide_hud(progress=print):
                  and isinstance(state.get(k), bool)
                  and state[k] is not want[k]]
         if not wrong:
-            progress("  [HUD] HUD・体力バーを全部隠しました（読み戻し確認済み）")
+            progress(
+                "  [HUD] HP-bars-only readback "
+                f"healthBarChampions={state.get('healthBarChampions')} "
+                f"interfaceAll={state.get('interfaceAll')} "
+                f"interfaceTarget={state.get('interfaceTarget')} "
+                f"interfaceMinimap={state.get('interfaceMinimap')} "
+                f"healthBarMinions={state.get('healthBarMinions')} "
+                "verified")
             return saved
     # fix98: HUD hide is mandatory (Aimin).  Filming with the HUD
     # in frame is the defect being fixed, so fail visibly instead
