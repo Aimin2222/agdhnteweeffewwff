@@ -1547,19 +1547,33 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
     dur = max(0.1, end - start)
     t0 = start + offset_s
     t1 = end + offset_s
-    # Seek paused to segment start (retry once if landing off).
-    for _try in range(2):
+    # Seek paused to segment start.  fix184: montage_43
+    # shots 2-3 anchor-missing because 0.4s was not enough
+    # for the seek to land (seeking flag still set, anchors
+    # jumped).  Wait out seeking like trajectory sampling.
+    for _try in range(3):
         _http("POST", "/replay/playback",
               {"time": t0, "paused": True, "speed": 1.0},
               timeout=5.0)
-        time.sleep(0.4)
-        try:
-            pb = _http("GET", "/replay/playback", timeout=2.0)
-            cur = pb.get("time") if isinstance(pb, dict) else None
-        except Exception:
-            cur = None
+        _seek_deadline = time.monotonic() + 6.0
+        cur = None
+        while time.monotonic() < _seek_deadline:
+            try:
+                pb = _http("GET", "/replay/playback",
+                           timeout=2.0)
+            except Exception:
+                time.sleep(0.1)
+                continue
+            if isinstance(pb, dict):
+                cur = pb.get("time")
+                if not pb.get("seeking"):
+                    break
+            time.sleep(0.05)
         if isinstance(cur, (int, float)) and abs(cur - t0) < 0.75:
             break
+        progress(f"  [GAME_AUDIO] 1x seek retry "
+                 f"shot={shot.get('shot_id')} cur={cur} "
+                 f"target={t0:.3f}")
     wav = out.with_name(out.stem + "_game.wav")
     cap = _ga.ProcessLoopbackCapture(pid, wav, progress=progress)
     if not cap.start():
@@ -1609,10 +1623,23 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
     if ext0 or ext1:
         diag["anchor_extrapolated_start_s"] = ext0
         diag["anchor_extrapolated_end_s"] = ext1
+    if wall0 is None and anchors and cap.started_wall:
+        # fix184 fallback: first anchor at/after t0 within
+        # 1s of game time, back off by the game-time delta
+        # (1x pass, so wall delta == game delta).
+        for _w, _g in anchors:
+            if _g >= t0 and _g - t0 <= 1.0:
+                wall0 = _w - (_g - t0)
+                diag["anchor_fallback"] = round(_g - t0, 3)
+                break
     if wall0 is None or not cap.started_wall:
-        diag.update(mode="bgm_only", anchor_missing=True)
+        diag.update(mode="bgm_only", anchor_missing=True,
+                    anchors_first=anchors[0][1] if anchors else None,
+                    anchors_last=anchors[-1][1] if anchors else None)
         progress("  [GAME_AUDIO] 1x anchor missing "
-                 f"shot={shot.get('shot_id')} mode=bgm_only")
+                 f"shot={shot.get('shot_id')} mode=bgm_only "
+                 f"anchors={diag['anchors_first']}.."
+                 f"{diag['anchors_last']} target={t0:.3f}")
         return None, 0.0, diag
     trim_start = max(0.0, wall0 - cap.started_wall)
     if wall1 is not None:
