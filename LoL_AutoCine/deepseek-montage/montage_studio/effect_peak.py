@@ -1,0 +1,661 @@
+"""fix164: effect-peak emphasis (skill/skin VFX).
+
+Premise (Aimin, 2026-12-22): the program only MEASURES and
+EXECUTES; every presentation judgment is the local AI's.
+This module measures where a shot's picture suddenly flashes
+(skill/skin effect peak candidates), hands the candidates plus
+before/peak/after frames to the vision AI, and executes the
+AI's chosen emphasis as a short time-window colour/light lift
+in the existing shot render.  The program never chooses a
+peak, an emphasis, a strength, or a timing; it only applies
+safety caps.  ``peak_id=None`` (no emphasis) is a valid AI
+judgment.  If the AI judgment itself fails, the shot gets no
+emphasis and the failure is recorded explicitly in
+direction.json -- never a silent rule fallback.  The main
+AI-required rule (director/critic cannot run = no clip) is
+unchanged and lives elsewhere.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+EMPHASIS_TYPES = ("color_bloom", "color_only", "light_only",
+                  "none")
+# Safety caps only (execution layer).  The AI chooses inside
+# these; values outside are named-field correction targets,
+# never silently clamped into a different judgment.
+STRENGTH_RANGE = (0.0, 1.0)
+WINDOW_BEFORE_RANGE = (0.05, 0.40)
+WINDOW_AFTER_RANGE = (0.10, 0.60)
+
+_HUE_NAMES = (
+    (15, "赤"), (45, "橙"), (75, "黄"), (150, "緑"),
+    (195, "シアン"), (255, "青"), (300, "紫"),
+    (345, "ピンク"), (361, "赤"))
+
+
+def _f(value, default=None):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def hue_name(rgb):
+    """Japanese colour name for an (r, g, b) 0..1 triple."""
+    if not rgb or len(rgb) != 3:
+        return "不明"
+    r, g, b = [max(0.0, min(1.0, _f(c, 0.0))) for c in rgb]
+    mx, mn = max(r, g, b), min(r, g, b)
+    if mx - mn < 0.08:
+        return "白" if mx > 0.75 else "灰"
+    if mx == r:
+        h = (60.0 * ((g - b) / (mx - mn))) % 360.0
+    elif mx == g:
+        h = 60.0 * ((b - r) / (mx - mn)) + 120.0
+    else:
+        h = 60.0 * ((r - g) / (mx - mn)) + 240.0
+    for limit, name in _HUE_NAMES:
+        if h < limit:
+            return name
+    return "赤"
+
+
+def _frame_metrics(frames):
+    """Per-frame metrics for an (n, h, w, 3) float32 array.
+
+    Returns dict of 1-D arrays plus per-frame mean RGB of the
+    high-saturation pixels (the effect colour) and their
+    centroid.  Measurement only.
+    """
+    import numpy as np
+
+    rgb = frames
+    mx = rgb.max(axis=3)
+    mn = rgb.min(axis=3)
+    sat = np.where(mx > 1e-6, (mx - mn) / np.maximum(mx, 1e-6),
+                   0.0)
+    luma = (0.2126 * rgb[:, :, :, 0] + 0.7152 * rgb[:, :, :, 1]
+            + 0.0722 * rgb[:, :, :, 2])
+    hi = (sat > 0.45) & (mx > 0.35)
+    n, h, w = hi.shape
+    hi_area = hi.reshape(n, -1).mean(axis=1)
+    bright_area = (luma > 0.75).reshape(n, -1).mean(axis=1)
+    # Centre vs edge: a camera move changes the whole frame
+    # (edges included); a skill flash is local.  Discount the
+    # edge component so pans/zooms do not read as peaks.
+    cy0, cy1 = h // 4, h - h // 4
+    cx0, cx1 = w // 4, w - w // 4
+    centre = hi[:, cy0:cy1, cx0:cx1].reshape(n, -1).mean(axis=1)
+    edge_mask = np.ones((h, w), dtype=bool)
+    edge_mask[cy0:cy1, cx0:cx1] = False
+    edge = hi[:, edge_mask].mean(axis=1)
+    diff = np.zeros(n, dtype=np.float64)
+    if n > 1:
+        diff[1:] = np.abs(
+            luma[1:] - luma[:-1]).reshape(n - 1, -1).mean(axis=1)
+    mean_sat = sat.reshape(n, -1).mean(axis=1)
+    mean_luma = luma.reshape(n, -1).mean(axis=1)
+    # Effect colour + centroid per frame (high-sat pixels).
+    hi_rgb = np.zeros((n, 3), dtype=np.float64)
+    centroid = np.full((n, 2), 0.5, dtype=np.float64)
+    ys, xs = np.mgrid[0:h, 0:w]
+    for i in range(n):
+        m = hi[i]
+        cnt = int(m.sum())
+        if cnt < 8:
+            continue
+        hi_rgb[i] = rgb[i][m].mean(axis=0)
+        centroid[i, 0] = float(xs[m].mean()) / max(1, w - 1)
+        centroid[i, 1] = float(ys[m].mean()) / max(1, h - 1)
+    score = (2.2 * hi_area + 1.1 * bright_area
+             + 0.9 * centre - 0.7 * edge + 1.5 * diff)
+    return {
+        "score": score, "hi_area": hi_area,
+        "bright_area": bright_area, "centre": centre,
+        "edge": edge, "diff": diff, "mean_sat": mean_sat,
+        "mean_luma": mean_luma, "hi_rgb": hi_rgb,
+        "centroid": centroid,
+    }
+
+
+def _decode_frames(video, start, duration, ffmpeg, fps=60,
+                   width=480, height=270):
+    """Decode a segment to an (n, h, w, 3) float32 array."""
+    import numpy as np
+
+    cmd = [str(ffmpeg), "-hide_banner", "-nostats",
+           "-ss", f"{max(0.0, start):.3f}",
+           "-t", f"{max(0.05, duration):.3f}",
+           "-i", str(video),
+           "-vf", f"scale={width}:{height},fps={fps}",
+           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
+    proc = subprocess.run(cmd, capture_output=True, timeout=180)
+    frame_bytes = width * height * 3
+    raw = proc.stdout or b""
+    n = len(raw) // frame_bytes
+    if n <= 0:
+        return None
+    arr = np.frombuffer(raw[:n * frame_bytes],
+                        dtype=np.uint8).reshape(
+                            n, height, width, 3)
+    return arr.astype(np.float32) / 255.0
+
+
+def _audio_peak_ratio(video, start, duration, ffmpeg,
+                      peak_t):
+    """Game-audio RMS near the peak vs the segment median.
+
+    Auxiliary material only; None when the source has no
+    audio or decoding fails.  Never breaks detection.
+    """
+    try:
+        import numpy as np
+
+        cmd = [str(ffmpeg), "-hide_banner", "-nostats",
+               "-ss", f"{max(0.0, start):.3f}",
+               "-t", f"{max(0.05, duration):.3f}",
+               "-i", str(video), "-vn", "-ac", "1",
+               "-ar", "8000", "-f", "s16le", "-"]
+        proc = subprocess.run(cmd, capture_output=True,
+                              timeout=60)
+        raw = proc.stdout or b""
+        if len(raw) < 1600:
+            return None
+        samples = np.frombuffer(
+            raw[:len(raw) // 2 * 2],
+            dtype=np.int16).astype(np.float64) / 32768.0
+        win = 400  # 50ms at 8kHz
+        n = len(samples) // win
+        if n < 4:
+            return None
+        rms = np.sqrt((samples[:n * win].reshape(n, win) ** 2)
+                      .mean(axis=1))
+        med = float(np.median(rms))
+        if med <= 1e-6:
+            return None
+        idx = int(round(peak_t / 0.05))
+        lo = max(0, idx - 6)
+        hi = min(n, idx + 7)
+        near = float(rms[lo:hi].max()) if hi > lo else med
+        return round(near / med, 3)
+    except Exception:
+        return None
+
+
+def detect_peak_candidates(video, start, duration, kill_rel,
+                           ffmpeg="ffmpeg", max_candidates=3,
+                           fps=60):
+    """Measure effect-peak candidates in one shot segment.
+
+    ``start``/``duration`` address the source file;
+    ``kill_rel`` is the kill time relative to the segment.
+    Candidate times are segment-relative.  Returns a list of
+    candidate dicts (possibly empty).  Measurement only: the
+    AI decides whether any of these is worth emphasising.
+    """
+    try:
+        import numpy as np
+    except Exception:
+        return []
+    frames = _decode_frames(video, start, duration, ffmpeg,
+                            fps=fps)
+    if frames is None or len(frames) < 8:
+        return []
+    m = _frame_metrics(frames)
+    score = m["score"]
+    n = len(score)
+    half = max(2, int(round(0.25 * fps)))
+    jump = np.zeros(n, dtype=np.float64)
+    for i in range(n):
+        lo = max(0, i - half)
+        hi = min(n, i + half + 1)
+        neigh = np.concatenate([
+            score[lo:max(lo, i - 2)], score[i + 3:hi]])
+        base = float(np.median(neigh)) if len(neigh) else 0.0
+        jump[i] = score[i] - base
+    # Local maxima above a floor, merged within 0.3s.
+    floor = 0.010
+    peaks = []
+    for i in range(n):
+        if jump[i] < floor:
+            continue
+        lo = max(0, i - 2)
+        hi = min(n, i + 3)
+        if jump[i] < jump[lo:hi].max():
+            continue
+        peaks.append(i)
+    peaks.sort(key=lambda i: -jump[i])
+    chosen = []
+    merge = max(1, int(round(0.30 * fps)))
+    for i in peaks:
+        if any(abs(i - j) <= merge for j in chosen):
+            continue
+        chosen.append(i)
+        if len(chosen) >= max_candidates:
+            break
+    chosen.sort()
+    out = []
+    for rank, i in enumerate(chosen):
+        t = i / float(fps)
+        # Duration: contiguous width above half the jump.
+        lo = i
+        while lo > 0 and jump[lo - 1] > jump[i] * 0.5:
+            lo -= 1
+        hi = i
+        while hi < n - 1 and jump[hi + 1] > jump[i] * 0.5:
+            hi += 1
+        rgb = [round(float(c), 3) for c in m["hi_rgb"][i]]
+        cx, cy = (float(m["centroid"][i][0]),
+                  float(m["centroid"][i][1]))
+        x_label = "左" if cx < 0.38 else (
+            "右" if cx > 0.62 else "中央")
+        y_label = "上" if cy < 0.38 else (
+            "下" if cy > 0.62 else "中")
+        out.append({
+            "peak_id": rank + 1,
+            "time": round(t, 3),
+            "duration": round(max(1, hi - lo + 1) / fps, 3),
+            "strength": round(
+                max(0.0, min(1.0, jump[i] / 0.08)), 3),
+            "jump": round(float(jump[i]), 4),
+            "color_name": hue_name(rgb),
+            "color_rgb": rgb,
+            "glow_area": round(float(m["hi_area"][i]), 4),
+            "position": f"{x_label}・{y_label}",
+            "position_xy": [round(cx, 3), round(cy, 3)],
+            "kill_offset": round(t - float(kill_rel or 0.0), 3),
+            "mean_saturation": round(
+                float(m["mean_sat"][i]), 3),
+            "mean_luminance": round(
+                float(m["mean_luma"][i]), 3),
+            "audio_rms_ratio": _audio_peak_ratio(
+                video, start, duration, ffmpeg, t),
+        })
+    return out
+
+
+def validate_ai_choice(obj, candidates):
+    """Validate the AI's effect-peak JSON.
+
+    Returns (choice, problems).  ``choice`` is None when any
+    problem exists; problems name the offending fields so the
+    caller can re-ask with a named correction (existing gate
+    style).  Nothing is silently clamped into a different
+    judgment; safety caps are validation bounds.
+    """
+    problems = []
+    if not isinstance(obj, dict):
+        return None, ["effect_peak: JSON objectではない"]
+    ids = [c.get("peak_id") for c in candidates or []]
+    peak_id = obj.get("peak_id")
+    if peak_id is not None:
+        if isinstance(peak_id, bool) or not isinstance(
+                peak_id, int) or peak_id not in ids:
+            problems.append(
+                f"peak_id: 候補{ids}のどれか、またはnull"
+                f"（現在 {peak_id!r}）")
+    emphasis = obj.get("emphasis")
+    if emphasis not in EMPHASIS_TYPES:
+        problems.append(
+            f"emphasis: {EMPHASIS_TYPES}のどれか"
+            f"（現在 {emphasis!r}）")
+    if peak_id is None and emphasis not in (None, "none"):
+        problems.append(
+            "emphasis: peak_id=nullならnone")
+    strength = _f(obj.get("strength"))
+    if peak_id is not None and (
+            strength is None
+            or not (STRENGTH_RANGE[0] <= strength
+                    <= STRENGTH_RANGE[1])):
+        problems.append(
+            f"strength: {STRENGTH_RANGE[0]}-{STRENGTH_RANGE[1]}"
+            f"（現在 {obj.get('strength')!r}）")
+    wb = _f(obj.get("window_before"))
+    if peak_id is not None and (
+            wb is None or not (WINDOW_BEFORE_RANGE[0] <= wb
+                               <= WINDOW_BEFORE_RANGE[1])):
+        problems.append(
+            f"window_before: {WINDOW_BEFORE_RANGE[0]}-"
+            f"{WINDOW_BEFORE_RANGE[1]}秒"
+            f"（現在 {obj.get('window_before')!r}）")
+    wa = _f(obj.get("window_after"))
+    if peak_id is not None and (
+            wa is None or not (WINDOW_AFTER_RANGE[0] <= wa
+                               <= WINDOW_AFTER_RANGE[1])):
+        problems.append(
+            f"window_after: {WINDOW_AFTER_RANGE[0]}-"
+            f"{WINDOW_AFTER_RANGE[1]}秒"
+            f"（現在 {obj.get('window_after')!r}）")
+    dim = obj.get("dim_before")
+    if peak_id is not None and not isinstance(dim, bool):
+        problems.append(
+            f"dim_before: true/false（現在 {dim!r}）")
+    reason = obj.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        problems.append("reason: 日本語の理由が必須")
+    if problems:
+        return None, problems
+    choice = {
+        "peak_id": peak_id,
+        "emphasis": emphasis or "none",
+        "strength": round(strength, 3)
+        if strength is not None else 0.0,
+        "window_before": round(wb, 3) if wb is not None else 0.15,
+        "window_after": round(wa, 3) if wa is not None else 0.35,
+        "dim_before": bool(dim),
+        "reason": reason.strip(),
+    }
+    return choice, []
+
+
+
+AI_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "peak_id": {"type": ["integer", "null"]},
+        "emphasis": {"type": "string",
+                     "enum": list(EMPHASIS_TYPES)},
+        "strength": {"type": "number"},
+        "window_before": {"type": "number"},
+        "window_after": {"type": "number"},
+        "dim_before": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["peak_id", "emphasis", "strength",
+                 "window_before", "window_after",
+                 "dim_before", "reason"],
+}
+
+
+def build_prompt(shot_info, candidates):
+    """Material + question for the vision AI.  Candidates are
+    measurements; the judgment is entirely the AI's."""
+    lines = [
+        "あなたはLoLモンタージュの演出判断AIです。",
+        "添付画像は各候補について「ピーク直前・ピーク・"
+        "ピーク直後」の順です。",
+        "プログラムが映像から測ったスキル/スキン"
+        "エフェクトの発光候補を提示します。どれを強調するか、"
+        "強調しないか、強さ、窓の長さ、直前を淡く抑えるかは"
+        "全てあなたの判断です。",
+        "敵や味方のエフェクト、カメラ移動、画面遷移など"
+        "主人公の見せ場でない候補は選ばないでください。"
+        "全候補が不適なら peak_id=null, emphasis=none "
+        "が正当な判断です。",
+        "山場shotは強く、通常shotは軽くか無し、という配分も"
+        "あなたの判断です。プログラムは強制しません。",
+        "",
+        f"# shot材料: {json.dumps(shot_info, ensure_ascii=False)}",
+        "# 候補（測定値）:",
+    ]
+    for c in candidates:
+        lines.append(
+            f"- peak_id={c['peak_id']}: 時刻{c['time']}s "
+            f"キル{c['kill_offset']:+.2f}s "
+            f"色={c['color_name']} 強さ測定{c['strength']} "
+            f"発光面積{c['glow_area']} 位置{c['position']} "
+            f"持続{c['duration']}s "
+            f"音RMS比{c['audio_rms_ratio']}")
+    lines += [
+        "",
+        "JSONだけを返してください:",
+        '{"peak_id": 候補番号またはnull, '
+        '"emphasis": "color_bloom|color_only|light_only|none", '
+        '"strength": 0.0-1.0, "window_before": 0.05-0.40, '
+        '"window_after": 0.10-0.60, "dim_before": true/false, '
+        '"reason": "日本語の理由"}', 
+    ]
+    return "\n".join(lines)
+
+
+def judge_shot(shot, source_video, seg_start, seg_dur,
+               kill_rel, cfg, progress=print, beat_info=None,
+               keep_alive=0):
+    """Detect candidates and ask the vision AI for one shot.
+
+    Returns the record stored on shot["effect_peak"].  Never
+    raises for AI/detection failure: the record carries
+    status="ai_failed"/"no_candidates" explicitly and the
+    shot simply gets no emphasis (logged, not silent).
+    """
+    cfg = cfg or {}
+    ffmpeg = cfg.get("ffmpeg") or "ffmpeg"
+    sid = shot.get("shot_id") or "shot"
+    t0 = time.monotonic()
+    try:
+        candidates = detect_peak_candidates(
+            source_video, seg_start, seg_dur, kill_rel,
+            ffmpeg=ffmpeg)
+    except Exception as exc:
+        candidates = []
+        progress(f"  [EFFECT_PEAK] {sid} detection failed: "
+                 f"{exc}")
+    record = {
+        "candidates": candidates,
+        "ai": None,
+        "status": "no_candidates",
+        "detect_s": round(time.monotonic() - t0, 2),
+    }
+    if not candidates:
+        progress(f"  [EFFECT_PEAK] {sid} candidates=0 "
+                 f"status=no_candidates")
+        return record
+    events = [e for e in (shot.get("events") or [])
+              if isinstance(e, dict)]
+    shot_info = {
+        "shot_id": sid,
+        "tier": shot.get("ai_tier"),
+        "is_finale": bool(shot.get("is_finale")),
+        "skillshot": bool(shot.get("skillshot")),
+        "killer": next((e.get("killer") for e in events
+                        if e.get("killer")), None),
+        "victim": next((e.get("victim") for e in events
+                        if e.get("victim")), None),
+        "kill_rel_s": round(float(kill_rel or 0.0), 3),
+        "shot_duration_s": round(float(seg_dur or 0.0), 3),
+        "beat": beat_info,
+        "skin": shot.get("skin_name") or shot.get("skin_id")
+        or "不明（測定した発光色を材料に）",
+    }
+    try:
+        from . import video_critic as vc
+    except Exception:
+        import video_critic as vc  # type: ignore
+    model = cfg.get("vlm_model") or vc.VLM_MODEL
+    url = cfg.get("ollama_url") or vc.VLM_URL
+    timeout = int(cfg.get("effect_peak_timeout", 120))
+    prompt = build_prompt(shot_info, candidates)
+    problems = None
+    with tempfile.TemporaryDirectory(
+            prefix="effect-peak-") as tmp:
+        frames = []
+        for c in candidates:
+            for label, dt in (("before", -0.18),
+                              ("peak", 0.0),
+                              ("after", 0.22)):
+                t = seg_start + max(
+                    0.0, min(seg_dur - 0.05, c["time"] + dt))
+                fp = Path(tmp) / (
+                    f"{sid}_p{c['peak_id']}_{label}.jpg")
+                r = vc._extract_frame(source_video, t, fp,
+                                      ffmpeg)
+                if r:
+                    frames.append(r)
+        if not frames:
+            record["status"] = "ai_failed"
+            record["error"] = "frame extraction failed"
+            progress(f"  [EFFECT_PEAK] {sid} status=ai_failed "
+                     f"error=frame extraction failed")
+            return record
+        for attempt in range(3):
+            ask = prompt
+            if problems:
+                ask = (prompt + "\n\n# 前回回答の問題"
+                       "（名前付き訂正）:\n- "
+                       + "\n- ".join(problems)
+                       + "\n問題のフィールドだけ直して"
+                         "JSON全体を返してください。")
+            try:
+                obj = vc._ask_vlm(
+                    ask, frames, model, url, timeout,
+                    progress=progress, keep_alive=keep_alive,
+                    schema=AI_SCHEMA, num_ctx=8192,
+                    num_predict=400, temperature=0.2)
+            except Exception as exc:
+                record["status"] = "ai_failed"
+                record["error"] = f"{type(exc).__name__}: {exc}"
+                progress(f"  [EFFECT_PEAK] {sid} "
+                         f"status=ai_failed error={exc}")
+                return record
+            choice, problems = validate_ai_choice(
+                obj, candidates)
+            if choice is not None:
+                record["ai"] = choice
+                record["status"] = (
+                    "ai_none" if choice["peak_id"] is None
+                    else "ai_selected")
+                record["attempts"] = attempt + 1
+                break
+            progress(f"  [EFFECT_PEAK] {sid} attempt"
+                     f"{attempt} problems={problems}")
+        else:
+            record["status"] = "ai_failed"
+            record["error"] = (
+                "invalid AI JSON after retries: "
+                + "; ".join(problems or []))
+    record["judge_s"] = round(time.monotonic() - t0, 2)
+    ai = record.get("ai") or {}
+    progress(
+        f"  [EFFECT_PEAK] {sid} candidates={len(candidates)} "
+        f"status={record['status']} peak_id={ai.get('peak_id')} "
+        f"emphasis={ai.get('emphasis')} "
+        f"strength={ai.get('strength')} "
+        f"dim_before={ai.get('dim_before')} "
+        f"reason={ai.get('reason')}")
+    return record
+
+
+def _gauss(t_var, centre, width):
+    return (f"exp(-pow(({t_var}-{centre:.3f})/{width:.3f},2))")
+
+
+def emphasis_filters(shot):
+    """ffmpeg filter fragments executing the AI's choice.
+
+    Times are shot-relative source time (the coordinate the
+    shot render filters already use for kill_rel).  Smooth
+    gaussian envelopes only: no on/off steps, no
+    tmix-with-enable, no chroma shift.  Returns [] when the
+    AI judged none / failed / no candidates.
+    """
+    rec = (shot or {}).get("effect_peak") or {}
+    ai = rec.get("ai") or {}
+    if rec.get("status") != "ai_selected" \
+            or ai.get("peak_id") is None \
+            or ai.get("emphasis") in (None, "none"):
+        return []
+    cand = next((c for c in rec.get("candidates") or []
+                 if c.get("peak_id") == ai.get("peak_id")),
+                None)
+    if not cand:
+        return []
+    peak = float(cand["time"]) + float(
+        rec.get("pad_before") or 0.0)
+    strength = max(0.0, min(1.0, _f(ai.get("strength"), 0.0)))
+    if strength <= 0.0:
+        return []
+    wb = _f(ai.get("window_before"), 0.15)
+    wa = _f(ai.get("window_after"), 0.35)
+    width = max(0.06, (wb + wa) / 4.0)
+    env = _gauss("t", peak, width)
+    filters = []
+    if ai.get("dim_before"):
+        # Janetto contrast: slightly pale just before the
+        # peak so the flash reads as a jump, not a level.
+        dim_env = _gauss("t", peak - wb - 0.10, 0.16)
+        filters.append(
+            f"eq=saturation='1-{0.20 * strength:.3f}*{dim_env}'"
+            f":brightness='{-0.025 * strength:.3f}*{dim_env}'"
+            ":eval=frame")
+    emphasis = ai.get("emphasis")
+    sat_lift = 0.0
+    bright_lift = 0.0
+    if emphasis in ("color_bloom", "color_only"):
+        sat_lift = 0.38 * strength
+    if emphasis in ("color_bloom", "light_only"):
+        bright_lift = 0.07 * strength
+    parts = []
+    if sat_lift:
+        parts.append(f"saturation='1+{sat_lift:.3f}*{env}'")
+    if bright_lift:
+        parts.append(f"brightness='{bright_lift:.3f}*{env}'")
+    if emphasis in ("color_bloom", "color_only"):
+        # Push gamma toward the measured effect hue: lower
+        # gamma brightens that channel inside the envelope.
+        rgb = cand.get("color_rgb") or [0.5, 0.5, 0.5]
+        mx = max(rgb) or 1.0
+        for name, comp in zip(("gamma_r", "gamma_g",
+                               "gamma_b"), rgb):
+            push = 0.16 * strength * (comp / mx - 0.35)
+            if abs(push) < 0.01:
+                continue
+            parts.append(
+                f"{name}='1-{push:.3f}*{env}'")
+    if parts:
+        filters.append("eq=" + ":".join(parts) + ":eval=frame")
+    return filters
+
+
+def map_source_to_output(t, segments):
+    """Map source-relative time through speed segments."""
+    if not segments:
+        return float(t)
+    out = 0.0
+    for seg in segments:
+        start = _f(seg.get("start"), 0.0)
+        end = _f(seg.get("end"), start)
+        speed = max(0.05, _f(seg.get("speed"), 1.0))
+        if t <= end:
+            return out + max(0.0, t - start) / speed
+        out += max(0.0, end - start) / speed
+    return out
+
+
+def measure_window_delta(video, peak_out_t, ffmpeg="ffmpeg"):
+    """Post-render QA: saturation/luminance at the peak vs
+    just before it, on the rendered shot file.  Numbers so
+    ineffectiveness is visible; measurement only."""
+    try:
+        import numpy as np
+
+        vals = {}
+        for label, t in (("before", peak_out_t - 0.40),
+                         ("peak", peak_out_t)):
+            frames = _decode_frames(
+                video, max(0.0, t), 0.05, ffmpeg, fps=20)
+            if frames is None or len(frames) == 0:
+                return None
+            m = _frame_metrics(frames[:1])
+            vals[label] = {
+                "saturation": round(
+                    float(m["mean_sat"][0]), 4),
+                "luminance": round(
+                    float(m["mean_luma"][0]), 4),
+            }
+        vals["delta_saturation"] = round(
+            vals["peak"]["saturation"]
+            - vals["before"]["saturation"], 4)
+        vals["delta_luminance"] = round(
+            vals["peak"]["luminance"]
+            - vals["before"]["luminance"], 4)
+        return vals
+    except Exception:
+        return None

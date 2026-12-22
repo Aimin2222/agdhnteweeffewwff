@@ -396,7 +396,8 @@ def _sanitize_cfg(cfg):
     for key in ("ai_director", "ai_required", "replayonly_mode",
                 "bloom_enabled", "zoom_breath_enabled",
                 "critic_enabled", "use_janetto_refs",
-                "critic_abort_on_timeout"):
+                "critic_abort_on_timeout",
+                "effect_peak_enabled"):
         out[key] = _safe_bool(out.get(key), d[key])
     for key in ("vlm_model", "vlm_url"):
         _v = out.get(key)
@@ -554,6 +555,9 @@ DEFAULT_CONFIG = {
     "kill_flash_brightness": 0.18,  # fix104: 0.45は白飛び (montage_6)
     "skillshot_overlay_alpha": 0.22,
     "critic_enabled": True,
+    # fix164: effect-peak emphasis (AI-judged).  Env
+    # MONTAGE_EFFECT_PEAK=0 disables for A/B.
+    "effect_peak_enabled": True,
     "critic_abort_on_timeout": True,
     # fix96: 主人公キャラ指定 (10人から選択)。None=全員のキル。
     "target_player": None,
@@ -4607,6 +4611,122 @@ def _technique_extra_filters(shot, kill_rel, cfg=None,
     return out
 
 
+def _effect_peak_enabled(cfg):
+    if os.environ.get("MONTAGE_EFFECT_PEAK") == "0":
+        return False
+    return bool((cfg or {}).get("effect_peak_enabled", True))
+
+
+def _effect_peak_beat_info(shot, music, kill_rel):
+    """Beat material for the AI (measurement only)."""
+    beats = [b for b in ((music or {}).get("beats") or [])
+             if isinstance(b, (int, float))]
+    out_start = _safe_float((shot or {}).get("output_start"),
+                            0.0) or 0.0
+    kill_out = out_start + float(kill_rel or 0.0)
+    if not beats:
+        return {"kill_output_s": round(kill_out, 3),
+                "nearest_beat_delta_s": None}
+    nearest = min(beats, key=lambda b: abs(b - kill_out))
+    return {"kill_output_s": round(kill_out, 3),
+            "nearest_beat_delta_s": round(
+                nearest - kill_out, 3)}
+
+
+def _judge_effect_peak(shot, source_video, cfg, music,
+                       progress, source_duration=None,
+                       keep_alive=0):
+    """fix164: detect + AI-judge one shot's effect peak.
+
+    Runs after filming (before prerender) for 3D shots and
+    before the render rounds for the rest.  Stores the full
+    record on shot["effect_peak"] for direction.json.  Any
+    failure is recorded explicitly; the shot then renders
+    without emphasis (never a silent rule choice).
+    """
+    if not isinstance(shot, dict)             or shot.get("effect_peak") is not None:
+        return
+    if not _effect_peak_enabled(cfg):
+        shot["effect_peak"] = {
+            "candidates": [], "ai": None,
+            "status": "disabled"}
+        return
+    try:
+        from . import effect_peak as _ep
+    except Exception:
+        import effect_peak as _ep  # type: ignore
+    try:
+        if not source_duration:
+            _info = _probe_video_info(source_video) or {}
+            source_duration = _info.get("duration") or 60.0
+        ss, dur, kill_rel, pad_before, _total = \
+            _prepare_shot_timing(shot, source_duration, cfg)
+        _cfg = dict(cfg or {})
+        _cfg.setdefault("ffmpeg", FFMPEG)
+        _cfg.setdefault("vlm_model",
+                        _cfg.get("vlm_model"))
+        _cfg["ollama_url"] = _cfg.get("vlm_url")
+        record = _ep.judge_shot(
+            shot, source_video, ss, dur,
+            kill_rel - pad_before, _cfg, progress=progress,
+            beat_info=_effect_peak_beat_info(
+                shot, music, kill_rel),
+            keep_alive=keep_alive)
+        record["pad_before"] = round(pad_before, 3)
+        record["segment_start"] = round(ss, 3)
+        shot["effect_peak"] = record
+    except Exception as exc:
+        shot["effect_peak"] = {
+            "candidates": [], "ai": None,
+            "status": "ai_failed",
+            "error": f"{type(exc).__name__}: {exc}"}
+        progress(f"  [EFFECT_PEAK] {shot.get('shot_id')} "
+                 f"status=ai_failed error={exc}")
+
+
+def _effect_peak_filters(shot):
+    try:
+        from . import effect_peak as _ep
+    except Exception:
+        try:
+            import effect_peak as _ep  # type: ignore
+        except Exception:
+            return []
+    try:
+        return _ep.emphasis_filters(shot)
+    except Exception:
+        return []
+
+
+def _effect_peak_qa(shots, rendered_by_idx, cfg, progress):
+    """fix164 post-render QA numbers per emphasised shot."""
+    try:
+        from . import effect_peak as _ep
+    except Exception:
+        return
+    for i, shot in enumerate(shots):
+        rec = (shot or {}).get("effect_peak") or {}
+        if rec.get("status") != "ai_selected" \
+                or i not in rendered_by_idx:
+            continue
+        ai = rec.get("ai") or {}
+        cand = next((c for c in rec.get("candidates") or []
+                     if c.get("peak_id") == ai.get("peak_id")),
+                    None)
+        if not cand:
+            continue
+        peak_src = float(cand["time"]) + float(
+            rec.get("pad_before") or 0.0)
+        segs = _ramp_segments(shot.get("speed_ramp") or {})
+        peak_out = _ep.map_source_to_output(peak_src, segs)
+        qa = _ep.measure_window_delta(
+            rendered_by_idx[i][0], peak_out, ffmpeg=FFMPEG)
+        rec["qa"] = qa
+        progress(f"  [EFFECT_PEAK_QA] {shot.get('shot_id')} "
+                 f"peak_out={peak_out:.3f}s qa={qa}")
+
+
+
 def _render_shot_base(shot, source_video, cfg, out_path,
                       fps, source_duration, has_audio,
                       ramp=None, target_dur=None):
@@ -4871,6 +4991,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)
+    # fix164: AI-judged effect-peak emphasis window (before
+    # the cinema bars, which are redrawn last in the final
+    # grade -- fix163).
+    filters.extend(_effect_peak_filters(shot))
     if bar > 0.0:  # fix156: bar=0 drawbox pair is a no-op
         filters.append(
             f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
@@ -7692,6 +7816,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             "evaluated": 0, "changed": 0, "rerender": False,
             "error": "disabled", "evaluations": {},
         }
+    # fix164: shots not judged after filming (recording /
+    # multiangle sources) are judged here, before any render
+    # round, on their raw source segment.
+    _t_ep = time.monotonic()
+    for _sh in shots:
+        if _sh.get("effect_peak") is None:
+            _src, _src_dur, _src_audio = _shot_source(_sh)
+            _judge_effect_peak(
+                _sh, _src, cfg, music, progress,
+                source_duration=_src_dur, keep_alive=-1)
+    _render_timings["effect_peak"] = round(
+        time.monotonic() - _t_ep, 2)
     try:
         _tmp_ctx = tempfile.TemporaryDirectory(
             prefix="montage-", ignore_cleanup_errors=True)
@@ -7870,6 +8006,9 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             rendered = [
                 rendered_by_idx[i] for i in range(len(shots))
                 if i in rendered_by_idx]
+            if round_idx == 0:
+                _effect_peak_qa(shots, rendered_by_idx, cfg,
+                                progress)
             if not rendered:
                 raise RuntimeError("全ショットが失敗しました。")
             for _ci in rendered_by_idx:
@@ -8980,6 +9119,14 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         shot["source_offset"] = float(shot.get("start") or 0.0)
         shot["filmed_3d"] = True
         filmed += 1
+        # fix164: effect-peak detection + AI judgment on the
+        # raw filmed clip, before prerender starts, so the
+        # prerender hash already carries the AI's choice.
+        # Vision model stays resident across shots; the
+        # critic stage unloads it later as before.
+        _judge_effect_peak(
+            shot, clip, cfg, vplan.get("music") or {},
+            progress, keep_alive=-1)
         if _pipe_ex is not None:
             try:
                 _pcfg = _sanitize_cfg(cfg or {})
@@ -9042,6 +9189,8 @@ _DIRECTION_SHOT_FIELDS = (
     "shot_id", "anchor_time", "start", "end", "output_start",
     "output_end", "is_finale", "skillshot", "multi_kill",
     "source_kind", "filmed_3d",
+    # fix164 effect-peak candidates + AI choice + QA
+    "effect_peak",
     # fix130 composition execution record
     "shot_group_id", "group_kill_positions",
     "group_emphasis_positions", "group_kill_times",
@@ -10053,6 +10202,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     _wash = _skillshot_wash_filter(_ss_fx)
     if _wash:
         filters.append(_wash)
+    filters.extend(_effect_peak_filters(shot))
     filters.append(
         f"drawbox=x=0:y=0:w=iw:h=ih*{bar}:"
         "color=black:t=fill")
