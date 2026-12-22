@@ -5690,8 +5690,144 @@ def _audio_mean_db(path):
     except Exception:
         return None
 
+def _game_segment_path(shot):
+    """Per-shot LoL PID capture segment wav for fix146 track."""
+    ga = shot.get("game_audio") if isinstance(shot, dict) \
+        else None
+    if not isinstance(ga, dict):
+        return None
+    if ga.get("mode") not in ("process_loopback", "dor_sync"):
+        return None
+    for key in ("segment_source", "source"):
+        src = ga.get(key)
+        if src and Path(str(src)).is_file():
+            if key == "source":
+                seg = Path(str(src)).with_name(
+                    Path(str(src)).stem + "_seg.wav")
+                if seg.is_file():
+                    return str(seg)
+            return str(src)
+    return None
+
+
+def _build_game_audio_track(shots, rendered, transitions,
+                            out_wav, progress=print):
+    """fix146: assemble per-shot LoL game audio into one track
+    aligned to the render timeline.
+
+    montage_32: PID capture worked per shot but shot render
+    stripped audio (-an) and the mix checked the video-only
+    intermediate, so the final was BGM only; level was also
+    -60..-45 dBFS (Aimin: probably just quiet).  Each segment
+    gets the shot's speed-ramp atempo segments, trim/pad to
+    the rendered shot duration, a short fade at xfade
+    boundaries, placement at the shot's timeline offset
+    (rendered durations minus xfade overlaps), then one
+    loudnorm to -16 LUFS.  Returns (path, diag) or (None, diag)
+    when no usable segment exists (explicit bgm_only)."""
+    entries = []
+    offset = 0.0
+    for i, shot in enumerate(shots or []):
+        if i >= len(rendered or []):
+            break
+        dur = max(0.1, _safe_float(rendered[i][1], 0.1))
+        seg = _game_segment_path(shot)
+        if seg:
+            entries.append((i, shot, seg, dur, offset))
+        overlap = 0.0
+        if i < len(transitions or []):
+            _t = transitions[i]
+            _sec = _t[1] if isinstance(_t, (list, tuple)) \
+                and len(_t) > 1 else None
+            overlap = _clamp(_sec, 0.0, XFADE_DURATION,
+                             XFADE_DURATION)
+            if isinstance(_t, (list, tuple)) and _t \
+                    and _t[0] == "cut":
+                overlap = 0.0
+        offset += max(0.1, dur - overlap)
+    total = offset + (max(0.1, _safe_float(
+        rendered[-1][1], 0.1)) if rendered else 0.0)
+    # offset already advanced past last shot minus no overlap;
+    # recompute total as last start + last duration.
+    if entries:
+        total = max(e[4] + e[3] for e in entries)
+    diag = {"shots_with_audio": len(entries),
+            "shots_total": len(shots or [])}
+    if not entries:
+        progress("  [GAME_AUDIO] present=false "
+                 "mode=bgm_only WARNING: no per-shot game "
+                 "segment wav (LoL PID capture absent/silent)")
+        return None, diag
+    inputs, parts, labels = [], [], []
+    for j, (i, shot, seg, dur, start) in enumerate(entries):
+        inputs += ["-i", seg]
+        ramp = shot.get("speed_ramp") or {}
+        segs = _ramp_segments(ramp, 0.0, None) \
+            if isinstance(ramp, dict) else []
+        src_dur = _audio_duration(seg)
+        if not segs:
+            segs = [{"start": 0.0,
+                     "end": src_dur or dur, "speed": 1.0}]
+        sub = []
+        for k, sg in enumerate(segs):
+            parts.append(
+                f"[{j}:a]atrim=start={sg['start']:.3f}:"
+                f"end={sg['end']:.3f},asetpts=PTS-STARTPTS,"
+                f"aresample=48000,"
+                f"{_atempo_chain(sg['speed'])}[g{j}_{k}]")
+            sub.append(f"[g{j}_{k}]")
+        fade = min(0.08, dur / 4)
+        parts.append(
+            "".join(sub)
+            + f"concat=n={len(sub)}:v=0:a=1,"
+            f"apad,atrim=0:{dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={fade:.3f},"
+            f"afade=t=out:st={max(0.0, dur - fade):.3f}:"
+            f"d={fade:.3f},"
+            f"adelay={int(round(start * 1000))}|"
+            f"{int(round(start * 1000))}[gt{j}]")
+        labels.append(f"[gt{j}]")
+    parts.append(
+        "".join(labels)
+        + f"amix=inputs={len(labels)}:duration=longest:"
+        "normalize=0,"
+        f"apad,atrim=0:{total:.3f}[gout]")
+    fc = ";".join(parts)
+    _raw = Path(str(out_wav)).with_name(
+        Path(str(out_wav)).stem + "_raw.wav")
+    with _fc_args(fc) as fc_args:
+        _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+              *inputs, *fc_args, "-map", "[gout]",
+              "-c:a", "pcm_s16le", str(_raw)])
+    # fix146: single-pass loudnorm cannot lift -55 dBFS
+    # material (below its -70 LUFS gate; measured output
+    # stayed -inf LUFS).  Measure, pre-gain to about
+    # -20 dB mean, then loudnorm to -16 LUFS.
+    _raw_mean = _audio_mean_db(_raw)
+    _gain = 0.0
+    if _raw_mean is not None and _raw_mean < -20.0:
+        _gain = min(60.0, -20.0 - _raw_mean)
+    _run([FFMPEG, "-y", "-hide_banner", "-nostats",
+          "-i", str(_raw), "-af",
+          f"volume={_gain:.2f}dB,"
+          "loudnorm=I=-16:TP=-1.5:LRA=11",
+          "-c:a", "pcm_s16le", str(out_wav)])
+    diag["raw_mean_db"] = _raw_mean
+    diag["pre_gain_db"] = round(_gain, 2)
+    mean_db = _audio_mean_db(out_wav)
+    diag.update(track=str(out_wav), mean_db=mean_db,
+                lufs_target=-16, duration=round(total, 3))
+    progress(
+        f"  [GAME_AUDIO] track built shots="
+        f"{len(entries)}/{len(shots or [])} "
+        f"mean_db={mean_db} loudnorm=I=-16 "
+        f"duration={total:.2f}s")
+    return str(out_wav), diag
+
+
 def _mix_bgm_with_game_audio(video_with_game, audio_file,
-                              out_mp4, cfg, music, progress=print):
+                              out_mp4, cfg, music, progress=print,
+                              game_track=None):
     cfg = _sanitize_cfg(cfg)
     progress = _wrap_progress(progress)
     if not isinstance(music, dict):
@@ -5722,25 +5858,37 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     fo_st = max(0.5, m_dur - _fade_out)
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
-    game_has_audio = _has_audio(video_with_game)
-    # fix145: mode is resolved at filming time (LoL PID process
-    # loopback / dor_sync / explicit bgm_only) and carried in
-    # cfg; never check video_only intermediates as the source.
+    # fix146: game audio arrives as the assembled per-shot
+    # track (input 2); the joined video is video-only by
+    # design and must never be the presence check (montage_32
+    # present=false bug).  Recording/dor audio embedded in
+    # the video remains the fallback path.
+    _track_ok = bool(game_track) and _has_audio(game_track)
+    game_has_audio = _track_ok or _has_audio(video_with_game)
+    _game_input = "2:a:0" if _track_ok else "0:a:0"
     _ga = cfg.get("game_audio_diag") or {}
     _ga_mode = _ga.get("mode") or (
         "dor_sync" if game_has_audio else "bgm_only")
+    if not game_has_audio:
+        _ga_mode = "bgm_only"
     progress(
         f"  [GAME_AUDIO] present={str(game_has_audio).lower()} "
         f"mode={_ga_mode} pid={_ga.get('pid')} "
-        f"sync_offset_ms={_ga.get('sync_offset_ms')} "
-        f"source={_ga.get('source') or video_with_game}"
+        f"lufs={_ga.get('lufs_target')} "
+        f"mean_db={_ga.get('mean_db')} "
+        f"audio_sync_offset_ms="
+        f"{_ga.get('audio_sync_offset_ms')} "
+        f"wall_minus_game_ms={_ga.get('wall_minus_game_ms')} "
+        f"shots_with_audio={_ga.get('shots_with_audio')}/"
+        f"{_ga.get('shots_total')} "
+        f"source={game_track if _track_ok else video_with_game}"
         + ("" if game_has_audio else
            " WARNING: game audio absent, BGM only"))
     if game_has_audio:
         progress(
             "  [GAME-AUDIO] game track mean="
-            f"{_audio_mean_db(video_with_game)}dB "
-            f"loudnorm I=-18 -> AI game_volume={game_vol} "
+            f"{_audio_mean_db(game_track if _track_ok else video_with_game)}dB "
+            f"loudnorm I=-16 -> AI game_volume={game_vol} "
             f"bgm_volume={bgm_vol}")
     _anorm = ("aresample=48000,"
               "aformat=sample_fmts=fltp:channel_layouts=stereo")
@@ -5752,8 +5900,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"afade=t=in:st=0:d={_fade_in:.3f},"
             f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"{_skill_audio_volume_filter(cfg, bgm_vol)}[bgm];"
-            f"[0:a:0]{_anorm},"
-            # fix144: explicit 0:a:0 (never optional 0:a?);
+            f"[{_game_input}]{_anorm},"
+            # fix144: explicit a:0 (never optional a?);
             # loudnorm moved after the mix (once), game
             # track keeps AI game_volume as relative gain.
             f"volume={game_vol}[game];"
@@ -5789,7 +5937,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         with _fc_args(fc) as fc_args:
             _run([FFMPEG, "-y", "-hide_banner", "-nostats",
                   "-i", str(video_with_game),
-                  "-i", str(audio_file), *fc_args,
+                  "-i", str(audio_file),
+                  *(["-i", str(game_track)] if _track_ok
+                    else []), *fc_args,
                   "-map", "0:v:0", "-map", "[aout]",
                   "-c:v", "copy",
                   "-c:a", "aac", "-b:a", "192k",
@@ -7254,10 +7404,34 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 cfg = dict(cfg)
                 cfg["ai_skill_audio_events"] = \
                     _skill_audio_events(shots)
+                # fix146: assemble per-shot LoL game audio
+                # into one timeline track for the mix (shot
+                # renders are video-only; audio must not be
+                # checked on the joined intermediate).
+                _game_track = None
+                try:
+                    _game_track, _gt_diag = \
+                        _build_game_audio_track(
+                            shots, rendered, _transitions,
+                            tmp / f"game_track_r{round_idx}.wav",
+                            progress=progress)
+                    cfg = dict(cfg)
+                    _diag = dict(
+                        cfg.get("game_audio_diag") or {})
+                    _diag.update(_gt_diag)
+                    if _game_track:
+                        _diag["mode"] = _diag.get("mode") or \
+                            "process_loopback"
+                    cfg["game_audio_diag"] = _diag
+                except Exception as _gt_exc:
+                    progress(
+                        "  [GAME_AUDIO] track build failed: "
+                        f"{_gt_exc} mode=bgm_only WARNING")
                 # ロック時の代替保存先を最終パスとして受け取る
                 final_path = _mix_bgm_with_game_audio(
                     graded, audio_file, round_out, cfg, music,
-                    progress=progress)
+                    progress=progress,
+                    game_track=_game_track)
             else:
                 if not _is_same_path(graded, round_out):
                     shutil.copyfile(str(graded), round_out)

@@ -1364,7 +1364,8 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
     # matches replay time; anchors map wall clock to game time.
     _ga_cap = None
     _ga_diag = {"mode": "bgm_only", "pid": None,
-                "sync_offset_ms": None, "source": None}
+                "audio_sync_offset_ms": None,
+                "wall_minus_game_ms": None, "source": None}
     _anchors = []
     _anchor_stop = None
     try:
@@ -1547,12 +1548,22 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             if _wall0 is not None and _ga_cap.started_wall:
                 _trim_start = max(
                     0.0, _wall0 - _ga_cap.started_wall)
-                _ga_diag["sync_offset_ms"] = round(
+                # fix146: old sync_offset_ms was wall filming
+                # duration minus game segment duration (8-14s
+                # arithmetic, not sync error).  Name it
+                # honestly; audio_sync_offset_ms is the anchor
+                # drift over the segment.
+                _ga_diag["wall_minus_game_ms"] = round(
                     abs((_wall1 - _wall0) - (end - start)) * 1000
                     if _wall1 is not None else 0.0, 1)
+                _ga_diag["audio_sync_offset_ms"] = round(
+                    ((_wall1 - _wall0) - (end - start)) * 1000
+                    if _wall1 is not None else 0.0, 1)
+                _ga_diag["trim_start_s"] = round(_trim_start, 3)
             else:
                 _trim_start = 0.0
-                _ga_diag["sync_offset_ms"] = None
+                _ga_diag["audio_sync_offset_ms"] = None
+                _ga_diag["anchor_missing"] = True
                 progress(
                     "  [GAME_AUDIO] anchor missing, trimming "
                     "from capture start (sync unverified)")
@@ -1561,7 +1572,15 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                 _ga_diag["source"], _seg, _trim_start,
                 end - start)
             _ga_diag["segment_rms"] = round(_rms, 1)
-            if _ok and _rms < 1.0:
+            _ga_diag["segment_source"] = str(_seg)
+            import math as _math
+            _ga_diag["segment_rms_dbfs"] = round(
+                20 * _math.log10(max(_rms, 0.01) / 32768.0), 1)
+            # fix146: quiet is not silent (montage_32 RMS
+            # 32-175 int16, Aimin: probably just quiet); the
+            # mix loudnorm raises it.  Only near-digital-zero
+            # counts as silent/muted.
+            if _ok and _rms < 8.0:
                 progress(
                     "  [GAME_AUDIO] WARNING captured LoL audio "
                     f"is silent (rms={_rms:.1f}); game volume "
@@ -1572,9 +1591,13 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                 progress(
                     f"  [GAME_AUDIO] present=true "
                     f"mode=process_loopback pid={_ga_diag['pid']} "
-                    f"sync_offset_ms="
-                    f"{_ga_diag['sync_offset_ms']} "
-                    f"rms={_rms:.1f} shot={shot.get('shot_id')}")
+                    f"audio_sync_offset_ms="
+                    f"{_ga_diag['audio_sync_offset_ms']} "
+                    f"wall_minus_game_ms="
+                    f"{_ga_diag['wall_minus_game_ms']} "
+                    f"rms={_rms:.1f} "
+                    f"rms_dbfs={_ga_diag['segment_rms_dbfs']} "
+                    f"shot={shot.get('shot_id')}")
             else:
                 _ga_diag["mode"] = "bgm_only"
                 progress(

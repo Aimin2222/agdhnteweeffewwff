@@ -1964,8 +1964,16 @@ def evaluate_shots_only(shot_plan, video_path, cfg, tmp_dir,
     """Evaluation-only critic pass (no boost/reselect), used
     after the rerender to decide reverts.  VLM unloaded after."""
     cfg = cfg if isinstance(cfg, dict) else {}
+    # fix146 speed: only reselected shots need the after
+    # evaluation (montage_32 evaluated all 10 shots, 106s,
+    # for 1 reselected shot).  Round1 evaluations of the
+    # other shots are reused as-is; no extra VLM work.
     shots = [s for s in (shot_plan.get("shots") or [])
-             if isinstance(s, dict)]
+             if isinstance(s, dict)
+             and s.get("critic_reselected")]
+    progress(
+        f"  [CRITIC-REVERT] evaluating reselected only: "
+        f"{[s.get('shot_id') for s in shots]}")
     evaluations = {}
     with MODEL_LOCK:
         try:

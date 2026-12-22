@@ -188,7 +188,9 @@ class ProcessLoopbackCapture:
             "rms": round(rms, 1),
             "dropped_chunks": self._dropped,
             "error": self.error,
-            "silent": bool(self._bytes and rms < 1.0),
+            # fix146: quiet (-60..-45 dBFS, montage_32) is
+            # not silent; loudnorm in the mix raises it.
+            "silent": bool(self._bytes and rms < 8.0),
         }
 
     # -- writer thread: bounded queue -> WAV, silence-filled --

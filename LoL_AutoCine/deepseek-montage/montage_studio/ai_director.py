@@ -325,7 +325,14 @@ FIX127_TECHNIQUES = (
 # (shot catalog / featured / critic reselect).  The id
 # stays valid for old direction.json playback.
 PRESENTATION_EXCLUDED_TECHNIQUES = frozenset({
-    "fx_mosaic_character"})
+    "fx_mosaic_character",
+    # fix146: fx_skill_impact_ring renders as a drawbox
+    # rectangle (montage_32 cyan square frame, Aimin), not a
+    # ring.  Excluded from every catalog presentation until
+    # fix147 implements a true circular ring and it is
+    # visually verified; execution code path stays for old
+    # direction.json playback.
+    "fx_skill_impact_ring"})
 TECHNIQUE_SYSTEMS = {}
 for _sys, _ids in {
     "camera": ("orbit", "push_in_cam", "pull_back_cam",
@@ -1981,7 +1988,10 @@ def technique_usage_table(prev_choices, banned=None):
     lines = [
         "# 使用回数表（確定済みショットの実測。attempt0から"
         "必ず見て選ぶこと）",
-        f"- technique使用回数: {fmt(used)}",
+        # fix146 budget: full count table crowded the prompt;
+        # featured lines carry per-id counts, here only >=2.
+        f"- technique使用回数(2回以上): "
+        f"{fmt([(k, v) for k, v in used if v >= 2])}",
         "- 3回以上で使用禁止: "
         + (", ".join(banned) if banned else "なし"),
         "- 未使用優先id（この中から場面に合うものを優先検討）: "
@@ -2034,7 +2044,7 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "(shake_bass_pulse,fx_shockwave,spd_slow_kill,"
         "fx_radial_blur) skillshot=character_follow+"
         "skill_emphasis(fx_skill_aura,fx_skill_outline,"
-        "fx_speed_lines,fx_skill_impact_ring,"
+        "fx_speed_lines,fx_ground_ripple,"
         "fx_target_lock_reticle) "
         "finale=camera+color+transition(high_crane,"
         "fx_particle_burst,fx_anamorphic_streak,fade_black) "
@@ -2202,8 +2212,9 @@ def featured_catalog_text(prev_choices=None, banned=None,
         "2-6個、kill_effect変換id最大2、衝突ペア禁止、"
         "cam_hold_still=何もしないも正当）",
         "[featured] " + "; ".join(
-            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:6]}"
-            f"|使用{counts.get(t, 0)}回)" for t in featured),
+            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:4]}"
+            + (f"|使用x{counts[t]}" if counts.get(t) else "")
+            + ")" for t in featured),
     ]
     rest = [t for t in VALID_TECHNIQUES
             if t not in featured and t not in banned]
@@ -2560,6 +2571,13 @@ def missing_required_ai_fields(
                     missing.append(
                         f"shot-{i + 1:03d}:techniques_unknown:"
                         f"{_t}")
+                elif _t in PRESENTATION_EXCLUDED_TECHNIQUES:
+                    # fix146: excluded ids (impact-ring
+                    # rectangle) are named corrections even
+                    # if the AI recalls them from training.
+                    missing.append(
+                        f"shot-{i + 1:03d}:"
+                        f"techniques_excluded:{_t}")
             if len(_tech) > 6:
                 missing.append(
                     f"shot-{i + 1:03d}:techniques_too_many:"
@@ -5053,6 +5071,65 @@ def diversity_problems(shots):
     return problems
 
 
+def camera_diversity_hard_gate(rows):
+    """fix146 hard gate (montage_32: viewpoint combos 2,
+    kill_effect 1, skillshot_color cyan 10/10 reached the
+    video because diversity was soft scoring only).
+
+    Returns (problems, offending_indices).  The program never
+    chooses a replacement: caller re-asks the AI by name for
+    the offending shots, and stops if still violating.
+    Small plans (<4) are exempt from variety minimums."""
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    problems, offending = [], []
+    n = len(rows)
+    if n < 4:
+        return problems, offending
+    combos = ["->".join(r.get("viewpoint_sequence") or [])
+              for r in rows]
+    uniq = {c for c in combos if c}
+    if len(uniq) < 3:
+        problems.append(
+            f"viewpoint_combo_unique={len(uniq)}<3")
+        from collections import Counter as _C
+        top, cnt = _C(combos).most_common(1)[0]
+        offending += [i for i, c in enumerate(combos)
+                      if c == top][-2:]
+    run = 1
+    for i in range(1, n):
+        run = run + 1 if combos[i] == combos[i - 1] else 1
+        if run > 3 and not any(
+                p.startswith("viewpoint_combo_consecutive")
+                for p in problems):
+            problems.append(
+                f"viewpoint_combo_consecutive>{3}@{i}")
+            offending.append(i)
+    effects = []
+    for r in rows:
+        eff = _row_effective_kill_effects(r)
+        effects.append(eff[0] if eff else r.get("kill_effect"))
+    eff_uniq = {e for e in effects if e and e != "none"}
+    if len(eff_uniq) < 3:
+        problems.append(
+            f"kill_effect_unique={len(eff_uniq)}<3")
+        from collections import Counter as _C
+        if effects:
+            top, cnt = _C(effects).most_common(1)[0]
+            offending += [i for i, e in enumerate(effects)
+                          if e == top][-2:]
+    colors = [r.get("skillshot_color") for r in rows]
+    col_uniq = {c for c in colors if c}
+    if len(col_uniq) < 2:
+        problems.append(
+            f"skillshot_color_unique={len(col_uniq)}<2")
+        from collections import Counter as _C
+        if colors:
+            top, cnt = _C(colors).most_common(1)[0]
+            offending += [i for i, c in enumerate(colors)
+                          if c == top][-1:]
+    return problems, sorted(set(offending))
+
+
 def missing_master_fields(result, n_shots):
     """fix110: master-only AI decisions gate (music interpretation,
     per-shot edit plan, output plan).  Missing pieces used to fall
@@ -5171,7 +5248,10 @@ def _correction_prompt(prompt, missing):
         "edit_plan and output_plan when the format asks for them. "
         "Never use the same camera_preset three shots in a row. "
         "Techniques must be catalog ids: "
-        + "/".join(sorted(VALID_TECHNIQUES)) + ". "
+        + "/".join(sorted(
+            t for t in VALID_TECHNIQUES
+            if t not in PRESENTATION_EXCLUDED_TECHNIQUES))
+        + ". "
         "Do not omit any shot.")
 
 
@@ -7211,7 +7291,9 @@ def build_global_prompt(analysis, kills, cfg):
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
         "white|mono）を先に配分。同色3連続禁止、全体で3色"
-        "以上。クリップ毎に支配色が転ぶ構成にすること",
+        "以上、1色は全体の4割以下（redばかりは訂正再質問）。"
+        "配分例(写さず場面で選ぶ): orange,red,violet,cyan,"
+        "gold,red,teal,violet,orange,mono のように転ぶ構成",
         UNIT_SHOT_GUIDANCE,
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
@@ -7624,7 +7706,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "- 速度例(spd_ramp、コピー禁止): quiet=1.01/0.80+"
         "spd_ramp_down、build=1.07/0.70+spd_ramp_up、climax="
         "1.11/0.58+spd_slow_kill、outro=1.03/0.62+spd_ramp_down。"
-        "fast1.0±0.1横並び・slow横並びは訂正再質問",
+        "fast1.0±0.1横並び・slow横並びは訂正再質問。"
+        "neg_no_shakeはシェイクだけ禁止でスロー"
+        "(spd_slow_kill)は許可。緩急・回り込み・離れて寄るを"
+        "場面で選ぶこと",
         "- motion_blurはstrongでも実行側で上限がかかる。"
         "滑らかさ優先で、通常はnone/low、山場だけmedium/strong",
         "- shakeは0〜1.5、shake_intensityはweak/medium/"
@@ -7995,7 +8080,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         problems = []
         _neg_gate_retries = 0
         _best_global = None  # (n_problems, result)
-        for attempt in range(5):
+        # fix146 speed: global is 1 attempt + 1 named
+        # correction re-question (montage_32 burned 4 attempts
+        # ~177s on dominant-colour gate alone).  Hard-gate
+        # problems only; still invalid after the re-question
+        # stops via the paths below (no rule fallback).
+        for attempt in range(2):
             ask_prompt = prompt
             if attempt:
                 ask_prompt = prompt + (
@@ -8016,7 +8106,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 result = _ask_ollama(
                     ask_prompt, AI_MODEL, OLLAMA_URL, AI_TIMEOUT,
                     num_predict=2200, keep_alive="5m",
-                    temperature=0.85 if attempt >= 2 else None)
+                    temperature=0.85 if attempt else None)
                 progress(
                     f"  [AI-PROMPT] phase=global attempt={attempt} "
                     f"chars={prompt_stats(ask_prompt)['chars']} "
@@ -8024,7 +8114,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     + prompt_budget_note("global",
                                          ask_prompt))
             except Exception as exc:
-                if attempt == 4:
+                if attempt == 1:
                     raise
                 progress(f"  [AI-MASTER] global失敗 "
                          f"({type(exc).__name__}: {exc})、リトライ")
@@ -8102,7 +8192,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 break
             progress("  [AI-MASTER] global plan rejected: "
                      + "; ".join(problems[:6])
-                     + (", correction retry" if attempt < 4 else ""))
+                     + (", correction retry" if attempt < 1 else ""))
         if problems and _best_global is not None and all(
                 p.startswith("shot_groups")
                 or "neg_no_rapid_cut" in p
@@ -8733,6 +8823,113 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                      f"color={row.get('skillshot_color')} "
                      f"fast={row.get('speed_ramp_fast')} "
                      f"slow={row.get('speed_ramp_slow')}")
+        # fix146 camera-diversity hard gate: soft scoring let
+        # montage_32 ship viewpoint combos=2 / kill_effect=1 /
+        # colour=1.  Violation = named re-question to the AI
+        # for the offending shots only (program chooses
+        # nothing); still violating after one re-ask round =
+        # stop, no rule fallback.
+        _gate_problems, _gate_offending = \
+            camera_diversity_hard_gate(shots)
+        if _gate_problems:
+            progress(
+                "  [CAMERA-GATE] hard gate violations="
+                f"{_gate_problems} offending="
+                f"{[i + 1 for i in _gate_offending]} "
+                "named re-question to AI")
+            for _gi in _gate_offending[:6]:
+                _others = [prev_choices[j]
+                           for j in range(len(shots))
+                           if j != _gi]
+                _gprompt = build_shot_prompt(
+                    global_result, kills, _gi, _others,
+                    analysis=analysis, progress=progress)
+                _gprompt += (
+                    "\n\n# 訂正（カメラ多様性hard gate）\n"
+                    "全体計画が多様性条件を満たしていません: "
+                    + ", ".join(_gate_problems)
+                    + "。このショットは、全体で"
+                    "viewpoint_sequence組み合わせ3種以上・"
+                    "同じ組み合わせ4連続禁止・有効kill_effect"
+                    "3種以上・skillshot_color2種以上になるよう、"
+                    "他のショットと違う組み合わせ/効果/色を"
+                    "あなたが選んでJSONのみ返してください。"
+                    "回り込み・離れて寄る・緩急・スロー"
+                    "(spd_slow_kill)も選択肢です。"
+                    "neg_no_shakeはシェイクだけ禁止で、"
+                    "スローは許可されています。")
+                try:
+                    _gres = _ask_ollama(
+                        _gprompt, AI_MODEL, OLLAMA_URL,
+                        AI_TIMEOUT, num_predict=800,
+                        keep_alive="5m", temperature=0.85)
+                except Exception as _gexc:
+                    progress(
+                        "  [CAMERA-GATE] re-question failed "
+                        f"shot-{_gi + 1:03d}: {_gexc}")
+                    continue
+                _gcand = None
+                if isinstance(_gres, dict):
+                    if isinstance(_gres.get("shots"), list) \
+                            and _gres["shots"]:
+                        _gcand = _gres["shots"][0]
+                    elif _gres.get("camera_preset") \
+                            or _gres.get("tier"):
+                        _gcand = _gres
+                if not isinstance(_gcand, dict):
+                    continue
+                _gcand = copy.deepcopy(_gcand)
+                _gprobs = [
+                    p for p in missing_required_ai_fields(
+                        {"shots": [_gcand]}, 1,
+                        allow_derived_camera_kill_moment=True,
+                        neg_profile=global_result.get(
+                            "neg_profile"))
+                    if ":technique_conflict:" not in p]
+                if _gprobs:
+                    progress(
+                        "  [CAMERA-GATE] re-question answer "
+                        f"invalid shot-{_gi + 1:03d}: "
+                        f"{_gprobs[:4]}")
+                    continue
+                shots[_gi] = _gcand
+                prev_choices[_gi] = {
+                    "camera_preset":
+                        _gcand.get("camera_preset"),
+                    "viewpoint_sequence":
+                        _gcand.get("viewpoint_sequence"),
+                    "kill_effect": _gcand.get("kill_effect"),
+                    "skillshot_color":
+                        _gcand.get("skillshot_color"),
+                    "techniques": _gcand.get("techniques"),
+                    "distance_band":
+                        _gcand.get("distance_band"),
+                    "pitch_band": _gcand.get("pitch_band"),
+                    "camera_kill_moment":
+                        _gcand.get("camera_kill_moment"),
+                    "dominant_color":
+                        _gcand.get("dominant_color"),
+                }
+                progress(
+                    "  [CAMERA-GATE] shot-"
+                    f"{_gi + 1:03d} re-chosen by AI: "
+                    f"view={_gcand.get('viewpoint_sequence')} "
+                    f"effect={_gcand.get('kill_effect')} "
+                    f"color={_gcand.get('skillshot_color')}")
+                _gate_problems, _gate_offending = \
+                    camera_diversity_hard_gate(shots)
+                if not _gate_problems:
+                    break
+            if _gate_problems:
+                progress(
+                    "  [CAMERA-GATE] still violating after "
+                    f"re-question: {_gate_problems}; stopping "
+                    "(AI-required, no program choice)"
+                    f"{_fallback_note}")
+                _unload_ollama(AI_MODEL, OLLAMA_URL)
+                return None
+            progress("  [CAMERA-GATE] hard gate satisfied "
+                     "after AI re-question")
         _unload_ollama(AI_MODEL, OLLAMA_URL)
         result = dict(global_result)
         result["neg_gate_retry_count"] = _neg_gate_retries
