@@ -615,6 +615,21 @@ def build_prompt(shot_info, candidates):
     return "\n".join(lines)
 
 
+def _champion_material(cfg):
+    cfg = cfg or {}
+    try:
+        from . import champion_dict as _cd
+    except Exception:
+        try:
+            import champion_dict as _cd  # type: ignore
+        except Exception:
+            return ""
+    return _cd.champion_material_text(
+        cfg.get("protagonist_champion"),
+        cfg.get("protagonist_skin_name"),
+        cfg.get("protagonist_skin_id"))
+
+
 def judge_shot(shot, source_video, seg_start, seg_dur,
                kill_rel, cfg, progress=print, beat_info=None,
                keep_alive=0):
@@ -663,6 +678,10 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
         "beat": beat_info,
         "skin": shot.get("skin_name") or shot.get("skin_id")
         or "不明（測定した発光色を材料に）",
+        # fix171 champion/skin dictionary material (only
+        # the relevant entry; measured hue stays ground
+        # truth, judgment is the AI's).
+        "champion_material": _champion_material(cfg),
     }
     try:
         from . import video_critic as vc

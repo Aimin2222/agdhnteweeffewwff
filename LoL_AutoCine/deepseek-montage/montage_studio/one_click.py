@@ -9366,6 +9366,8 @@ def build_direction_record(plan, master, segment, outputs,
         "critic_model": _critic_model,
         "critic": plan.get("critic"),
         "protagonist": (cfg or {}).get("target_player"),
+        "protagonist_champion": (cfg or {}).get(
+            "protagonist_champion"),
         "music_file": str(audio_file) if audio_file else None,
         "music_segment": segment,
         "ai_master": ai_master,
@@ -9730,6 +9732,30 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             raise ValueError(
                 f"選択したプレイヤー「{_target_player}」のキルが"
                 "0件です。主人公キャラを選び直してください。")
+        # fix171: protagonist champion for the champion/skin
+        # dictionary material (AI material only).  Roster
+        # from DOR input or the live replay client; failure
+        # just leaves the material empty.
+        try:
+            from .player_select import load_roster, \
+                normalize_name
+            _roster, _rsrc, _rdef = load_roster(
+                recording_path, replay_path)
+            _want = normalize_name(
+                str(_target_player).split("#")[0])
+            for _pl in _roster or []:
+                if normalize_name(
+                        _pl.get("game_name")) == _want and \
+                        _pl.get("champion"):
+                    cfg["protagonist_champion"] = \
+                        _pl["champion"]
+                    progress(
+                        "  [CHAMPION] 主人公="
+                        f"{_pl['champion']} "
+                        f"(roster={_rsrc})")
+                    break
+        except Exception as _ch_exc:
+            progress(f"  [CHAMPION] roster取得失敗: {_ch_exc}")
     kills = [e for e in events if e.get("type") == "kill"]
     skills = [e for e in kills if e.get("skillshot")]
     progress(f"  {len(kills)} kills, "

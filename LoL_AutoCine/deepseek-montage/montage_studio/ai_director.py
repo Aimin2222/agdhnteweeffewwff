@@ -1452,6 +1452,30 @@ CAMERA_ALLOCATION_TEXT = (
 # presets or program-chosen camera; monotony by genuine
 # AI judgment remains acceptable.  Kept compact on purpose
 # (generation-time item B): ~700 chars, not the 11.4KB spec.
+# fix171: champion/skin dictionary material for this
+# generation only (set from cfg in build_global_prompt;
+# per-shot prompts reuse it).  Material only, AI decides.
+_CHAMPION_MATERIAL_TEXT = ""
+
+
+def _champion_material_from_cfg(cfg):
+    global _CHAMPION_MATERIAL_TEXT
+    cfg = cfg if isinstance(cfg, dict) else {}
+    try:
+        from . import champion_dict as _cd
+    except Exception:
+        try:
+            import champion_dict as _cd  # type: ignore
+        except Exception:
+            _CHAMPION_MATERIAL_TEXT = ""
+            return ""
+    _CHAMPION_MATERIAL_TEXT = _cd.champion_material_text(
+        cfg.get("protagonist_champion"),
+        cfg.get("protagonist_skin_name"),
+        cfg.get("protagonist_skin_id"))
+    return _CHAMPION_MATERIAL_TEXT
+
+
 JANETTO_SPEC_V31_TEXT = (
     "- janetto spec v3.1実測材料（判断はAI、強制なし、"
     "無視してよい。数値は候補の目安）: 核は効果盛りでなく"
@@ -8343,6 +8367,7 @@ def build_global_prompt(analysis, kills, cfg):
         MOTION_TARGET_TEXT,
         CAMERA_ALLOCATION_TEXT,
         JANETTO_SPEC_V31_TEXT,
+        _champion_material_from_cfg(cfg),
         "- finale_style必須: climax（最後最大）|lingering"
         "（余韻で静かに閉じる）|hero_hold（決め画保持）|"
         "pull_back_fade（引き+フェード）からあなたが選ぶ。"
@@ -8679,6 +8704,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         MOTION_TARGET_TEXT,
         CAMERA_ALLOCATION_TEXT,
         JANETTO_SPEC_V31_TEXT,
+        _CHAMPION_MATERIAL_TEXT,
         camera_allocation_material(prev_choices, index, n),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
