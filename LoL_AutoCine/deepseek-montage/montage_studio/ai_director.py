@@ -1567,28 +1567,50 @@ def camera_allocation_material(prev_choices, index, n):
         if key:
             combos[key] = combos.get(key, 0) + 1
     if index == 0:
-        role_candidates = "導入候補: intro wide / wide追走"
+        role_candidates = ("導入候補3案: wide_establish / "
+                           "high_crane→push_in / orbit_left")
     elif index >= max(0, n - 1):
-        role_candidates = ("フィナーレ候補: push-in山場 or "
-                           "hold/pull-back余韻")
+        role_candidates = ("フィナーレ候補3案: push_in山場 / "
+                           "pull_back余韻 / low_hero決め画")
     elif index >= max(1, int(n * 0.7)):
-        role_candidates = ("山場候補: push-in / low-angle / "
-                           "orbit sweep")
+        role_candidates = ("山場候補3案: push_in / low_hero / "
+                           "close_quarter")
     else:
-        role_candidates = ("中盤候補: low-angle / orbit / "
-                           "wide追走の切り替え")
+        role_candidates = ("中盤候補3案: orbit_left / "
+                           "high_crane / pull_back→push_in")
     preset_text = ", ".join(
         f"{k}x{v}" for k, v in sorted(
             presets.items(), key=lambda kv: -kv[1])) or "なし"
     combo_text = ", ".join(
         f"{k}x{v}" for k, v in sorted(
             combos.items(), key=lambda kv: -kv[1])) or "なし"
+    total_prev = max(1, len(prev))
+    share_text = ", ".join(
+        f"{k}x{v}({v / total_prev:.0%})" for k, v in sorted(
+            presets.items(), key=lambda kv: -kv[1])) or "なし"
+    unused = [t for t in CAMERA_PRESET_NAMES
+              if not presets.get(t)]
+    dominant = max(presets.items(), key=lambda kv: kv[1],
+                   default=(None, 0))
+    dom_note = ""
+    if dominant[0] and dominant[1] >= 3 and \
+            dominant[1] / total_prev >= 0.4:
+        dom_note = (
+            f"注意材料: {dominant[0]}が既に"
+            f"{dominant[1]}/{len(prev)}shot"
+            f"({dominant[1] / total_prev:.0%})を占める。"
+            f"montage_42はorbit_right 6/9で単調だった実績。"
+            f"意図があるなら続けてよいが、未使用preset "
+            f"{unused} や役割候補から替える判断も材料として置く。")
     return (
-        f"- カメラ配分履歴（材料。判断はAI）: "
+        f"- カメラ配分履歴（材料。判断はAI、強制なし）: "
         f"位置={index + 1}/{n} {role_candidates}。"
-        f"preset使用回数: {preset_text}。"
+        f"preset使用回数と占有率: {share_text}。"
+        f"未使用preset: {unused or 'なし'}。"
         f"viewpoint組み合わせ: {combo_text}。"
-        f"未使用preset/viewpointは新鮮だが、使う義務はない。")
+        f"{dom_note}"
+        f"同じpreset/viewpointの連続は単調に見えやすいが、"
+        f"意図があるなら同じでもよい。配分判断はあなたがする。")
 
 
 NEG_CATALOG_TEXT = (
