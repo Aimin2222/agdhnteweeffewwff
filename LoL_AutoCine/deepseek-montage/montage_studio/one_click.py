@@ -6220,11 +6220,12 @@ def _game_segment_path(shot):
 
 
 def _leveling_gain_db(mean_db, reference_db,
-                      max_boost_db=9.0, max_cut_db=6.0):
+                      max_boost_db=6.0, max_cut_db=6.0):
     """fix156 per-shot leveling gain (pure).
 
     Bring a shot's measured mean level toward the reference
-    (median of the run's shots), boost clamped at +9dB so a
+    (median of the run's shots), boost clamped at +6dB (fix191: do not boost
+    game audio into its capture noise) so a
     near-silent segment is not amplified into noise, cut
     clamped at -6dB.  Unmeasurable -> 0.
     """
@@ -6238,39 +6239,54 @@ def _leveling_gain_db(mean_db, reference_db,
 
 def _game_balance(game_mean_db, bgm_mean_db, game_vol,
                   bgm_vol):
-    """fix161 fixed game/BGM balance (pure, no ducking).
+    """fix191 fixed game/BGM balance (pure, no ducking).
 
-    Aimin: no ducking to game audio at all; simply BGM
-    slightly lowered and game raised from the montage_34
-    too-quiet state, with BGM still louder overall
-    (montage_37 game was too loud).  Fixed balance only:
-    target game mean = BGM mean -6.5dB, AI game/bgm ratio
-    direction capped to +-0.5dB, bgm_cut 0..1dB, extra
-    game gain clamped [-9, +6]dB.  No sidechain, no
-    skill-duck/accent volume modulation in the final mix.
-    Per-shot leveling is unchanged.  Unmeasurable levels
-    -> small bgm_cut plus a conservative -2dB game trim,
-    never a game boost.
+    Aimin 2026-12-23: game audio sounds small because the
+    BGM is big; balance by LOWERING the BGM toward the
+    game level instead of boosting the game audio
+    (boosting also raises capture noise/crackle), and no
+    final master loudness adjustment at all -- he sets
+    playback volume himself.  Fixed balance only: target
+    game mean = BGM mean -6.5dB (AI ratio capped
+    +-0.5dB, BGM stays slightly larger), achieved by
+    bgm_cut 0..18dB; game_extra_gain is never positive
+    (only a trim when the game is already too loud
+    relative to the BGM).  No sidechain ducking.
+    Unmeasurable levels -> small bgm_cut plus a
+    conservative -2dB game trim, never a game boost.
     """
     game_vol = _clamp(game_vol, 0.01, 4.0, 0.9)
     bgm_vol = _clamp(bgm_vol, 0.01, 4.0, 0.55)
     ratio_db = 20.0 * math.log10(game_vol / bgm_vol)
-    bgm_cut = max(0.0, min(1.0, 0.5 + 0.1 * ratio_db))
     target_offset = -6.5 + max(-0.5, min(0.5,
                                          0.15 * ratio_db))
     out = {"ratio_db": round(ratio_db, 2),
-           "bgm_cut_db": round(bgm_cut, 2),
+           "bgm_cut_db": 1.0,
            "target_offset_db": round(target_offset, 2),
-           "game_extra_gain_db": -2.0}
+           "game_extra_gain_db": -2.0,
+           "achieved_offset_db": None}
     gm = _safe_float(game_mean_db)
     bm = _safe_float(bgm_mean_db)
     if gm is None or bm is None:
         return out
-    bgm_after = bm + 20.0 * math.log10(bgm_vol) - bgm_cut
+    bgm_base = bm + 20.0 * math.log10(bgm_vol)
     game_after = gm + 20.0 * math.log10(game_vol)
-    extra = (bgm_after + target_offset) - game_after
-    extra = max(-9.0, min(6.0, extra))
+    # BGM level that puts the game target_offset below it
+    bgm_needed = game_after - target_offset
+    if bgm_base >= bgm_needed:
+        # lower the BGM down to the game level
+        bgm_cut = max(0.0, min(18.0, bgm_base - bgm_needed))
+        extra = 0.0
+    else:
+        # game already too loud relative to BGM: trim
+        # the game, do not lower the BGM further
+        bgm_cut = 0.0
+        extra = max(-24.0, min(0.0,
+                    (bgm_base + target_offset) - game_after))
+    achieved = (game_after + extra) - (bgm_base - bgm_cut)
+    out["bgm_cut_db"] = round(bgm_cut, 2)
     out["game_extra_gain_db"] = round(extra, 2)
+    out["achieved_offset_db"] = round(achieved, 2)
     return out
 
 def _leading_silence_s(path, max_s=1.5, window_s=0.05):
@@ -6852,7 +6868,12 @@ def _build_game_audio_track(shots, rendered, transitions,
             _raw_mean - 10.0 * math.log10(_duty), 2)
     _gain = 0.0
     if _raw_active_mean is not None:
-        _gain = max(-24.0, min(60.0,
+        # fix191: cap the boost at +6dB.  The old code
+        # raised the whole game track to -20dB mean
+        # (montage_43: +23.5dB, capture noise included);
+        # Aimin: lower the BGM to the game level instead
+        # of boosting the game audio up to the BGM.
+        _gain = max(-24.0, min(6.0,
                                -20.0 - _raw_active_mean))
     # fix190: mean-only gain let montage_43 bursts reach
     # +19.8dBFS into the mix.  Cap so the track peak
@@ -6950,7 +6971,7 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return ("fix190-sanitize", tuple(parts), tuple(trans))
+    return ("fix191-bgm-down", tuple(parts), tuple(trans))
 
 
 def _build_game_audio_track_cached(cache, shots, rendered,
@@ -7084,6 +7105,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"ai_ratio_db={_bal['ratio_db']} "
             f"target_game_minus_bgm_db="
             f"{_bal['target_offset_db']} "
+            f"achieved_game_minus_bgm_db="
+            f"{_bal.get('achieved_offset_db')} "
             f"bgm_cut_db={_bal['bgm_cut_db']} "
             f"ducking=none_fixed "
             f"game_extra_gain_db={_bal['game_extra_gain_db']} "
@@ -7119,7 +7142,12 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             # loudnorm crush + duck the whole mix ~20dB
             # for 40-80ms (montage_43 crackle holes).
             "alimiter=limit=0.891:level=0:latency=1,"
-            f"loudnorm=I=-14:TP=-1.5:LRA=11,"
+            # fix191: NO final master loudness raise
+            # (loudnorm I=-14 removed).  Aimin 2026-12-23:
+            # balance by lowering BGM only, output as-is,
+            # he adjusts playback volume himself.  The
+            # limiters stay as a ceiling only (they never
+            # raise level).
             "alimiter=limit=0.841:level=0:latency=1,"
             "aresample=48000,"
             f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]"
