@@ -1633,6 +1633,115 @@ def camera_allocation_material(prev_choices, index, n):
         f"意図があるなら同じでもよい。配分判断はあなたがする。")
 
 
+def _kill_xy(kill):
+    pos = (kill or {}).get("position") if isinstance(kill, dict) else None
+    if isinstance(pos, dict):
+        x, y = pos.get("x"), pos.get("y")
+    elif isinstance(pos, (list, tuple)) and len(pos) >= 2:
+        x, y = pos[0], pos[1]
+    else:
+        return None
+    try:
+        x, y = float(x), float(y)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
+
+
+def camera_direction_material(kill, index, n, erow=None, ctx=None,
+                              prev_kill=None):
+    """fix201: per-direction meaning material for base-yaw choice.
+
+    DeepSeek camera consultation 2026-12-23: coverage history alone
+    gives the AI no reason to pick a direction.  This computes
+    material only -- map position/zone, movement/skillshot summary,
+    map-edge occlusion risk per 45-degree direction (geometric
+    estimate from kill position, score not exclusion), and finale
+    importance.  The program never forces a direction.
+    """
+    kill = kill if isinstance(kill, dict) else {}
+    erow = erow if isinstance(erow, dict) else {}
+    ctx = ctx if isinstance(ctx, dict) else {}
+    xy = _kill_xy(kill)
+    if xy:
+        x, y = xy
+        # Summoner's Rift approx 0..15000 both axes, blue SW red NE.
+        if abs(x - y) < 2200:
+            zone = "ミッド/川付近"
+        elif x < 3500 and y > 3500:
+            zone = "トップ側"
+        elif y < 3500 and x > 3500:
+            zone = "ボット側"
+        elif x < 7500 and y < 7500:
+            zone = "青側ジャングル/自陣寄り"
+        elif x > 7500 and y > 7500:
+            zone = "赤側ジャングル/敵陣寄り"
+        else:
+            zone = "ジャングル/川"
+        pos_text = f"キル位置=({x:.0f},{y:.0f}) {zone}"
+        # Camera placement direction for base yaw: 0 = blue side
+        # (SW of target), rotating CCW.  Edge risk rises when the
+        # camera would sit near/outside the map boundary (terrain
+        # burial / empty background risk).  Estimate, not a ban.
+        risks = []
+        for deg in (0, 45, 90, 135, 180, -135, -90, -45):
+            ang = math.radians(225 + deg)
+            dx, dy = math.cos(ang), math.sin(ang)
+            dists = []
+            if dx > 1e-6:
+                dists.append((15000 - x) / dx)
+            elif dx < -1e-6:
+                dists.append((0 - x) / dx)
+            if dy > 1e-6:
+                dists.append((15000 - y) / dy)
+            elif dy < -1e-6:
+                dists.append((0 - y) / dy)
+            edge = min(dists) if dists else 15000.0
+            risk = max(0.0, min(1.0, 1.0 - edge / 4500.0))
+            risks.append(f"{deg}度:端リスク{risk:.0%}")
+        occ_text = "方向別マップ端/遮蔽リスク推定 " + " ".join(risks)
+    else:
+        pos_text = "キル位置=未取得"
+        occ_text = ("方向別マップ端/遮蔽リスク=位置未取得のため"
+                    "推定不可（地形に埋まる方向は避ける判断材料なし）")
+    prev_xy = _kill_xy(prev_kill)
+    if xy and prev_xy:
+        mx, my = xy[0] - prev_xy[0], xy[1] - prev_xy[1]
+        move = math.degrees(math.atan2(my, mx)) if (mx or my) else 0.0
+        move_text = (f"前キル位置からの移動方向={move:.0f}度"
+                     f"（マップ方位、距離{math.hypot(mx, my):.0f}）")
+    else:
+        move_text = "移動/向き=未取得"
+    multi = max(1, int(_finite(kill.get("multi_kill_count"), 1)))
+    group = erow.get("group_kill_positions") or []
+    group_n = len(group) if isinstance(group, list) else 1
+    rel = (index / max(1, n - 1)) if n > 1 else 1.0
+    energy = _finite(ctx.get("energy_at"), None)
+    importance = 0.45 * rel + 0.20 * min(1.0, (multi - 1) / 2.0) \
+        + 0.15 * min(1.0, (group_n - 1) / 2.0) \
+        + (0.20 * energy if energy is not None else 0.10)
+    if index >= n - 1:
+        importance = max(importance, 0.9)
+    importance = max(0.0, min(1.0, importance))
+    role = ("フィナーレ" if index >= n - 1 else
+            "山場寄り" if importance >= 0.65 else
+            "導入" if index == 0 else "つなぎ/中盤")
+    return (
+        f"- カメラ方向材料（fix201、材料のみ・強制なし）: {pos_text}、"
+        f"{move_text}、skillshot={bool(kill.get('skillshot'))}、"
+        f"multi_kill={multi}、グループ{group_n}キル。"
+        f"{occ_text}。"
+        f"フィナーレ重要度={importance:.2f}（{role}）。"
+        "方向の選び方材料: スキルショット軌道は真横±90で画面に"
+        "沿って長く見え、軌道方向と視線が重なる方向では潰れる。"
+        "フィナーレ/山場は被害者が画面内に残る方向を優先、"
+        "つなぎは方向の多様性を優先してよい。"
+        "端リスク高の方向は地形/背景が寂しくなる可能性。"
+        "どの方向にするかは場面であなたが決める。")
+
+
 NEG_CATALOG_TEXT = (
     "# 使わない技法 neg_*（techniquesの上限6とは別枠）\n"
     + "\n".join(f"- {t}: {NEG_DESCRIPTIONS[t]}"
@@ -8813,6 +8922,12 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
         camera_allocation_material(prev_choices, index, n),
+        camera_direction_material(
+            k, index, n, erow, ctx,
+            prev_kill=(kills[order[index - 1]]
+                       if index > 0 and index - 1 < len(order)
+                       and 0 <= order[index - 1] < len(kills)
+                       else None)),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
         f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "
