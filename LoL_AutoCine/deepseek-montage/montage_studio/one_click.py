@@ -6670,13 +6670,78 @@ def _anchored_game_windows(shot, src_dur, slot_dur, segs):
     return windows, info
 
 
+def _detect_audio_onsets(path, min_spacing_s=0.35,
+                         max_onsets=24):
+    """fix196: measured skill/voice onsets in a 1x segment.
+
+    Aimin 2026-12-23: skillshot sounds and voice lines drift
+    in the single-anchor bed (montage_45 bed edges -55 to
+    -185ms: every non-kill event plays early).  Detect
+    energy onsets in the captured segment wav (10ms RMS
+    windows, jump vs the preceding 150ms median) and return
+    [{t, boundary, kind}] where boundary is the quietest
+    point 40-300ms before the onset (chunk cut point, so
+    no fade is needed).  Measurement only; placement is
+    _game_audio_bed_window.  Non-PCM16/unreadable -> [].
+    """
+    try:
+        import struct as _struct
+        import wave as _wave
+        with _wave.open(str(path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                return []
+            rate = wf.getframerate()
+            chans = max(1, wf.getnchannels())
+            raw = wf.readframes(wf.getnframes())
+    except Exception:
+        return []
+    if not rate or len(raw) < 4:
+        return []
+    total = len(raw) // 2
+    vals = _struct.unpack("<%dh" % total, raw[:total * 2])
+    win = max(1, int(rate * chans * 0.01))
+    rms = []
+    for i in range(0, len(vals) - win + 1, win):
+        chunk = vals[i:i + win]
+        rms.append((sum(v * v for v in chunk)
+                    / len(chunk)) ** 0.5)
+    if len(rms) < 30:
+        return []
+    overall = sorted(rms)[len(rms) // 2]
+    floor = max(60.0, overall * 0.5)
+    onsets = []
+    last_t = -min_spacing_s
+    for i in range(15, len(rms) - 3):
+        t = i * 0.01
+        if t - last_t < min_spacing_s:
+            continue
+        prev = sorted(rms[i - 15:i])[7]
+        cur = max(rms[i:i + 3])
+        if cur < floor or cur < prev * 1.8:
+            continue
+        if rms[i] < cur * 0.7:
+            continue
+        lo = max(0, i - 30)
+        hi = max(lo + 1, i - 4)
+        b = min(range(lo, hi), key=lambda k: rms[k])
+        onsets.append({"t": round(t, 3),
+                       "boundary": round(b * 0.01, 3),
+                       "kind": "onset",
+                       "rms": round(cur, 1)})
+        last_t = t
+        if len(onsets) >= max_onsets:
+            break
+    return onsets
+
+
 def _game_audio_bed_enabled():
     """fix193 switch: MONTAGE_GAME_AUDIO_BED=0 keeps the
     fix189 event-window placement (coexistence)."""
     return os.environ.get("MONTAGE_GAME_AUDIO_BED", "1") != "0"
 
 
-def _game_audio_bed_window(shot, src_dur, slot_dur, segs):
+def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
+                           anchors=None):
     """fix193 pure planner: full-shot 1x game-audio bed.
 
     Aimin 2026-12-23: event windows entered like a humming
@@ -6724,6 +6789,126 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs):
     if kill_out < -0.25 or kill_out > slot_dur + 0.25:
         info["fallback"] = "kill_anchor_outside_slot"
         return [], info
+    # fix196: chunked multi-anchor bed.  Aimin 2026-12-23
+    # heard skillshot/voice drift in montage_45: with one
+    # kill anchor every other event plays early by the
+    # speed-ramp integral (bed edges -55..-185ms).  Split
+    # the 1x bed at quiet points before measured onsets
+    # (skill/voice) plus the kill, and re-anchor each
+    # chunk so its onset lands on the visual mapping.
+    # Chunks stay 1x (no pitch/tempo change), cuts sit at
+    # low-energy points so no fade is needed, overlaps in
+    # fast segments trim at the next chunk, gaps in slow
+    # segments are BGM-only.  MONTAGE_GAME_AUDIO_CHUNKED=0
+    # restores the single bed below (coexistence).
+    if anchors and os.environ.get(
+            "MONTAGE_GAME_AUDIO_CHUNKED", "1") != "0":
+        rows = []
+        for a in anchors:
+            if isinstance(a, dict):
+                _t = _safe_float(a.get("t"))
+                _b = _safe_float(a.get("boundary"))
+                _k = a.get("kind") or "onset"
+            else:
+                _t, _b, _k = _safe_float(a), None, "onset"
+            if _t is not None and 0.0 <= _t <= src_dur:
+                rows.append({"t": _t, "boundary": _b,
+                             "kind": _k})
+        rows.append({"t": kill_src, "boundary": None,
+                     "kind": "kill"})
+        for _t in shot.get("group_kill_times") or []:
+            _g = _to_src(_t)
+            if _g is not None and 0.0 <= _g <= src_dur:
+                rows.append({"t": _g, "boundary": None,
+                             "kind": "kill"})
+        rows.sort(key=lambda r: r["t"])
+        kept = []
+        for r in rows:
+            if kept and r["t"] - kept[-1]["t"] < 0.30:
+                if r["kind"] == "kill" and \
+                        kept[-1]["kind"] != "kill":
+                    if kept[-1].get("boundary") is not None:
+                        r["boundary"] = kept[-1]["boundary"]
+                    kept[-1] = r
+                continue
+            kept.append(r)
+        if len(kept) >= 2:
+            bounds = []
+            for idx, r in enumerate(kept):
+                if idx == 0:
+                    bounds.append(0.0)
+                    continue
+                b = r.get("boundary")
+                if b is None:
+                    b = r["t"] - 0.15
+                b = max(kept[idx - 1]["t"] + 0.04,
+                        min(r["t"] - 0.02, b))
+                bounds.append(round(b, 3))
+            bounds.append(round(src_dur, 3))
+            chunks = []
+            edge_drifts = []
+            for idx, r in enumerate(kept):
+                cs, ce = bounds[idx], bounds[idx + 1]
+                if ce - cs < 0.04:
+                    continue
+                a_out = _ramp_map_source_to_output(
+                    segs, r["t"])
+                o_start = a_out - (r["t"] - cs)
+                o_end = o_start + (ce - cs)
+                for _et in (cs, ce):
+                    edge_drifts.append(round(
+                        (o_start + (_et - cs)
+                         - _ramp_map_source_to_output(
+                             segs, _et)) * 1000.0, 1))
+                chunks.append({
+                    "kind": "bed_1x",
+                    "anchor_kind": r["kind"],
+                    "anchor_src": round(r["t"], 3),
+                    "anchor_out": round(a_out, 3),
+                    "src_start": round(cs, 3),
+                    "src_end": round(ce, 3),
+                    "out_start": round(o_start, 3),
+                    "out_end": round(o_end, 3),
+                    "fade_in": 0.0, "fade_out": 0.0})
+            # trim overlaps (fast segments) and slot edges;
+            # anchors never move.
+            for prev, nxt in zip(chunks, chunks[1:]):
+                if prev["out_end"] > nxt["out_start"]:
+                    prev["src_end"] = round(
+                        prev["src_end"]
+                        - (prev["out_end"]
+                           - nxt["out_start"]), 3)
+                    prev["out_end"] = nxt["out_start"]
+            fixed = []
+            for w in chunks:
+                if w["out_start"] < 0.0:
+                    w["src_start"] = round(
+                        w["src_start"] - w["out_start"], 3)
+                    w["out_start"] = 0.0
+                if w["out_end"] > slot_dur:
+                    w["src_end"] = round(
+                        w["src_end"]
+                        - (w["out_end"] - slot_dur), 3)
+                    w["out_end"] = round(slot_dur, 3)
+                if w["src_end"] - w["src_start"] >= 0.04 \
+                        and w["out_end"] > w["out_start"]:
+                    fixed.append(w)
+            if fixed and any(
+                    w["anchor_kind"] == "kill"
+                    for w in fixed):
+                duty = sum(w["out_end"] - w["out_start"]
+                           for w in fixed) / slot_dur
+                info["drift"] = {
+                    "kill_ms": 0.0,
+                    "anchors_n": len(fixed),
+                    "anchor_max_abs_ms": 0.0,
+                    "chunk_edge_max_abs_ms": max(
+                        (abs(d) for d in edge_drifts),
+                        default=0.0),
+                    "duty": round(duty, 3)}
+                info["kill_anchor_out_s"] = round(
+                    kill_out, 3)
+                return fixed, info
     src_start, src_end = 0.0, src_dur
     out_start = kill_out - kill_src
     out_end = out_start + src_dur
@@ -6906,7 +7091,8 @@ def _build_game_audio_track(shots, rendered, transitions,
             # fix193: full-shot 1x bed anchored at kill
             # (Aimin form; no fades, continuous, bed only).
             windows, win_info = _game_audio_bed_window(
-                shot, src_dur, dur, segs)
+                shot, src_dur, dur, segs,
+                anchors=_detect_audio_onsets(seg))
             if not windows:
                 progress(
                     f"  [GAME_AUDIO] shot={i + 1} bed "
@@ -7274,6 +7460,23 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             -_bal["bgm_cut_db"] / 20.0)
         _game_eff_vol = game_vol * 10 ** (
             _bal["game_extra_gain_db"] / 20.0)
+        # fix196: if Windows volume was raised for this
+        # capture only (Aimin permission, restored after),
+        # attenuate the game track by the same dB so the
+        # final game level stays at the montage_45 level he
+        # called just right.  Compensation only ever cuts.
+        try:
+            _cap_comp_db = max(-12.0, min(0.0, float(
+                os.environ.get(
+                    "MONTAGE_GAME_CAPTURE_COMP_DB", 0))))
+        except Exception:
+            _cap_comp_db = 0.0
+        if _cap_comp_db:
+            _game_eff_vol *= 10 ** (_cap_comp_db / 20.0)
+            progress(
+                "  [GAME_AUDIO] capture volume compensation "
+                f"{_cap_comp_db:.2f}dB (final game level "
+                "unchanged)")
         progress(
             "  [GAME_AUDIO] balance "
             f"game_mean_db={_game_mean} "
