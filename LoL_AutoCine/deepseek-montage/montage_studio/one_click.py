@@ -6067,6 +6067,138 @@ def _audio_mean_db(path):
     except Exception:
         return None
 
+def _sanitize_game_segment(seg, out_path, progress=print):
+    """fix190: mute capture-garbage bursts in a game segment.
+
+    montage_43 crackle (Aimin: audio "biribiri"): the
+    shot-012 chunk0 process-loopback capture contains
+    20ms+10ms+9ms of full-scale (+-1.0) random-noise
+    bursts and exact-zero dropout runs, while its normal
+    peak is 0.032 and the re-captured chunk1 of the same
+    scene peaks at 0.032 with no bursts.  Nothing checked
+    segment integrity: leveling used the burst-inflated
+    mean (-33.0 vs robust -45.7dB), pre-gain added
+    +23.5dB and game_volume x1.306, so bursts entered
+    the mix at about +19.8dBFS; single-pass dynamic
+    loudnorm then crushed them to the 0.841 limiter and
+    ducked the whole mix (BGM included) by ~20dB for
+    40-80ms after each burst (final: 45.502/45.596/
+    48.636s, sample delta up to 1.36, no clipping).
+    Repair at the source: a 10ms window whose peak is
+    >8x (+18dB) the median window peak is capture
+    garbage, not game audio (clean segments measured
+    max/median = 2.7-3.9); mute it with +-10ms padding
+    and 5ms fades.  BGM continues over the hole.
+    Unreadable/non-s16 segments pass through unchanged
+    (logged), never silently."""
+    try:
+        import array as _array
+        import wave as _wave
+        with _wave.open(str(seg), "rb") as wf:
+            ch, sw, sr = (wf.getnchannels(),
+                          wf.getsampwidth(),
+                          wf.getframerate())
+            frames = wf.readframes(wf.getnframes())
+        if sw != 2 or ch < 1 or sr <= 0:
+            progress(
+                "  [GAME_AUDIO] sanitize skip "
+                f"(sampwidth={sw} ch={ch}) seg={seg}")
+            return str(seg), {"hot_windows": 0}
+        samples = _array.array("h")
+        samples.frombytes(frames[:len(frames) // 2 * 2])
+        win = max(1, sr // 100)  # 10ms
+        nwin = len(samples) // (win * ch)
+        if nwin < 10:
+            return str(seg), {"hot_windows": 0}
+        peaks = []
+        for w in range(nwin):
+            base = w * win * ch
+            peaks.append(max(
+                abs(v) for v in
+                samples[base:base + win * ch]))
+        nonzero = sorted(v for v in peaks if v > 0)
+        if not nonzero:
+            return str(seg), {"hot_windows": 0}
+        median_peak = nonzero[len(nonzero) // 2]
+        ceiling = max(8 * median_peak, median_peak + 1)
+        hot = [w for w, v in enumerate(peaks)
+               if v > ceiling]
+        diag = {"median_win_peak": median_peak,
+                "ceiling": ceiling,
+                "max_win_peak": max(peaks),
+                "hot_windows": len(hot)}
+        if not hot:
+            return str(seg), diag
+        mute = [False] * nwin
+        for w in hot:
+            for k in range(max(0, w - 1),
+                           min(nwin, w + 2)):
+                mute[k] = True
+        fade = max(1, sr // 200)  # 5ms
+        for w in range(nwin):
+            if not mute[w]:
+                continue
+            for i in range(win):
+                pos = w * win + i
+                # fade only at mute-region edges
+                edge = min(
+                    i if not (w > 0 and mute[w - 1])
+                    else fade,
+                    (win - 1 - i)
+                    if not (w + 1 < nwin and mute[w + 1])
+                    else fade)
+                gain = 0.0
+                if edge < fade:
+                    gain = 1.0 - (edge + 1) / (fade + 1)
+                for c in range(ch):
+                    j = pos * ch + c
+                    samples[j] = int(samples[j] * gain)
+        out = Path(str(out_path))
+        with _wave.open(str(out), "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(samples.tobytes())
+        spans = []
+        for w in hot:
+            if spans and w - spans[-1][1] <= 3:
+                spans[-1][1] = w
+            else:
+                spans.append([w, w])
+        diag["hot_spans_s"] = [
+            [round(a / 100.0, 3), round((b + 1) / 100.0, 3)]
+            for a, b in spans]
+        progress(
+            "  [GAME_AUDIO] sanitize muted capture "
+            f"garbage seg={Path(str(seg)).name} "
+            f"hot_windows={len(hot)}/{nwin} "
+            f"median_win_peak={median_peak} "
+            f"max_win_peak={max(peaks)} "
+            f"spans_s={diag['hot_spans_s']}")
+        return str(out), diag
+    except Exception as exc:
+        progress(
+            "  [GAME_AUDIO] sanitize failed "
+            f"({exc!r}) seg={seg} (using original)")
+        return str(seg), {"hot_windows": 0, "error": str(exc)}
+
+
+def _audio_peak_db(path):
+    """fix190: volumedetect max_volume dB (peak)."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i",
+             str(path), "-map", "0:a:0", "-af",
+             "volumedetect", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300)
+        m = re.findall(r"max_volume:\s*(-?[0-9.]+) dB",
+                       proc.stderr or "")
+        return float(m[-1]) if m else None
+    except Exception:
+        return None
+
+
 def _game_segment_path(shot):
     """Per-shot LoL PID capture segment wav for fix146 track."""
     ga = shot.get("game_audio") if isinstance(shot, dict) \
@@ -6574,6 +6706,14 @@ def _build_game_audio_track(shots, rendered, transitions,
     # its active-audio mean is measured for leveling.
     warped = []
     for j, (i, shot, seg, dur, start) in enumerate(entries):
+        # fix190: repair capture-garbage bursts before
+        # placement/leveling so mean/peak measurements and
+        # the mix never see full-scale noise (montage_43
+        # crackle at 45.502/45.596/48.636s).
+        seg, _san = _sanitize_game_segment(
+            seg, out_path.with_name(
+                f"{out_path.stem}_shot{j:02d}_clean.wav"),
+            progress=progress)
         ga = shot.get("game_audio") \
             if isinstance(shot, dict) else None
         anchor_missing = bool(
@@ -6714,6 +6854,13 @@ def _build_game_audio_track(shots, rendered, transitions,
     if _raw_active_mean is not None:
         _gain = max(-24.0, min(60.0,
                                -20.0 - _raw_active_mean))
+    # fix190: mean-only gain let montage_43 bursts reach
+    # +19.8dBFS into the mix.  Cap so the track peak
+    # stays at or below -3dBFS (sanitize runs first, so
+    # this only trims genuinely hot tracks).
+    _raw_peak = _audio_peak_db(_raw)
+    if _raw_peak is not None:
+        _gain = min(_gain, -3.0 - _raw_peak)
     _run([FFMPEG, "-y", "-hide_banner", "-nostats",
           "-i", str(_raw), "-af",
           f"volume={_gain:.2f}dB,aresample=48000",
@@ -6803,7 +6950,7 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return (tuple(parts), tuple(trans))
+    return ("fix190-sanitize", tuple(parts), tuple(trans))
 
 
 def _build_game_audio_track_cached(cache, shots, rendered,
@@ -6967,6 +7114,11 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             # true-peak limiter at -1.5dB (0.841) and back
             # to 48kHz (loudnorm upsamples to 192kHz).
             f"normalize=0:dropout_transition=0,"
+            # fix190: ceiling BEFORE single-pass dynamic
+            # loudnorm; an over-full-scale transient made
+            # loudnorm crush + duck the whole mix ~20dB
+            # for 40-80ms (montage_43 crackle holes).
+            "alimiter=limit=0.891:level=0:latency=1,"
             f"loudnorm=I=-14:TP=-1.5:LRA=11,"
             "alimiter=limit=0.841:level=0:latency=1,"
             "aresample=48000,"
