@@ -6637,6 +6637,101 @@ def _anchored_game_windows(shot, src_dur, slot_dur, segs):
     return windows, info
 
 
+def _game_audio_bed_enabled():
+    """fix193 switch: MONTAGE_GAME_AUDIO_BED=0 keeps the
+    fix189 event-window placement (coexistence)."""
+    return os.environ.get("MONTAGE_GAME_AUDIO_BED", "1") != "0"
+
+
+def _game_audio_bed_window(shot, src_dur, slot_dur, segs):
+    """fix193 pure planner: full-shot 1x game-audio bed.
+
+    Aimin 2026-12-23: event windows entered like a humming
+    swell (duty 0.27, ambient floor appearing for 1.65s);
+    no fades on game audio.  Instead the whole shot's 1x
+    capture plays continuously, anchored so the kill sound
+    lands exactly on the output kill frame (capture sync
+    offset already trimmed by fix177 anchor alignment).
+    Slow segment: bed starts later / ends earlier than the
+    stretched video, BGM fills the rest.  Fast: bed is
+    trimmed at the slot edges.  No fades, no atempo, bed
+    only (it already contains the kill sound; a separate
+    kill track would double it).  Non-kill drift is
+    unavoidable at 1x and is reported in ms at the bed
+    edges and group-kill anchors.
+    Returns (windows, info) in the fix189 window shape.
+    """
+    info = {"fallback": None, "dropped": []}
+    shot = shot if isinstance(shot, dict) else {}
+    src_dur = _safe_float(src_dur, 0.0) or 0.0
+    slot_dur = max(0.1, _safe_float(slot_dur, 0.1))
+    if src_dur <= 0.05:
+        info["fallback"] = "src_dur_unknown"
+        return [], info
+    start = _safe_float(shot.get("start"))
+
+    def _to_src(match_t):
+        t = _safe_float(match_t)
+        return t - start if (t is not None
+                             and start is not None) else t
+
+    kill_src = None
+    for _t in (shot.get("anchor_time"), shot.get("kill_time")):
+        kill_src = _to_src(_t)
+        if kill_src is not None:
+            break
+    if kill_src is None:
+        kill_src = _safe_float(shot.get("pre_kill_seconds"))
+    if kill_src is None or not (-0.05 <= kill_src
+                                <= src_dur + 0.05):
+        info["fallback"] = "kill_anchor_missing"
+        return [], info
+    kill_src = max(0.0, min(src_dur, kill_src))
+    kill_out = _ramp_map_source_to_output(segs, kill_src)
+    if kill_out < -0.25 or kill_out > slot_dur + 0.25:
+        info["fallback"] = "kill_anchor_outside_slot"
+        return [], info
+    src_start, src_end = 0.0, src_dur
+    out_start = kill_out - kill_src
+    out_end = out_start + src_dur
+    if out_start < 0.0:
+        src_start += -out_start
+        out_start = 0.0
+    if out_end > slot_dur:
+        src_end -= out_end - slot_dur
+        out_end = slot_dur
+    if src_end - src_start < 0.05:
+        info["fallback"] = "bed_clamped_away"
+        return [], info
+
+    def _drift_ms(src_t):
+        bed_out = kill_out + (src_t - kill_src)
+        vid_out = _ramp_map_source_to_output(segs, src_t)
+        return round((bed_out - vid_out) * 1000.0, 1)
+
+    drift = {"bed_start_ms": _drift_ms(src_start),
+             "bed_end_ms": _drift_ms(src_end),
+             "kill_ms": 0.0}
+    group = []
+    for _t in shot.get("group_kill_times") or []:
+        _g = _to_src(_t)
+        if _g is not None and src_start <= _g <= src_end:
+            group.append(_drift_ms(_g))
+    if group:
+        drift["group_kill_ms"] = group
+    info["drift"] = drift
+    info["kill_anchor_out_s"] = round(kill_out, 3)
+    return ([{"kind": "bed_1x",
+              "anchor_src": round(kill_src, 3),
+              "anchor_out": round(kill_out, 3),
+              "src_start": round(src_start, 3),
+              "src_end": round(src_end, 3),
+              "out_start": round(out_start, 3),
+              "out_end": round(out_end, 3),
+              "fade_in": 0.0, "fade_out": 0.0}], info)
+
+
+
 def _anchored_window_graph(windows, slot_dur):
     """fix189 ffmpeg graph: 1x windows onto slot silence.
 
@@ -6774,13 +6869,26 @@ def _build_game_audio_track(shots, rendered, transitions,
             segs = [{"start": 0.0,
                      "end": src_dur or dur, "speed": 1.0}]
         windows, win_info = ([], {"fallback": "disabled"})
-        if anchored:
+        if anchored and _game_audio_bed_enabled():
+            # fix193: full-shot 1x bed anchored at kill
+            # (Aimin form; no fades, continuous, bed only).
+            windows, win_info = _game_audio_bed_window(
+                shot, src_dur, dur, segs)
+            if not windows:
+                progress(
+                    f"  [GAME_AUDIO] shot={i + 1} bed "
+                    f"fallback=windows "
+                    f"reason={win_info.get('fallback')}")
+                windows, win_info = \
+                    _anchored_game_windows(
+                        shot, src_dur, dur, segs)
+        elif anchored:
             windows, win_info = _anchored_game_windows(
                 shot, src_dur, dur, segs)
         if windows:
-            placement = ("passthrough_1x"
-                         if windows[0]["kind"]
-                         == "passthrough_1x"
+            placement = (windows[0]["kind"]
+                         if windows[0]["kind"] in (
+                             "passthrough_1x", "bed_1x")
                          else "anchored_1x")
             fc = _anchored_window_graph(windows, dur)
         else:
@@ -6831,6 +6939,7 @@ def _build_game_audio_track(shots, rendered, transitions,
             "slot_mean_db": slot_mean_db,
             "placement": placement, "windows": windows,
             "fallback": win_info.get("fallback"),
+            "drift": win_info.get("drift"),
             "active_dur": round(active_dur, 3),
             "warped_dur": wdur, "silence_trim_s": silence,
             "overflow_ms": round(
@@ -6844,18 +6953,25 @@ def _build_game_audio_track(shots, rendered, transitions,
     for j, w in enumerate(warped):
         gain = _leveling_gain_db(w["mean_db"], reference)
         w["leveling_gain_db"] = round(gain, 2)
-        fade = min(0.08, w["dur"] / 4)
+        # fix193: no fades on game audio (Aimin).  Bed
+        # placement is continuous; slot-edge fades were
+        # part of the humming entry.  Legacy placements
+        # keep their click guard.
+        fade = 0.0 if w["placement"] == "bed_1x" \
+            else min(0.08, w["dur"] / 4)
         inputs += ["-i", str(w["path"])]
-        parts.append(
-            f"[{j}:a]aresample=48000,"
-            f"volume={gain:.2f}dB,"
-            f"apad,atrim=0:{w['dur']:.3f},"
-            "asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d={fade:.3f},"
-            f"afade=t=out:st={max(0.0, w['dur'] - fade):.3f}:"
-            f"d={fade:.3f},"
-            f"adelay={int(round(w['start'] * 1000))}|"
-            f"{int(round(w['start'] * 1000))}[gt{j}]")
+        _chain = (f"[{j}:a]aresample=48000,"
+                  f"volume={gain:.2f}dB,"
+                  f"apad,atrim=0:{w['dur']:.3f},"
+                  "asetpts=PTS-STARTPTS,")
+        if fade > 0.001:
+            _chain += (f"afade=t=in:st=0:d={fade:.3f},"
+                       f"afade=t=out:"
+                       f"st={max(0.0, w['dur'] - fade):.3f}:"
+                       f"d={fade:.3f},")
+        _chain += (f"adelay={int(round(w['start'] * 1000))}|"
+                   f"{int(round(w['start'] * 1000))}[gt{j}]")
+        parts.append(_chain)
         labels.append(f"[gt{j}]")
         progress(
             f"  [GAME_AUDIO] shot={w['index'] + 1} "
@@ -6866,7 +6982,8 @@ def _build_game_audio_track(shots, rendered, transitions,
             f"mean_db={w['mean_db']} "
             f"leveling_gain_db={w['leveling_gain_db']} "
             f"placement={w['placement']} "
-            f"windows={[(x['kind'], x['anchor_out']) for x in w['windows']]}")
+            f"windows={[(x['kind'], x['anchor_out']) for x in w['windows']]} "
+            f"drift_ms={w.get('drift')}")
     parts.append(
         "".join(labels)
         + f"amix=inputs={len(labels)}:duration=longest:"
