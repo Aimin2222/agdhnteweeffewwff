@@ -363,6 +363,19 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
                     content.append(msg["content"])
                 if isinstance(msg.get("thinking"), str):
                     thinking.append(msg["thinking"])
+                # fix192: repetition early-cut.  qwen3-vl can
+                # loop the same phrase until the deadline
+                # (montage_44 peak judge 240s timeouts); if a
+                # 40-char chunk repeats 4+ times in the tail,
+                # cut now instead of paying the full budget.
+                _tail = ("".join(content)
+                         + "".join(thinking))[-600:]
+                if len(_tail) >= 200:
+                    _chunk = _tail[-40:]
+                    if _tail.count(_chunk) >= 4:
+                        raise TimeoutError(
+                            "VLM repetition early-cut "
+                            "(same 40-char chunk x4)")
                 if body.get("done"):
                     done_reason = body.get("done_reason")
                     break

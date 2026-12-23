@@ -713,9 +713,17 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
         import video_critic as vc  # type: ignore
     model = cfg.get("vlm_model") or vc.VLM_MODEL
     url = cfg.get("ollama_url") or vc.VLM_URL
-    # fix173: 120s timed out on cold VLM load during
-    # filming (montage_42 shot-001); 240s budget.
-    timeout = int(cfg.get("effect_peak_timeout", 240))
+    # fix192: hard budget 150s (was 240s; montage_44 shots
+    # 007-012 all timed out at 240s = ~1440s of pure wait,
+    # then proceeded without emphasis anyway).  A cut judge
+    # keeps proceeding without emphasis, never error-stop.
+    # Soft budget 90s: a validation retry is only spent
+    # when the first answer came back inside it.
+    import os as _os
+    timeout = int(cfg.get(
+        "effect_peak_timeout",
+        _os.environ.get("MONTAGE_EFFECT_PEAK_TIMEOUT", 150)))
+    soft_timeout = int(cfg.get("effect_peak_soft_timeout", 90))
     prompt = build_prompt(shot_info, candidates)
     problems = None
     with tempfile.TemporaryDirectory(
@@ -808,6 +816,13 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                 break
             progress(f"  [EFFECT_PEAK] {sid} attempt"
                      f"{attempt} problems={problems}")
+            if time.monotonic() - t0 > soft_timeout:
+                record["status"] = "ai_failed"
+                record["error"] = (
+                    "invalid AI JSON past soft budget "
+                    f"{soft_timeout}s (no retry): "
+                    + "; ".join(problems or []))
+                break
         else:
             record["status"] = "ai_failed"
             record["error"] = (

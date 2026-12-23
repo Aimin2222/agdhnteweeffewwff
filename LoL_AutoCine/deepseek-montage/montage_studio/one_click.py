@@ -4700,6 +4700,24 @@ def _judge_effect_peak(shot, source_video, cfg, music,
             "candidates": [], "ai": None,
             "status": "disabled"}
         return
+    # fix192: consecutive-timeout circuit breaker.  When the
+    # VLM stops answering (montage_44 shots 007-012: six
+    # straight 240s timeouts), paying the budget per shot
+    # is pure wait; after 2 consecutive timeouts the rest
+    # proceed without emphasis (logged, never error-stop).
+    _cb = cfg.setdefault("_peak_timeout_streak", [0]) \
+        if isinstance(cfg, dict) else [0]
+    if _cb[0] >= 2 and os.environ.get(
+            "MONTAGE_PEAK_CIRCUIT_BREAKER", "1") != "0":
+        shot["effect_peak"] = {
+            "candidates": [], "ai": None,
+            "status": "ai_failed",
+            "error": "circuit_breaker: 2 consecutive peak "
+                     "judge timeouts, skipped to save wait"}
+        progress(f"  [EFFECT_PEAK] {shot.get('shot_id')} "
+                 "status=ai_failed error=circuit_breaker "
+                 "(proceeding without emphasis)")
+        return
     try:
         from . import effect_peak as _ep
     except Exception:
@@ -4722,6 +4740,14 @@ def _judge_effect_peak(shot, source_video, cfg, music,
                 shot, music, kill_rel,
                 pad_before=pad_before),
             keep_alive=keep_alive)
+        if record.get("status") == "ai_failed" and \
+                "timeout" in str(record.get("error") or "") \
+                or "early-cut" in str(
+                    record.get("error") or ""):
+            _cb[0] += 1
+        elif record.get("status") in (
+                "ai_selected", "ai_none", "no_candidates"):
+            _cb[0] = 0
         record["pad_before"] = round(pad_before, 3)
         record["segment_start"] = round(ss, 3)
         shot["effect_peak"] = record
@@ -8516,6 +8542,15 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     # critic 無効/0ラウンドでは批評も再レンダリングもしない
     max_rounds = (int(cfg.get("critic_max_rounds", 1))
                   if cfg.get("critic_enabled") else 0)
+    # fix192: critic max 2 render rounds total (round 1 +
+    # one boosted re-render).  montage_44 ran 3 rounds
+    # (revert-check extra round 152s).  Env override keeps
+    # the old behaviour available for A/B.
+    if os.environ.get("MONTAGE_CRITIC_ROUNDS"):
+        max_rounds = min(max_rounds, int(
+            os.environ["MONTAGE_CRITIC_ROUNDS"]))
+    else:
+        max_rounds = min(max_rounds, 1)
     # fix145: one extra partial round may run when post-rerender
     # evaluation reverts non-improved reselects.
     _final_round = max_rounds
@@ -8906,7 +8941,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                                 "vividness_improvement_rate"] = _imp
                             shot_plan["critic"]["reverted_shots"] = \
                                 _reverted
-                        if _reverted:
+                        if _reverted and round_idx < 1:
                             _final_round += 1
                             progress(
                                 "  [CRITIC-REVERT] extra partial "
