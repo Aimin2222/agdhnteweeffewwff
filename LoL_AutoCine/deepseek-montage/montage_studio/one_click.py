@@ -2767,10 +2767,21 @@ def _prepare_shot_timing(shot, source_duration, cfg):
                 f"(素材尺 {source_duration:.3f}s, "
                 f"source_offset={source_offset:.3f}s)")
         if ss + dur > source_duration + tol:
-            raise ValueError(
-                f"切り出し区間 {ss:.3f}..{ss + dur:.3f}s が素材尺 "
-                f"{source_duration:.3f}s を超えます "
-                f"(source_offset={source_offset:.3f}s)")
+            # fix202: filmed clip shorter than planned tail
+            # (montage_48 shot-012: segment 9.433s vs source
+            # 8.565s) -- trim the tail only when the kill
+            # anchor itself is inside the source; a kill
+            # outside the source still raises (never hide it).
+            if ss <= anchor <= source_duration:
+                dur = max(0.05, source_duration - ss)
+                if isinstance(shot, dict):
+                    shot["_segment_tail_clamped_s"] = round(
+                        ss + (to - ss) - source_duration, 3)
+            else:
+                raise ValueError(
+                    f"切り出し区間 {ss:.3f}..{ss + dur:.3f}s が素材尺 "
+                    f"{source_duration:.3f}s を超えます "
+                    f"(source_offset={source_offset:.3f}s)")
         if ss + dur > source_duration:
             dur = max(0.05, source_duration - ss)
     kill_rel = anchor - ss
@@ -9159,6 +9170,59 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         sorted(rendered_by_idx))}
                 # indices shifted; cached keys are stale.
                 _render_cache = {}
+            # fix202: probe every rendered clip before xfade;
+            # an invalid prerender (montage_48 shot-001.mp4
+            # invalid data) is re-rendered once via the normal
+            # worker, and only excluded if still invalid.
+            for _vi in sorted(list(rendered_by_idx)):
+                _vp, _vd = rendered_by_idx[_vi]
+                _vinfo = _probe_video_info(_vp)
+                _vdur = 0.0
+                if isinstance(_vinfo, dict):
+                    _vdur = _safe_float(
+                        _vinfo.get("video_duration")
+                        or _vinfo.get("duration"), 0.0)
+                if _vdur > 0.05:
+                    continue
+                progress(
+                    "  [RENDER] fix202 invalid rendered clip "
+                    f"{shots[_vi].get('shot_id')}: {_vp} "
+                    f"probe_dur={_vdur}; re-rendering once")
+                _vsrc, _vsrc_dur, _vsrc_audio = \
+                    _shot_source(shots[_vi])
+                _ri, _rp, _rd, _rha, _rerr = \
+                    _render_one_shot_worker(
+                        shots[_vi], _vi, _vsrc, cfg,
+                        _round_dir, fps, _vsrc_dur,
+                        _vsrc_audio)
+                _rinfo = _probe_video_info(_rp) if _rp else None
+                _rdur = _safe_float(
+                    (_rinfo or {}).get("video_duration")
+                    or (_rinfo or {}).get("duration"), 0.0) \
+                    if isinstance(_rinfo, dict) else 0.0
+                if not _rerr and _rp and _rdur > 0.05:
+                    rendered_by_idx[_vi] = (_rp, _rd)
+                else:
+                    progress(
+                        "  [RENDER] fix202 re-render still "
+                        f"invalid, excluding "
+                        f"{shots[_vi].get('shot_id')}: {_rerr}")
+                    del rendered_by_idx[_vi]
+            if len(rendered_by_idx) < len(shots):
+                _excluded2 = [
+                    shots[i].get("shot_id")
+                    for i in range(len(shots))
+                    if i not in rendered_by_idx]
+                progress(
+                    "  [RENDER-EXCLUDE] fix202 invalid clips "
+                    f"excluded, recomposing: {_excluded2}")
+                _keep = sorted(rendered_by_idx)
+                shots = [shots[i] for i in _keep]
+                shot_plan["shots"] = shots
+                rendered_by_idx = {
+                    new_i: rendered_by_idx[old_i]
+                    for new_i, old_i in enumerate(_keep)}
+                _render_cache = {}
             rendered = [
                 rendered_by_idx[i] for i in range(len(shots))
                 if i in rendered_by_idx]
@@ -10320,7 +10384,13 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                     _pcfg["_beat_period"] = _pbp["period"]
                     _pcfg["_beat_first"] = _pbp["first"]
                 _pinfo = _probe_video_info(clip) or {}
-                _pdir = out_dir / ".prerender"
+                # fix202: unique prerender dir per process/run;
+                # shared .prerender/shot-NNN.mp4 names let a
+                # stale/concurrent write corrupt the file xfade
+                # later opened (montage_48 invalid data).
+                _pdir = (out_dir / ".prerender" /
+                         f"run-{os.getpid()}-"
+                         f"{int(time.monotonic() * 1000)}")
                 _pdir.mkdir(parents=True, exist_ok=True)
                 _pipe_futures[_i] = (
                     _pipe_ex.submit(

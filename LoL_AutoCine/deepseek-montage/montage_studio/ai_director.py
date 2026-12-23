@@ -9519,7 +9519,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     < _global_problem_counts[0]):
                 break
             ask_prompt = prompt
-            if attempt:
+            # fix202: after an inference failure (timeout/empty)
+            # result is None; building the correction prompt
+            # with dict(result) raised TypeError and killed
+            # montage_48 attempt2.  Retry plain; correction
+            # prompt only when a real AI result exists.
+            if attempt and isinstance(result, dict):
                 ask_prompt = prompt + (
                     "\n\n# 訂正\n前回の全体計画の問題: "
                     + "; ".join(problems[:10])
@@ -9546,11 +9551,27 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     + prompt_budget_note("global",
                                          ask_prompt))
             except Exception as exc:
-                if attempt == 2:
-                    raise
                 progress(f"  [AI-MASTER] global失敗 "
                          f"({type(exc).__name__}: {exc})、リトライ")
+                if attempt >= 2:
+                    raise RuntimeError(
+                        "AI全体計画タイムアウト/取得失敗: "
+                        f"{type(exc).__name__}: {exc} "
+                        "(AI必須のためfallbackでは作りません)"
+                    ) from exc
+                result = None
                 problems = [f"global inference failed: {exc}"]
+                continue
+            if not isinstance(result, dict) or not result:
+                # fix202: empty AI answer = inference failure,
+                # named retry, never TypeError downstream.
+                progress("  [AI-MASTER] global空応答、リトライ")
+                if attempt >= 2:
+                    raise RuntimeError(
+                        "AI全体計画 空応答 (AI必須のため"
+                        "fallbackでは作りません)")
+                result = None
+                problems = ["global empty response"]
                 continue
             problems = []
             order_raw = result.get("kill_order") \

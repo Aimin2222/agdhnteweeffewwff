@@ -384,6 +384,7 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
                 "done_reason": done_reason}
 
     last_err = None
+    _ctx_escalations = 0
     for i, pl in enumerate(attempts):
         try:
             body = _post(pl)
@@ -395,6 +396,32 @@ def _ask_vlm(prompt, image_paths, model, url, timeout,
             last_err = f"HTTP {e.code}: {detail}"
             progress(f"  [CRITIC] VLM attempt {i + 1}/{len(attempts)} "
                      f"failed ({last_err})")
+            # fix202: context-exceed (montage_48 critic 4/4 and
+            # peak shot-007: request 9336 tokens > loaded
+            # ctx8192 from fix197 slim peak judge) must not
+            # retry identical payloads.  Escalate num_ctx to
+            # the next power of two above the request size
+            # (cap 32768) and retry; slim ctx stays default.
+            _m = re.search(
+                r"request \((\d+) tokens\) exceeds", detail)
+            if _m and _ctx_escalations < 2:
+                _need = int(_m.group(1)) + _predict + 512
+                _new_ctx = 8192
+                while _new_ctx < _need and _new_ctx < 32768:
+                    _new_ctx *= 2
+                _cur_ctx = int((pl.get("options") or {}).get(
+                    "num_ctx") or 0)
+                if _new_ctx > _cur_ctx:
+                    _ctx_escalations += 1
+                    _retry = dict(pl)
+                    _retry["options"] = {
+                        **(pl.get("options") or {}),
+                        "num_ctx": _new_ctx}
+                    attempts.insert(i + 1, _retry)
+                    progress(
+                        "  [CRITIC] fix202 context escalate "
+                        f"{_cur_ctx}->{_new_ctx} "
+                        f"(request {_m.group(1)} tokens)")
             continue
         except (TimeoutError, socket.timeout) as exc:
             raise TimeoutError(f"VLM timeout after {timeout}s: {exc}") from exc
@@ -519,7 +546,11 @@ def evaluate_shot(shot, frames, cfg, progress=print):
                 cfg.get("vlm_model", VLM_MODEL),
                 cfg.get("vlm_url", VLM_URL),
                 timeout, progress=progress,
-                keep_alive=cfg.get("vlm_keep_alive", "180s"))
+                keep_alive=cfg.get("vlm_keep_alive", "180s"),
+                # fix202: critic input measured 9336 tokens
+                # (montage_48); explicit ctx16384, separate
+                # from fix197 slim peak judge ctx8192.
+                num_ctx=16384)
         if not isinstance(result, dict):
             return None
         return result
@@ -1662,7 +1693,7 @@ def _reselect_ask(shot, evaluation, cfg, image_paths,
             # and critic loaded together).  Hotter than evaluation
             # (0.2) so a stuck empty answer can break loose.
             keep_alive=cfg.get("vlm_keep_alive", "180s"),
-            schema=_RESELECT_SCHEMA, num_ctx=8192,
+            schema=_RESELECT_SCHEMA, num_ctx=16384,  # fix202
             temperature=RESELECT_TEMPERATURE)
         result["attempts"] = attempt
         result["reasked"] = attempt > 1
