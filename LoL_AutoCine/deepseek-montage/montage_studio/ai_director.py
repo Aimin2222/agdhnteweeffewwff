@@ -818,6 +818,7 @@ _SHOT_ENUM_VALID = {
 # number; each is the neutral execution value, logged.
 _SHOT_NUM_NEUTRAL = {
     "camera_distance_mult": 1.15, "camera_yaw_offset_deg": 0.0,
+    "camera_base_yaw_deg": 0.0,
     "camera_pitch_deg": 42.0, "punch_strength": 0.5,
     "speed_ramp_slow": 0.85, "speed_ramp_fast": 1.05,
     "skillshot_emphasis": 0.5, "saturation": 1.0,
@@ -1578,6 +1579,20 @@ def camera_allocation_material(prev_choices, index, n):
     else:
         role_candidates = ("中盤候補3案: orbit_left / "
                            "high_crane / pull_back→push_in")
+    # fix200: direction coverage history as AI material.
+    _dirs = {}
+    for c in prev:
+        _by = c.get("camera_base_yaw_deg")
+        if isinstance(_by, (int, float)):
+            _bucket = int(round(float(_by) / 45.0)) * 45
+            _bucket = ((_bucket + 180) % 360) - 180
+            if _bucket == -180:
+                _bucket = 180
+            _dirs[_bucket] = _dirs.get(_bucket, 0) + 1
+    dir_text = ", ".join(
+        f"{k}度x{v}" for k, v in sorted(_dirs.items())) or "なし"
+    unused_dirs = [d for d in (0, 45, 90, 135, 180, -135, -90, -45)
+                   if not _dirs.get(d)]
     preset_text = ", ".join(
         f"{k}x{v}" for k, v in sorted(
             presets.items(), key=lambda kv: -kv[1])) or "なし"
@@ -1608,6 +1623,11 @@ def camera_allocation_material(prev_choices, index, n):
         f"preset使用回数と占有率: {share_text}。"
         f"未使用preset: {unused or 'なし'}。"
         f"viewpoint組み合わせ: {combo_text}。"
+        f"撮影方向(camera_base_yaw_deg)履歴: {dir_text}。"
+        f"未使用方向: {unused_dirs or 'なし'}"
+        f"（0=青側、±90=真横、180=赤側/背面。全方向から"
+        f"撮れる。同じ方向ばかりは単調だが、意図があれば"
+        f"同じでもよい。判断はAI）。"
         f"{dom_note}"
         f"同じpreset/viewpointの連続は単調に見えやすいが、"
         f"意図があるなら同じでもよい。配分判断はあなたがする。")
@@ -2721,7 +2741,7 @@ def missing_required_ai_fields(
     }
     _num_required = (
         "camera_distance_mult", "camera_yaw_offset_deg",
-        "camera_pitch_deg", "punch_strength", "speed_ramp_slow",
+        "camera_base_yaw_deg", "camera_pitch_deg", "punch_strength", "speed_ramp_slow",
         "speed_ramp_fast", "skillshot_emphasis", "saturation",
         "contrast", "bloom_opacity", "shake", "flash_brightness",
         "cinema_bar_fraction")
@@ -6300,7 +6320,8 @@ def _correction_prompt(prompt, missing):
         "Return the full JSON again with EVERY shot containing "
         "ALL required per-shot fields from the output format "
         "(tier, lut, camera_preset, camera_distance_mult, "
-        "camera_yaw_offset_deg, camera_pitch_deg, "
+        "camera_yaw_offset_deg, camera_base_yaw_deg, "
+        "camera_pitch_deg, "
         "camera_track_target, target_focus, "
         "target_focus_fallback, punch_strength, transition_in, "
         "speed_ramp_slow, speed_ramp_fast, skillshot_color, "
@@ -6484,6 +6505,7 @@ def _build_prompt(shot_plan):
         f'      "camera_preset": "{preset_names}",',
         '      "camera_distance_mult": 1.25,',
         '      "camera_yaw_offset_deg": 0,',
+        '      "camera_base_yaw_deg": 0,',
         '      "camera_pitch_deg": 42,',
         '      "camera_track_target": "protagonist|victim|midpoint",',
         '      "target_focus": {"killer": 0.7, "victim": 0.3},',
@@ -6544,8 +6566,7 @@ def _build_prompt(shot_plan):
         "寄る。ずっと近い画にしない"
         "（カメラ速度2.5度/秒以下・距離フロア950はルール側で必ず守る）",
         "- 撮影カメラはあなたがショットごとに決める: camera_preset、"
-        "camera_yaw_offset_deg（被写体まわりの角度 -30〜30、"
-        "正面寄り=0、斜め=±20前後）、camera_pitch_deg（俯角25〜65。"
+        "camera_base_yaw_deg（撮影方向 -180〜180。0=青側デフォルト、±45=斜め、±90=真横、±135=赤側斜め、180=赤側/背面。全方向可。同じ青側ばかりにしない）、camera_yaw_offset_deg（その方向まわりの微調整 -30〜30）、camera_pitch_deg（俯角25〜65。"
         "25-35=ローアングルで山場/スキルキル、40-48=通常、"
         "55-65=俯瞰でワイド/導入/フィナーレ。全ショット同じ高さに"
         "しない。高さの変化自体が演出になる。オブジェクト消し"
@@ -7263,6 +7284,12 @@ def _validate_and_apply(shot_plan, ai_result):
         if _is_number(yaw_off):
             shot["ai_camera_yaw_offset_deg"] = round(
                 max(-30.0, min(30.0, yaw_off)), 2)
+            applied += 1
+        # fix200: AI-chosen base direction, full 360 coverage.
+        base_yaw = ai.get("camera_base_yaw_deg")
+        if _is_number(base_yaw):
+            shot["ai_camera_base_yaw_deg"] = round(
+                max(-180.0, min(180.0, base_yaw)), 2)
             applied += 1
         pitch = ai.get("camera_pitch_deg")
         if _is_number(pitch):
@@ -8013,6 +8040,7 @@ def build_master_prompt(analysis, kills, cfg):
         f'      "camera_preset": "{preset_names}",',
         '      "camera_distance_mult": 1.25,',
         '      "camera_yaw_offset_deg": 0,',
+        '      "camera_base_yaw_deg": 0,',
         '      "camera_pitch_deg": 42,',
         '      "camera_track_target": "protagonist|victim|midpoint",',
         '      "target_focus": {"killer": 0.7, "victim": 0.3},',
@@ -8083,7 +8111,7 @@ def build_master_prompt(analysis, kills, cfg):
         "- スキルショットはskillshot_emphasis高め、lut=sun、"
         "camera_preset=close_quarterまたはpush_in、"
         "saturation/bloomでスキル・スキンVFXを強調",
-        "- camera_yaw_offset_deg -30〜30、camera_pitch_deg "
+        "- camera_base_yaw_deg -180〜180が撮影方向そのもの（0=青側デフォルト、±45=斜め、±90=真横、±135=赤側斜め、180=赤側/背面。全方向から撮れる。同じ方向ばかりにせず、場面と履歴であなたが選ぶ）、camera_yaw_offset_deg -30〜30はその方向まわりの微調整、camera_pitch_deg "
         "25〜65（25-35=ローアングル山場、40-48=通常、55-65=俯瞰。"
         "全ショット同じ高さにしない）、camera_distance_mult "
         "0.75〜1.35（基本は広く1.15-1.35、決めどころだけ寄る。"
@@ -8940,6 +8968,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f'  "camera_preset": "{preset_names}",',
         '  "camera_distance_mult": 1.25,',
         '  "camera_yaw_offset_deg": 0,',
+        '  "camera_base_yaw_deg": 0,',
         '  "camera_pitch_deg": 34,',
         '  "camera_track_target": "protagonist|victim|midpoint",',
         '  "target_focus": {"killer": 0.7, "victim": 0.3},',

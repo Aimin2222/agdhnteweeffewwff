@@ -1663,6 +1663,9 @@ def solve_camera_for_shots(shot_plan, cfg):
                 yaw_offset_deg=_clamp(
                     shot.get("ai_camera_yaw_offset_deg"),
                     -30.0, 30.0, 0.0),
+                base_yaw_deg=_clamp(
+                    shot.get("ai_camera_base_yaw_deg"),
+                    -180.0, 180.0, 0.0),
                 pitch_deg=(shot.get("ai_camera_pitch_deg")
                            if isinstance(
                                shot.get("ai_camera_pitch_deg"),
@@ -1673,7 +1676,10 @@ def solve_camera_for_shots(shot_plan, cfg):
             keys = generate_free_keys(
                 shot.get("ai_camera_keyframes"),
                 total_dur=total_dur, fps=cfg["fps"],
-                beat_period=cfg.get("_beat_period"))
+                beat_period=cfg.get("_beat_period"),
+                base_yaw_deg=_clamp(
+                    shot.get("ai_camera_base_yaw_deg"),
+                    -180.0, 180.0, 0.0))
             keys = apply_rate_limits(keys)
             return list(keys)
         _vp = shot.get("ai_viewpoint_sequence")
@@ -1686,6 +1692,9 @@ def solve_camera_for_shots(shot_plan, cfg):
                 yaw_offset_deg=_clamp(
                     shot.get("ai_camera_yaw_offset_deg"),
                     -30.0, 30.0, 0.0),
+                base_yaw_deg=_clamp(
+                    shot.get("ai_camera_base_yaw_deg"),
+                    -180.0, 180.0, 0.0),
                 pitch_deg=(shot.get("ai_camera_pitch_deg")
                            if isinstance(
                                shot.get("ai_camera_pitch_deg"),
@@ -1706,6 +1715,9 @@ def solve_camera_for_shots(shot_plan, cfg):
             yaw_offset_deg=_clamp(
                 shot.get("ai_camera_yaw_offset_deg"),
                 -30.0, 30.0, 0.0),
+            base_yaw_deg=_clamp(
+                shot.get("ai_camera_base_yaw_deg"),
+                -180.0, 180.0, 0.0),
             pitch_deg=(shot.get("ai_camera_pitch_deg")
                        if isinstance(
                            shot.get("ai_camera_pitch_deg"),
@@ -10173,6 +10185,7 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                str((shot.get("camera") or {}).get("preset") or ""),
                _killer, "fix161-hp-only-pid-audio",
                shot.get("ai_camera_yaw_offset_deg"),
+               shot.get("ai_camera_base_yaw_deg"),
                shot.get("ai_camera_pitch_deg"),
                shot.get("ai_camera_distance_mult"),
                shot.get("ai_camera_track_target"))

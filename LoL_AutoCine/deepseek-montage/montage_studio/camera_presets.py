@@ -57,6 +57,30 @@ CAMERA_PRESETS = {
 }
 DEFAULT_PRESET = "orbit_right"
 
+# fix200: full 360-degree viewpoint coverage.  Preset yaw values
+# are small movements around a base direction; the AI chooses
+# camera_base_yaw_deg per shot (-180..180, 0 = default/blue-side
+# view, +-90 = side, 180 = red-side/back view) and the program
+# only adds it.  Without this every shot stayed within about
+# +-58 degrees of the default view (montage_44-47 evidence).
+VIEWPOINT_DIRECTIONS = (
+    (0, "blue_default"), (45, "diag_right"), (90, "side_right"),
+    (135, "red_diag_right"), (180, "red_back"),
+    (-135, "red_diag_left"), (-90, "side_left"),
+    (-45, "diag_left"))
+
+
+def viewpoint_direction_label(base_yaw_deg):
+    """Nearest 45-degree direction bucket label for a base yaw."""
+    yaw = _finite(base_yaw_deg, 0.0)
+    yaw = (yaw + 180.0) % 360.0 - 180.0
+    return min(VIEWPOINT_DIRECTIONS,
+               key=lambda d: abs((yaw - d[0] + 180.0) % 360.0 - 180.0))[1]
+
+
+def _base_yaw(value):
+    return max(-180.0, min(180.0, _finite(value, 0.0)))
+
 
 def _finite(value, default):
     """float(value) if it is a finite real number, else default.
@@ -119,10 +143,11 @@ def preset_menu_text():
 def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
                           dist_mult=None, is_first_shot=False,
                           yaw_offset_deg=0.0, pitch_deg=None,
-                          height_transition=None):
+                          height_transition=None, base_yaw_deg=0.0):
     # fix98: AI-chosen angle/pitch, clamped to safe bounds here too
     # (defense in depth; ai_director already clamps).
     yaw_offset_deg = max(-30.0, min(30.0, _finite(yaw_offset_deg, 0.0)))
+    base_yaw_deg = _base_yaw(base_yaw_deg)
     if pitch_deg is not None:
         pitch_deg = max(25.0, min(65.0, _finite(pitch_deg, 45.0)))  # fix115
     # fix108: preset is an AI decision; missing/invalid -> raise
@@ -170,7 +195,7 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
             u = max(0.0, min(1.0, (t - kill_rel) / after_dur))
             ease = peak_ease + (1 - peak_ease) * (
                 3 * u * u - 2 * u * u * u)
-        yaw = yaw0 + (yaw1 - yaw0) * ease + yaw_offset_deg
+        yaw = base_yaw_deg + yaw0 + (yaw1 - yaw0) * ease + yaw_offset_deg
         pitch = pitch0 + (pitch1 - pitch0) * ease
         if pitch_deg is not None:
             # AI pitch is the base angle; preset motion delta kept
@@ -277,7 +302,7 @@ def compute_velocity_profile(keys):
 def generate_sequence_keys(viewpoints, kill_rel, total_dur, fps,
                            dist_mult=None, is_first_shot=False,
                            yaw_offset_deg=0.0, pitch_deg=None,
-                           height_transition=None):
+                           height_transition=None, base_yaw_deg=0.0):
     """fix111: AI viewpoint_sequence -> one smooth key track.
 
     Each viewpoint preset contributes its own keys; segments are
@@ -295,7 +320,8 @@ def generate_sequence_keys(viewpoints, kill_rel, total_dur, fps,
         name, kill_rel, total_dur, fps, dist_mult=dist_mult,
         is_first_shot=is_first_shot,
         yaw_offset_deg=yaw_offset_deg, pitch_deg=pitch_deg,
-        height_transition=height_transition)
+        height_transition=height_transition,
+        base_yaw_deg=base_yaw_deg)
         for name in names]
     if len(tracks) == 1:
         return tracks[0]
@@ -323,7 +349,8 @@ def generate_sequence_keys(viewpoints, kill_rel, total_dur, fps,
     return out
 
 
-def generate_free_keys(keyframes, total_dur, fps, beat_period=None):
+def generate_free_keys(keyframes, total_dur, fps, beat_period=None,
+                       base_yaw_deg=0.0):
     """fix111 free mode: AI keyframes (beat_offset,yaw,pitch,dist,
     easing) -> dense keys. Program interpolates/clamps only.
     beat_offset is in beats from shot start; beat_period converts
@@ -336,7 +363,7 @@ def generate_free_keys(keyframes, total_dur, fps, beat_period=None):
     pts = []
     for k in rows[:8]:
         pts.append((max(0.0, _finite(k.get("beat_offset"), 0.0)) * period,
-                    _clamp(_finite(k.get("yaw"), 0.0), -60, 60),
+                    _base_yaw(base_yaw_deg) + _clamp(_finite(k.get("yaw"), 0.0), -60, 60),
                     _clamp(_finite(k.get("pitch"), 45.0), 25, 65),  # fix115
                     _clamp(_finite(k.get("dist"), 1800.0), 950, 2600),
                     k.get("easing") if k.get("easing") in
@@ -379,7 +406,8 @@ def generate_free_keys(keyframes, total_dur, fps, beat_period=None):
 
 def generate_segment_keys(segments, kill_rel, total_dur, fps,
                           dist_mult=None, beat_period=None,
-                          yaw_offset_deg=0.0, pitch_deg=None):
+                          yaw_offset_deg=0.0, pitch_deg=None,
+                          base_yaw_deg=0.0):
     """fix111 preset_sequence: AI segments (beat ranges + preset)
     -> one key track, cross-blended at segment boundaries.
     Single filming pass; program interpolates/clamps only."""
@@ -395,7 +423,8 @@ def generate_segment_keys(segments, kill_rel, total_dur, fps,
                            r.get("preset"), kill_rel, total_dur, fps,
                            dist_mult=dist_mult,
                            yaw_offset_deg=yaw_offset_deg,
-                           pitch_deg=pitch_deg)))
+                           pitch_deg=pitch_deg,
+                           base_yaw_deg=base_yaw_deg)))
     base = tracks[0][2]
     out = []
     blend = 0.3
