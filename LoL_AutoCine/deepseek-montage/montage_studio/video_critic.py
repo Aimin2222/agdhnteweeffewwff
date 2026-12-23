@@ -571,18 +571,30 @@ def apply_critic_feedback(shot_plan, evaluations, cfg,
                 continue  # fix110: no program default to boost from
             new = min(1.35, cur + BOOST_CONTRAST)
             if new > cur + 0.01:
-                shot["ai_contrast"] = round(new, 3)
+                # fix199: contrast is a grade-stage eq, not a
+                # shot-render change.  montage_46 critic
+                # boosted 8/9 shots and round-2 shot render
+                # cost 606s for a contrast tweak; storing the
+                # ratio as critic_grade_delta (stripped from
+                # the render hash) lets shots be reused and
+                # the delta applied in xfade_grade (~78s).
+                _d = shot.setdefault("critic_grade_delta", {})
+                _d["contrast"] = round(
+                    _d.get("contrast", 1.0) * new / cur, 4)
                 notes.append(
-                    f"contrast {cur:.2f}->{new:.2f}")
+                    f"contrast {cur:.2f}->{new:.2f}(grade)")
         if "more_saturation" in adj:
             cur = shot.get("ai_saturation")
             if not isinstance(cur, (int, float)):
                 continue  # fix110: no program default to boost from
             new = min(1.80, cur + BOOST_SATURATION)
             if new > cur + 0.01:
-                shot["ai_saturation"] = round(new, 3)
+                # fix199: grade-stage delta, see contrast.
+                _d = shot.setdefault("critic_grade_delta", {})
+                _d["saturation"] = round(
+                    _d.get("saturation", 1.0) * new / cur, 4)
                 notes.append(
-                    f"sat {cur:.2f}->{new:.2f}")
+                    f"sat {cur:.2f}->{new:.2f}(grade)")
         if "stronger_shake" in adj:
             cur = shot.get("ai_shake")
             if not isinstance(cur, (int, float)):

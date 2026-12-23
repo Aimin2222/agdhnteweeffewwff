@@ -5501,11 +5501,28 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
         raise
 
 
+def _critic_grade_eq(delta):
+    """fix199: per-shot critic contrast/saturation delta as
+    an eq filter for the join stage (shot render reused)."""
+    if not isinstance(delta, dict):
+        return ""
+    parts = []
+    c = _safe_float(delta.get("contrast"))
+    if c and abs(c - 1.0) > 0.005:
+        parts.append(f"contrast={max(0.8, min(1.4, c)):.4f}")
+    sat = _safe_float(delta.get("saturation"))
+    if sat and abs(sat - 1.0) > 0.005:
+        parts.append(
+            f"saturation={max(0.7, min(1.6, sat)):.4f}")
+    return ("eq=" + ":".join(parts) + ",") if parts else ""
+
+
 def _xfade_chain_impl(clips_and_durations, out_path,
                       fade_duration, transition="fade",
                       fade_in=0.5, fade_out=1.0,
                       has_audio=False, transitions=None,
-                      grade=None, cpu_safe=False):
+                      grade=None, cpu_safe=False,
+                      grade_deltas=None):
     # fix113: grade=(cfg, beat_times, fps) applies final
     # grading inside this encode (final crf/preset), removing
     # the separate grading pass.  None = intermediate crf12/fast.
@@ -5706,8 +5723,12 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                     "force_original_aspect_ratio=decrease:"
                     "flags=lanczos:force_divisible_by=2,"
                     f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,")
+            _delta_eq = _critic_grade_eq(
+                grade_deltas[i]
+                if isinstance(grade_deltas, (list, tuple))
+                and i < len(grade_deltas) else None)
             vparts.append(
-                f"[{i}:v]" + _gpu_norm +
+                f"[{i}:v]" + _gpu_norm + _delta_eq +
                 # fix95: webm-derived clips carry ms-timebase PTS;
                 # settb alone does not rescale them, so xfade saw
                 # ~0-length inputs and output collapsed to one shot
@@ -5890,7 +5911,8 @@ def _xfade_chain_impl(clips_and_durations, out_path,
 
 def _xfade_chain(clips_and_durations, out_path, fade_duration,
                  transition="fade", fade_in=0.5, fade_out=1.0,
-                 has_audio=False, transitions=None, grade=None):
+                 has_audio=False, transitions=None, grade=None,
+                 grade_deltas=None):
     """fix143: final xfade/grade GPU crash (ffmpeg access
     violation 3221225477 in h264_nvenc, montage_30 retry)
     must not kill the whole generation.  Shot renders got a
@@ -5904,7 +5926,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             transition=transition, fade_in=fade_in,
             fade_out=fade_out, has_audio=has_audio,
             transitions=transitions, grade=grade,
-            cpu_safe=False)
+            cpu_safe=False, grade_deltas=grade_deltas)
     except Exception as exc:
         _safe_print(
             "  [FINAL-RENDER-RETRY] final xfade/grade "
@@ -5919,7 +5941,7 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
             transition=transition, fade_in=fade_in,
             fade_out=fade_out, has_audio=has_audio,
             transitions=transitions, grade=grade,
-            cpu_safe=True)
+            cpu_safe=True, grade_deltas=grade_deltas)
         _safe_print(
             "  [FINAL-RENDER-RETRY] recovered on CPU-safe "
             "chain")
@@ -9202,7 +9224,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 fade_out=_fade_out,
                 has_audio=has_audio,
                 transitions=_transitions,
-                grade=(cfg, music.get("beats") or [], fps))
+                grade=(cfg, music.get("beats") or [], fps),
+                grade_deltas=[
+                    sh.get("critic_grade_delta")
+                    if isinstance(sh, dict) else None
+                    for sh in shots])
             _render_timings["xfade_grade"] = round(
                 _render_timings.get("xfade_grade", 0.0)
                 + time.monotonic() - _t_xfade, 2)
