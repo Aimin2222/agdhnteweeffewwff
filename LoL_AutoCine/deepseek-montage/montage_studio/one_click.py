@@ -3800,14 +3800,39 @@ def _alpha_window(center, opacity, fade_in=0.18, hold=0.12,
             f"colorchannelmixer=aa={opacity:.3f}")
 
 
+def _feather_alpha(rw, rh, feather=40):
+    """fix194: spatial feather for ROI overlays.
+
+    montage_44 centre square: fx_skill_color_wash /
+    fx_background_desat composited a hard rectangle
+    (x595 y216 w730 h670, opacity 0.60/0.55) with no
+    spatial falloff; saturation step +0.048 at the edge.
+    Alpha ramps 0->255 over `feather` px from each edge
+    (geq, static expression = same mask every frame, no
+    flicker).  AI technique choice is unchanged; only
+    the execution edge is softened.
+    """
+    f = max(1, int(feather))
+    return (f"format=yuva420p,geq="
+            f"lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':"
+            f"a='255*clip(min(min(X,{rw - 1}-X),"
+            f"min(Y,{rh - 1}-Y))/{f},0,1)'")
+
+
+
 def _roi_graph(tag, roi, branch, center, opacity,
-               fade_in=0.18, hold=0.12, fade_out=0.30):
+               fade_in=0.18, hold=0.12, fade_out=0.30,
+               feather=0):
     """Crop the character ROI, run branch filters on it and
-    alpha-overlay it back at the same position."""
+    alpha-overlay it back at the same position.
+    fix194: feather>0 softens the rectangle edge."""
     x, y, rw, rh = roi
+    _feather = (f"{_feather_alpha(rw, rh, feather)},"
+                if feather else "")
     return (
         f"split[{tag}base][{tag}roi];"
         f"[{tag}roi]crop={rw}:{rh}:{x}:{y},{branch},"
+        f"{_feather}"
         f"{_alpha_window(center, opacity, fade_in, hold, fade_out)}"
         f"[{tag}fx];"
         f"[{tag}base][{tag}fx]overlay={x}:{y}:format=auto,"
@@ -3815,15 +3840,18 @@ def _roi_graph(tag, roi, branch, center, opacity,
 
 
 def _selective_graph(tag, roi, bg_branch, center, opacity,
-                     fade_in=0.25, hold=0.35, fade_out=0.40):
+                     fade_in=0.25, hold=0.35, fade_out=0.40,
+                     feather=0):
     """Background treated, character ROI kept original, the
     composite crossfaded over the untouched frame so the
     effect window has no step at either end."""
     x, y, rw, rh = roi
+    _feather = (f",{_feather_alpha(rw, rh, feather)}"
+                if feather else "")
     return (
         f"split=3[{tag}orig][{tag}bg][{tag}roi];"
         f"[{tag}bg]{bg_branch}[{tag}bgt];"
-        f"[{tag}roi]crop={rw}:{rh}:{x}:{y}[{tag}fg];"
+        f"[{tag}roi]crop={rw}:{rh}:{x}:{y}{_feather}[{tag}fg];"
         f"[{tag}bgt][{tag}fg]overlay={x}:{y}:format=auto"
         f"[{tag}comp];"
         f"[{tag}comp]"
@@ -3906,13 +3934,13 @@ def _technique127_filters(shot, kill_rel, cfg=None,
                 f"colorbalance=rs={r * 1.6:.3f}:"
                 f"gs={g * 1.6:.3f}:bs={b * 1.6:.3f}:"
                 f"rh={r:.3f}:gh={g:.3f}:bh={b:.3f}",
-                center, 0.60))
+                center, 0.60, feather=40))
         elif t == "fx_background_desat":
             # fix140: larger ROI + gentler + lower opacity
             # so no rectangle patch edge remains.
             out.append(_selective_graph(
                 tag, aura_roi, "hue=s=0.45,eq=contrast=1.02",
-                center, 0.55))
+                center, 0.55, feather=40))
         elif t == "fx_depth_blur":
             out.append(_selective_graph(
                 tag, roi, "gblur=sigma=9", center, 1.0))
