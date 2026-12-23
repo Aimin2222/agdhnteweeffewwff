@@ -9217,8 +9217,7 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                     _pclip = _film_with_retry(
                         _pshot,
                         out_dir / f"{shot.get('shot_id','shot')}"
-                        f"_{key[0]:.0f}_pass{_pi}_{_tag}.webm",
-                        progress)
+                        f"_{key[0]:.0f}_pass{_pi}_{_tag}.webm")
                     _FILM_CACHE[_pkey] = _pclip
                 _pass_clips.append((_pd, _pclip))
             _film_timings["capture_pass_film_s"] = round(
