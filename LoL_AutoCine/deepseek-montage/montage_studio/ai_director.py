@@ -3383,6 +3383,29 @@ def adjacent_group_candidates(kills, max_gap_s=25.0):
     return out
 
 
+def group_candidate_material(kills, max_gap_s=25.0):
+    """fix198: candidate pairs WITH the arithmetic the AI
+    kept missing.  montage_44/45/46 attempt 1 all died on
+    shot_groups_infeasible: group span 7.3s needs member
+    durations summing >=10.1s, the AI allocated 8.5-9.5s
+    on every retry because the prompt never stated the
+    required sum per pair.  Presenting gap + required sum
+    is measurement; which pairs to group stays AI judgment.
+    """
+    times = {}
+    for i, k in enumerate(kills or []):
+        if isinstance(k, dict) and _is_number(k.get("time")):
+            times[i] = float(k["time"])
+    parts = []
+    for a, b in adjacent_group_candidates(kills, max_gap_s):
+        gap = times[b] - times[a]
+        parts.append(
+            f"[{a},{b}]間隔{gap:.1f}秒"
+            f"→束ねるなら2件のshot_duration_seconds合計"
+            f"{gap + 2.8:.1f}秒以上")
+    return "、".join(parts) if parts else "なし"
+
+
 def groups_from_group_pairs(result, kills):
     """Translate AI-chosen group_pairs (kill candidate
     numbers) into a valid shot_groups partition of
@@ -8373,7 +8396,7 @@ def build_global_prompt(analysis, kills, cfg):
         "（同じ戦闘の連続キル、間隔25秒以内）から束ねたい"
         "ペアだけを [[番号,番号],...] で選び、束ねないなら"
         "空リスト[]。候補に無い組み合わせは書かない。"
-        f"候補ペア: {adjacent_group_candidates(kills)}。"
+        f"候補ペア: {group_candidate_material(kills)}。"
         "kill_orderで隣り合うペアだけが1shotに束ねられる"
         "ので、束ねたいキルはkill_orderでも隣に置くこと。"
         "shot_groups欄は書かなくてよい（group_pairsから"
@@ -9073,6 +9096,17 @@ def _global_correction_hint(result, n):
         "あるなら全件 transition_in=\"cut\" かつ "
         "transition_seconds=0 にすること"
         "（0.05超は矛盾）。")
+    # fix198: name the exact required allocation for each
+    # infeasible group (abstract "増やすか単独shotに" made
+    # the AI retry 8.5->9.5s against a 10.1s requirement).
+    _kills_hint = result.get("_kills_for_hint") or []
+    for prob in group_feasibility_problems(result, _kills_hint):
+        hint += ("\n" + prob + "。このグループを束ねるなら"
+                 "member各件のshot_duration_secondsを増やして"
+                 "合計が必要秒数以上になるよう具体的に書き直す"
+                 "こと（少し増やすだけでは不足）。届かないなら"
+                 "そのペアをgroup_pairsから外して単独shotに"
+                 "すること。")
     start = result.get("music_start")
     dur = result.get("music_duration")
     if _is_number(start) and _is_number(dur) and dur > 0:
@@ -9354,7 +9388,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "ください。neg_profile（使わない技法neg_*の"
                     "宣言、最大4個、空リスト可）も必須です。"
                     "JSONのみ。"
-                    + _global_correction_hint(result, n))
+                    + _global_correction_hint(dict(result, _kills_for_hint=kills), n))
             try:
                 _t0 = time.monotonic()
                 result = _ask_ollama(
@@ -9452,6 +9486,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         if problems and _best_global is not None and all(
                 p.startswith("shot_groups")
                 or "neg_no_rapid_cut" in p
+                or "が選んだ区間" in p
                 for p in _best_global[2]):
             # fix138 completion-first (fix136 principle):
             # grouping is subordinate structure; when every
@@ -9487,6 +9522,26 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                    "reconcile"}
                         for i in range(n)]
                     _actions = ["broken_grouping->singletons"]
+            # fix198: climax/drop outside the AI's own
+            # segment is metadata misalignment (montage_46
+            # attempt1: climax 260.6s vs segment 39.3-90.6s
+            # killed the whole attempt).  Align into the
+            # segment bounds arithmetically, like fix112
+            # segment_fill; segment/order/edit stay AI's.
+            _interp = result.get("music_interpretation")
+            if isinstance(_interp, dict):
+                _st = _finite(result.get("music_start"), 0.0)
+                _en = _st + _finite(
+                    result.get("music_duration"), 0.0)
+                for _key in ("climax_time", "drop_time"):
+                    _t = _interp.get(_key)
+                    if _is_number(_t) and not (
+                            _st - 0.5 <= _t <= _en + 0.5):
+                        _interp[_key] = round(
+                            min(max(_t, _st), _en), 3)
+                        _actions.append(
+                            f"{_key}区間内へ整列{_t:.1f}->"
+                            f"{_interp[_key]:.1f}")
             progress(
                 "  [GROUP-RECONCILE] least-problem global "
                 f"candidate kept problems={_best_global[2]} "
