@@ -6301,8 +6301,9 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
     (boosting also raises capture noise/crackle), and no
     final master loudness adjustment at all -- he sets
     playback volume himself.  Fixed balance only: target
-    game mean = BGM mean -6.5dB (AI ratio capped
-    +-0.5dB, BGM stays slightly larger), achieved by
+    game mean = BGM mean -2.0dB (fix195, Aimin 2026-12-23:
+    BGM may be much smaller, only slightly louder than
+    game audio; AI ratio capped +-0.5dB), achieved by
     bgm_cut 0..18dB; game_extra_gain is never positive
     (only a trim when the game is already too loud
     relative to the BGM).  No sidechain ducking.
@@ -6312,7 +6313,7 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
     game_vol = _clamp(game_vol, 0.01, 4.0, 0.9)
     bgm_vol = _clamp(bgm_vol, 0.01, 4.0, 0.55)
     ratio_db = 20.0 * math.log10(game_vol / bgm_vol)
-    target_offset = -6.5 + max(-0.5, min(0.5,
+    target_offset = -2.0 + max(-0.5, min(0.5,
                                          0.15 * ratio_db))
     out = {"ratio_db": round(ratio_db, 2),
            "bgm_cut_db": 1.0,
@@ -6329,7 +6330,11 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
     bgm_needed = game_after - target_offset
     if bgm_base >= bgm_needed:
         # lower the BGM down to the game level
-        bgm_cut = max(0.0, min(18.0, bgm_base - bgm_needed))
+        # fix195: cap raised 18->32dB; montage_45 game
+        # mean -40.2dB hit the 18dB cap and achieved
+        # -9.36dB instead of target.  Lowering BGM more
+        # is exactly what Aimin asked for.
+        bgm_cut = max(0.0, min(32.0, bgm_base - bgm_needed))
         extra = 0.0
     else:
         # game already too loud relative to BGM: trim
