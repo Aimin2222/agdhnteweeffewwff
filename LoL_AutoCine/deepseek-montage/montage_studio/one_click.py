@@ -6239,8 +6239,277 @@ def _audio_segment_mean_db(path, start_s, duration_s):
         return None
 
 
+# fix189: anchored 1x game-audio placement (Aimin
+# 2026-12-23: slow AND fast segments alike -- capture game
+# audio separately at 1x and fit it onto the scene it
+# belongs to, so skill/kill/voice sounds are never slowed
+# or sped up).  The fix177 1x capture already exists; the
+# old track build then atempo-warped it by the video speed
+# ramp, undoing that.  Anchored placement instead puts a
+# short 1x event window on each measured anchor (kill,
+# group kills, measured skill cast) with the anchor sample
+# exactly on the output kill frame; everything outside the
+# windows is silence in the game track (BGM only there).
+# No onset/energy detection: the capture is the full LoL
+# mix (minions, other lanes, ambience), so energy peaks
+# are not the scene's events, while anchor times are known
+# exactly from replay events.  Fixed windows are
+# deterministic and their only sync error is the bounded
+# drift away from the anchor inside a non-1x segment
+# (window edges), never at the anchor itself.
+_ANCHORED_KILL_PRE_S = 0.25
+_ANCHORED_KILL_POST_S = 1.40
+_ANCHORED_SKILL_PRE_S = 0.08
+_ANCHORED_SKILL_POST_S = 0.85
+_ANCHORED_FADE_S = 0.06
+
+
+def _game_audio_anchored_enabled():
+    """fix189 switch: MONTAGE_GAME_AUDIO_ANCHORED=0 keeps
+    the old atempo-warped track build (coexistence)."""
+    return os.environ.get(
+        "MONTAGE_GAME_AUDIO_ANCHORED", "1") != "0"
+
+
+def _ramp_map_source_to_output(segs, t):
+    """Output time of source time t under scaled ramp segs.
+
+    segs are _ramp_segments output (source coords, speed
+    already scaled +-10% to the slot exactly as the video
+    path scales it), so map(kill_src) is the output kill
+    frame the anchored window must land on.  t outside the
+    declared segments extrapolates with the nearest
+    segment speed (anchors should not live there; the
+    planner rejects a primary kill far outside the slot).
+    """
+    t = _safe_float(t, 0.0)
+    rows = [sg for sg in (segs or [])
+            if isinstance(sg, dict)
+            and _safe_float(sg.get("end")) is not None]
+    if not rows:
+        return t
+    first = rows[0]
+    if t <= first["start"]:
+        return (t - first["start"]) / max(
+            0.05, _safe_float(first.get("speed"), 1.0))
+    out = 0.0
+    prev = None
+    for sg in rows:
+        start = _safe_float(sg.get("start"), 0.0)
+        end = _safe_float(sg.get("end"), start)
+        speed = max(0.05, _safe_float(sg.get("speed"), 1.0))
+        if prev is not None and t < start:
+            # gap between declared segments (video concat
+            # shows neither side); extrapolate at prev speed
+            return out + (t - prev[1]) / prev[2]
+        if t <= end:
+            return out + (t - start) / speed
+        out += (end - start) / speed
+        prev = (start, end, speed)
+    return out + (t - prev[1]) / prev[2]
+
+
+def _anchored_game_windows(shot, src_dur, slot_dur, segs):
+    """fix189 pure planner: 1x event windows for one shot.
+
+    Coordinates: the 1x segment wav starts at shot start
+    (fix177 capture trims start..end), so anchor_src =
+    anchor_time - start; group_kill_times and a measured
+    skill_cast_time (shot or its kill event, fix125 fields)
+    convert the same way.  No measured cast -> no skill
+    window (the 1.5s guess used for visual glow must not
+    place a sound).  Returns (windows, info); windows is
+    [] with info["fallback"] set when anchoring is not
+    trustworthy for this shot (caller then uses the old
+    warped build for that shot only, logged -- never a
+    silently misplaced window).  Each window:
+    {kind, anchor_src, anchor_out, src_start, src_end,
+     out_start, out_end, fade_in, fade_out} with
+    out_end-out_start == src_end-src_start (1x, no tempo
+    change) and anchor_out == map(anchor_src).
+    Overflow: windows clamp to the slot [0, slot_dur]
+    (never leak into the next shot, fix156 invariant),
+    trimming source so the anchor stays put.  Overlap
+    between windows of one shot (skill->kill, group kills
+    in a slow segment) is partitioned at a cut between
+    the anchors: 1x audio cannot hit two anchors and stay
+    continuous when video speed != 1, so anchors win and
+    the join is a short fade, not double-played overlap.
+    """
+    info = {"fallback": None, "dropped": []}
+    shot = shot if isinstance(shot, dict) else {}
+    src_dur = _safe_float(src_dur, 0.0) or 0.0
+    slot_dur = max(0.1, _safe_float(slot_dur, 0.1))
+    if src_dur <= 0.05:
+        info["fallback"] = "src_dur_unknown"
+        return [], info
+    speeds = [abs(_safe_float(sg.get("speed"), 1.0) - 1.0)
+              for sg in (segs or []) if isinstance(sg, dict)]
+    if speeds and max(speeds) <= 0.02 \
+            and abs(src_dur - slot_dur) <= 0.05:
+        # whole shot already 1x: pass through as before
+        _end = min(src_dur, slot_dur)
+        return ([{"kind": "passthrough_1x",
+                  "anchor_src": None, "anchor_out": None,
+                  "src_start": 0.0, "src_end": _end,
+                  "out_start": 0.0, "out_end": _end,
+                  "fade_in": 0.0, "fade_out": 0.0}],
+                info)
+    start = _safe_float(shot.get("start"))
+
+    def _to_src(match_t):
+        t = _safe_float(match_t)
+        if t is None:
+            return None
+        return t - start if start is not None else t
+
+    kills = []
+    for _t in (shot.get("anchor_time"),
+               shot.get("kill_time")):
+        _src = _to_src(_t)
+        if _src is not None:
+            kills.append(_src)
+            break
+    if not kills:
+        _pre = _safe_float(shot.get("pre_kill_seconds"))
+        if _pre is not None:
+            kills.append(_pre)
+    for _t in shot.get("group_kill_times") or []:
+        _src = _to_src(_t)
+        if _src is not None and all(
+                abs(_src - k) > 0.05 for k in kills):
+            kills.append(_src)
+    kills = sorted(k for k in kills
+                   if -0.05 <= k <= src_dur + 0.05)
+    if not kills:
+        info["fallback"] = "kill_anchor_missing"
+        return [], info
+    primary_out = _ramp_map_source_to_output(segs, kills[0])
+    if primary_out < -0.25 or primary_out > slot_dur + 0.25:
+        info["fallback"] = "kill_anchor_outside_slot"
+        return [], info
+    anchors = [("kill", k, _ANCHORED_KILL_PRE_S,
+                _ANCHORED_KILL_POST_S) for k in kills]
+    cast = None
+    for _k in ("ai_skill_cast_time", "skill_cast_time"):
+        cast = _to_src(shot.get(_k))
+        if cast is not None:
+            break
+    if cast is None:
+        for _ev in shot.get("events") or []:
+            if isinstance(_ev, dict):
+                cast = _to_src(_ev.get("skill_cast_time"))
+                if cast is not None:
+                    break
+    if cast is not None and 0.0 <= cast <= src_dur \
+            and cast <= kills[0] + 0.05 and all(
+                abs(cast - k) > 0.30 for k in kills):
+        anchors.append(("skill", cast,
+                        _ANCHORED_SKILL_PRE_S,
+                        _ANCHORED_SKILL_POST_S))
+    windows = []
+    for kind, anchor, pre, post in anchors:
+        anchor = max(0.0, min(src_dur, anchor))
+        src_start = max(0.0, anchor - pre)
+        src_end = min(src_dur, anchor + post)
+        anchor_out = _ramp_map_source_to_output(segs, anchor)
+        out_start = anchor_out - (anchor - src_start)
+        out_end = out_start + (src_end - src_start)
+        if out_start < 0.0:
+            src_start += -out_start
+            out_start = 0.0
+        if out_end > slot_dur:
+            src_end -= out_end - slot_dur
+            out_end = slot_dur
+        if src_end - src_start < 0.05 \
+                or not (0.0 <= anchor_out <= slot_dur):
+            info["dropped"].append(kind)
+            continue
+        windows.append({
+            "kind": kind,
+            "anchor_src": round(anchor, 3),
+            "anchor_out": round(anchor_out, 3),
+            "src_start": src_start, "src_end": src_end,
+            "out_start": out_start, "out_end": out_end,
+            "fade_in": _ANCHORED_FADE_S,
+            "fade_out": _ANCHORED_FADE_S})
+    if not any(w["kind"] == "kill" for w in windows):
+        info["fallback"] = "kill_window_clamped_away"
+        return [], info
+    windows.sort(key=lambda w: w["out_start"])
+    for prev, nxt in zip(windows, windows[1:]):
+        if nxt["out_start"] >= prev["out_end"] - 1e-9:
+            continue
+        lo = prev["anchor_out"] + 0.10
+        hi = nxt["anchor_out"] - 0.03
+        split = (prev["anchor_out"]
+                 + nxt["anchor_out"]) / 2.0
+        if lo <= hi:
+            split = max(lo, min(hi, split))
+        split = max(prev["out_start"] + 0.05,
+                    min(nxt["out_end"] - 0.05, split))
+        prev["src_end"] -= prev["out_end"] - split
+        prev["out_end"] = split
+        prev["fade_out"] = min(prev["fade_out"], 0.04)
+        nxt["src_start"] += split - nxt["out_start"]
+        nxt["out_start"] = split
+        nxt["fade_in"] = min(nxt["fade_in"], 0.04)
+    windows = [w for w in windows
+               if w["src_end"] - w["src_start"] >= 0.04]
+    for w in windows:
+        for _k in ("src_start", "src_end",
+                   "out_start", "out_end"):
+            w[_k] = round(w[_k], 3)
+    return windows, info
+
+
+def _anchored_window_graph(windows, slot_dur):
+    """fix189 ffmpeg graph: 1x windows onto slot silence.
+
+    No atempo/asetrate anywhere: atrim + fade + adelay
+    only, so event duration/pitch/tempo are the captured
+    ones.  Fades (60ms, 40ms at partition cuts) keep
+    window edges click-free against the BGM-only gaps.
+    """
+    n = len(windows)
+    parts = ["[0:a]asplit=%d%s" % (
+        n, "".join(f"[s{k}]" for k in range(n)))]
+    labels = []
+    for k, w in enumerate(windows):
+        length = max(0.01, w["src_end"] - w["src_start"])
+        chain = (f"[s{k}]atrim=start={w['src_start']:.3f}:"
+                 f"end={w['src_end']:.3f},"
+                 "asetpts=PTS-STARTPTS,aresample=48000")
+        fade_in = min(w.get("fade_in") or 0.0, length / 2)
+        fade_out = min(w.get("fade_out") or 0.0, length / 2)
+        if fade_in > 0.001:
+            chain += f",afade=t=in:st=0:d={fade_in:.3f}"
+        if fade_out > 0.001:
+            chain += (f",afade=t=out:"
+                      f"st={length - fade_out:.3f}:"
+                      f"d={fade_out:.3f}")
+        delay = int(round(w["out_start"] * 1000))
+        # asetpts=N/SR/TB: adelay silence is samples, but
+        # the branch PTS still starts at the delay; without
+        # rebuilding PTS from sample count, amix/wav muxing
+        # drops the first window's delay (measured: whole
+        # slot shifted by -out_start of window 0).
+        chain += (f",adelay={delay}|{delay},"
+                  f"asetpts=N/SR/TB[w{k}]")
+        parts.append(chain)
+        labels.append(f"[w{k}]")
+    parts.append(
+        "".join(labels)
+        + f"amix=inputs={n}:duration=longest:normalize=0:"
+        "dropout_transition=0,asetpts=N/SR/TB,"
+        f"apad,atrim=0:{slot_dur:.3f},"
+        "asetpts=PTS-STARTPTS[wout]")
+    return ";".join(parts)
+
+
 def _build_game_audio_track(shots, rendered, transitions,
-                            out_wav, progress=print):
+                            out_wav, progress=print,
+                            anchored=None):
     """fix146: assemble per-shot LoL game audio into one track
     aligned to the render timeline.  fix156: per-shot
     leveling before the final mix, anchor-missing leading
@@ -6253,7 +6522,16 @@ def _build_game_audio_track(shots, rendered, transitions,
     Level is set by measured mean + clamped gains; the
     final mix loudnorm/limiter is the only dynamics stage.
     Returns (path, diag) or (None, diag) when no usable
-    segment exists (explicit bgm_only)."""
+    segment exists (explicit bgm_only).
+    fix189: anchored 1x placement by default (event
+    windows on kill/skill anchors, no atempo on slow or
+    fast segments, gaps silent); anchored=False or
+    MONTAGE_GAME_AUDIO_ANCHORED=0 restores the warped
+    build.  Leveling/balance formulas are unchanged, but
+    in anchored mode they are fed the mean over active
+    window audio, not the gap-diluted track mean, so the
+    fixed BGM-louder balance keeps its montage_43 meaning
+    during the windows themselves."""
     entries = []
     offset = 0.0
     for i, shot in enumerate(shots or []):
@@ -6287,8 +6565,13 @@ def _build_game_audio_track(shots, rendered, transitions,
                  "segment wav (LoL PID capture absent/silent)")
         return None, diag
     out_path = Path(str(out_wav))
-    # Pass 1: warp each segment exactly like the video ramp
-    # (source window -> output slot), measure its mean.
+    if anchored is None:
+        anchored = _game_audio_anchored_enabled()
+    # Pass 1: anchored 1x windows (fix189) or, when
+    # disabled / anchor untrustworthy, warp each segment
+    # exactly like the video ramp (pre-fix189).  Either
+    # way the result is one slot-length wav per shot and
+    # its active-audio mean is measured for leveling.
     warped = []
     for j, (i, shot, seg, dur, start) in enumerate(entries):
         ga = shot.get("game_audio") \
@@ -6308,28 +6591,65 @@ def _build_game_audio_track(shots, rendered, transitions,
         if not segs:
             segs = [{"start": 0.0,
                      "end": src_dur or dur, "speed": 1.0}]
-        parts, sub = [], []
-        for k, sg in enumerate(segs):
+        windows, win_info = ([], {"fallback": "disabled"})
+        if anchored:
+            windows, win_info = _anchored_game_windows(
+                shot, src_dur, dur, segs)
+        if windows:
+            placement = ("passthrough_1x"
+                         if windows[0]["kind"]
+                         == "passthrough_1x"
+                         else "anchored_1x")
+            fc = _anchored_window_graph(windows, dur)
+        else:
+            placement = "warped"
+            if anchored:
+                progress(
+                    f"  [GAME_AUDIO] shot={i + 1} anchored "
+                    f"fallback=warped "
+                    f"reason={win_info.get('fallback')}")
+            parts, sub = [], []
+            for k, sg in enumerate(segs):
+                parts.append(
+                    f"[0:a]atrim="
+                    f"start={sg['start'] + silence:.3f}:"
+                    f"end={sg['end'] + silence:.3f},"
+                    "asetpts=PTS-STARTPTS,aresample=48000,"
+                    f"{_atempo_chain(sg['speed'])}[g{k}]")
+                sub.append(f"[g{k}]")
             parts.append(
-                f"[0:a]atrim=start={sg['start'] + silence:.3f}:"
-                f"end={sg['end'] + silence:.3f},"
-                "asetpts=PTS-STARTPTS,aresample=48000,"
-                f"{_atempo_chain(sg['speed'])}[g{k}]")
-            sub.append(f"[g{k}]")
-        parts.append(
-            "".join(sub)
-            + f"concat=n={len(sub)}:v=0:a=1[wout]")
+                "".join(sub)
+                + f"concat=n={len(sub)}:v=0:a=1[wout]")
+            fc = ";".join(parts)
         wpath = out_path.with_name(
             f"{out_path.stem}_shot{j:02d}.wav")
-        with _fc_args(";".join(parts)) as fc_args:
+        with _fc_args(fc) as fc_args:
             _run([FFMPEG, "-y", "-hide_banner", "-nostats",
                   "-i", seg, *fc_args, "-map", "[wout]",
                   "-c:a", "pcm_f32le", str(wpath)])
         wdur = _audio_duration(wpath)
-        mean_db = _audio_mean_db(wpath)
+        slot_mean_db = _audio_mean_db(wpath)
+        if windows:
+            active_dur = sum(
+                w["src_end"] - w["src_start"]
+                for w in windows)
+        else:
+            active_dur = min(dur, wdur or dur)
+        # fix189: leveling compares active window audio;
+        # the slot mean is diluted by BGM-only gaps and
+        # would boost windows past the fixed balance.
+        mean_db = slot_mean_db
+        duty = (active_dur / dur) if dur > 0 else 1.0
+        if mean_db is not None and 0.0 < duty < 1.0:
+            mean_db = round(
+                mean_db - 10.0 * math.log10(duty), 2)
         warped.append({
             "index": i, "shot": shot, "path": wpath,
             "dur": dur, "start": start, "mean_db": mean_db,
+            "slot_mean_db": slot_mean_db,
+            "placement": placement, "windows": windows,
+            "fallback": win_info.get("fallback"),
+            "active_dur": round(active_dur, 3),
             "warped_dur": wdur, "silence_trim_s": silence,
             "overflow_ms": round(
                 max(0.0, (wdur or 0.0) - dur) * 1000.0, 1)})
@@ -6362,7 +6682,9 @@ def _build_game_audio_track(shots, rendered, transitions,
             f"overflow_ms={w['overflow_ms']} "
             f"silence_trim_s={w['silence_trim_s']} "
             f"mean_db={w['mean_db']} "
-            f"leveling_gain_db={w['leveling_gain_db']}")
+            f"leveling_gain_db={w['leveling_gain_db']} "
+            f"placement={w['placement']} "
+            f"windows={[(x['kind'], x['anchor_out']) for x in w['windows']]}")
     parts.append(
         "".join(labels)
         + f"amix=inputs={len(labels)}:duration=longest:"
@@ -6377,29 +6699,60 @@ def _build_game_audio_track(shots, rendered, transitions,
     # exceed 0dBFS here, the final limiter catches them;
     # no dynamic loudnorm on the track any more).
     _raw_mean = _audio_mean_db(_raw)
+    # fix189: pre-gain targets active window audio at
+    # -20dB mean (same level the warped track had during
+    # sound); gap silence must not inflate the gain.
+    _duty = 1.0
+    if total > 0:
+        _duty = max(0.02, min(1.0, sum(
+            w["active_dur"] for w in warped) / total))
+    _raw_active_mean = _raw_mean
+    if _raw_mean is not None and _duty < 1.0:
+        _raw_active_mean = round(
+            _raw_mean - 10.0 * math.log10(_duty), 2)
     _gain = 0.0
-    if _raw_mean is not None:
-        _gain = max(-24.0, min(60.0, -20.0 - _raw_mean))
+    if _raw_active_mean is not None:
+        _gain = max(-24.0, min(60.0,
+                               -20.0 - _raw_active_mean))
     _run([FFMPEG, "-y", "-hide_banner", "-nostats",
           "-i", str(_raw), "-af",
           f"volume={_gain:.2f}dB,aresample=48000",
           "-c:a", "pcm_f32le", str(out_path)])
     diag["raw_mean_db"] = _raw_mean
     diag["pre_gain_db"] = round(_gain, 2)
+    _placements = {w["placement"] for w in warped}
+    diag["placement_mode"] = (
+        _placements.pop() if len(_placements) == 1
+        else "mixed")
+    diag["active_duty"] = round(_duty, 3)
     diag["leveling"] = [
         {"shot": w["index"] + 1, "mean_db": w["mean_db"],
          "gain_db": w["leveling_gain_db"],
          "offset_s": round(w["start"], 3),
          "silence_trim_s": w["silence_trim_s"],
-         "overflow_ms": w["overflow_ms"]}
+         "overflow_ms": w["overflow_ms"],
+         "placement": w["placement"],
+         "fallback": w["fallback"],
+         "windows": w["windows"]}
         for w in warped]
     mean_db = _audio_mean_db(out_path)
+    # fix189: balance input on the active-audio basis
+    # (see _mix_bgm_with_game_audio); mean_db stays the
+    # honest whole-track measurement.
+    active_mean_db = mean_db
+    if mean_db is not None and _duty < 1.0:
+        active_mean_db = round(
+            mean_db - 10.0 * math.log10(_duty), 2)
     diag.update(track=str(out_path), mean_db=mean_db,
+                active_mean_db=active_mean_db,
                 duration=round(total, 3))
     progress(
         f"  [GAME_AUDIO] track built shots="
         f"{len(entries)}/{len(shots or [])} "
-        f"mean_db={mean_db} pre_gain_db={_gain:.1f} "
+        f"mean_db={mean_db} "
+        f"active_mean_db={active_mean_db} "
+        f"placement={diag['placement_mode']} "
+        f"duty={_duty:.2f} pre_gain_db={_gain:.1f} "
         f"reference_mean_db={reference} "
         f"duration={total:.2f}s")
     return str(out_path), diag
@@ -6430,8 +6783,15 @@ def _game_track_cache_key(shots, rendered, transitions):
             seg, stat, dur,
             bool(isinstance(_ga, dict)
                  and _ga.get("anchor_missing")),
+            # fix189: anchored windows depend on the mode
+            # switch and the anchor fields, not only ramp
+            _game_audio_anchored_enabled(),
             json.dumps(
-                (shot.get("speed_ramp")
+                ({k: shot.get(k) for k in (
+                    "start", "anchor_time", "kill_time",
+                    "pre_kill_seconds", "group_kill_times",
+                    "ai_skill_cast_time", "skill_cast_time",
+                    "speed_ramp")}
                  if isinstance(shot, dict) else None),
                 sort_keys=True, default=str)))
     trans = []
@@ -6549,6 +6909,19 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     if game_has_audio:
         _game_mean = _audio_mean_db(
             game_track if _track_ok else video_with_game)
+        # fix189: anchored track mean is diluted by
+        # BGM-only gaps; feeding it to the unchanged
+        # fixed-balance formula would boost the windows
+        # themselves past BGM.  Use the active-window
+        # mean the track build measured instead.
+        _mean_basis = "track"
+        if _track_ok and _ga.get("placement_mode") in (
+                "anchored_1x", "mixed", "passthrough_1x") \
+                and _safe_float(
+                    _ga.get("active_mean_db")) is not None:
+            _game_mean = _safe_float(
+                _ga.get("active_mean_db"))
+            _mean_basis = "active_windows"
         _bgm_mean = _audio_segment_mean_db(
             audio_file, m_start, m_dur)
         _bal = _game_balance(_game_mean, _bgm_mean,
@@ -6567,6 +6940,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"bgm_cut_db={_bal['bgm_cut_db']} "
             f"ducking=none_fixed "
             f"game_extra_gain_db={_bal['game_extra_gain_db']} "
+            f"mean_basis={_mean_basis} "
+            f"placement={_ga.get('placement_mode')} "
             f"game_volume={game_vol}->{_game_eff_vol:.3f} "
             f"bgm_volume={bgm_vol}->{_bgm_eff_vol:.3f}")
     _anorm = ("aresample=48000,"
