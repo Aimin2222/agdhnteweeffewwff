@@ -2788,25 +2788,49 @@ def _atempo_chain(speed):
 
 
 def _zoom_mode(cfg=None):
-    """fix144: default zoompan + 2x supersample (montage_30
-    crop integer-truncation shudder, lateral accel +14%,
-    20-25s +42%; DeepSeek agreed).  MONTAGE_ZOOM_MODE=crop
-    or cfg zoom_mode=crop keeps the fix140 crop path.
-    Both coexist."""
+    """fix144: zoompan + 2x supersample geometry (montage_30
+    crop integer-truncation shudder).  fix188: the 2x input
+    geometry is kept (x/y still evaluated on the 3840-wide
+    frame, so subpixel steps stay 0.5 output px), but
+    zoompan now outputs w x h directly instead of s=2w x 2h
+    plus a lanczos downscale, and the upscale is bicubic.
+    VM interleaved A/B, identical 4s 1080p60 testsrc2 input,
+    median of 3: legacy 7.62s -> fast 3.45s (-55% of the
+    zoom stage; bicubic/bicubic 2x-out variant 5.78s).
+    Smoothness (off-centre dot centroid vs ideal position,
+    yuv420p): slow zoom dev_rms 0.46px fast vs 0.76px
+    legacy, breath 0.44 vs 0.63, shot zoom 0.51 vs 0.82;
+    zero-steps no worse.  1.5x/1x supersample measured
+    worse (dev_rms 1.00/1.52, zero-steps 34/57 vs 6) and
+    are NOT used.  Quality vs legacy, 30f testsrc2:
+    PSNR 36.7dB (42.3dB after sigma=1 blur, closer to game
+    footage), gradient-energy ratio 0.84/0.96; the
+    conservative bicubic2x mode measures PSNR 49.3dB.
+    MONTAGE_ZOOM_MODE / cfg zoom_mode: fast (default),
+    bicubic2x (2x out, bicubic both ways), zoompan (exact
+    fix144 legacy), crop (fix140).  All coexist."""
     mode = os.environ.get("MONTAGE_ZOOM_MODE") or (
         (cfg or {}).get("zoom_mode") if isinstance(cfg, dict)
-        else None) or "zoompan"
-    return "crop" if str(mode).lower() == "crop" else "zoompan"
+        else None) or "fast"
+    mode = str(mode).lower()
+    return mode if mode in ("fast", "bicubic2x", "zoompan",
+                            "crop") else "fast"
 
 
 def _zoom_filter(z_expr, shake_x, shake_y, w, h, fps, cfg=None):
-    if _zoom_mode(cfg) == "zoompan":
-        return (f"scale={2*w}:{2*h}:flags=lanczos,"
+    _mode = _zoom_mode(cfg)
+    if _mode in ("fast", "bicubic2x", "zoompan"):
+        _up = "lanczos" if _mode == "zoompan" else "bicubic"
+        _ow, _oh = (w, h) if _mode == "fast" else (2 * w, 2 * h)
+        _down = ("" if _mode == "fast" else
+                 f",scale={w}:{h}:flags="
+                 + ("lanczos" if _mode == "zoompan"
+                    else "bicubic"))
+        return (f"scale={2*w}:{2*h}:flags={_up},"
                 f"zoompan=z='{z_expr}':d=1:"
                 f"x='iw/2-(iw/zoom/2)+2*({shake_x})':"
                 f"y='ih/2-(ih/zoom/2)+2*({shake_y})':"
-                f"s={2*w}x{2*h}:fps={fps},"
-                f"scale={w}:{h}:flags=lanczos")
+                f"s={_ow}x{_oh}:fps={fps}{_down}")
     def _conv(e):
         # fix142: crop w/h/x/y expressions have no `t`
         # variable (only n/pos); converting in_time -> t
@@ -2822,6 +2846,19 @@ def _zoom_filter(z_expr, shake_x, shake_y, w, h, fps, cfg=None):
             f":x='trunc((iw-iw/({z}))/2+({sx}))/2*2'"
             f":y='trunc((ih-ih/({z}))/2+({sy}))/2*2',"
             f"scale={w}:{h}:flags=bicubic")  # fix140 bicubic; crop trunc is integer like zoompan, shudder not root-fixed, benchmark: crop2.6s vs zoompan9.2s per 4s 1080p60 (VM)
+
+def _minterp_filter(fps):
+    """fix188: slow-segment interpolation, default unchanged
+    (mci/aobmc/bidir/vsbmc=1).  MONTAGE_MINTERP_ME=bilat
+    measured -29% on VM (1s 1080p60 testsrc2 slow0.7:
+    35.4s -> 25.2s; vsbmc=0 no gain 35.0s) but motion-
+    estimation quality on real footage is unverified, so
+    bilat is opt-in only, never the default."""
+    me = os.environ.get("MONTAGE_MINTERP_ME", "bidir")
+    if me not in ("bidir", "bilat"):
+        me = "bidir"
+    return (f",minterpolate=fps={fps}:mi_mode=mci"
+            f":mc_mode=aobmc:me_mode={me}:vsbmc=1")
 
 
 def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
@@ -5173,8 +5210,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             for i, seg in enumerate(_segs):
                 _sp = max(0.05, seg["speed"])
                 _interp = (
-                    f",minterpolate=fps={fps}:mi_mode=mci"
-                    ":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                    _minterp_filter(fps)
                     if _sp < 0.98 else "")
                 _parts.append(
                     f"[vb{i}]trim=start={seg['start']:.3f}:"
@@ -5190,8 +5226,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             for i, seg in enumerate(_segs):
                 _sp = max(0.05, seg["speed"])
                 _interp = (
-                    f",minterpolate=fps={fps}:mi_mode=mci"
-                    ":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+                    _minterp_filter(fps)
                     if _sp < 0.98 else "")
                 _parts.append(
                     f"[vb{i}]trim=start={seg['start']:.3f}:"
@@ -5326,8 +5361,7 @@ def _ramp_filter_parts(segs, fps, has_audio, target_dur=None,
         # fix113: was speed<0.85; AI slow 0.85 cap meant
         # 0.85-0.98 segments duplicated frames (montage_11
         # duplicate ratio 4.7% vs montage_10 2.1%).
-        _interp = (f",minterpolate=fps={fps}:mi_mode=mci"
-                   f":mc_mode=aobmc:me_mode=bidir:vsbmc=1"
+        _interp = (_minterp_filter(fps)
                    if speed < 0.98 else "")
         parts.append(
             f"{v_in}trim=start={seg['start']:.3f}:"
@@ -7488,7 +7522,11 @@ def _shot_render_hash(shot, cfg):
                  "bloom_sigma", "shake_amplitude",
                  "shake_frequency", "kill_ca_shift",
                  "cinema_bar_fraction", "ai_required",
-                 "_beat_period", "_beat_first")}},
+                 "_beat_period", "_beat_first")},
+             # fix188: zoom resampling path changes pixels;
+             # env override must not reuse another mode's
+             # prerender/cache entry.
+             "zoom_mode": _zoom_mode(cfg)},
             sort_keys=True, default=str)
     except Exception:
         return None
