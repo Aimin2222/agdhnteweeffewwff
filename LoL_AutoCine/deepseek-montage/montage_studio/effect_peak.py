@@ -642,6 +642,17 @@ def _champion_material(cfg):
         cfg.get("protagonist_skin_id"))
 
 
+
+def _slim_beat_info(beat_info):
+    """fix197: prompt material without the full downbeat
+    list (per-candidate beat_offset_ms already carries the
+    measured offset; the raw list only bloated the prompt)."""
+    bi = beat_info if isinstance(beat_info, dict) else {}
+    return {k: bi.get(k) for k in
+            ("kill_output_s", "nearest_beat_delta_s")
+            if bi.get(k) is not None}
+
+
 def judge_shot(shot, source_video, seg_start, seg_dur,
                kill_rel, cfg, progress=print, beat_info=None,
                keep_alive=0):
@@ -699,7 +710,7 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                         if e.get("victim")), None),
         "kill_rel_s": round(float(kill_rel or 0.0), 3),
         "shot_duration_s": round(float(seg_dur or 0.0), 3),
-        "beat": beat_info,
+        "beat": _slim_beat_info(beat_info),
         "skin": shot.get("skin_name") or shot.get("skin_id")
         or "不明（測定した発光色を材料に）",
         # fix171 champion/skin dictionary material (only
@@ -737,11 +748,17 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                     0.0, min(seg_dur - 0.05, c["time"] + dt))
                 fp = Path(tmp) / (
                     f"{sid}_p{c['peak_id']}_{label}.jpg")
-                # fix185: 448px (critic training size);
-                # 960px x9 frames timed out 240s on
-                # montage_43 (VRAM full with LoL+VLM).
+                # fix197: 224px tiles (sheet 672x378).
+                # Measured 2026-12-23 on montage_45 shots
+                # 1-3: current 448px sheet + ctx16384 +
+                # predict400 timed out 150s even isolated;
+                # slim sheet + ctx8192 + predict256 judged
+                # 3/3 in 9.4-17.6s, same peak_id/emphasis
+                # as montage_45 shot-001.  Batch judging
+                # (3 shots/call) agreed 0/3 (all none) and
+                # was rejected.
                 r = vc._extract_frame(source_video, t, fp,
-                                      ffmpeg, width=448)
+                                      ffmpeg, width=224)
                 if r:
                     frames.append(r)
         # fix186: 9 separate images = 10744 prompt tokens
@@ -753,7 +770,7 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
             sheet = Path(tmp) / f"{sid}_sheet.jpg"
             rows = len(frames) // 3
             layout = "|".join(
-                f"{(i % 3) * 448}_{(i // 3) * 252}"
+                f"{(i % 3) * 224}_{(i // 3) * 126}"
                 for i in range(len(frames)))
             cmd = [str(ffmpeg), "-y", "-hide_banner",
                    "-nostats"]
@@ -795,10 +812,11 @@ def judge_shot(shot, source_video, seg_start, seg_dur,
                 obj = vc._ask_vlm(
                     ask, frames, model, url, timeout,
                     progress=progress, keep_alive=keep_alive,
-                    # fix174: 9 frames+prompt=10185 tokens > 8192
-                    # (montage_42 shot-001 HTTP400); use 16384.
-                    schema=AI_SCHEMA, num_ctx=16384,
-                    num_predict=400, temperature=0.2)
+                    # fix197: slim sheet fits ctx8192
+                    # (measured above); ctx16384 KV at
+                    # 5.5GB VRAM starved the judge.
+                    schema=AI_SCHEMA, num_ctx=8192,
+                    num_predict=256, temperature=0.2)
             except Exception as exc:
                 record["status"] = "ai_failed"
                 record["error"] = f"{type(exc).__name__}: {exc}"
