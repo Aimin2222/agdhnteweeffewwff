@@ -284,6 +284,12 @@ def preflight(shots, sampler, progress=print, stats=None):
                  min(end, kill_time + 2.5) if kill_time is not None
                  else end)):
             if not name:
+                # fix210: a kill shot without killer/victim
+                # name is a preflight failure, not a skip.
+                shot_ok = False
+                failed.append((shot_id, side, "name_missing"))
+                progress(f"  [TRAJ-PREFLIGHT] {shot_id} "
+                         f"side={side} NAME-MISSING")
                 continue
             if _vw is not None:
                 _wp = _vw(start, s_end, kill_time, side=side)
@@ -295,7 +301,21 @@ def preflight(shots, sampler, progress=print, stats=None):
                              f"side={side} WINDOW-INVALID {_wp}")
                     continue
             try:
-                sampler(name, start, s_end, side)
+                _track = sampler(name, start, s_end, side)
+                # fix210: insufficient samples = failure here,
+                # not a mid-filming one-side abort.
+                _n = len(_track) if isinstance(
+                    _track, (list, tuple)) else 0
+                _span = max(0.1, s_end - start)
+                if _n < 2:
+                    shot_ok = False
+                    failed.append(
+                        (shot_id, side,
+                         f"insufficient_samples:{_n}"))
+                    progress(
+                        f"  [TRAJ-PREFLIGHT] {shot_id} "
+                        f"side={side} INSUFFICIENT "
+                        f"samples={_n} span={_span:.1f}s")
             except Exception as exc:
                 shot_ok = False
                 failed.append((shot_id, side, str(exc)))

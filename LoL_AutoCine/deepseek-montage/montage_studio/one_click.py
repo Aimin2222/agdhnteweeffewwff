@@ -324,13 +324,13 @@ def _sanitize_cfg(cfg):
             ("punch_finale", 0.0, 1.0),
             ("skillshot_saturation", 0.0, 3.0),
             ("skillshot_contrast", 0.0, 3.0),
-            ("fade_in_seconds", 0.0, 10.0),
-            ("fade_out_seconds", 0.0, 10.0),
             ("beat_snap_tolerance", 0.0, 2.0),
-            ("game_audio_buildup_vol", 0.0, 4.0),
-            ("game_audio_kill_vol", 0.0, 4.0),
-            ("game_audio_normal_vol", 0.0, 4.0),
-            ("game_volume", 0.0, 4.0),
+            # fix210: game audio never amplified (unity cap,
+            # attenuation only); fades forced 0 below.
+            ("game_audio_buildup_vol", 0.0, 1.0),
+            ("game_audio_kill_vol", 0.0, 1.0),
+            ("game_audio_normal_vol", 0.0, 1.0),
+            ("game_volume", 0.0, 1.0),
             ("bgm_volume", 0.0, 4.0),
             ("bloom_sigma", 0.0, 200.0),
             ("bloom_opacity", 0.0, 1.0),
@@ -342,6 +342,11 @@ def _sanitize_cfg(cfg):
     out["punch_half_frames"] = int(_clamp(
         out.get("punch_half_frames"), 1, 600, d["punch_half_frames"]))
     # fix102: CA fringe abolished (purple cast); force 0 like grain
+    # fix210: audio/video head-tail fades prohibited (Aimin);
+    # forced 0 like grain so old settings cannot resurrect them.
+    out["fade_in_seconds"] = 0.0
+    out["fade_out_seconds"] = 0.0
+    out["ai_sfx_ducking"] = "none"
     out["kill_ca_shift"] = 0
     # Film grain is abolished.  Keep the key for old settings files but
     # force it to zero so it can never resurrect.
@@ -516,8 +521,8 @@ DEFAULT_CONFIG = {
     "skillshot_saturation": 1.30,
     "skillshot_contrast": 1.12,
     "skillshot_ca_window": (0.15, 0.20),
-    "fade_in_seconds": 0.5,
-    "fade_out_seconds": 1.0,
+    "fade_in_seconds": 0.0,  # fix210: fades prohibited
+    "fade_out_seconds": 0.0,
     "lut_dir": "luts",
     "luts": {"warm": "warm.cube",
              "greencut": "greencut.cube",
@@ -530,13 +535,14 @@ DEFAULT_CONFIG = {
     "parallel_workers": PARALLEL_WORKERS,
     "beat_snap_tolerance": 0.30,
     "game_audio_buildup_vol": 0.55,
-    "game_audio_kill_vol": 1.15,
+    "game_audio_kill_vol": 1.0,  # fix210: never amplify game
     "game_audio_normal_vol": 0.75,
     "game_volume": 0.90,
     "bgm_volume": 0.55,
     "ai_director": True,
-    # fix105: production entry points (UI/CLI) set True; AI failure
-    # then stops with an error instead of rule-fallback completion.
+    # fix210: production entry (one_click_pipeline) forces
+    # True unless explicit allow_non_ai_test; direct unit
+    # calls keep the explicit cfg value.
     "ai_required": False,
     "replayonly_mode": False,
     "skillshot_colors": {
@@ -1740,10 +1746,10 @@ def solve_camera_for_shots(shot_plan, cfg):
         chosen_source = "rules"
         if (isinstance(ai_preset, str) and ai_preset
                 and has_presets and ai_preset in CAMERA_PRESETS):
-            chosen = _consistent_preset(ai_preset, direction_sign)
+            # fix210: AI preset executed as-is; program never
+            # flips orbit direction to match previous shots.
+            chosen = ai_preset
             chosen_source = "ai"
-            if chosen != ai_preset:
-                shot["camera"]["direction_adjusted_from"] = ai_preset
             if chosen == last_preset and not cfg.get("ai_required"):
                 # Non-AI-required only: rule variety.  In production
                 # the AI preset stands (diversity is gated at the
@@ -1768,6 +1774,51 @@ def solve_camera_for_shots(shot_plan, cfg):
                 break
             try:
                 keys = _build_preset_keys(chosen, shot, is_first_shot)
+                # fix210: AI base yaw vs actual first-key yaw.
+                _ai_base = shot.get("ai_camera_base_yaw_deg")
+                if isinstance(_ai_base, (int, float)) and keys:
+                    _mode = shot.get("ai_camera_mode")
+                    _first_preset = chosen
+                    if _mode == "preset_sequence":
+                        _segs = shot.get("ai_camera_segments") or []
+                        if _segs and isinstance(_segs[0], dict):
+                            _first_preset = _segs[0].get(
+                                "preset", chosen)
+                    elif isinstance(
+                            shot.get("ai_viewpoint_sequence"),
+                            list) and shot[
+                            "ai_viewpoint_sequence"]:
+                        _first_preset = shot[
+                            "ai_viewpoint_sequence"][0]
+                    _spec = CAMERA_PRESETS.get(_first_preset) or {}
+                    _start_yaw = ((_spec.get("offset_start")
+                                   or [0.0])[0])
+                    _expected = (float(_ai_base)
+                                 + _clamp(shot.get(
+                                     "ai_camera_yaw_offset_deg"),
+                                     -30.0, 30.0, 0.0)
+                                 + float(_start_yaw or 0.0))
+                    _actual = float(keys[0].get("yaw") or 0.0)
+                    _diff = ((_actual - _expected + 180.0)
+                             % 360.0) - 180.0
+                    shot["camera"]["ai_base_yaw_deg"] = _ai_base
+                    shot["camera"]["actual_first_yaw_deg"] = \
+                        round(_actual, 3)
+                    shot["camera"]["base_yaw_diff_deg"] = \
+                        round(_diff, 3)
+                    _safe_print(
+                        f"  [CAM-YAW] {shot.get('shot_id')}: "
+                        f"ai_base_yaw={_ai_base} "
+                        f"actual_first_yaw={_actual:.2f} "
+                        f"diff={_diff:.3f}deg")
+                    if cfg.get("ai_required") and \
+                            _mode != "free" and \
+                            abs(_diff) > 0.5:
+                        raise RuntimeError(
+                            f"{shot.get('shot_id')}: AI撮影方向"
+                            f"と実行方向の差{_diff:.2f}degが"
+                            "0.5degを超えたため撮影しません"
+                            "（fix210）")
                 shot["camera"]["scene_keyframes"] = keys
                 shot["camera"]["key_count"] = len(keys)
                 shot["camera"]["preset"] = chosen
@@ -5578,8 +5629,10 @@ def _xfade_chain_impl(clips_and_durations, out_path,
     # fix183: montage_42 black segments were only the
     # head fade-in (0.117s) + tail fade-out (0.35s);
     # cap them shorter so no long pure-black head/tail.
-    fade_in = _clamp(fade_in, 0.0, 0.30, 0.30)
-    fade_out = _clamp(fade_out, 0.0, 0.60, 0.60)
+    # fix210: head/tail fades prohibited (Aimin); parameters
+    # kept for call-site compat but never executed.
+    fade_in = 0.0
+    fade_out = 0.0
     _grade_parts, _grade_label, _grade_cfg = [], "[vf]", None
     if grade is not None:
         _gcfg, _gbeats, _gfps = grade
@@ -5608,10 +5661,7 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                          cfg=_grade_cfg)
     if len(clips_and_durations) == 1:
         path, dur = clips_and_durations[0]
-        fo_st = max(0.5, dur - fade_out)
-        vf = ("scale=trunc(iw/2)*2:trunc(ih/2)*2,"
-              f"fade=t=in:st=0:d={fade_in:.3f},"
-              f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}")
+        vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
         if _grade_parts:
             fc1 = ";".join([f"[0:v]{vf}[vf]"] + _grade_parts)
             with _fc_args(fc1) as fc_args:
@@ -5628,10 +5678,8 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                 _run(cmd)
             return
         if has_audio:
-            af = (f"afade=t=in:st=0:d={fade_in:.3f},"
-                  f"afade=t=out:st={fo_st:.3f}:d={fade_out:.3f}")
             cmd = [FFMPEG, "-y", "-hide_banner", "-nostats",
-                   "-i", str(path), "-vf", vf, "-af", af,
+                   "-i", str(path), "-vf", vf,
                    *_enc,
                    "-c:a", "aac", "-b:a", "192k",
                    "-pix_fmt", "yuv420p", str(out_path)]
@@ -5660,19 +5708,43 @@ def _xfade_chain_impl(clips_and_durations, out_path,
     # Inputs are normalized in-filter (setsar=1 at chain end), so
     # a raw SAR mismatch is logged with counts; a missing probe
     # (cannot normalize safely) aborts BEFORE concat/xfade runs.
-    try:
-        from .stabilize209 import probe_mismatch_problems as _pmp209
-        _probe_problems209 = _pmp209(_clip_infos)
-    except Exception:
-        _probe_problems209 = []
+    # fix210: raw inputs are normalized in-filter (scale/pad,
+    # fps, format=yuv420p, settb=AVTB, setsar=1 at chain end),
+    # so the assert is on the NORMALIZED spec every input
+    # will carry into xfade/concat: mismatches must be 0.
+    # Missing probe / unknown target cannot be normalized
+    # safely and stops before concat/xfade.  Raw mismatches
+    # are logged with counts (attempt6 visibility).
+    from .stabilize209 import probe_mismatch_problems as _pmp209
+    _raw_problems = _pmp209(_clip_infos)
+    if not _nw or not _nh or not _nfps:
+        raise ValueError(
+            "concat/xfade pre-assert: normalization target "
+            f"unknown nw={_nw} nh={_nh} fps={_nfps} "
+            f"raw={_raw_problems} (fix210)")
+    _normalized = [{
+        "width": _nw, "height": _nh, "pix_fmt": "yuv420p",
+        "fps": round(float(_nfps), 3), "time_base": "1/1000000",
+        "sar": "1:1"} for _ in _clip_infos]
+    _probe_problems209 = _pmp209(_normalized)
+    # pix_fmt/time_base/sar are overwritten by normalization;
+    # only unprobeable inputs or unknown geometry stop.
+    _missing = [x for x in _raw_problems
+                if "probe_missing" in x
+                or ":width_missing" in x
+                or ":height_missing" in x
+                or ":fps_missing" in x]
     _safe_print(
         f"  [SAR-CHECK] inputs={len(_clip_infos)} "
+        f"raw_mismatches={len(_raw_problems)} "
         f"mismatches={len(_probe_problems209)} "
-        f"{_probe_problems209[:6]}")
-    if any("probe_missing" in _x for _x in _probe_problems209):
+        f"target={_nw}x{_nh}@{_nfps} {_raw_problems[:6]}")
+    if _missing or _probe_problems209:
         raise ValueError(
-            "concat/xfade pre-assert: input probe missing "
-            f"{_probe_problems209} (fix209)")
+            "concat/xfade pre-assert failed: "
+            f"missing={_missing} "
+            f"normalized={_probe_problems209} "
+            "(fix210; concat/xfade not run)")
     _same_size = bool(_nw) and all(
         bool(_inf)
         and int(_inf.get("width") or 0) == _nw
@@ -5831,9 +5903,7 @@ def _xfade_chain_impl(clips_and_durations, out_path,
         fo_st = max(fade_in, total_dur - fade_out)
         _vin = "".join(f"[vin{i}]" for i in range(n))
         vparts.append(f"{_vin}concat=n={n}:v=1:a=0[vx]")
-        vparts.append(
-            f"[vx]fade=t=in:st=0:d={fade_in:.3f},"
-            f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}[vf]")
+        vparts.append("[vx]null[vf]")  # fix210 no fades
         aparts = []
         if has_audio:
             for i, (_, dur) in enumerate(clips_and_durations):
@@ -5874,9 +5944,7 @@ def _xfade_chain_impl(clips_and_durations, out_path,
         cumulative = cumulative + clips_and_durations[i][1] - fade_i
     total_dur = cumulative
     fo_st = max(fade_in, total_dur - fade_out)
-    vparts.append(
-        f"[vx]fade=t=in:st=0:d={fade_in:.3f},"
-        f"fade=t=out:st={fo_st:.3f}:d={fade_out:.3f}[vf]")
+    vparts.append("[vx]null[vf]")  # fix210 no fades
     aparts = []
     if has_audio:
         for i, (_, dur) in enumerate(clips_and_durations):
@@ -5928,10 +5996,15 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                     f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,setsar=1,"
                     if _nw else
                     f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,")
+            _fades = ""
+            if fi > 0.001:
+                _fades += f"fade=t=in:st=0:d={fi:.3f},"
+            if fo > 0.001:
+                _fades += (f"fade=t=out:"
+                           f"st={max(0.0, dur - fo):.3f}:"
+                           f"d={fo:.3f},")
             cparts.append(
-                f"[{i}:v]{norm}fade=t=in:st=0:d={fi:.3f},"
-                f"fade=t=out:st={max(0.0, dur - fo):.3f}:d={fo:.3f}"
-                f"[cv{i}]")
+                f"[{i}:v]{norm}{_fades}null[cv{i}]")
         v_in = "".join(f"[cv{i}]" for i in range(n))
         cparts.append(f"{v_in}concat=n={n}:v=1:a=0[vf]")
         caparts = []
@@ -6344,7 +6417,7 @@ def _game_segment_path(shot):
 
 
 def _leveling_gain_db(mean_db, reference_db,
-                      max_boost_db=3.0, max_cut_db=6.0):
+                      max_boost_db=0.0, max_cut_db=6.0):
     """fix156 per-shot leveling gain (pure).
 
     Bring a shot's measured mean level toward the reference
@@ -6359,8 +6432,12 @@ def _leveling_gain_db(mean_db, reference_db,
     reference_db = _safe_float(reference_db)
     if mean_db is None or reference_db is None:
         return 0.0
+    # fix210: attenuation only -- quiet game audio is never
+    # lifted (montage_48 off-screen sounds); max_boost is
+    # clamped to <=0 whatever a caller passes.
     return max(-abs(max_cut_db),
-               min(abs(max_boost_db), reference_db - mean_db))
+               min(0.0, min(abs(max_boost_db),
+                            reference_db - mean_db)))
 
 
 def _game_balance(game_mean_db, bgm_mean_db, game_vol,
@@ -6382,11 +6459,12 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
     Unmeasurable levels -> small bgm_cut plus a
     conservative -2dB game trim, never a game boost.
     """
-    game_vol = _clamp(game_vol, 0.01, 4.0, 0.9)
+    game_vol = _clamp(game_vol, 0.01, 1.0, 0.9)  # fix210 unity cap
     bgm_vol = _clamp(bgm_vol, 0.01, 4.0, 0.55)
     ratio_db = 20.0 * math.log10(game_vol / bgm_vol)
-    target_offset = -2.0 + max(-0.5, min(0.5,
-                                         0.15 * ratio_db))
+    # fix210: BGM advantage strictly +1.5..+2.0dB.
+    target_offset = -1.75 + max(-0.25, min(0.25,
+                                           0.15 * ratio_db))
     out = {"ratio_db": round(ratio_db, 2),
            "bgm_cut_db": 1.0,
            "target_offset_db": round(target_offset, 2),
@@ -6395,7 +6473,13 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
     gm = _safe_float(game_mean_db)
     bm = _safe_float(bgm_mean_db)
     if gm is None or bm is None:
-        return out
+        # fix210: unmeasured levels cannot guarantee the
+        # +1.5..+2.0dB BGM advantage; stop named instead of
+        # guessing a cut/trim.
+        raise ValueError(
+            "game_audio_balance_unmeasured: "
+            f"game_mean_db={game_mean_db!r} "
+            f"bgm_mean_db={bgm_mean_db!r} (fix210)")
     bgm_base = bm + 20.0 * math.log10(bgm_vol)
     game_after = gm + 20.0 * math.log10(game_vol)
     # BGM level that puts the game target_offset below it
@@ -6540,7 +6624,7 @@ _ANCHORED_KILL_PRE_S = 0.25
 _ANCHORED_KILL_POST_S = 1.40
 _ANCHORED_SKILL_PRE_S = 0.08
 _ANCHORED_SKILL_POST_S = 0.85
-_ANCHORED_FADE_S = 0.06
+_ANCHORED_FADE_S = 0.0  # fix210: no fades (hard cut)
 
 
 def _game_audio_anchored_enabled():
@@ -7453,8 +7537,7 @@ def _build_game_audio_track(shots, rendered, transitions,
         # placement is continuous; slot-edge fades were
         # part of the humming entry.  Legacy placements
         # keep their click guard.
-        fade = 0.0 if w["placement"] == "bed_1x" \
-            else min(0.08, w["dur"] / 4)
+        fade = 0.0  # fix210: no fades on any placement
         inputs += ["-i", str(w["path"])]
         # fix205 cut centre: during an xfade overlap both
         # shots' game audio used to play (0.04-0.15s
@@ -7528,7 +7611,8 @@ def _build_game_audio_track(shots, rendered, transitions,
         # (montage_43: +23.5dB, capture noise included);
         # Aimin: lower the BGM to the game level instead
         # of boosting the game audio up to the BGM.
-        _gain = max(-24.0, min(6.0,
+        # fix210: attenuation only, never amplify game audio.
+        _gain = max(-24.0, min(0.0,
                                -20.0 - _raw_active_mean))
     # fix190: mean-only gain let montage_43 bursts reach
     # +19.8dBFS into the mix.  Cap so the track peak
@@ -7695,11 +7779,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"  [WARN] 音楽({effective_bgm:.2f}s)が映像"
             f"({vid_dur:.2f}s)より短い → "
             f"映像を{effective_bgm:.2f}sに切り詰めます")
-    _fade_in = _clamp(cfg.get("fade_in_seconds"), 0.0, 1.5, 0.5)
-    # fix163: fade-out floor 2.0s so the music never cuts
-    # abruptly mid-phrase (Aimin, montage_40).
-    _fade_out = _clamp(cfg.get("fade_out_seconds"), 2.0, 3.5, 2.2)
-    fo_st = max(0.5, m_dur - _fade_out)
+    # fix210: BGM head/tail fades prohibited (Aimin); hard
+    # start/end at the AI-chosen music segment.
     # 元映像に音声が無い場合 [0:a] 参照で落ちるため分岐する
     # (録画に音声が無い/placeholderのみ等)。
     # fix146: game audio arrives as the assembled per-shot
@@ -7800,8 +7881,6 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"[1:a]atrim=start={m_start:.3f}:"
             f"duration={m_dur:.3f},"
             f"asetpts=PTS-STARTPTS,{_anorm},"
-            f"afade=t=in:st=0:d={_fade_in:.3f},"
-            f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"{_skill_audio_volume_filter(cfg, round(_bgm_eff_vol, 4))}[bgm];"
             f"[{_game_input}]{_anorm},"
             # fix144: explicit a:0 (never optional a?).
@@ -7836,8 +7915,6 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"[1:a]atrim=start={m_start:.3f}:"
             f"duration={m_dur:.3f},"
             f"asetpts=PTS-STARTPTS,{_anorm},"
-            f"afade=t=in:st=0:d={_fade_in:.3f},"
-            f"afade=t=out:st={fo_st:.3f}:d={_fade_out:.3f},"
             f"{_skill_audio_volume_filter(cfg, bgm_vol)}[aout]"
         )
     out_path = Path(str(out_mp4)) if out_mp4 else Path(
@@ -9350,6 +9427,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         _fut, _phash, _psrc = _entry
                         _idx, _path, _dur, _ha, _err = \
                             _fut.result()
+                        _fence = shot_plan.get(
+                            "_generation_fence")
+                        if _fence is not None:
+                            _sid = str(shots[_pi].get(
+                                "shot_id"))
+                            _accepted = _fence.record(
+                                f"{_sid}:prerender", 1,
+                                not _err, str(_err or "")[:120])
+                            progress(
+                                f"  [FENCE] {_sid} prerender "
+                                f"ok={not _err} "
+                                f"accepted={_accepted}")
                         if (not _err and _path
                                 and Path(str(_path)).exists()
                                 and _phash == _shot_render_hash(
@@ -9539,25 +9628,13 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             # hero-hold / pull-back finale closes quietly
             # (LTK credits + hero tracking), so its fade-out
             # floor is longer; climax keeps the AI fade as-is.
-            _finale_style = (shot_plan.get("ai_master") or {}
-                             ).get("finale_style")
-            _fade_out = _safe_float(
-                _out_plan.get("fade_out_seconds"),
-                cfg["fade_out_seconds"])
-            if _finale_style in ("lingering", "hero_hold",
-                                 "pull_back_fade"):
-                _fade_out = max(_fade_out or 0.0, 1.2)
-                progress(
-                    f"  [COMPOSITION] finale_style="
-                    f"{_finale_style} fade_out>={_fade_out:.1f}s")
+            # fix210: no finale fade floor; fades prohibited.
             _t_xfade = time.monotonic()
             _xfade_chain(
                 rendered, video_only, XFADE_DURATION,
                 transition="dip_finale",
-                fade_in=_safe_float(
-                    _out_plan.get("fade_in_seconds"),
-                    cfg["fade_in_seconds"]),
-                fade_out=_fade_out,
+                fade_in=0.0,
+                fade_out=0.0,
                 has_audio=has_audio,
                 transitions=_transitions,
                 grade=(cfg, music.get("beats") or [], fps),
@@ -9591,14 +9668,14 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         shot_plan.get("ai_output_plan"), dict) else {}
                 if _op:
                     cfg = dict(cfg)
-                    if _op.get("sfx_ducking") in (
-                            "none", "low", "medium", "strong"):
-                        cfg["ai_sfx_ducking"] = _op["sfx_ducking"]
-                    for _k in ("bgm_volume", "game_volume",
-                               "fade_in_seconds",
-                               "fade_out_seconds"):
+                    # fix210: ducking/fades never executed.
+                    cfg["ai_sfx_ducking"] = "none"
+                    cfg["fade_in_seconds"] = 0.0
+                    cfg["fade_out_seconds"] = 0.0
+                    for _k in ("bgm_volume", "game_volume"):
                         if _safe_float(_op.get(_k)) is not None:
                             cfg[_k] = _op[_k]
+                    cfg = _sanitize_cfg(cfg)
                 cfg = dict(cfg)
                 cfg["ai_skill_audio_events"] = \
                     _skill_audio_events(shots)
@@ -9767,6 +9844,18 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             # しない。出力ファイルへはまだ置いていない段階で止める。
             if cfg.get("ai_required"):
                 _crit = shot_plan.get("critic") or {}
+                _expected = sum(
+                    1 for _sh in (shot_plan.get("shots") or [])
+                    if isinstance(_sh, dict)
+                    and _sh.get("ai_tier") != "quiet")
+                if int(_crit.get("evaluated") or 0) < _expected:
+                    raise RuntimeError(
+                        "AI評価 (critic) が全ショットを評価"
+                        "できなかったため完成扱いにせず中止"
+                        f"しました evaluated="
+                        f"{_crit.get('evaluated')}/{_expected} "
+                        f"error={_crit.get('error') or ''} "
+                        "(fix210 partial evaluation)")
                 if int(_crit.get("evaluated") or 0) <= 0:
                     _vlm = cfg.get("vlm_model") or \
                         DEFAULT_CONFIG["vlm_model"]
@@ -9798,6 +9887,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             except Exception as _exc:
                 progress(
                     f"  [DIRECTOR-RESELECT] skipped ({_exc})")
+                if cfg.get("ai_required"):
+                    raise RuntimeError(
+                        "director reselect failed; not "
+                        "completing with un-reselected plan "
+                        f"(fix210): {_exc}") from _exc
             if changed == 0:
                 if isinstance(shot_plan.get("critic"), dict):
                     shot_plan["critic"]["rerender"] = False
@@ -10308,6 +10402,43 @@ def _log_critic_summary(version_tag, critic, cfg, progress):
 
 
 _FILM_CACHE = {}
+
+
+def _film_checkpoint_inputs(key):
+    """fix210: determining inputs for a filmed-shot checkpoint.
+    The film key already carries window/preset/killer/method
+    version/AI camera values; header verification on reuse
+    ensures a stale clip from different inputs is never used."""
+    return {"film_key": [str(x) for x in key],
+            "checkpoint_version": 210}
+
+
+def _film_checkpoint_ok(clip_path, key):
+    try:
+        from .stabilize209 import cache_header_ok
+        header_path = Path(str(clip_path) + ".checkpoint.json")
+        if not Path(str(clip_path)).is_file() or \
+                not header_path.is_file():
+            return False
+        header = json.loads(
+            header_path.read_text(encoding="utf-8"))
+        return cache_header_ok(
+            header, _film_checkpoint_inputs(key))
+    except Exception:
+        return False
+
+
+def _film_checkpoint_write(clip_path, key):
+    try:
+        from .stabilize209 import cache_key
+        inputs = _film_checkpoint_inputs(key)
+        Path(str(clip_path) + ".checkpoint.json").write_text(
+            json.dumps({"key": cache_key(inputs),
+                        "inputs": inputs},
+                       ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except Exception:
+        pass
 def _capture_pass_patterns(shot):
     """fix125: AI capture_passes patterns, deduped.
 
@@ -10384,17 +10515,17 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
     _extra_budget = _capture_pass_extra_budget(cfg)
     _allow = {i: len(_patterns[i]) for i in _need_idx}
     if _extra_budget is not None:
-        _rank = {"finale": 0, "hot": 1, "warm": 2, "cold": 3}
-        _order = sorted(_need_idx, key=lambda i: (
-            0 if shots[i].get("is_finale") else 1,
-            0 if shots[i].get("skillshot") else 1,
-            _rank.get(shots[i].get("ai_tier"), 2), i))
-        _left = _extra_budget
-        for i in _order:
-            _extra = max(0, len(_patterns[i]) - 1)
-            _take = min(_extra, _left)
-            _allow[i] = 1 + _take if _patterns[i] else 0
-            _left -= _take
+        # fix210: executed pass count = AI plan count.  A
+        # resource cap that would cut/reprioritize AI passes
+        # is a named error (replan), never a silent cut.
+        _needed_extra = sum(
+            max(0, len(_patterns[i]) - 1) for i in _need_idx)
+        if _needed_extra > _extra_budget:
+            raise RuntimeError(
+                "capture_pass_budget_exceeded: AI計画の追加"
+                f"撮影パス{_needed_extra}件が上限"
+                f"{_extra_budget}件を超えるため、プログラムで"
+                "削らず中止しました（AI再計画が必要）")
     _executed_plan = sum(min(len(_patterns[i]), _allow[i])
                          for i in _need_idx)
     _film_timings = {
@@ -10412,16 +10543,36 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
     # fix206: warm up + pre-sample/cache all trajectories before
     # filming; one-side failures surface here with counts instead
     # of aborting mid-filming.  Disabled by MONTAGE_TRAJ_PREFLIGHT=0.
-    try:
-        from .replay_film import preflight_trajectories as _traj_pre
-        _pre = _traj_pre(
-            [shots[i] for i in _need_idx], progress=progress,
-            replay_id=str((cfg or {}).get("replay_id") or ""))
-        if _pre is not None:
-            progress(f"  [TRAJ-PREFLIGHT] summary ok={len(_pre['ok'])} "
-                     f"failed={len(_pre['failed'])} {_pre['failed']}")
-    except Exception as _pre_exc:
-        progress(f"  [TRAJ-PREFLIGHT] skipped ({_pre_exc})")
+    # fix210: any preflight failure stops BEFORE filming
+    # (no log-and-continue); result persisted next to the
+    # film cache.  MONTAGE_TRAJ_PREFLIGHT=0 is the explicit
+    # opt-out (preflight_trajectories returns None then).
+    from .replay_film import preflight_trajectories as _traj_pre
+    _pre = _traj_pre(
+        [shots[i] for i in _need_idx], progress=progress,
+        replay_id=str((cfg or {}).get("replay_id") or ""))
+    if _pre is not None:
+        progress(f"  [TRAJ-PREFLIGHT] summary ok={len(_pre['ok'])} "
+                 f"failed={len(_pre['failed'])} {_pre['failed']}")
+        vplan["traj_preflight"] = {
+            "ok": [str(x) for x in _pre["ok"]],
+            "failed": [[str(a), str(b), str(c)]
+                       for a, b, c in _pre["failed"]]}
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "preflight_result.json").write_text(
+                json.dumps(vplan["traj_preflight"],
+                           ensure_ascii=False, indent=2),
+                encoding="utf-8")
+        except OSError as _pre_io:
+            progress(f"  [TRAJ-PREFLIGHT] persist failed "
+                     f"({_pre_io})")
+        if _pre["failed"]:
+            raise RuntimeError(
+                "trajectory_preflight_failed: 撮影前に軌道"
+                f"取得失敗{len(_pre['failed'])}件 "
+                f"{_pre['failed']} のため撮影を開始しません"
+                "（fix210）")
     filmed = 0
     # fix141 filming/render pipeline: as each shot finishes
     # filming, its round-1 render starts on a side executor
@@ -10435,6 +10586,14 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
     _pipe_ex = None
     _pipe_futures = {}
     _pipe_gate = None
+    # fix210: GenerationFence wired into filming retries +
+    # parallel prerender results (stale failures fenced out).
+    try:
+        from .stabilize209 import GenerationFence as _GF210
+        _fence210 = _GF210()
+    except Exception:
+        _fence210 = None
+    vplan["_generation_fence"] = _fence210
     if version_name == "replayonly" and \
             os.environ.get("MONTAGE_PIPELINE") != "0":
         # fix156: 4 workers, gate keeps 2 concurrent while
@@ -10463,8 +10622,22 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         _last_exc = None
         for _attempt in range(1, 4):
             try:
-                return film_shot(_shot, _out, progress)
+                _res = film_shot(_shot, _out, progress)
+                if _fence210 is not None:
+                    _fence210.record(
+                        str(_shot.get("shot_id")), _attempt,
+                        True, "filmed")
+                return _res
             except ReplayFilmError as _exc:
+                if _fence210 is not None:
+                    _accepted = _fence210.record(
+                        str(_shot.get("shot_id")), _attempt,
+                        False, str(_exc)[:120])
+                    if not _accepted:
+                        progress(
+                            f"  [FENCE] {_shot.get('shot_id')} "
+                            f"stale failure gen={_attempt} "
+                            "fenced out")
                 _last_exc = _exc
                 progress(
                     f"  [FILM-RETRY] {_shot.get('shot_id')} "
@@ -10552,10 +10725,16 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                 _pshot["ai_viewpoint_sequence"] = [
                     _pd.get("preset")]
                 _pshot["ai_camera_mode"] = "preset"
+                if _pd.get("distance_band") not in _band_dist \
+                        or _pd.get("pitch_band") not in _band_pitch:
+                    raise RuntimeError(
+                        f"{shot.get('shot_id')}: capture pass "
+                        f"band不正 {_pd}（AI必須、既定値で"
+                        "補完しません fix210）")
                 _pshot["ai_camera_distance_mult"] = \
-                    _band_dist.get(_pd.get("distance_band"), 1.1)
+                    _band_dist[_pd["distance_band"]]
                 _pshot["ai_camera_pitch_deg"] = \
-                    _band_pitch.get(_pd.get("pitch_band"), 42.0)
+                    _band_pitch[_pd["pitch_band"]]
                 _pshot["camera"] = {}
                 solve_camera_for_shots(
                     {"shots": [_pshot]},
@@ -10563,19 +10742,27 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                 _pkey = key + (_pd.get("preset"),
                                _pd.get("distance_band"),
                                _pd.get("pitch_band"), "pass")
+                _tag = re.sub(
+                    r"[^A-Za-z0-9_-]", "_",
+                    f"{_pd.get('preset')}_"
+                    f"{_pd.get('distance_band')}_"
+                    f"{_pd.get('pitch_band')}")
+                _pout = (out_dir
+                         / f"{shot.get('shot_id','shot')}"
+                         f"_{key[0]:.0f}_pass{_pi}_{_tag}.webm")
                 _pclip = _FILM_CACHE.get(_pkey)
+                if (not _pclip or not Path(_pclip).is_file()) \
+                        and _film_checkpoint_ok(_pout, _pkey):
+                    _pclip = str(_pout)
+                    _FILM_CACHE[_pkey] = _pclip
+                    progress(
+                        f"  [FILM] {shot.get('shot_id')} pass"
+                        f"{_pi} checkpoint再利用")
                 if not _pclip or not Path(_pclip).is_file():
                     _state["actually_filmed"] = True
-                    _tag = re.sub(
-                        r"[^A-Za-z0-9_-]", "_",
-                        f"{_pd.get('preset')}_"
-                        f"{_pd.get('distance_band')}_"
-                        f"{_pd.get('pitch_band')}")
-                    _pclip = _film_with_retry(
-                        _pshot,
-                        out_dir / f"{shot.get('shot_id','shot')}"
-                        f"_{key[0]:.0f}_pass{_pi}_{_tag}.webm")
+                    _pclip = _film_with_retry(_pshot, _pout)
                     _FILM_CACHE[_pkey] = _pclip
+                    _film_checkpoint_write(_pclip, _pkey)
                 _pass_clips.append((_pd, _pclip))
             _film_timings["capture_pass_film_s"] = round(
                 _film_timings["capture_pass_film_s"]
@@ -10622,11 +10809,22 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                 f"winner={_winner}")
         else:
             _t_base = time.monotonic()
+            _out_clip = (out_dir
+                         / f"{shot.get('shot_id','shot')}"
+                         f"_{key[0]:.0f}_fix105.webm")
             clip = _FILM_CACHE.get(key)
+            if (not clip or not Path(clip).is_file()) \
+                    and _film_checkpoint_ok(_out_clip, key):
+                clip = str(_out_clip)
+                _FILM_CACHE[key] = clip
+                progress(
+                    f"  [FILM] {shot.get('shot_id')} "
+                    "checkpoint再利用")
             if not clip or not Path(clip).is_file():
                 _state["actually_filmed"] = True
-                clip = _film_with_retry(shot, out_dir / f"{shot.get('shot_id','shot')}_{key[0]:.0f}_fix105.webm")
+                clip = _film_with_retry(shot, _out_clip)
                 _FILM_CACHE[key] = clip
+                _film_checkpoint_write(clip, key)
             else:
                 progress(f"  [FILM] {shot.get('shot_id')} キャッシュ再利用")
             _film_timings["film_base_s"] = round(
@@ -10868,6 +11066,14 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                        on_plan=None):
     cfg = _sanitize_cfg(config)
     progress = _wrap_progress(progress)
+    # fix210: production entry fixes ai_required=True.  Only an
+    # explicit allow_non_ai_test=True (tests) may run rule-based.
+    if not (isinstance(config, dict)
+            and config.get("allow_non_ai_test") is True):
+        if not cfg.get("ai_required"):
+            progress("  [AI] ai_required forced True "
+                     "(production; fix210)")
+        cfg["ai_required"] = True
     # fix156: one generation = one GPU crash-breaker run
     # (both versions + prerenders + critic rounds).
     _reset_gpu_shot_circuit()
@@ -11273,6 +11479,11 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 f"(applied={shot_plan.get('ai_director', {}).get('applied_fields', 0)})")
         except Exception as exc:
             progress(f"  [AI-MASTER] apply failed: {exc}")
+            if cfg.get("ai_required"):
+                raise RuntimeError(
+                    "AI per-shot direction apply failed; "
+                    "not completing with rule plan (fix210): "
+                    f"{type(exc).__name__}: {exc}") from exc
     else:
         shot_plan = plan_shots(events, segment, cfg,
                               progress=progress)
@@ -11382,9 +11593,15 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 if isinstance(_ai_shots, list) and _ai_shots and all(
                         isinstance(sh, dict) for sh in _ai_shots):
                     vplan = _ai_plan
-                    # AI側が music を落とすとBGMが0.1秒に切れるため復元
                     if not isinstance(vplan.get("music"), dict) \
                             or not vplan.get("music"):
+                        if vcfg.get("ai_required"):
+                            # fix210: no rule music-plan
+                            # restoration in production.
+                            raise RuntimeError(
+                                "AI演出のmusicが無いため、"
+                                "ルール音楽計画で補完せず"
+                                "中止しました（AI必須）")
                         vplan["music"] = _rule_music
                 else:
                     progress(f"  {tag}[WARN] AI director returned no plan, "
@@ -11432,6 +11649,11 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                     vplan = _cam_plan
             except Exception as exc:
                 progress(f"  {tag}[WARN] camera solve skipped: {exc}")
+                if vcfg.get("ai_required"):
+                    raise RuntimeError(
+                        "camera solve failed; not completing "
+                        "without AI camera (fix210): "
+                        f"{type(exc).__name__}: {exc}") from exc
             v_timings["camera_solve"] = round(
                 time.monotonic() - t1, 2)
             t1 = time.monotonic()
@@ -11445,7 +11667,11 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                     _film_3d_shots(vplan, version_name, target_path, progress, cfg=vcfg)
                 except Exception as _fexc:
                     progress(f"  {tag}[WARN] [FILM] 撮影失敗: {_fexc}")
-                    if version_name == "replayonly":
+                    # fix210: multiangle filming failure must
+                    # not silently become a recording-only
+                    # completion when AI direction is required.
+                    if version_name == "replayonly" or \
+                            vcfg.get("ai_required"):
                         raise
             vplan, render_diag = assign_render_sources(
                 vplan, v_source, vcfg, progress)

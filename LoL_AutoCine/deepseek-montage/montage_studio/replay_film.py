@@ -452,6 +452,36 @@ def _probe_filmed_frames(path):
     eff = (len(pts) - 1) / span if span > 0 and len(pts) > 1 else 0.0
     return len(pts), round(max(pts), 3), round(eff, 1)
 
+def _probe_chunk_info(path):
+    """fix210: ffprobe dict for the pre-concat SAR/geometry
+    assert (width/height/pix_fmt/fps/time_base/sar)."""
+    try:
+        import subprocess as _sp
+        r = _sp.run(
+            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
+             "-show_entries",
+             "stream=width,height,pix_fmt,r_frame_rate,"
+             "time_base,sample_aspect_ratio",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=30)
+        data = json.loads(r.stdout or "{}")
+        st = (data.get("streams") or [{}])[0]
+        fps = None
+        rate = str(st.get("r_frame_rate") or "")
+        if "/" in rate:
+            num, den = rate.split("/", 1)
+            if float(den or 0):
+                fps = round(float(num) / float(den), 3)
+        return {"width": st.get("width"),
+                "height": st.get("height"),
+                "pix_fmt": st.get("pix_fmt"),
+                "fps": fps,
+                "time_base": st.get("time_base"),
+                "sar": st.get("sample_aspect_ratio")}
+    except Exception:
+        return None
+
+
 # --- fix97: trajectory sampling (main live_capture/sequence_capture) ---
 def _norm_name(name):
     return "".join(str(name or "").split("#")[0].split()).casefold()
@@ -1511,36 +1541,35 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     # retry, AI raise abort).  Same target/focus as single-shot
     # filming is also the correct camera continuity.
     # MONTAGE_CHUNK_SHARED_CTX=0 restores per-chunk rebuild.
-    _shared_ctx = None
-    if os.environ.get("MONTAGE_CHUNK_SHARED_CTX") != "0":
-        _shared_ctx = _build_kill_context(shot, progress)
+    # fix210: shared kill context is mandatory for chunked
+    # filming; the old per-chunk rebuild opt-out is removed
+    # (attempt4 inverted-window class).
+    _shared_ctx = _build_kill_context(shot, progress)
+    if not isinstance(_shared_ctx, dict):
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: chunk shared kill "
+            "context missing; filming not started (fix210)")
     # fix209: chunk bounds continuity + shared-context identity
     # asserted before filming any chunk (attempt4 class).
-    try:
-        from .stabilize209 import chunk_context_problems as _ccp209
-        _ctx209 = None
-        if isinstance(_shared_ctx, dict):
-            _ev209 = next((e for e in (shot.get("events") or [])
-                           if isinstance(e, dict)
-                           and e.get("killer")), {})
-            _ctx209 = {
-                "killer": _ev209.get("killer"),
-                "victim": _ev209.get("victim"),
-                "kill_time": _ev209.get("time"),
-                "ctx_id": id(_shared_ctx)}
-        _chunk_problems209 = _ccp209(
-            bounds, [_ctx209] * n if _ctx209 else [])
-        progress(
-            f"  [CHUNK-CHECK] {shot.get('shot_id')} chunks={n} "
-            f"problems={_chunk_problems209}")
-        if _chunk_problems209:
-            raise ReplayFilmError(
-                f"{shot.get('shot_id')}: chunk context invalid "
-                f"{_chunk_problems209} (fix209)")
-    except ReplayFilmError:
-        raise
-    except Exception:
-        pass
+    # fix210: check errors are NOT swallowed; any exception
+    # here stops filming before chunk 1.
+    from .stabilize209 import chunk_context_problems as _ccp209
+    _ev209 = next((e for e in (shot.get("events") or [])
+                   if isinstance(e, dict)
+                   and e.get("killer")), {})
+    _ctx209 = {
+        "killer": _ev209.get("killer"),
+        "victim": _ev209.get("victim"),
+        "kill_time": _ev209.get("time"),
+        "ctx_id": id(_shared_ctx)}
+    _chunk_problems209 = _ccp209(bounds, [_ctx209] * n)
+    progress(
+        f"  [CHUNK-CHECK] {shot.get('shot_id')} chunks={n} "
+        f"problems={_chunk_problems209}")
+    if _chunk_problems209:
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: chunk context invalid "
+            f"{_chunk_problems209} (fix210)")
     for i in range(n):
         cshot = _copy.deepcopy(shot)
         cshot["start"] = bounds[i]
@@ -1568,6 +1597,18 @@ def film_shot(shot, out_path, progress=print, timeout=None):
                             timeout))
         if isinstance(cshot.get("game_audio"), dict):
             diags.append(cshot["game_audio"])
+    # fix210: chunk concat is stream-copy (no normalization),
+    # so ALL probe mismatches stop before concat runs.
+    from .stabilize209 import probe_mismatch_problems as _pmp
+    _infos = [_probe_chunk_info(c) for c in chunk_paths]
+    _problems = _pmp(_infos)
+    progress(
+        f"  [SAR-CHECK] chunk inputs={len(_infos)} "
+        f"mismatches={len(_problems)} {_problems[:6]}")
+    if _problems:
+        raise ReplayFilmError(
+            f"{shot.get('shot_id')}: chunk concat pre-assert "
+            f"failed {_problems} (fix210; concat not run)")
     ffmpeg = _sh.which("ffmpeg") or "ffmpeg"
     list_path = out.with_name(out.stem + "_chunks.txt")
     list_path.write_text(

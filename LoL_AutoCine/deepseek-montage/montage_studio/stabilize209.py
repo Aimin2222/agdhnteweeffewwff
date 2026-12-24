@@ -97,8 +97,13 @@ def chunk_context_problems(bounds, contexts):
                 f"chunk{i}:bounds_inverted:"
                 f"{bounds[i]:.3f}..{bounds[i + 1]:.3f}")
     ctxs = [c for c in (contexts or []) if isinstance(c, dict)]
-    if ctxs and len(ctxs) != len(contexts or []):
-        problems.append("chunk_context_missing_somewhere")
+    # fix210: missing shared context is itself a problem
+    # (empty contexts used to pass silently).
+    _expected = max(0, len(bounds) - 1)
+    if len(ctxs) != _expected or \
+            len(ctxs) != len(contexts or []):
+        problems.append(
+            f"chunk_context_missing:{len(ctxs)}/{_expected}")
     if ctxs:
         first = ctxs[0]
         for i, ctx in enumerate(ctxs[1:], 1):
@@ -174,7 +179,9 @@ class PromptGuard:
 
     def check(self, prompt):
         h = prompt_hash(prompt)
-        duplicate = bool(self.seen) and self.seen[-1] == h
+        # fix210: any repeat in this correction loop (A->B->A
+        # included) carries no new information.
+        duplicate = h in self.seen
         self.seen.append(h)
         return h, duplicate
 

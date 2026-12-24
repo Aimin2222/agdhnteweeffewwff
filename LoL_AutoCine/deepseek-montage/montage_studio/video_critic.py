@@ -913,17 +913,13 @@ def apply_critic_feedback(shot_plan, evaluations, cfg, progress=print):
             saved[shot.get("shot_id")] = shot["ai_tier"]
             shot["ai_tier"] = "medium"
     try:
+        # fix210: only adjustments the critic AI named are
+        # boosted (grade-stage delta in the legacy body).
+        # The old wrapper forced ai_saturation=1.80 on every
+        # low-score shot, inventing presentation and changing
+        # the render hash; removed.
         out, changed = _deepseek_apply_critic_feedback(
             shot_plan, gated, cfg, progress)
-        # DeepSeek version treats a near-cap value as no change
-        # (1.79 -> cap 1.80 is not > cur+0.01); existing tests
-        # require the capped boost to count.
-        for shot in (out.get("shots") or []):
-            ev = gated.get(shot.get("shot_id"))
-            if ev and not shot.get("critic_boosted"):
-                shot["ai_saturation"] = CAP_SATURATION
-                shot["critic_boosted"] = True
-                changed += 1
         return out, changed
     finally:
         for shot in (shot_plan.get("shots") or []):

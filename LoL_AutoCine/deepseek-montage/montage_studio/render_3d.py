@@ -169,8 +169,8 @@ def render_version_3d(plan, out_3d, cfg, progress=print):
             clips, video_only,
             cfg.get("xfade_duration", 0.30),
             transition="dip_finale",
-            fade_in=cfg["fade_in_seconds"],
-            fade_out=cfg["fade_out_seconds"],
+            fade_in=0.0,
+            fade_out=0.0,
             has_audio=False)
 
         graded = tmp / "graded.mp4"
@@ -425,13 +425,11 @@ def _mix_bgm_only(video, audio_file, out_mp4, cfg,
     m_start = music["start"]
     m_dur = music["duration"]
     bgm_vol = cfg["bgm_volume"]
-    fo_st = max(0.5, m_dur - 1.0)
+    # fix210: no BGM fades (Aimin)
     from .one_click import _skill_audio_volume_filter
     af = (
         f"atrim=start={m_start:.3f}:duration={m_dur:.3f},"
         f"asetpts=PTS-STARTPTS,"
-        f"afade=t=in:st=0:d=0.5,"
-        f"afade=t=out:st={fo_st:.3f}:d=1.0,"
         f"{_skill_audio_volume_filter(cfg, bgm_vol)}")
     out_path = Path(out_mp4)
     out_path.parent.mkdir(parents=True, exist_ok=True)

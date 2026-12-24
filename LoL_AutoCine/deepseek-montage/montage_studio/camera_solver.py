@@ -36,7 +36,7 @@ from __future__ import annotations
 import math
 
 PITCH_MIN_DEG = 25.0
-PITCH_MAX_DEG = 60.0
+PITCH_MAX_DEG = 65.0  # fix210: identical to AI pitch range 25-65
 SUBJECT_HEIGHT_UNITS = 180.0
 OCCUPANCY_NORMAL = (0.08, 0.14)
 OCCUPANCY_KILL = (0.12, 0.20)
