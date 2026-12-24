@@ -6417,7 +6417,15 @@ def _correction_prompt(prompt, missing):
             t for t in VALID_TECHNIQUES
             if t not in PRESENTATION_EXCLUDED_TECHNIQUES))
         + ". "
-        "Do not omit any shot.")
+        "Do not omit any shot. "
+        # fix213: retry-rate reduction by presentation only;
+        # no program completion of AI judgment.
+        "CHECKLIST before answering: for EVERY shot verify "
+        "each named missing/invalid field above is present "
+        "with a valid value, techniques are 2-6 catalog ids "
+        "with no cancelling pair, and no field from the "
+        "output format is omitted. Fix only by your own "
+        "choice; return complete JSON, not a diff.")
 
 
 def _cache_inputs(key):

@@ -390,6 +390,7 @@ class ProcessLoopbackCapture:
         self._qpc_used = 0
         self._qpc_fallback = 0
         self._stream_latency_ms = None
+        self._stream_latency_error = None
         # fix162: session volume raised only while filming.
         self.session_volume_original = None
         self.session_mute_original = None
@@ -547,6 +548,8 @@ class ProcessLoopbackCapture:
             "qpc_used": self._qpc_used,
             "qpc_fallback": self._qpc_fallback,
             "stream_latency_ms": self._stream_latency_ms,
+            "stream_latency_error":
+                self._stream_latency_error,
             "error": self.error,
             # fix146: quiet (-60..-45 dBFS, montage_32) is
             # not silent; loudnorm in the mix raises it.
@@ -842,8 +845,11 @@ class ProcessLoopbackCapture:
                 _lat = client.GetStreamLatency()
                 self._stream_latency_ms = round(
                     float(_lat) / 10_000.0, 1)
-            except Exception:
+            except Exception as _lat_exc:
+                # fix213: log reason instead of bare None.
                 self._stream_latency_ms = None
+                self._stream_latency_error = (
+                    f"{type(_lat_exc).__name__}: {_lat_exc}")
             service = client.GetService(
                 byref(IAudioCaptureClient._iid_))
             capture = service.QueryInterface(IAudioCaptureClient)

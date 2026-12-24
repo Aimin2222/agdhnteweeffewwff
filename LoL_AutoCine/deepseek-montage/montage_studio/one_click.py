@@ -1819,6 +1819,25 @@ def solve_camera_for_shots(shot_plan, cfg):
                             f"と実行方向の差{_diff:.2f}degが"
                             "0.5degを超えたため撮影しません"
                             "（fix210）")
+                if not (isinstance(_ai_base, (int, float))
+                        and keys):
+                    # fix213: CAM-YAW was 0件 because this log
+                    # only fired with numeric ai base yaw.
+                    # Always log actual + reason (measurement).
+                    _actual0 = (float(keys[0].get("yaw") or 0.0)
+                                if keys else None)
+                    shot["camera"]["actual_first_yaw_deg"] = (
+                        round(_actual0, 3)
+                        if _actual0 is not None else None)
+                    shot["camera"]["base_yaw_diff_deg"] = None
+                    _safe_print(
+                        f"  [CAM-YAW] {shot.get('shot_id')}: "
+                        f"ai_base_yaw={_ai_base!r} "
+                        f"actual_first_yaw={_actual0} "
+                        "diff=None reason="
+                        + ("no_keys" if not keys else
+                           "ai_base_yaw_missing_or_non_numeric")
+                        + f" mode={shot.get('ai_camera_mode')}")
                 shot["camera"]["scene_keyframes"] = keys
                 shot["camera"]["key_count"] = len(keys)
                 shot["camera"]["preset"] = chosen
@@ -6508,6 +6527,50 @@ def _missing_game_audio_reason(shot, seg):
     return "segment_missing"
 
 
+def _cache_hit_rate(reused, total):
+    """fix213: cache hit-rate for stage logs (pure)."""
+    total = int(total or 0)
+    return round((int(reused or 0) / total), 3) if total else None
+
+
+def _xfade_identity(rendered, transitions, grade_deltas, cfg):
+    """fix213: identity of an xfade_grade execution.
+
+    Same rendered files (path+size+mtime), transitions,
+    grade deltas and grade-relevant cfg => identical output,
+    so a critic round may reuse it instead of re-encoding.
+    """
+    import hashlib as _hl
+    import json as _js
+    parts = []
+    for path, dur in rendered or []:
+        try:
+            st = Path(str(path)).stat()
+            parts.append([str(path), st.st_size,
+                          int(st.st_mtime_ns), round(float(dur), 3)])
+        except Exception:
+            parts.append([str(path), None, None, dur])
+    cfg = cfg or {}
+    payload = {"rendered": parts,
+               "transitions": transitions,
+               "grade_deltas": grade_deltas,
+               "bloom": cfg.get("bloom_opacity"),
+               "beat_pulse": cfg.get("ai_beat_pulse")}
+    return _hl.sha256(_js.dumps(
+        payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _stage_timing_summary(timings):
+    """fix213: one-line stage summary for logs (pure)."""
+    keys = ("adapt", "music_analysis", "replay_parse",
+            "ai_master", "segment_selection", "planning",
+            "ai_director", "camera_solve", "source_assign",
+            "render", "ai_critic", "total")
+    return " ".join(
+        f"{k}={timings.get(k)}" for k in keys
+        if isinstance(timings, dict) and k in timings)
+
+
 def _game_balance(game_mean_db, bgm_mean_db, game_vol,
                   bgm_vol):
     """fix191 fixed game/BGM balance (pure, no ducking).
@@ -6558,7 +6621,11 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
         # mean -40.2dB hit the 18dB cap and achieved
         # -9.36dB instead of target.  Lowering BGM more
         # is exactly what Aimin asked for.
-        bgm_cut = max(0.0, min(32.0, bgm_base - bgm_needed))
+        # fix213: cap 32->40dB.  montage_51 hit 32 and
+        # achieved -2.22dB vs target -1.5..-2.0; lowering
+        # BGM further is the sanctioned direction (no game
+        # boost, no master raise, no ducking/fade).
+        bgm_cut = max(0.0, min(40.0, bgm_base - bgm_needed))
         extra = 0.0
     else:
         # game already too loud relative to BGM: trim
@@ -6567,6 +6634,10 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
         extra = max(-24.0, min(0.0,
                     (bgm_base + target_offset) - game_after))
     achieved = (game_after + extra) - (bgm_base - bgm_cut)
+    out["bgm_cut_cap_db"] = 40.0
+    out["bgm_cut_cap_hit"] = bool(
+        bgm_base >= bgm_needed
+        and (bgm_base - bgm_needed) > 40.0)
     out["bgm_cut_db"] = round(bgm_cut, 2)
     out["game_extra_gain_db"] = round(extra, 2)
     out["achieved_offset_db"] = round(achieved, 2)
@@ -7591,6 +7662,23 @@ def _build_game_audio_track(shots, rendered, transitions,
                     f"fix205 dedup_s={_dd} "
                     f"outside_window_events="
                     f"{win_info.get('outside_window_events', 0)}")
+        # fix214: log dedup bypass reason per shot
+        # (montage_51 7-8s doubled-audio measurement:
+        # bed_1x, dedup_total=0, autocorr weak; cause
+        # unconfirmed, so log-only, no behaviour change).
+        _dd_reason = (
+            "applied" if windows
+            and _fix205_mapping_enabled()
+            and isinstance(shot, dict)
+            and shot.get("start") is not None
+            else "no_windows" if not windows
+            else "mapping_disabled"
+            if not _fix205_mapping_enabled()
+            else "shot_start_missing")
+        progress(
+            f"  [GAME_AUDIO] shot={i + 1} "
+            f"dedup_bypass={_dd_reason} "
+            f"placement_windows={len(windows)}")
         if windows and win_info.get("drift"):
             # fix212: intermittency metrics per shot.
             progress(
@@ -9431,8 +9519,13 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              "final_encode=NVENC(quality) bloom=half-res per-shot "
              "(global separation would drop per-shot AI "
              "bloom_opacity, not adopted)")
+    # fix213: LUT audit is independent prep; run it behind
+    # the serial effect_peak AI queries below, join after.
+    _lut_future = None
+    _lut_executor = ThreadPoolExecutor(max_workers=1)
     try:
-        shot_plan["lut_audit"] = audit_luts(cfg, progress)
+        _lut_future = _lut_executor.submit(
+            audit_luts, cfg, progress)
     except Exception as exc:
         progress(f"  [LUT] audit failed: {exc}")
     # critic 無効/0ラウンドでは批評も再レンダリングもしない
@@ -9462,14 +9555,40 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     # multiangle sources) are judged here, before any render
     # round, on their raw source segment.
     _t_ep = time.monotonic()
-    for _sh in shots:
-        if _sh.get("effect_peak") is None:
-            _src, _src_dur, _src_audio = _shot_source(_sh)
-            _judge_effect_peak(
-                _sh, _src, cfg, music, progress,
-                source_duration=_src_dur, keep_alive=-1)
+    # fix213: probe source durations in parallel (ffmpeg
+    # prep); AI queries in _judge_effect_peak stay serial
+    # (Ollama director/critic never both loaded).
+    _ep_pending = [_sh for _sh in shots
+                   if _sh.get("effect_peak") is None]
+    _ep_durs = {}
+    if len(_ep_pending) > 1:
+        def _probe_one(_sh):
+            _s, _d, _a = _shot_source(_sh)
+            if not _d:
+                _d = (_probe_video_info(_s) or {}).get(
+                    "duration")
+            return id(_sh), _d
+        with ThreadPoolExecutor(
+                max_workers=min(4, len(_ep_pending))) as _ex:
+            for _k, _d in _ex.map(_probe_one, _ep_pending):
+                _ep_durs[_k] = _d
+    for _sh in _ep_pending:
+        _src, _src_dur, _src_audio = _shot_source(_sh)
+        _judge_effect_peak(
+            _sh, _src, cfg, music, progress,
+            source_duration=_ep_durs.get(id(_sh)) or _src_dur,
+            keep_alive=-1)
     _render_timings["effect_peak"] = round(
         time.monotonic() - _t_ep, 2)
+    _render_timings["effect_peak_detect"] = round(sum(
+        float((_sh.get("effect_peak") or {}).get(
+            "detect_s") or 0.0) for _sh in shots), 2)
+    if _lut_future is not None:
+        try:
+            shot_plan["lut_audit"] = _lut_future.result()
+        except Exception as exc:
+            progress(f"  [LUT] audit failed: {exc}")
+        _lut_executor.shutdown(wait=False)
     # fix169: beat-sync measurement report (log +
     # direction.json; measurement only, no edit change).
     try:
@@ -9506,6 +9625,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         # round-1 techniques re-rendered, montage_33
         # round 3 shot-005 = 105s).
         _render_cache = {}
+        _xfade_cache = {}  # fix213 identity -> graded path
         # fix153 P1: assembled game track cache across rounds.
         _game_track_cache = {}
         # fix153 P4: audio mix deferred until a round is
@@ -9625,6 +9745,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     # workers running into the final xfade
                     # encode (access-violation combo).
                     _pexec.shutdown(wait=True)
+            progress(
+                f"  [CACHE] round={round_idx + 1} "
+                f"render_hit={_reused}/{len(shots)} "
+                f"rate={_cache_hit_rate(_reused, len(shots))}")
             if _reused:
                 progress(f"  [RENDER] critic再利用: "
                          f"{_reused}/{len(shots)} shots "
@@ -9791,7 +9915,21 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             # floor is longer; climax keeps the AI fade as-is.
             # fix210: no finale fade floor; fades prohibited.
             _t_xfade = time.monotonic()
-            _xfade_chain(
+            _grade_deltas = [
+                sh.get("critic_grade_delta")
+                if isinstance(sh, dict) else None
+                for sh in shots]
+            _xf_id = _xfade_identity(
+                rendered, _transitions, _grade_deltas, cfg)
+            _xf_hit = _xfade_cache.get(_xf_id)
+            if _xf_hit and Path(_xf_hit).exists():
+                import shutil as _shutil
+                _shutil.copyfile(_xf_hit, video_only)
+                progress(
+                    "  [CACHE] xfade_grade identity hit, "
+                    "reused (no re-encode)")
+            else:
+              _xfade_chain(
                 rendered, video_only, XFADE_DURATION,
                 transition="dip_finale",
                 fade_in=0.0,
@@ -9799,10 +9937,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 has_audio=has_audio,
                 transitions=_transitions,
                 grade=(cfg, music.get("beats") or [], fps),
-                grade_deltas=[
-                    sh.get("critic_grade_delta")
-                    if isinstance(sh, dict) else None
-                    for sh in shots])
+                grade_deltas=_grade_deltas)
+              _xfade_cache[_xf_id] = str(video_only)
             _render_timings["xfade_grade"] = round(
                 _render_timings.get("xfade_grade", 0.0)
                 + time.monotonic() - _t_xfade, 2)
@@ -11893,6 +12029,10 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 and _critic.get("enabled", True) is not False
                 and _safe_int(_critic.get("evaluated"), 0) > 0)
             v_timings["total"] = round(time.monotonic() - t0, 2)
+            progress("  [STAGE-TIMING] "
+                     + _stage_timing_summary(v_timings)
+                     + f" render_detail={v_timings.get('render_detail')}"
+                     + f" film_detail={v_timings.get('film_detail')}")
             timings.update(v_timings)
             outputs[label] = final
             successful_plans[label] = vplan
