@@ -385,6 +385,11 @@ class ProcessLoopbackCapture:
         self._rms_sum = 0.0
         self._rms_n = 0
         self._dropped = 0
+        # fix211: absolute-offset evidence (log only).
+        self._first_packet_offset_ms = None
+        self._qpc_used = 0
+        self._qpc_fallback = 0
+        self._stream_latency_ms = None
         # fix162: session volume raised only while filming.
         self.session_volume_original = None
         self.session_mute_original = None
@@ -537,6 +542,11 @@ class ProcessLoopbackCapture:
             "bytes": self._bytes,
             "rms": round(rms, 1),
             "dropped_chunks": self._dropped,
+            "first_packet_offset_ms":
+                self._first_packet_offset_ms,
+            "qpc_used": self._qpc_used,
+            "qpc_fallback": self._qpc_fallback,
+            "stream_latency_ms": self._stream_latency_ms,
             "error": self.error,
             # fix146: quiet (-60..-45 dBFS, montage_32) is
             # not silent; loudnorm in the mix raises it.
@@ -828,6 +838,12 @@ class ProcessLoopbackCapture:
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK,
                 2_000_000, 0, byref(wfx), None)
+            try:
+                _lat = client.GetStreamLatency()
+                self._stream_latency_ms = round(
+                    float(_lat) / 10_000.0, 1)
+            except Exception:
+                self._stream_latency_ms = None
             service = client.GetService(
                 byref(IAudioCaptureClient._iid_))
             capture = service.QueryInterface(IAudioCaptureClient)
@@ -853,11 +869,20 @@ class ProcessLoopbackCapture:
                             _q = float(_qpc) / 10_000_000.0
                             if abs(_q - ts) < 5.0:
                                 ts = _q
+                                self._qpc_used += 1
                             elif frames:
                                 ts -= frames / SAMPLE_RATE
+                                self._qpc_fallback += 1
                         except Exception:
+                            self._qpc_fallback += 1
                             if frames:
                                 ts -= frames / SAMPLE_RATE
+                        if self._first_packet_offset_ms \
+                                is None and frames \
+                                and self.started_wall:
+                            self._first_packet_offset_ms = \
+                                round((ts - self.started_wall)
+                                      * 1000, 1)
                         if frames:
                             raw = ctypes.string_at(
                                 cast(data, c_void_p).value,

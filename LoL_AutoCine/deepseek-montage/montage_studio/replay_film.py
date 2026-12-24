@@ -1641,6 +1641,11 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     diag = dict(diags[0]) if diags else {}
     diag.update(
         chunked=n,
+        missing_reasons=[d.get("missing_reason")
+                         for d in diags],
+        anchor_http_rtt_mean_ms=[
+            d.get("anchor_http_rtt_mean_ms")
+            for d in diags],
         anchor_missing=any(d.get("anchor_missing")
                            for d in diags) or None,
         audio_sync_offset_ms=[
@@ -1685,7 +1690,8 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
     pid = _ga.find_lol_game_pid()
     diag["pid"] = pid
     if not pid or not _ga.capture_available():
-        diag.update(mode="bgm_only", anchor_missing=True)
+        diag.update(mode="bgm_only", anchor_missing=True,
+                    missing_reason="capture_unavailable")
         progress(f"  [GAME_AUDIO] 1x pass unavailable pid={pid} "
                  "mode=bgm_only WARNING")
         return None, 0.0, diag
@@ -1723,23 +1729,38 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
     cap = _ga.ProcessLoopbackCapture(pid, wav, progress=progress)
     if not cap.start():
         diag.update(mode="bgm_only", anchor_missing=True,
+                    missing_reason="capture_failed",
                     capture_error=cap.error)
         progress(f"  [GAME_AUDIO] 1x capture failed "
                  f"error={cap.error} mode=bgm_only WARNING")
         return None, 0.0, diag
     anchors = []
+    _rtts = []
     _http("POST", "/replay/playback",
           {"paused": False, "speed": 1.0}, timeout=5.0)
     deadline = time.monotonic() + dur + 15.0
     last_t = None
     while time.monotonic() < deadline:
+        # fix211: anchor wall time is the HTTP request/
+        # response midpoint, not the response-return time.
+        # The returned game time was sampled somewhere
+        # inside the round trip; stamping it at return
+        # biased every anchor late by up to the RTT and
+        # shifted the whole bed early by that amount.
+        # Midpoint halves the worst-case bias; RTT stats
+        # are logged so the residual can be settled from
+        # the log (no invented compensation constant).
+        _t_req = time.monotonic()
         try:
             pb = _http("GET", "/replay/playback", timeout=1.0)
             cur = pb.get("time") if isinstance(pb, dict) else None
         except Exception:
             cur = None
+        _t_resp = time.monotonic()
         if isinstance(cur, (int, float)):
-            anchors.append((time.monotonic(), float(cur)))
+            _rtts.append(_t_resp - _t_req)
+            anchors.append(((_t_req + _t_resp) / 2.0,
+                            float(cur)))
             last_t = float(cur)
             if cur >= t1 - 0.02:
                 break
@@ -1762,6 +1783,18 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
         session_volume_restored=cdiag.get(
             "session_volume_restored"),
         anchors_n=len(anchors),
+        anchor_wall_basis="http_midpoint",
+        anchor_http_rtt_mean_ms=(
+            round(sum(_rtts) / len(_rtts) * 1000, 1)
+            if _rtts else None),
+        anchor_http_rtt_max_ms=(
+            round(max(_rtts) * 1000, 1) if _rtts else None),
+        capture_stream_latency_ms=cdiag.get(
+            "stream_latency_ms"),
+        capture_first_packet_offset_ms=cdiag.get(
+            "first_packet_offset_ms"),
+        capture_qpc_used=cdiag.get("qpc_used"),
+        capture_qpc_fallback=cdiag.get("qpc_fallback"),
         playback_end_time=last_t)
     wall0, ext0 = _wall_at_game_time_recover(anchors, t0)
     wall1, ext1 = _wall_at_game_time_recover(anchors, t1)
@@ -1779,6 +1812,7 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
                 break
     if wall0 is None or not cap.started_wall:
         diag.update(mode="bgm_only", anchor_missing=True,
+                    missing_reason="anchor_missing",
                     anchors_first=anchors[0][1] if anchors else None,
                     anchors_last=anchors[-1][1] if anchors else None)
         progress("  [GAME_AUDIO] 1x anchor missing "
@@ -1797,12 +1831,25 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
     seg = out.with_name(out.stem + "_game_seg.wav")
     ok, rms = _ga.trim_wav_segment(str(wav), seg, trim_start, dur)
     if not ok:
-        diag.update(mode="bgm_only")
+        diag.update(mode="bgm_only",
+                    missing_reason="trim_failed")
         return None, rms, diag
     progress(f"  [GAME_AUDIO] 1x pass done "
              f"shot={shot.get('shot_id')} dur={dur:.2f}s "
              f"wall_ratio={diag.get('wall_ratio')} "
              f"sync_offset_ms={diag.get('audio_sync_offset_ms')} "
+             f"anchor_basis=http_midpoint "
+             f"http_rtt_mean_ms="
+             f"{diag.get('anchor_http_rtt_mean_ms')} "
+             f"http_rtt_max_ms="
+             f"{diag.get('anchor_http_rtt_max_ms')} "
+             f"stream_latency_ms="
+             f"{diag.get('capture_stream_latency_ms')} "
+             f"first_packet_offset_ms="
+             f"{diag.get('capture_first_packet_offset_ms')} "
+             f"qpc_used={diag.get('capture_qpc_used')} "
+             f"qpc_fallback={diag.get('capture_qpc_fallback')} "
+             f"trim_start_s={diag.get('trim_start_s')} "
              f"rms={rms:.1f}")
     return seg, rms, diag
 
@@ -2118,6 +2165,7 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                 f"is silent (rms={_rms:.1f}); mode=bgm_only")
             _ga_diag["mode"] = "bgm_only"
             _ga_diag["silent"] = True
+            _ga_diag["missing_reason"] = "silent"
         elif _seg is not None and _mux_game_audio(
                 out, _seg, progress):
             progress(
@@ -2131,13 +2179,19 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
                 f"shot={shot.get('shot_id')}")
         else:
             _ga_diag["mode"] = "bgm_only"
+            _ga_diag.setdefault(
+                "missing_reason", "capture_or_mux_failed")
             progress(
                 "  [GAME_AUDIO] WARNING 1x capture/mux failed, "
+                f"missing_reason="
+                f"{_ga_diag.get('missing_reason')} "
                 "mode=bgm_only")
     except Exception as _exc:
         progress(f"  [GAME_AUDIO] 1x finish failed: {_exc} "
                  "mode=bgm_only WARNING")
         _ga_diag["mode"] = "bgm_only"
+        _ga_diag["missing_reason"] = \
+            f"capture_exception:{type(_exc).__name__}"
     shot["game_audio"] = _ga_diag
     return str(out)
 

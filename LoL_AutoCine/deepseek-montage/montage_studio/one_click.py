@@ -6440,6 +6440,68 @@ def _leveling_gain_db(mean_db, reference_db,
                             reference_db - mean_db)))
 
 
+# fix211: chunk-end drift cap.  montage_49 attempt8 measured
+# chunk_edge_max_abs_ms=119.3 under the fix205 120ms cap and
+# Aimin heard overall drift; 40ms is below the ~50ms level
+# where a skill sound visibly leads/lags its picture, while
+# 30ms would roughly double hard cuts again for little gain.
+FIX211_CHUNK_EDGE_MAX_S = 0.040
+# fix211: audibility floor for the assembled game track
+# (active-window mean).  montage_49 was -40.4dB overall and
+# game audio was inaudible; warn only -- never boost game
+# audio, never stop (Aimin raises volume on his side).
+FIX211_AUDIBILITY_FLOOR_DB = -38.0
+
+
+def _game_mean_basis(placement_mode, active_mean_db):
+    """fix211: which mean feeds the fixed BGM balance.
+
+    bed_1x (the current main path) was missing from the
+    active-window list, so a duty<1 bed fed the diluted
+    whole-track mean and BGM was cut extra (whole mix
+    quieter, achieved offset misreported)."""
+    if placement_mode in ("anchored_1x", "mixed",
+                          "passthrough_1x", "bed_1x") \
+            and _safe_float(active_mean_db) is not None:
+        return "active_windows"
+    return "track"
+
+
+def _audibility_warn(active_mean_db,
+                     floor_db=FIX211_AUDIBILITY_FLOOR_DB):
+    """fix211 pure: True when recorded game level is so low
+    the finished mix will be inaudible at normal playback
+    (warn/log only; no boost, no stop)."""
+    v = _safe_float(active_mean_db)
+    return v is not None and v < floor_db
+
+
+def _missing_game_audio_reason(shot, seg):
+    """fix211 pure: explicit reason a shot has no game
+    audio in the assembled track (shot-001 montage_49 was
+    silently 8/9).  None when the shot is usable."""
+    ga = shot.get("game_audio") if isinstance(shot, dict) \
+        else None
+    if seg and isinstance(ga, dict) \
+            and ga.get("anchor_missing"):
+        return "anchor_missing"
+    if seg:
+        return None
+    if not isinstance(ga, dict):
+        return "no_game_audio_diag"
+    if ga.get("missing_reason"):
+        return str(ga["missing_reason"])
+    if ga.get("anchor_missing"):
+        return "anchor_missing"
+    if ga.get("silent"):
+        return "silent"
+    if ga.get("capture_error"):
+        return f"capture_failed:{ga['capture_error']}"
+    if ga.get("mode") == "bgm_only":
+        return "mode_bgm_only"
+    return "segment_missing"
+
+
 def _game_balance(game_mean_db, bgm_mean_db, game_vol,
                   bgm_vol):
     """fix191 fixed game/BGM balance (pure, no ducking).
@@ -6826,8 +6888,8 @@ def _anchored_game_windows(shot, src_dur, slot_dur, segs):
     return windows, info
 
 
-def _detect_audio_onsets(path, min_spacing_s=0.35,
-                         max_onsets=24):
+def _detect_audio_onsets(path, min_spacing_s=0.25,
+                         max_onsets=32):
     """fix196: measured skill/voice onsets in a 1x segment.
 
     Aimin 2026-12-23: skillshot sounds and voice lines drift
@@ -6864,7 +6926,12 @@ def _detect_audio_onsets(path, min_spacing_s=0.35,
     if len(rms) < 30:
         return []
     overall = sorted(rms)[len(rms) // 2]
-    floor = max(60.0, overall * 0.5)
+    # fix211: relative floor -- quiet captures (rms
+    # 80-400, montage_49) had skill onsets under the
+    # old absolute 60.0 floor and chunks stayed long.
+    # Jump ratio + spacing + max count still bound
+    # false splits.
+    floor = max(12.0, overall * 0.5)
     onsets = []
     last_t = -min_spacing_s
     for i in range(15, len(rms) - 3):
@@ -6873,7 +6940,7 @@ def _detect_audio_onsets(path, min_spacing_s=0.35,
             continue
         prev = sorted(rms[i - 15:i])[7]
         cur = max(rms[i:i + 3])
-        if cur < floor or cur < prev * 1.8:
+        if cur < floor or cur < prev * 1.55:
             continue
         if rms[i] < cur * 0.7:
             continue
@@ -7121,13 +7188,21 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
             # on Phi (source->output integral of 1/v), but
             # a long chunk still drifts at its edges
             # (montage_48 max 263.3ms).  Split any chunk
-            # whose edge drift exceeds 120ms at its source
-            # midpoint and re-anchor the second half on
-            # Phi, until every edge is within bound or the
-            # chunk is too short to split.  Cuts are hard
-            # (no fade approved); halves stay 1x.
+            # whose edge drift exceeds the cap at its
+            # source midpoint and re-anchor on Phi, until
+            # every edge is within bound or the chunk is
+            # too short to split.  Cuts are hard (no fade
+            # approved); halves stay 1x.
+            # fix211: cap 120ms -> 40ms (montage_49 edge
+            # 119.3ms, Aimin heard overall drift).  A split
+            # piece that does not contain the original
+            # kill/onset anchor is centred on Phi (anchor
+            # at its source midpoint) so its two edge
+            # drifts balance at half the start-anchored
+            # value; the anchor piece never moves, so kill
+            # and onset instants stay exact.
             if _fix205_mapping_enabled():
-                for _round in range(6):
+                for _round in range(12):
                     split_any = False
                     refined = []
                     for w in chunks:
@@ -7138,9 +7213,10 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                                 - _ramp_map_source_to_output(
                                     segs, src_t))
                         if max(_edge(w["src_start"]),
-                               _edge(w["src_end"])) > 0.120 \
+                               _edge(w["src_end"])) \
+                                > FIX211_CHUNK_EDGE_MAX_S \
                                 and w["src_end"] \
-                                - w["src_start"] >= 0.12:
+                                - w["src_start"] >= 0.03:
                             mid = round((w["src_start"]
                                          + w["src_end"])
                                         / 2.0, 3)
@@ -7154,15 +7230,19 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                             if _anch is None or not (
                                     w["src_start"] <= _anch
                                     < mid):
+                                _cmid = round(
+                                    (w["src_start"] + mid)
+                                    / 2.0, 3)
                                 first["anchor_kind"] = "map"
                                 first["anchor_src"] = \
-                                    w["src_start"]
+                                    round(_cmid, 3)
                                 first["anchor_out"] = round(
                                     _ramp_map_source_to_output(
-                                        segs,
-                                        w["src_start"]), 3)
-                                first["out_start"] = \
+                                        segs, _cmid), 3)
+                                first["out_start"] = round(
                                     first["anchor_out"]
+                                    - (_cmid
+                                       - w["src_start"]), 3)
                             first["out_end"] = round(
                                 first["out_start"]
                                 + (mid - w["src_start"]), 3)
@@ -7171,13 +7251,18 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                             if _anch is None or not (
                                     mid <= _anch
                                     < w["src_end"]):
+                                _cmid = round(
+                                    (mid + w["src_end"])
+                                    / 2.0, 3)
                                 second["anchor_kind"] = "map"
-                                second["anchor_src"] = mid
+                                second["anchor_src"] = \
+                                    round(_cmid, 3)
                                 second["anchor_out"] = round(
                                     _ramp_map_source_to_output(
-                                        segs, mid), 3)
-                                second["out_start"] = \
+                                        segs, _cmid), 3)
+                                second["out_start"] = round(
                                     second["anchor_out"]
+                                    - (_cmid - mid), 3)
                             else:
                                 second["out_start"] = round(
                                     w["out_start"]
@@ -7222,7 +7307,7 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                         w["src_end"]
                         - (w["out_end"] - slot_dur), 3)
                     w["out_end"] = round(slot_dur, 3)
-                if w["src_end"] - w["src_start"] >= 0.04 \
+                if w["src_end"] - w["src_start"] >= 0.015 \
                         and w["out_end"] > w["out_start"]:
                     fixed.append(w)
             if fixed and any(
@@ -7352,6 +7437,7 @@ def _build_game_audio_track(shots, rendered, transitions,
     fixed BGM-louder balance keeps its montage_43 meaning
     during the windows themselves."""
     entries = []
+    missing_shots = []
     offset = 0.0
     for i, shot in enumerate(shots or []):
         if i >= len(rendered or []):
@@ -7360,14 +7446,17 @@ def _build_game_audio_track(shots, rendered, transitions,
         seg = _game_segment_path(shot)
         _ga0 = shot.get("game_audio") \
             if isinstance(shot, dict) else None
-        if seg and isinstance(_ga0, dict) and \
-                _ga0.get("anchor_missing"):
-            # fix162: sync cannot be guaranteed without anchors;
-            # mute game audio for this shot only (log it) rather
-            # than shipping offset sound.  BGM continues.
+        # fix211: every shot without game audio gets an
+        # explicit named reason in log + diag (montage_49
+        # shot-001 was a silent 8/9).
+        _reason = _missing_game_audio_reason(shot, seg)
+        if _reason is not None:
+            missing_shots.append(
+                {"shot": i + 1, "reason": _reason})
             progress(
-                f"  [GAME_AUDIO] shot={i + 1} anchor_missing "
-                "muted (sync unverified; BGM only for shot)")
+                f"  [GAME_AUDIO] shot={i + 1} "
+                f"missing_reason={_reason} "
+                "(BGM only for shot)")
             seg = None
         if seg:
             entries.append((i, shot, seg, dur, offset))
@@ -7377,7 +7466,8 @@ def _build_game_audio_track(shots, rendered, transitions,
     if entries:
         total = max(e[4] + e[3] for e in entries)
     diag = {"shots_with_audio": len(entries),
-            "shots_total": len(shots or [])}
+            "shots_total": len(shots or []),
+            "missing_shots": missing_shots}
     if not entries:
         progress("  [GAME_AUDIO] present=false "
                  "mode=bgm_only WARNING: no per-shot game "
@@ -7421,12 +7511,13 @@ def _build_game_audio_track(shots, rendered, transitions,
             segs = [{"start": 0.0,
                      "end": src_dur or dur, "speed": 1.0}]
         windows, win_info = ([], {"fallback": "disabled"})
+        _onsets = []
         if anchored and _game_audio_bed_enabled():
             # fix193: full-shot 1x bed anchored at kill
             # (Aimin form; no fades, continuous, bed only).
+            _onsets = _detect_audio_onsets(seg)
             windows, win_info = _game_audio_bed_window(
-                shot, src_dur, dur, segs,
-                anchors=_detect_audio_onsets(seg))
+                shot, src_dur, dur, segs, anchors=_onsets)
             if not windows:
                 progress(
                     f"  [GAME_AUDIO] shot={i + 1} bed "
@@ -7518,6 +7609,7 @@ def _build_game_audio_track(shots, rendered, transitions,
             "dur": dur, "start": start, "mean_db": mean_db,
             "slot_mean_db": slot_mean_db,
             "placement": placement, "windows": windows,
+            "onsets_n": len(_onsets),
             "fallback": win_info.get("fallback"),
             "drift": win_info.get("drift"),
             "active_dur": round(active_dur, 3),
@@ -7577,6 +7669,7 @@ def _build_game_audio_track(shots, rendered, transitions,
             f"mean_db={w['mean_db']} "
             f"leveling_gain_db={w['leveling_gain_db']} "
             f"placement={w['placement']} "
+            f"onsets_n={w.get('onsets_n')} "
             f"windows={[(x['kind'], x['anchor_out']) for x in w['windows']]} "
             f"drift_ms={w.get('drift')}")
     parts.append(
@@ -7640,6 +7733,7 @@ def _build_game_audio_track(shots, rendered, transitions,
          "silence_trim_s": w["silence_trim_s"],
          "overflow_ms": w["overflow_ms"],
          "placement": w["placement"],
+         "onsets_n": w.get("onsets_n"),
          "fallback": w["fallback"],
          "windows": w["windows"]}
         for w in warped]
@@ -7654,6 +7748,20 @@ def _build_game_audio_track(shots, rendered, transitions,
     diag.update(track=str(out_path), mean_db=mean_db,
                 active_mean_db=active_mean_db,
                 duration=round(total, 3))
+    # fix211: audibility floor warn (log only, no boost,
+    # no stop).  Verifies Aimin's own volume raise shows
+    # up in recorded levels on the next filming.
+    diag["audibility_floor_db"] = \
+        FIX211_AUDIBILITY_FLOOR_DB
+    diag["audibility_warn"] = _audibility_warn(
+        active_mean_db)
+    if diag["audibility_warn"]:
+        progress(
+            "  [GAME_AUDIO] WARNING audibility "
+            f"active_mean_db={active_mean_db} below "
+            f"floor_db={FIX211_AUDIBILITY_FLOOR_DB} "
+            "(game audio may be inaudible; not boosted, "
+            "generation continues)")
     _tp = _true_peak_dbtp(out_path)
     diag["game_track_true_peak_dbtp"] = _tp
     progress(
@@ -7716,7 +7824,7 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return ("fix205-audio-mapping", tuple(parts),
+    return ("fix211-audio-mapping", tuple(parts),
             tuple(trans))
 
 
@@ -7825,14 +7933,14 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         # fixed-balance formula would boost the windows
         # themselves past BGM.  Use the active-window
         # mean the track build measured instead.
-        _mean_basis = "track"
-        if _track_ok and _ga.get("placement_mode") in (
-                "anchored_1x", "mixed", "passthrough_1x") \
-                and _safe_float(
-                    _ga.get("active_mean_db")) is not None:
+        # fix211: bed_1x included via _game_mean_basis.
+        _mean_basis = _game_mean_basis(
+            _ga.get("placement_mode"),
+            _ga.get("active_mean_db")) if _track_ok \
+            else "track"
+        if _mean_basis == "active_windows":
             _game_mean = _safe_float(
                 _ga.get("active_mean_db"))
-            _mean_basis = "active_windows"
         _bgm_mean = _audio_segment_mean_db(
             audio_file, m_start, m_dur)
         _bal = _game_balance(_game_mean, _bgm_mean,
@@ -7871,6 +7979,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"ducking=none_fixed "
             f"game_extra_gain_db={_bal['game_extra_gain_db']} "
             f"mean_basis={_mean_basis} "
+            f"audibility_warn={_ga.get('audibility_warn')} "
+            f"missing_shots={_ga.get('missing_shots')} "
             f"placement={_ga.get('placement_mode')} "
             f"game_volume={game_vol}->{_game_eff_vol:.3f} "
             f"bgm_volume={bgm_vol}->{_bgm_eff_vol:.3f}")
