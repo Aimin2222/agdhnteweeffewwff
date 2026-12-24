@@ -6319,11 +6319,13 @@ def _game_segment_path(shot):
 
 
 def _leveling_gain_db(mean_db, reference_db,
-                      max_boost_db=6.0, max_cut_db=6.0):
+                      max_boost_db=3.0, max_cut_db=6.0):
     """fix156 per-shot leveling gain (pure).
 
     Bring a shot's measured mean level toward the reference
-    (median of the run's shots), boost clamped at +6dB (fix191: do not boost
+    (median of the run's shots), boost clamped at +3dB (fix205: montage_48 quiet shots
+    lifted +5.48/+5.22dB made off-screen sounds prominent;
+    fix191: do not boost
     game audio into its capture noise) so a
     near-silent segment is not amplified into noise, cut
     clamped at -6dB.  Unmeasurable -> 0.
@@ -6785,6 +6787,85 @@ def _game_audio_bed_enabled():
     return os.environ.get("MONTAGE_GAME_AUDIO_BED", "1") != "0"
 
 
+def _fix205_mapping_enabled():
+    """fix205 switch: MONTAGE_GAME_AUDIO_MAPPING=0 restores
+    the fix196 chunk re-anchor behaviour exactly
+    (coexistence; both paths stay working)."""
+    return os.environ.get(
+        "MONTAGE_GAME_AUDIO_MAPPING", "1") != "0"
+
+
+def _dedup_audio_windows(windows, shot_start, used):
+    """fix205 pure: mute source-time ranges already heard
+    in an earlier shot (montage_48 shot-005/007 overlapped
+    3.21s and shot-010/012 3.38s of match time, so the
+    same kill/announcer/skill sounds played twice).
+    windows are bed windows in capture-source seconds;
+    shot_start is the shot's match-time start, so a
+    window covers match [shot_start+src_start,
+    shot_start+src_end].  Portions intersecting `used`
+    (list of match-time [lo,hi]) are cut out, splitting
+    windows as needed; output placement of the surviving
+    parts is unchanged (1x).  Returns (windows,
+    dedup_seconds, used) with used extended by the
+    surviving ranges.  Camera/presentation untouched."""
+    used = [list(u) for u in (used or [])]
+    out, dedup = [], 0.0
+    start = _safe_float(shot_start)
+    for w in windows or []:
+        if start is None:
+            out.append(w)
+            continue
+        lo = start + w["src_start"]
+        hi = start + w["src_end"]
+        pieces = [(lo, hi)]
+        for ulo, uhi in used:
+            nxt = []
+            for plo, phi in pieces:
+                if uhi <= plo or ulo >= phi:
+                    nxt.append((plo, phi))
+                    continue
+                dedup += min(phi, uhi) - max(plo, ulo)
+                if ulo > plo:
+                    nxt.append((plo, ulo))
+                if uhi < phi:
+                    nxt.append((uhi, phi))
+            pieces = nxt
+        for plo, phi in pieces:
+            if phi - plo < 0.04:
+                continue
+            nw = dict(w)
+            nw["src_start"] = round(plo - start, 3)
+            nw["src_end"] = round(phi - start, 3)
+            nw["out_start"] = round(
+                w["out_start"] + (plo - lo), 3)
+            nw["out_end"] = round(
+                nw["out_start"] + (phi - plo), 3)
+            out.append(nw)
+            used.append([plo, phi])
+    return out, round(dedup, 3), used
+
+
+def _true_peak_dbtp(path):
+    """fix205: decoded true peak (dBTP) via ffmpeg
+    ebur128 peak=true; None when unmeasurable.  Logged
+    pre/post AAC so crackle reports have numbers
+    (montage_48 preview peak was only -15.5dBFS, so mix
+    clipping was not the cause; this keeps it provable)."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i",
+             str(path), "-map", "0:a:0", "-af",
+             "ebur128=peak=true", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300)
+        m = re.findall(r"True peak:\s*(-?[0-9.]+) dBFS",
+                       proc.stderr or "")
+        return float(m[-1]) if m else None
+    except Exception:
+        return None
+
+
 def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                            anchors=None):
     """fix193 pure planner: full-shot 1x game-audio bed.
@@ -6830,6 +6911,16 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
         info["fallback"] = "kill_anchor_missing"
         return [], info
     kill_src = max(0.0, min(src_dur, kill_src))
+    # fix205 window clamp: bed audio may only come from
+    # the visible source interval [start, end]; capture
+    # tails beyond the picture never enter the mix.
+    _vis_end = _safe_float(shot.get("end"))
+    src_limit = src_dur
+    if start is not None and _vis_end is not None \
+            and _vis_end > start:
+        src_limit = min(src_dur, _vis_end - start)
+    info["visible_src_s"] = round(src_limit, 3)
+    info["outside_window_events"] = 0
     kill_out = _ramp_map_source_to_output(segs, kill_src)
     if kill_out < -0.25 or kill_out > slot_dur + 0.25:
         info["fallback"] = "kill_anchor_outside_slot"
@@ -6856,14 +6947,16 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                 _k = a.get("kind") or "onset"
             else:
                 _t, _b, _k = _safe_float(a), None, "onset"
-            if _t is not None and 0.0 <= _t <= src_dur:
+            if _t is not None and 0.0 <= _t <= src_limit:
                 rows.append({"t": _t, "boundary": _b,
                              "kind": _k})
+            elif _t is not None:
+                info["outside_window_events"] += 1
         rows.append({"t": kill_src, "boundary": None,
                      "kind": "kill"})
         for _t in shot.get("group_kill_times") or []:
             _g = _to_src(_t)
-            if _g is not None and 0.0 <= _g <= src_dur:
+            if _g is not None and 0.0 <= _g <= src_limit:
                 rows.append({"t": _g, "boundary": None,
                              "kind": "kill"})
         rows.sort(key=lambda r: r["t"])
@@ -6889,7 +6982,7 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                 b = max(kept[idx - 1]["t"] + 0.04,
                         min(r["t"] - 0.02, b))
                 bounds.append(round(b, 3))
-            bounds.append(round(src_dur, 3))
+            bounds.append(round(src_limit, 3))
             chunks = []
             edge_drifts = []
             for idx, r in enumerate(kept):
@@ -6915,6 +7008,91 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                     "out_start": round(o_start, 3),
                     "out_end": round(o_end, 3),
                     "fade_in": 0.0, "fade_out": 0.0})
+            # fix205 speed-curve mapping: chunk anchors sit
+            # on Phi (source->output integral of 1/v), but
+            # a long chunk still drifts at its edges
+            # (montage_48 max 263.3ms).  Split any chunk
+            # whose edge drift exceeds 120ms at its source
+            # midpoint and re-anchor the second half on
+            # Phi, until every edge is within bound or the
+            # chunk is too short to split.  Cuts are hard
+            # (no fade approved); halves stay 1x.
+            if _fix205_mapping_enabled():
+                for _round in range(6):
+                    split_any = False
+                    refined = []
+                    for w in chunks:
+                        def _edge(src_t, w=w):
+                            return abs(
+                                w["out_start"]
+                                + (src_t - w["src_start"])
+                                - _ramp_map_source_to_output(
+                                    segs, src_t))
+                        if max(_edge(w["src_start"]),
+                               _edge(w["src_end"])) > 0.120 \
+                                and w["src_end"] \
+                                - w["src_start"] >= 0.12:
+                            mid = round((w["src_start"]
+                                         + w["src_end"])
+                                        / 2.0, 3)
+                            # piece containing the original
+                            # anchor keeps its placement;
+                            # the other piece re-anchors
+                            # its start on Phi.
+                            _anch = w.get("anchor_src")
+                            first = dict(w)
+                            first["src_end"] = mid
+                            if _anch is None or not (
+                                    w["src_start"] <= _anch
+                                    < mid):
+                                first["anchor_kind"] = "map"
+                                first["anchor_src"] = \
+                                    w["src_start"]
+                                first["anchor_out"] = round(
+                                    _ramp_map_source_to_output(
+                                        segs,
+                                        w["src_start"]), 3)
+                                first["out_start"] = \
+                                    first["anchor_out"]
+                            first["out_end"] = round(
+                                first["out_start"]
+                                + (mid - w["src_start"]), 3)
+                            second = dict(w)
+                            second["kind"] = "bed_1x"
+                            if _anch is None or not (
+                                    mid <= _anch
+                                    < w["src_end"]):
+                                second["anchor_kind"] = "map"
+                                second["anchor_src"] = mid
+                                second["anchor_out"] = round(
+                                    _ramp_map_source_to_output(
+                                        segs, mid), 3)
+                                second["out_start"] = \
+                                    second["anchor_out"]
+                            else:
+                                second["out_start"] = round(
+                                    w["out_start"]
+                                    + (mid - w["src_start"]),
+                                    3)
+                            second["src_start"] = mid
+                            second["out_end"] = round(
+                                second["out_start"]
+                                + (w["src_end"] - mid), 3)
+                            refined += [first, second]
+                            split_any = True
+                        else:
+                            refined.append(w)
+                    chunks = refined
+                    if not split_any:
+                        break
+                edge_drifts = []
+                for w in chunks:
+                    for _et in (w["src_start"], w["src_end"]):
+                        edge_drifts.append(round(
+                            (w["out_start"]
+                             + (_et - w["src_start"])
+                             - _ramp_map_source_to_output(
+                                 segs, _et)) * 1000.0, 1))
             # trim overlaps (fast segments) and slot edges;
             # anchors never move.
             for prev, nxt in zip(chunks, chunks[1:]):
@@ -6954,9 +7132,9 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                 info["kill_anchor_out_s"] = round(
                     kill_out, 3)
                 return fixed, info
-    src_start, src_end = 0.0, src_dur
+    src_start, src_end = 0.0, src_limit
     out_start = kill_out - kill_src
-    out_end = out_start + src_dur
+    out_end = out_start + src_limit
     if out_start < 0.0:
         src_start += -out_start
         out_start = 0.0
@@ -7105,6 +7283,8 @@ def _build_game_audio_track(shots, rendered, transitions,
     # way the result is one slot-length wav per shot and
     # its active-audio mean is measured for leveling.
     warped = []
+    _used_match_ranges = []
+    _dedup_total_s = 0.0
     for j, (i, shot, seg, dur, start) in enumerate(entries):
         # fix190: repair capture-garbage bursts before
         # placement/leveling so mean/peak measurements and
@@ -7149,12 +7329,39 @@ def _build_game_audio_track(shots, rendered, transitions,
         elif anchored:
             windows, win_info = _anchored_game_windows(
                 shot, src_dur, dur, segs)
+        if windows and _fix205_mapping_enabled():
+            # fix205: same match-time audio never plays
+            # twice across overlapping shot windows.
+            windows, _dd, _used_match_ranges = \
+                _dedup_audio_windows(
+                    windows,
+                    shot.get("start")
+                    if isinstance(shot, dict) else None,
+                    _used_match_ranges)
+            if _dd > 0:
+                _dedup_total_s += _dd
+                progress(
+                    f"  [GAME_AUDIO] shot={i + 1} "
+                    f"fix205 dedup_s={_dd} "
+                    f"outside_window_events="
+                    f"{win_info.get('outside_window_events', 0)}")
         if windows:
             placement = (windows[0]["kind"]
                          if windows[0]["kind"] in (
                              "passthrough_1x", "bed_1x")
                          else "anchored_1x")
             fc = _anchored_window_graph(windows, dur)
+        elif _fix205_mapping_enabled() and \
+                win_info.get("fallback") is None and \
+                anchored and _game_audio_bed_enabled():
+            # fix205: every window was a duplicate of an
+            # earlier shot; this shot is BGM-only by
+            # dedup, not a placement failure.
+            placement = "bed_1x"
+            fc = (f"[0:a]atrim=start=0:end=0.01,"
+                  "asetpts=PTS-STARTPTS,aresample=48000,"
+                  f"apad,atrim=0:{dur:.3f},"
+                  "asetpts=PTS-STARTPTS[wout]")
         else:
             placement = "warped"
             if anchored:
@@ -7224,17 +7431,33 @@ def _build_game_audio_track(shots, rendered, transitions,
         fade = 0.0 if w["placement"] == "bed_1x" \
             else min(0.08, w["dur"] / 4)
         inputs += ["-i", str(w["path"])]
+        # fix205 cut centre: during an xfade overlap both
+        # shots' game audio used to play (0.04-0.15s
+        # double).  Previous shot ends and next starts at
+        # the overlap centre; hard cut, no fade.
+        _head = _tail = 0.0
+        if _fix205_mapping_enabled() \
+                and w["placement"] == "bed_1x":
+            if w["index"] > 0:
+                _head = _effective_transition_overlap(
+                    transitions, w["index"] - 1) / 2.0
+            _tail = _effective_transition_overlap(
+                transitions, w["index"]) / 2.0
+        w["cut_head_s"] = round(_head, 3)
+        w["cut_tail_s"] = round(_tail, 3)
         _chain = (f"[{j}:a]aresample=48000,"
                   f"volume={gain:.2f}dB,"
-                  f"apad,atrim=0:{w['dur']:.3f},"
+                  f"apad,atrim=start={_head:.3f}:"
+                  f"end={w['dur'] - _tail:.3f},"
                   "asetpts=PTS-STARTPTS,")
         if fade > 0.001:
             _chain += (f"afade=t=in:st=0:d={fade:.3f},"
                        f"afade=t=out:"
                        f"st={max(0.0, w['dur'] - fade):.3f}:"
                        f"d={fade:.3f},")
-        _chain += (f"adelay={int(round(w['start'] * 1000))}|"
-                   f"{int(round(w['start'] * 1000))}[gt{j}]")
+        _delay_ms = int(round(
+            (w['start'] + w.get('cut_head_s', 0.0)) * 1000))
+        _chain += (f"adelay={_delay_ms}|{_delay_ms}[gt{j}]")
         parts.append(_chain)
         labels.append(f"[gt{j}]")
         progress(
@@ -7293,6 +7516,7 @@ def _build_game_audio_track(shots, rendered, transitions,
           "-i", str(_raw), "-af",
           f"volume={_gain:.2f}dB,aresample=48000",
           "-c:a", "pcm_f32le", str(out_path)])
+    diag["fix205_dedup_s"] = round(_dedup_total_s, 3)
     diag["raw_mean_db"] = _raw_mean
     diag["pre_gain_db"] = round(_gain, 2)
     _placements = {w["placement"] for w in warped}
@@ -7321,6 +7545,11 @@ def _build_game_audio_track(shots, rendered, transitions,
     diag.update(track=str(out_path), mean_db=mean_db,
                 active_mean_db=active_mean_db,
                 duration=round(total, 3))
+    _tp = _true_peak_dbtp(out_path)
+    diag["game_track_true_peak_dbtp"] = _tp
+    progress(
+        f"  [GAME_AUDIO] fix205 dedup_total_s="
+        f"{_dedup_total_s:.3f} game_true_peak_dbtp={_tp}")
     progress(
         f"  [GAME_AUDIO] track built shots="
         f"{len(entries)}/{len(shots or [])} "
@@ -7378,7 +7607,8 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return ("fix191-bgm-down", tuple(parts), tuple(trans))
+    return ("fix205-audio-mapping", tuple(parts),
+            tuple(trans))
 
 
 def _build_game_audio_track_cached(cache, shots, rendered,
@@ -7617,6 +7847,11 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
 
     try:
         _attempt(out_path)
+        # fix205: post-AAC true peak, target <=-1.0dBTP
+        # (limiter ceiling is -1.5dB; this proves it).
+        progress(
+            "  [GAME_AUDIO] fix205 final_true_peak_dbtp="
+            f"{_true_peak_dbtp(out_path)}")
         return str(out_path)
     except Exception as exc:
         if "空でした" in str(exc):

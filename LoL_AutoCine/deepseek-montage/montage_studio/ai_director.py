@@ -3528,10 +3528,18 @@ def group_candidate_material(kills, max_gap_s=25.0):
     parts = []
     for a, b in adjacent_group_candidates(kills, max_gap_s):
         gap = times[b] - times[a]
+        # fix205 material: adjacent windows overlap in
+        # match time when gap < pre+tail (~7s typical);
+        # montage_48 replayed the same kill twice.  The
+        # program dedups the audio, but grouping/short
+        # tails avoid the repeat picture too.  AI decides.
+        _ov = max(0.0, 7.0 - gap)
         parts.append(
             f"[{a},{b}]間隔{gap:.1f}秒"
             f"→束ねるなら2件のshot_duration_seconds合計"
-            f"{gap + 2.8:.1f}秒以上")
+            f"{gap + 2.8:.1f}秒以上"
+            + (f"（単独だと窓重複約{_ov:.1f}秒で同じ音が"
+               "2回流れる見込み）" if _ov > 0.5 else ""))
     return "、".join(parts) if parts else "なし"
 
 
@@ -8206,6 +8214,9 @@ def build_master_prompt(analysis, kills, cfg):
         "- shot_duration_seconds 単独3.2〜7.5、グループ各件のみ最大15で合計がキル間隔+2.8秒以上、pre_kill_seconds "
         "2.0〜5.5（キル前を十分見せる）。合計が音楽区間に"
         "収まるよう配分する。finaleは余韻長め",
+        "- キル後の尻尾（shot_duration-pre_kill）が長いと画面外の戦闘音や"
+        "アナウンスが流れる。尻尾は原則2秒前後まで、長くするなら"
+        "finaleの余韻として意図がある時だけ（fix205材料）",
         "- transition_seconds 0〜0.15。sourceはmultiangle版の"
         "素材選択（録画=実プレイ原寸、replay=3D撮影）。"
         "replayonly版は常に3D",
