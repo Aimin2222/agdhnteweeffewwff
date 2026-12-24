@@ -11,7 +11,7 @@ class TestFix202(unittest.TestCase):
         self.assertIn("fix202 context escalate", src)
         self.assertIn("32768", src)
         esrc = inspect.getsource(video_critic.evaluate_shot)
-        self.assertIn("num_ctx=16384", esrc)
+        self.assertIn("num_ctx=8192", esrc)  # fix204 slim
 
     def test_segment_tail_clamp_kill_inside(self):
         shot = {"start": 100.0, "end": 109.433,

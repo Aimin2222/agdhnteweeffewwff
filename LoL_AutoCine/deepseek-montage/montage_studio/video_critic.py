@@ -498,7 +498,10 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             scaled_shots = []
             for i, p in enumerate(paths):
                 dst = td / f"shot_{i:02d}.jpg"
-                dims = _scale_for_vlm(p, dst, ffmpeg)
+                # fix204: 224px like peak judge (448px +
+                # ctx16384 timed out; slim judged in ~10s)
+                dims = _scale_for_vlm(p, dst, ffmpeg,
+                                      max_side=224)
                 if dims:
                     scaled_shots.append(dst)
                 elif not Path(p).is_file():
@@ -512,7 +515,8 @@ def evaluate_shot(shot, frames, cfg, progress=print):
             scaled_refs = []
             for i, p in enumerate(ref_paths):
                 dst = td / f"ref_{i:02d}.jpg"
-                dims = _scale_for_vlm(p, dst, ffmpeg)
+                dims = _scale_for_vlm(p, dst, ffmpeg,
+                                      max_side=224)
                 if not dims:
                     progress(
                         f"  [CRITIC] ref image skipped (scale failed): {p}")
@@ -552,10 +556,13 @@ def evaluate_shot(shot, frames, cfg, progress=print):
                 cfg.get("vlm_url", VLM_URL),
                 timeout, progress=progress,
                 keep_alive=cfg.get("vlm_keep_alive", "180s"),
-                # fix202: critic input measured 9336 tokens
-                # (montage_48); explicit ctx16384, separate
-                # from fix197 slim peak judge ctx8192.
-                num_ctx=16384)
+                # fix204: ctx16384 critic timed out 240s on
+                # 1 image (montage_48 attempt2, VRAM spill
+                # with LoL); slim like fix197 peak judge:
+                # ctx8192 resident model + 224px images +
+                # predict256.  Context-exceed escalation
+                # (fix202) remains as safety net.
+                num_ctx=8192, num_predict=256)
         if not isinstance(result, dict):
             return None
         return result
@@ -1698,7 +1705,7 @@ def _reselect_ask(shot, evaluation, cfg, image_paths,
             # and critic loaded together).  Hotter than evaluation
             # (0.2) so a stuck empty answer can break loose.
             keep_alive=cfg.get("vlm_keep_alive", "180s"),
-            schema=_RESELECT_SCHEMA, num_ctx=16384,  # fix202
+            schema=_RESELECT_SCHEMA, num_ctx=8192,  # fix204 slim
             temperature=RESELECT_TEMPERATURE)
         result["attempts"] = attempt
         result["reasked"] = attempt > 1
