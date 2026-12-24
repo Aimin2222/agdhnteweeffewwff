@@ -1966,6 +1966,12 @@ def _probe_video_info(path):
                     _vdur = _nb / _fps0
             video = {
                 "width": _w, "height": _h,
+                # fix209: SAR/pix_fmt/time_base for pre-concat
+                # assert (attempt6 SAR 800:801 concat -22).
+                "sar": stream.get("sample_aspect_ratio"),
+                "pix_fmt": stream.get("pix_fmt"),
+                "time_base": stream.get("time_base"),
+                "codec": stream.get("codec_name"),
                 "fps": _parse_fps(stream.get("r_frame_rate")),
                 # fix115: video-stream duration.  Format duration
                 # follows the (longer) audio stream when filmed
@@ -5650,6 +5656,23 @@ def _xfade_chain_impl(clips_and_durations, out_path,
     # measured CPU/GPU bench winner.
     _clip_infos = [_probe_video_info(_p)
                    for _p, _ in clips_and_durations]
+    # fix209: SAR/probe pre-assert on actual intermediate files.
+    # Inputs are normalized in-filter (setsar=1 at chain end), so
+    # a raw SAR mismatch is logged with counts; a missing probe
+    # (cannot normalize safely) aborts BEFORE concat/xfade runs.
+    try:
+        from .stabilize209 import probe_mismatch_problems as _pmp209
+        _probe_problems209 = _pmp209(_clip_infos)
+    except Exception:
+        _probe_problems209 = []
+    _safe_print(
+        f"  [SAR-CHECK] inputs={len(_clip_infos)} "
+        f"mismatches={len(_probe_problems209)} "
+        f"{_probe_problems209[:6]}")
+    if any("probe_missing" in _x for _x in _probe_problems209):
+        raise ValueError(
+            "concat/xfade pre-assert: input probe missing "
+            f"{_probe_problems209} (fix209)")
     _same_size = bool(_nw) and all(
         bool(_inf)
         and int(_inf.get("width") or 0) == _nw
@@ -5760,10 +5783,12 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                 # a video stream shorter than declared (montage_12
                 # sparse capture) made xfade offsets overshoot and
                 # the join shrank 57.28s -> 47.98s.
-                f"fps={_nfps:.3f},format=yuv420p,setsar=1,"  # fix208 SAR normalize (concat -22)
+                f"fps={_nfps:.3f},format=yuv420p,"
                 f"tpad=stop_mode=clone:stop=-1,"
                 f"trim=0:{_dur_i:.3f},"
-                f"setpts=PTS-STARTPTS,settb=AVTB[vin{i}]")
+                # fix209: setsar=1 at END of chain (after
+                # scale/pad/fps/tpad/trim), fix208 moved here.
+                f"setpts=PTS-STARTPTS,settb=AVTB,setsar=1[vin{i}]")
         prev = "[vin0]"
     else:
         prev = "[0:v]"
@@ -5899,8 +5924,8 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                     "force_original_aspect_ratio=decrease:flags=lanczos"
                     ":force_divisible_by=2,"
                     f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
-                    f"fps={_nfps:.3f},format=yuv420p,setsar=1,"  # fix208 SAR normalize (concat -22)
-                    f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,"
+                    f"fps={_nfps:.3f},format=yuv420p,"
+                    f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,setsar=1,"
                     if _nw else
                     f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,")
             cparts.append(

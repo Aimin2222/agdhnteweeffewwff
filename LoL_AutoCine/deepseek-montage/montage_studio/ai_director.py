@@ -9837,6 +9837,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # deep-copied into selection records and never
             # mutated by scoring/selection.
             _attempts_used = 0
+            # fix209: identical consecutive prompts banned
+            # (attempt5 same 14948-char prompt x4, same fx_min
+            # failure x4); corrective suffix changes each attempt.
+            try:
+                from .stabilize209 import PromptGuard as _PG209
+                from .stabilize209 import corrective_suffix as _cs209
+            except Exception:
+                _PG209 = _cs209 = None
+            _prompt_guard209 = _PG209() if _PG209 else None
+            _prev_cand209 = None
 
             def _append_candidate(_cand, _attempt,
                                   _deadline_problems=()):
@@ -9930,7 +9940,26 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             global_result.get("neg_profile"))
                         + _diversity_correction_text(
                             shot_problems, prev_choices,
-                            global_result.get("neg_profile")))
+                            global_result.get("neg_profile"))
+                        + (_cs209(
+                            shot_problems,
+                            prev_output=_prev_cand209,
+                            eligible_ids=fx_min_eligible_ids(
+                                global_result.get("neg_profile")),
+                            attempt=attempt) if _cs209 else ""))
+                if _prompt_guard209 is not None:
+                    _ph209, _dup209 = _prompt_guard209.check(
+                        ask_prompt)
+                    progress(
+                        f"  [PROMPT-HASH] shot-{i + 1:03d} "
+                        f"attempt={attempt} hash={_ph209} "
+                        f"duplicate={_dup209}")
+                    if _dup209:
+                        raise RuntimeError(
+                            f"shot-{i + 1:03d} identical prompt "
+                            f"hash {_ph209} repeated; abort to "
+                            "replan (fix209, AI-required, no "
+                            "rule fallback)")
                 try:
                     _t0 = time.monotonic()
                     res = _ask_ollama(
@@ -9966,6 +9995,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # Work on a copy: validation/derivation must
                 # never mutate the AI's answer object itself.
                 cand = copy.deepcopy(cand)
+                _prev_cand209 = copy.deepcopy(cand)
                 _had_ckm = isinstance(
                     cand.get("camera_kill_moment"), dict)
                 # camera_kill_moment stays required in the

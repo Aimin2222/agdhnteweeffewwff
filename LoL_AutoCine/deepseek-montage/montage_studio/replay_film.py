@@ -1514,6 +1514,33 @@ def film_shot(shot, out_path, progress=print, timeout=None):
     _shared_ctx = None
     if os.environ.get("MONTAGE_CHUNK_SHARED_CTX") != "0":
         _shared_ctx = _build_kill_context(shot, progress)
+    # fix209: chunk bounds continuity + shared-context identity
+    # asserted before filming any chunk (attempt4 class).
+    try:
+        from .stabilize209 import chunk_context_problems as _ccp209
+        _ctx209 = None
+        if isinstance(_shared_ctx, dict):
+            _ev209 = next((e for e in (shot.get("events") or [])
+                           if isinstance(e, dict)
+                           and e.get("killer")), {})
+            _ctx209 = {
+                "killer": _ev209.get("killer"),
+                "victim": _ev209.get("victim"),
+                "kill_time": _ev209.get("time"),
+                "ctx_id": id(_shared_ctx)}
+        _chunk_problems209 = _ccp209(
+            bounds, [_ctx209] * n if _ctx209 else [])
+        progress(
+            f"  [CHUNK-CHECK] {shot.get('shot_id')} chunks={n} "
+            f"problems={_chunk_problems209}")
+        if _chunk_problems209:
+            raise ReplayFilmError(
+                f"{shot.get('shot_id')}: chunk context invalid "
+                f"{_chunk_problems209} (fix209)")
+    except ReplayFilmError:
+        raise
+    except Exception:
+        pass
     for i in range(n):
         cshot = _copy.deepcopy(shot)
         cshot["start"] = bounds[i]

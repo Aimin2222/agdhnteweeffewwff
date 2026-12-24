@@ -267,6 +267,17 @@ def preflight(shots, sampler, progress=print, stats=None):
         kt = kill_ev.get("time")
         kill_time = float(kt) if isinstance(kt, (int, float)) \
             else shot.get("anchor_time")
+        # fix209: deterministic window pre-detection BEFORE any
+        # capture call.  Inverted / after-kill windows (attempt3/4
+        # victim 1087.525..1083.937) fail here in milliseconds,
+        # not after filming retries + AI raise abort.
+        try:
+            from .stabilize209 import validate_window as _vw
+        except Exception:
+            try:
+                from stabilize209 import validate_window as _vw
+            except Exception:
+                _vw = None
         for side, name, s_end in (
                 ("killer", killer, end),
                 ("victim", victim,
@@ -274,6 +285,15 @@ def preflight(shots, sampler, progress=print, stats=None):
                  else end)):
             if not name:
                 continue
+            if _vw is not None:
+                _wp = _vw(start, s_end, kill_time, side=side)
+                if _wp:
+                    shot_ok = False
+                    failed.append((shot_id, side,
+                                   "window_invalid:" + ",".join(_wp)))
+                    progress(f"  [TRAJ-PREFLIGHT] {shot_id} "
+                             f"side={side} WINDOW-INVALID {_wp}")
+                    continue
             try:
                 sampler(name, start, s_end, side)
             except Exception as exc:
