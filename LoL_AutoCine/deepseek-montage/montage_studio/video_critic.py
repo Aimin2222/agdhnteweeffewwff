@@ -486,7 +486,12 @@ def evaluate_shot(shot, frames, cfg, progress=print):
     # until length limit (empty content, thinking_len=6676).
     # Compact prompt already carries refs + measured criteria.
     ffmpeg = cfg.get("ffmpeg", "ffmpeg")
-    timeout = cfg.get("vlm_timeout", VLM_TIMEOUT)
+    # fix203: cfg vlm_timeout=60s is below cold-load time at
+    # ctx16384 (montage_48 attempt1: critic TIMEOUT shot-001
+    # after render/peak/audio all succeeded).  Floor 240s for
+    # critic evaluation; peak judge keeps its own budget.
+    timeout = max(240, int(cfg.get("vlm_timeout", VLM_TIMEOUT)
+                           or VLM_TIMEOUT))
     try:
         with tempfile.TemporaryDirectory(prefix="critic-img-") as td:
             td = Path(td)
