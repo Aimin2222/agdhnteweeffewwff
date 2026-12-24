@@ -5760,7 +5760,7 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                 # a video stream shorter than declared (montage_12
                 # sparse capture) made xfade offsets overshoot and
                 # the join shrank 57.28s -> 47.98s.
-                f"fps={_nfps:.3f},format=yuv420p,"
+                f"fps={_nfps:.3f},format=yuv420p,setsar=1,"  # fix208 SAR normalize (concat -22)
                 f"tpad=stop_mode=clone:stop=-1,"
                 f"trim=0:{_dur_i:.3f},"
                 f"setpts=PTS-STARTPTS,settb=AVTB[vin{i}]")
@@ -5899,7 +5899,7 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                     "force_original_aspect_ratio=decrease:flags=lanczos"
                     ":force_divisible_by=2,"
                     f"pad={_nw}:{_nh}:(ow-iw)/2:(oh-ih)/2,"
-                    f"fps={_nfps:.3f},format=yuv420p,"
+                    f"fps={_nfps:.3f},format=yuv420p,setsar=1,"  # fix208 SAR normalize (concat -22)
                     f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,"
                     if _nw else
                     f"trim=0:{dur:.3f},setpts=PTS-STARTPTS,")
