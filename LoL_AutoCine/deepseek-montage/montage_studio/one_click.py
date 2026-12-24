@@ -10384,6 +10384,19 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         f"unique={sum(len(v) for v in _patterns.values())} "
         f"executed_plan={_executed_plan} "
         f"extra_budget={_extra_budget}")
+    # fix206: warm up + pre-sample/cache all trajectories before
+    # filming; one-side failures surface here with counts instead
+    # of aborting mid-filming.  Disabled by MONTAGE_TRAJ_PREFLIGHT=0.
+    try:
+        from .replay_film import preflight_trajectories as _traj_pre
+        _pre = _traj_pre(
+            [shots[i] for i in _need_idx], progress=progress,
+            replay_id=str((cfg or {}).get("replay_id") or ""))
+        if _pre is not None:
+            progress(f"  [TRAJ-PREFLIGHT] summary ok={len(_pre['ok'])} "
+                     f"failed={len(_pre['failed'])} {_pre['failed']}")
+    except Exception as _pre_exc:
+        progress(f"  [TRAJ-PREFLIGHT] skipped ({_pre_exc})")
     filmed = 0
     # fix141 filming/render pipeline: as each shot finishes
     # filming, its round-1 render starts on a side executor

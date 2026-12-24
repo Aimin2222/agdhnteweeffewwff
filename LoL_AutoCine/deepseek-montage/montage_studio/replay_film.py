@@ -583,7 +583,7 @@ def _traj_store(key, samples):
     except Exception:
         pass
 
-def sample_trajectory(name, start, end, progress=print):
+def _sample_trajectory_once(name, start, end, progress=print):
     """2-pass sampling: fps-attach to `name`, play start..end at 1x,
     record target = cameraPosition - selectionOffset (main-app
     sample_target_trajectory). Returns [(t, (x,y,z)), ...]."""
@@ -648,6 +648,55 @@ def sample_trajectory(name, start, end, progress=print):
     raise ReplayFilmError(
         f"{name} の軌道を読めませんでした（{last_err}）")
 
+_TRAJ_WARMED = [False]
+
+
+def sample_trajectory(name, start, end, progress=print, side="other",
+                      replay_id=""):
+    """fix206: retry6+backoff around the legacy sampler (which
+    already has fix117 transient retry + fix118/139 disk cache;
+    that cache, keyed by replay length + quantized window, is
+    kept instead of a second cache layer).  AI fallback choice
+    unchanged.  MONTAGE_TRAJ_STABILIZE=0 restores legacy path.
+    Deterministic input errors raise immediately, no retry."""
+    start, end = float(start), float(end)
+    if end <= start:
+        raise ReplayFilmError(
+            f"軌道サンプリング区間が不正です: {start}..{end}")
+    if not str(name or "").strip():
+        raise ReplayFilmError(f"追従対象名がありません: {name!r}")
+    try:
+        from .trajectory_stabilize import (
+            sample_with_retry, stabilize_enabled)
+    except Exception:
+        return _sample_trajectory_once(name, start, end, progress)
+    if not stabilize_enabled():
+        return _sample_trajectory_once(name, start, end, progress)
+    return sample_with_retry(
+        lambda: _sample_trajectory_once(name, start, end, progress),
+        side=side, name=name, progress=progress)
+
+
+def preflight_trajectories(shots, progress=print, replay_id=""):
+    """fix206: warm up + pre-sample/cache all shots before
+    filming; failures counted, filming still proceeds per-shot,
+    AI fallback semantics unchanged.  None when disabled."""
+    try:
+        from .trajectory_stabilize import (
+            preflight, preflight_enabled, warm_up)
+    except Exception:
+        return None
+    if not preflight_enabled():
+        return None
+    warm_up(_http, progress=progress)
+    _TRAJ_WARMED[0] = True
+    return preflight(
+        shots,
+        lambda name, s, e, side: sample_trajectory(
+            name, s, e, progress, side=side, replay_id=replay_id),
+        progress=progress)
+
+
 def _sample_with_selection(selection, name, start, end):
     attached = False
     for _attempt in range(3):
@@ -655,7 +704,7 @@ def _sample_with_selection(selection, name, start, end):
               {"selectionName": selection, "cameraMode": "fps",
                "cameraAttached": True,
                "selectionOffset": {"x": 0.0, "y": 0.0, "z": 0.0}},
-              timeout=3.0)
+              timeout=8.0)  # fix206: cold-API headroom
         time.sleep(0.25)
         state = _http("GET", "/replay/render", timeout=2.0)
         offset = _vec3(state.get("selectionOffset")) \
@@ -1160,15 +1209,28 @@ def _build_kill_context(shot, progress=print):
         kt = kill_ev.get("time")
         kill_time = float(kt) if isinstance(kt, (int, float)) \
             else shot.get("anchor_time")
+        if not _TRAJ_WARMED[0]:  # fix206: cold API warm-up once
+            _TRAJ_WARMED[0] = True
+            try:
+                from .trajectory_stabilize import (
+                    stabilize_enabled, warm_up)
+                if stabilize_enabled():
+                    warm_up(_http, progress=progress)
+            except Exception:
+                pass
         try:
             progress(f"  [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読み取ります")
-            killer_track = sample_trajectory(killer, start, end, progress)
+            killer_track = sample_trajectory(
+                killer, start, end, progress, side="killer",
+                replay_id=str(shot.get("replay_id") or ""))
         except Exception as exc:
             progress(f"  [WARN] [FILM] {shot.get('shot_id')} 主人公（{killer}）の軌道を読めませんでした（{exc}）")
         if victim and kill_time is not None:
             try:
                 victim_track = sample_trajectory(
-                    victim, start, min(end, kill_time + 2.5), progress)
+                    victim, start, min(end, kill_time + 2.5), progress,
+                    side="victim",
+                    replay_id=str(shot.get("replay_id") or ""))
             except Exception as exc:
                 progress(f"  [FILM] 被害者（{victim}）の軌道を読めませんでした（{exc}）")
     target = _target_from_shot(shot)
@@ -1441,10 +1503,25 @@ def film_shot(shot, out_path, progress=print, timeout=None):
         f"  [FILM-CHUNK] {shot.get('shot_id')} segment "
         f"{dur:.1f}s split into {n} chunks "
         f"({dur / n:.1f}s each)")
+    # fix207: build the kill context ONCE from the original
+    # segment and share it across chunks.  Per-chunk rebuild
+    # inverted the victim sampling window for chunks starting
+    # after kill+2.5s (montage_49 attempt4 shot-003 chunk3:
+    # start 1087.533 > kill+2.5 1083.937, victim 0 points every
+    # retry, AI raise abort).  Same target/focus as single-shot
+    # filming is also the correct camera continuity.
+    # MONTAGE_CHUNK_SHARED_CTX=0 restores per-chunk rebuild.
+    _shared_ctx = None
+    if os.environ.get("MONTAGE_CHUNK_SHARED_CTX") != "0":
+        _shared_ctx = _build_kill_context(shot, progress)
     for i in range(n):
         cshot = _copy.deepcopy(shot)
         cshot["start"] = bounds[i]
         cshot["end"] = bounds[i + 1]
+        if _shared_ctx is not None:
+            cshot["_kill_context_cache"] = {
+                "start": bounds[i], "end": bounds[i + 1],
+                "ctx": _shared_ctx}
         # Camera keyframe t is shot-relative; shift by the
         # chunk offset so absolute key times (and thus the
         # AI camera motion) are identical to single-shot
