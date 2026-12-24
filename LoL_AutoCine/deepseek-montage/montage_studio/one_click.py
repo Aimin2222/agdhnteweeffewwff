@@ -3902,10 +3902,16 @@ def _feather_alpha(rw, rh, feather=40):
 
 def _roi_graph(tag, roi, branch, center, opacity,
                fade_in=0.18, hold=0.12, fade_out=0.30,
-               feather=0):
+               feather=40):
     """Crop the character ROI, run branch filters on it and
     alpha-overlay it back at the same position.
-    fix194: feather>0 softens the rectangle edge."""
+    fix194: feather>0 softens the rectangle edge.
+    fix212: default feather=40 for every ROI technique
+    (montage_50 square frame centre-back; fix194 only
+    covered color_wash/background_desat).  AI technique
+    choice unchanged; only the execution edge softens.
+    drawbox reticle/shockwave are intended shapes and
+    stay as designed (keep/remove is Aimin's call)."""
     x, y, rw, rh = roi
     _feather = (f"{_feather_alpha(rw, rh, feather)},"
                 if feather else "")
@@ -3921,7 +3927,7 @@ def _roi_graph(tag, roi, branch, center, opacity,
 
 def _selective_graph(tag, roi, bg_branch, center, opacity,
                      fade_in=0.25, hold=0.35, fade_out=0.40,
-                     feather=0):
+                     feather=40):
     """Background treated, character ROI kept original, the
     composite crossfaded over the untouched frame so the
     effect window has no step at either end."""
@@ -7193,6 +7199,18 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
             # every edge is within bound or the chunk is
             # too short to split.  Cuts are hard (no fade
             # approved); halves stay 1x.
+            # fix212 plan A (Aimin approved 2026-12-24):
+            # recursive splitting is OFF by default.  The
+            # 40ms cap made slow sections intermittent
+            # (v=0.55: 94 chunks, 47ms on / 39ms off,
+            # montage_50 'slow, crawling' ear verdict).
+            # Kill/onset anchor chunks only, natural flow
+            # inside, one gap per chunk at most; edge
+            # drift may reach hundreds of ms and is
+            # logged, not chased.  No boundary crossfade
+            # (no-fades rule).  MONTAGE_GAME_AUDIO_SPLIT=1
+            # restores the fix205/211 splitting below
+            # (coexistence; both paths stay working).
             # fix211: cap 120ms -> 40ms (montage_49 edge
             # 119.3ms, Aimin heard overall drift).  A split
             # piece that does not contain the original
@@ -7201,7 +7219,8 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
             # drifts balance at half the start-anchored
             # value; the anchor piece never moves, so kill
             # and onset instants stay exact.
-            if _fix205_mapping_enabled():
+            if _fix205_mapping_enabled() and os.environ.get(
+                    "MONTAGE_GAME_AUDIO_SPLIT", "0") == "1":
                 for _round in range(12):
                     split_any = False
                     refined = []
@@ -7310,18 +7329,45 @@ def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                 if w["src_end"] - w["src_start"] >= 0.015 \
                         and w["out_end"] > w["out_start"]:
                     fixed.append(w)
+            # fix212: edge drift of the final pieces
+            # (post-trim), whichever path produced them.
+            edge_drifts = []
+            for w in fixed:
+                for _et in (w["src_start"], w["src_end"]):
+                    edge_drifts.append(round(
+                        (w["out_start"]
+                         + (_et - w["src_start"])
+                         - _ramp_map_source_to_output(
+                             segs, _et)) * 1000.0, 1))
             if fixed and any(
                     w["anchor_kind"] == "kill"
                     for w in fixed):
                 duty = sum(w["out_end"] - w["out_start"]
                            for w in fixed) / slot_dur
+                # fix212 metrics: intermittency, not just
+                # edge drift.  gaps = silent intervals
+                # between consecutive pieces (>5ms).
+                _gaps = [fixed[i + 1]["out_start"]
+                         - fixed[i]["out_end"]
+                         for i in range(len(fixed) - 1)]
+                _gaps = [g for g in _gaps if g > 0.005]
+                _pieces = [w["out_end"] - w["out_start"]
+                           for w in fixed]
                 info["drift"] = {
                     "kill_ms": 0.0,
                     "anchors_n": len(fixed),
+                    "chunk_count": len(fixed),
                     "anchor_max_abs_ms": 0.0,
                     "chunk_edge_max_abs_ms": max(
                         (abs(d) for d in edge_drifts),
                         default=0.0),
+                    "gaps_n": len(_gaps),
+                    "gaps_per_s": round(
+                        len(_gaps) / slot_dur, 3),
+                    "gap_max_ms": round(
+                        max(_gaps, default=0.0) * 1000.0, 1),
+                    "shortest_piece_ms": round(
+                        min(_pieces, default=0.0) * 1000.0, 1),
                     "duty": round(duty, 3)}
                 info["kill_anchor_out_s"] = round(
                     kill_out, 3)
@@ -7545,6 +7591,11 @@ def _build_game_audio_track(shots, rendered, transitions,
                     f"fix205 dedup_s={_dd} "
                     f"outside_window_events="
                     f"{win_info.get('outside_window_events', 0)}")
+        if windows and win_info.get("drift"):
+            # fix212: intermittency metrics per shot.
+            progress(
+                f"  [GAME_AUDIO] shot={i + 1} "
+                f"drift={win_info['drift']}")
         if windows:
             placement = (windows[0]["kind"]
                          if windows[0]["kind"] in (
@@ -7824,7 +7875,7 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return ("fix211-audio-mapping", tuple(parts),
+    return ("fix212-audio-planA", tuple(parts),
             tuple(trans))
 
 

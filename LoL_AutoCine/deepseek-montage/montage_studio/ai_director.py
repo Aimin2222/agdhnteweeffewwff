@@ -3378,6 +3378,121 @@ def group_candidate_material(kills, max_gap_s=25.0):
     return "、".join(parts) if parts else "なし"
 
 
+def scene_repeat_metrics(result, kills):
+    """fix212 pure: how many shot windows show the same
+    source instant.  Aimin 2026-12-24: same scene flowing
+    3 times is too much, 1-2 is enough.  Windows are
+    [kill-pre, kill-pre+dur] per kill_order position;
+    positions in one shot_group count as one appearance
+    (one continuous shot).  Measurement only -- grouping,
+    durations and order stay AI judgment."""
+    result = result if isinstance(result, dict) else {}
+    order = _clean_kill_order(result.get("kill_order"),
+                              len(kills or []))
+    edit = result.get("edit_plan") or []
+    times = {}
+    for i, k in enumerate(kills or []):
+        if isinstance(k, dict) and _is_number(k.get("time")):
+            times[i] = float(k["time"])
+    windows = []
+    for pos, ki in enumerate(order):
+        if ki not in times:
+            continue
+        row = edit[pos] if pos < len(edit) \
+            and isinstance(edit[pos], dict) else {}
+        dur = _finite(row.get("shot_duration_seconds"), 5.5)
+        pre = _finite(row.get("pre_kill_seconds"), 4.0)
+        windows.append((pos, times[ki] - pre,
+                        times[ki] - pre + max(0.1, dur)))
+    # merge positions sharing a shot_group into one window
+    grouped = {}
+    for g in result.get("shot_groups") or []:
+        if isinstance(g, dict):
+            poss = [q for q in (g.get("kill_positions")
+                                or [])
+                    if isinstance(q, (int, float))
+                    and not isinstance(q, bool)]
+            if len(poss) >= 2:
+                for q in poss:
+                    grouped[int(q)] = tuple(sorted(
+                        int(x) for x in poss))
+    merged = {}
+    for pos, a, b in windows:
+        key = grouped.get(pos, (pos,))
+        if key in merged:
+            merged[key] = (min(merged[key][0], a),
+                           max(merged[key][1], b))
+        else:
+            merged[key] = (a, b)
+    spans = sorted(merged.values())
+    events = []
+    for a, b in spans:
+        events.append((a, 1))
+        events.append((b, -1))
+    events.sort(key=lambda e: (e[0], e[1]))
+    count = 0
+    max_count = 0
+    overlap2 = 0.0
+    overlap3 = 0.0
+    triple = []
+    prev_t = None
+    for t, delta in events:
+        if prev_t is not None and t > prev_t:
+            if count >= 2:
+                overlap2 += t - prev_t
+            if count >= 3:
+                overlap3 += t - prev_t
+                triple.append((round(prev_t, 2),
+                               round(t, 2)))
+        count += delta
+        max_count = max(max_count, count)
+        prev_t = t
+    return {"max_appearances": max_count,
+            "overlap2_s": round(overlap2, 2),
+            "overlap3_s": round(overlap3, 2),
+            "triple_intervals": triple,
+            "windows_n": len(spans)}
+
+
+def scene_repeat_problems(result, kills):
+    """fix212 named re-question problems when the same
+    source instant would appear in >=3 shot windows.
+    Caller re-questions once, then WARN-accepts AI
+    judgment (diversity-gate type); the program never
+    silently drops or merges an AI choice."""
+    m = scene_repeat_metrics(result, kills)
+    if m["max_appearances"] >= 3 and m["overlap3_s"] > 0.05:
+        iv = m["triple_intervals"][:3]
+        return ["scene_repeat3:同じ場面が3回映る区間"
+                f"{iv}（重複{m['overlap3_s']}秒）。"
+                "同じ場面は1回か2回まで: 連続キルを束ねる/"
+                "shot_durationやpre_killを短くする/順番を"
+                "変える、のどれかはあなたの判断で直すこと"]
+    return []
+
+
+def scene_repeat_material(kills):
+    """fix212 AI material: kill triples close enough that
+    singleton windows would show the same scene 3 times
+    (typical dur5.5/pre4 arithmetic, stated as estimate)."""
+    times = [(float(k["time"]), i)
+             for i, k in enumerate(kills or [])
+             if isinstance(k, dict)
+             and _is_number(k.get("time"))]
+    times.sort()
+    parts = []
+    for (t0, a), (t1, b), (t2, c) in zip(
+            times, times[1:], times[2:]):
+        span = t2 - t0
+        if span < 5.5:
+            parts.append(
+                f"[{a},{b},{c}]3連続キル間隔合計{span:.1f}秒"
+                "→単独窓だと同じ場面が3回映る見込み"
+                "（同じ場面は1回か2回まで。束ねるか尺を"
+                "短くするかはあなたの判断）")
+    return "、".join(parts) if parts else "なし"
+
+
 def groups_from_group_pairs(result, kills):
     """Translate AI-chosen group_pairs (kill candidate
     numbers) into a valid shot_groups partition of
@@ -8382,6 +8497,7 @@ def build_global_prompt(analysis, kills, cfg):
         "ペアだけを [[番号,番号],...] で選び、束ねないなら"
         "空リスト[]。候補に無い組み合わせは書かない。"
         f"候補ペア: {group_candidate_material(kills)}。"
+        f"場面繰り返し注意: {scene_repeat_material(kills)}。"
         "kill_orderで隣り合うペアだけが1shotに束ねられる"
         "ので、束ねたいキルはkill_orderでも隣に置くこと。"
         "shot_groups欄は書かなくてよい（group_pairsから"
@@ -9453,6 +9569,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             problems += missing_master_fields(result, n)
             problems += group_feasibility_problems(
                 result, kills)
+            # fix212: same scene in >=3 windows is a named
+            # re-question (diversity-gate type), then
+            # WARN-accept below; never a silent drop/merge.
+            _scene_probs = scene_repeat_problems(
+                result, kills)
+            problems += _scene_probs
+            progress(
+                "  [SCENE-REPEAT] metrics="
+                f"{scene_repeat_metrics(result, kills)}")
             _neg_gate_retries += sum(
                 1 for p in problems
                 if "neg_" in p or p == "neg_profile")
@@ -9560,6 +9685,16 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "  [GROUP-RECONCILE] least-problem global "
                 f"candidate kept problems={_best_global[2]} "
                 f"actions={_actions}")
+            problems = []
+        if problems and all(
+                p.startswith("scene_repeat3")
+                for p in problems):
+            # fix212: re-questioned; AI still chose it.
+            # WARN-accept AI judgment (Aimin: all AI),
+            # program never drops/merges the choice.
+            progress(
+                "  [SCENE-REPEAT] WARN accept AI judgment: "
+                + "; ".join(problems))
             problems = []
         if problems and all(
                 p.startswith("shot_groups_infeasible")
