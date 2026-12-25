@@ -6591,7 +6591,7 @@ def _stage_timing_summary(timings):
 
 
 def _game_balance(game_mean_db, bgm_mean_db, game_vol,
-                  bgm_vol):
+                  bgm_vol, game_max_db=None):
     """fix191 fixed game/BGM balance (pure, no ducking).
 
     Aimin 2026-12-23: game audio sounds small because the
@@ -6632,27 +6632,32 @@ def _game_balance(game_mean_db, bgm_mean_db, game_vol,
             f"bgm_mean_db={bgm_mean_db!r} (fix210)")
     bgm_base = bm + 20.0 * math.log10(bgm_vol)
     game_after = gm + 20.0 * math.log10(game_vol)
-    # BGM level that puts the game target_offset below it
+    # fix216 (Aimin 2026-12-25): recorded game audio may
+    # be boosted after capture (sub approach, +20dB
+    # class).  Filming/session volume is never raised,
+    # so ear volume while filming is unchanged.  Boost
+    # toward active mean -20dB, cap +24dB, and never
+    # push measured peak above -3dB (limiter -1.5dBTP
+    # remains ceiling only).  BGM is then lowered to
+    # game+1.5..2.0dB; no ducking.
+    boost = max(0.0, min(24.0, -20.0 - game_after))
+    peak = _safe_float(game_max_db)
+    if peak is not None:
+        boost = max(0.0, min(boost,
+                             -3.0 - (peak + 20.0 *
+                                     math.log10(game_vol))))
+    game_after += boost
     bgm_needed = game_after - target_offset
     if bgm_base >= bgm_needed:
-        # lower the BGM down to the game level
-        # fix195: cap raised 18->32dB; montage_45 game
-        # mean -40.2dB hit the 18dB cap and achieved
-        # -9.36dB instead of target.  Lowering BGM more
-        # is exactly what Aimin asked for.
-        # fix213: cap 32->40dB.  montage_51 hit 32 and
-        # achieved -2.22dB vs target -1.5..-2.0; lowering
-        # BGM further is the sanctioned direction (no game
-        # boost, no master raise, no ducking/fade).
         bgm_cut = max(0.0, min(40.0, bgm_base - bgm_needed))
-        extra = 0.0
+        extra = boost
     else:
-        # game already too loud relative to BGM: trim
-        # the game, do not lower the BGM further
         bgm_cut = 0.0
-        extra = max(-24.0, min(0.0,
+        extra = boost + max(-24.0, min(0.0,
                     (bgm_base + target_offset) - game_after))
-    achieved = (game_after + extra) - (bgm_base - bgm_cut)
+    achieved = (gm + 20.0 * math.log10(game_vol) + extra) - (bgm_base - bgm_cut)
+    out["game_boost_db"] = round(boost, 2)
+    out["game_peak_db"] = peak
     out["bgm_cut_cap_db"] = 40.0
     out["bgm_cut_cap_hit"] = bool(
         bgm_base >= bgm_needed
@@ -8102,7 +8107,10 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         _bgm_mean = _audio_segment_mean_db(
             audio_file, m_start, m_dur)
         _bal = _game_balance(_game_mean, _bgm_mean,
-                             game_vol, bgm_vol)
+                             game_vol, bgm_vol,
+                             game_max_db=_audio_peak_db(
+                                 game_track if _track_ok
+                                 else video_with_game))
         _bgm_eff_vol = bgm_vol * 10 ** (
             -_bal["bgm_cut_db"] / 20.0)
         _game_eff_vol = game_vol * 10 ** (
@@ -8134,6 +8142,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"achieved_game_minus_bgm_db="
             f"{_bal.get('achieved_offset_db')} "
             f"bgm_cut_db={_bal['bgm_cut_db']} "
+            f"game_boost_db={_bal.get('game_boost_db')} "
+            f"game_peak_db={_bal.get('game_peak_db')} "
             f"ducking=none_fixed "
             f"game_extra_gain_db={_bal['game_extra_gain_db']} "
             f"mean_basis={_mean_basis} "
@@ -8222,6 +8232,10 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         progress(
             "  [GAME_AUDIO] fix205 final_true_peak_dbtp="
             f"{_true_peak_dbtp(out_path)}")
+        progress(
+            "  [GAME_AUDIO] fix216 final_mean_db="
+            f"{_audio_mean_db(out_path)} "
+            f"final_peak_db={_audio_peak_db(out_path)}")
         return str(out_path)
     except Exception as exc:
         if "空でした" in str(exc):
