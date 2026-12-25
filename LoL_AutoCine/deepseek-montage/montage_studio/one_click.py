@@ -1975,6 +1975,7 @@ def solve_camera_for_shots(shot_plan, cfg):
 
 
 _PROBE_CACHE = {}
+_PROBE_CACHE_STATS218 = {"hit": 0, "miss": 0}
 
 
 def _probe_video_info(path):
@@ -1986,7 +1987,9 @@ def _probe_video_info(path):
         _st = os.stat(str(path))
         _key = (os.path.abspath(str(path)), _st.st_mtime_ns, _st.st_size)
         if _key in _PROBE_CACHE:
+            _PROBE_CACHE_STATS218["hit"] += 1
             return _PROBE_CACHE[_key]
+        _PROBE_CACHE_STATS218["miss"] += 1
     except OSError:
         pass
     try:
@@ -2962,6 +2965,84 @@ def _minterp_filter(fps):
             f":mc_mode=aobmc:me_mode={me}:vsbmc=1")
 
 
+def _merihari_zoom_envelope(shot, kill_rel, fps):
+    """fix218 pure: ffmpeg zoom envelope (added zoom,
+    0 = base framing) from the AI's zoom_type / endpoint
+    / merihari timings.  All values are the AI's; this
+    only turns them into a smooth (no step/judder, snap
+    uses an 80ms smoothstep) expression.  Times are
+    seconds in shot time, T = in/fps."""
+    fps = max(1.0, float(fps))
+    T = f"(in/{fps:.3f})"
+    end = kill_rel + float(shot["ai_zoom_endpoint_offset_s"])
+    push = float(shot["ai_merihari_push_seconds"])
+    hold_b = float(shot["ai_merihari_hold_before_s"])
+    hold_a = float(shot["ai_merihari_hold_after_s"])
+    pull = float(shot["ai_merihari_pull_seconds"])
+    strength = float(shot["ai_merihari_strength"])
+    peak = float(shot["ai_zoom_peak_pct"]) / 100.0
+    profile = shot.get("ai_merihari_profile")
+    ztype = shot.get("ai_zoom_type")
+    ps = end - push
+    hs = ps - hold_b
+    he = end + hold_a
+
+    def ss(u):
+        return f"({u}*{u}*(3-2*{u}))"
+
+    def clip_u(t0, dur):
+        return (f"clip(({T}-({t0:.3f}))"
+                f"/{max(dur, 0.01):.3f},0,1)")
+
+    if profile == "hold_only" or ztype == "static_hold":
+        return f"{peak * 0.5:.4f}"
+    # anticipation dip during the static hold (static
+    # profiles only): slight pull-back, then the push.
+    dip = "0"
+    if profile in ("static_push_hold",
+                   "static_push_pull") and hold_b > 0.01:
+        dip = (f"(-{0.18 * strength:.4f}*"
+               f"{ss(clip_u(hs, hold_b))}*"
+               f"(1-{ss(clip_u(ps, push))}))")
+    expo = (1.0 if profile == "continuous_push"
+            else 1.0 + 2.0 * strength)
+    shape = f"pow({clip_u(ps, push)},{expo:.3f})"
+    extra = "0"
+    if ztype == "snap_cut":
+        shape = ss(clip_u(end - 0.04, 0.08))
+    elif ztype == "slow_push":
+        shape = ss(clip_u(hs, hold_b + push))
+        dip = "0"
+    elif ztype == "pull_back_reveal":
+        shape = f"(1-{ss(clip_u(hs, hold_b + push))})"
+        dip = "0"
+        if pull > 0.01:
+            extra = f"(0.5*{ss(clip_u(he, pull))})"
+        return f"{peak:.4f}*({shape}+{extra})"
+    elif ztype == "orbit_zoom":
+        win = (f"({ss(clip_u(ps, 0.2))}*"
+               f"(1-{ss(clip_u(he, 0.2))}))")
+        extra = (f"({0.18 * strength:.4f}*"
+                 f"sin(2*PI*({T}-({ps:.3f}))"
+                 f"/{max(push + hold_a, 0.4):.3f})*{win})")
+    elif ztype == "dolly_zoom":
+        extra = (f"(-{0.35 * strength:.4f}*exp(-pow("
+                 f"({T}-({end + hold_a * 0.5:.3f}))"
+                 f"/{max(0.15, hold_a * 0.5):.3f},2)))")
+    elif ztype == "pull_then_push":
+        mid = ps + push * 0.5
+        dip = (f"(-{0.30:.4f}*"
+               f"{ss(clip_u(hs, hold_b + push * 0.5))}*"
+               f"(1-{ss(clip_u(mid, push * 0.5))}))")
+        shape = (f"pow({clip_u(mid, push * 0.5)},"
+                 f"{expo:.3f})")
+    holdpull = "1"
+    if pull > 0.01:
+        holdpull = (f"(1-0.65*{ss(clip_u(he, pull))})")
+    return (f"{peak:.4f}*(({dip}+{shape}+{extra})"
+            f"*{holdpull})")
+
+
 def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     cfg = _sanitize_cfg(cfg)
     if not isinstance(shot, dict):
@@ -2991,6 +3072,78 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_punchが無いため描画"
             "しません（演出判断はAI必須）")
+    # fix218: AI-judged merihari zoom envelope replaces
+    # the flat quadratic buildup to the kill.  Endpoint is
+    # the AI's approach_end/kill/post_kill/beat moment
+    # (kill_rel + offset), shape is the AI zoom_type,
+    # static hold -> push -> hold/pull timings and
+    # strength are the AI's per scene.  No program
+    # default/clamp: ai_required with missing/invalid
+    # fields stops named; legacy non-AI rows keep the
+    # old buildup (coexistence).
+    _m218_fields = (
+        "ai_zoom_type", "ai_zoom_endpoint_timing",
+        "ai_zoom_endpoint_offset_s", "ai_zoom_peak_pct",
+        "ai_merihari_profile", "ai_merihari_hold_before_s",
+        "ai_merihari_push_seconds",
+        "ai_merihari_hold_after_s",
+        "ai_merihari_pull_seconds", "ai_merihari_strength")
+    _m218_present = [f for f in _m218_fields
+                     if shot.get(f) is not None]
+    _merihari218 = None
+    if _m218_present or cfg.get("ai_required"):
+        _bad218 = [f for f in _m218_fields
+                   if shot.get(f) is None]
+        _ranges218 = {
+            "ai_zoom_endpoint_offset_s": (-1.5, 1.5),
+            "ai_zoom_peak_pct": (0.0, 30.0),
+            "ai_merihari_hold_before_s": (0.0, 2.0),
+            "ai_merihari_push_seconds": (0.10, 2.5),
+            "ai_merihari_hold_after_s": (0.0, 2.0),
+            "ai_merihari_pull_seconds": (0.0, 2.5),
+            "ai_merihari_strength": (0.0, 1.0)}
+        for _f218, (_lo218, _hi218) in _ranges218.items():
+            _v218 = _safe_float(shot.get(_f218))
+            if _v218 is None or not (_lo218 <= _v218
+                                     <= _hi218):
+                if _f218 not in _bad218:
+                    _bad218.append(_f218)
+        if shot.get("ai_zoom_type") not in (
+                "approach_push", "snap_cut", "slow_push",
+                "pull_back_reveal", "orbit_zoom",
+                "dolly_zoom", "static_hold",
+                "pull_then_push"):
+            _bad218.append("ai_zoom_type")
+        if shot.get("ai_zoom_endpoint_timing") not in (
+                "approach_end", "kill", "post_kill",
+                "beat"):
+            _bad218.append("ai_zoom_endpoint_timing")
+        if shot.get("ai_merihari_profile") not in (
+                "static_push_hold", "static_push_pull",
+                "push_hold_pull", "continuous_push",
+                "hold_only"):
+            _bad218.append("ai_merihari_profile")
+        if _bad218:
+            raise RuntimeError(
+                f"{shot.get('shot_id')}: fix218 zoom/"
+                f"merihari AIフィールド欠落/不正 "
+                f"{sorted(set(_bad218))} のため描画しません"
+                "（演出判断はAI必須、プログラム補完なし）")
+        _merihari218 = _merihari_zoom_envelope(
+            shot, kill_rel, fps)
+        if shot.get("shot_id"):
+            _safe_print(
+                f"  [MERIHARI] {shot.get('shot_id')} "
+                f"type={shot.get('ai_zoom_type')} "
+                f"endpoint={shot.get('ai_zoom_endpoint_timing')}"
+                f"{float(shot['ai_zoom_endpoint_offset_s']):+.2f}s"
+                f" peak={shot.get('ai_zoom_peak_pct')}% "
+                f"profile={shot.get('ai_merihari_profile')} "
+                f"hold_b={shot.get('ai_merihari_hold_before_s')}"
+                f" push={shot.get('ai_merihari_push_seconds')}"
+                f" hold_a={shot.get('ai_merihari_hold_after_s')}"
+                f" pull={shot.get('ai_merihari_pull_seconds')}"
+                f" strength={shot.get('ai_merihari_strength')}")
     u_pre = f"clip(in/{kill_f},0,1)"
     buildup = (f"1.0+({z_base - 1.0:.4f})*"
                f"({u_pre}*{u_pre})")
@@ -3000,7 +3153,13 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     u_post = f"clip((in-{kill_f})/{post_f},0,1)"
     post = (f"({z_settle - z_base:.4f})*"
             f"({u_post}*{u_post}*(3-2*{u_post}))")
-    expr = f"{buildup}+{punch_expr}+{post}"
+    if _merihari218 is not None:
+        # envelope already carries hold/pull after the
+        # endpoint; punch at the kill remains the AI's
+        # separate impact term.
+        expr = f"1.0+{_merihari218}+{punch_expr}"
+    else:
+        expr = f"{buildup}+{punch_expr}+{post}"
     # fix130 push-in profile: +20-35%/s for 1-2.5s with an
     # accelerating curve into the kill, then pull back
     # (janetto climax push).  Rate/duration are the AI's,
@@ -5048,7 +5207,18 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             "ai_contrast", "ai_bloom_opacity", "ai_punch",
             "ai_tier", "ai_transition",
             "ai_skillshot_emphasis", "ai_skillshot_timing",
-            "ai_skillshot_color")
+            "ai_skillshot_color",
+            "ai_transition_mask",
+            "ai_transition_mask_seconds",
+            "ai_transition_mask_strength",
+            "ai_zoom_type", "ai_zoom_endpoint_timing",
+            "ai_zoom_endpoint_offset_s", "ai_zoom_peak_pct",
+            "ai_merihari_profile",
+            "ai_merihari_hold_before_s",
+            "ai_merihari_push_seconds",
+            "ai_merihari_hold_after_s",
+            "ai_merihari_pull_seconds",
+            "ai_merihari_strength")
             if shot.get(f) is None]
         if _missing:
             raise RuntimeError(
@@ -5648,6 +5818,72 @@ _VALID_XFADE_TRANSITIONS = (
     "circleopen", "radial", "hblur")
 
 
+_VALID_TRANSITION_MASKS218 = (
+    "none", "flash_mask", "dark_mask", "blur_mask",
+    "zoom_mask", "whip_mask", "glitch_mask",
+    "motion_blur_mask")
+
+
+def _transition_mask_filter(mask, seconds, strength,
+                            dur, centre, fps, w, h):
+    """fix218: AI-judged boundary mask effect filter for
+    one clip edge (centre = 0 head / dur tail), masking
+    the scene-transition stop feeling.  Returns "" for
+    none/legacy rows; AI-required plans are gated
+    upstream, so an absent mask there stops named
+    instead of reaching here as a program default.
+    Envelopes are >=50ms gaussian/smooth (no 1-frame
+    step); blur/glitch/motion use timeline enable over
+    the AI window."""
+    sec = _safe_float(seconds)
+    st = _safe_float(strength)
+    if mask not in _VALID_TRANSITION_MASKS218 \
+            or mask == "none" or sec is None \
+            or st is None or sec < 0.05 or st < 0.05:
+        return ""
+    sec = min(sec, 0.60)
+    st = min(st, 1.0)
+    width = max(sec / 2.0, 0.025)
+    gauss = (f"exp(-pow((t-{centre:.3f})"
+             f"/{width:.3f},2))")
+    enable = f"lt(abs(t-{centre:.3f}),{sec / 2:.3f})"
+    if mask == "flash_mask":
+        return (f"eq=brightness='{0.35 * st:.4f}*{gauss}'"
+                ":eval=frame,")
+    if mask == "dark_mask":
+        return (f"eq=brightness='{-0.45 * st:.4f}*{gauss}'"
+                ":eval=frame,")
+    if mask == "blur_mask":
+        return (f"gblur=sigma={2.0 + 10.0 * st:.2f}"
+                f":enable='{enable}',")
+    if mask == "motion_blur_mask":
+        return f"tmix=frames=3:enable='{enable}',"
+    if mask == "glitch_mask":
+        shift = max(1, round(8 * st))
+        return (f"rgbashift=rh={shift}:bh=-{shift}"
+                f":enable='{enable}',"
+                f"eq=saturation='1+{0.5 * st:.4f}*{gauss}'"
+                ":eval=frame,")
+    if mask == "zoom_mask":
+        amp = 0.25 * st
+        z = (f"(1+{amp:.4f}*exp(-pow(((n/{fps:.3f})"
+             f"-{centre:.3f})/{width:.3f},2)))")
+        return (f"crop=w='trunc(iw/{z}/2)*2'"
+                f":h='trunc(ih/{z}/2)*2'"
+                ":x='(iw-ow)/2':y='(ih-oh)/2',"
+                f"scale={w}:{h}:flags=bicubic,")
+    if mask == "whip_mask":
+        amp = min(50.0, w * 0.03) * st
+        return (f"crop=w='trunc(iw*0.92/2)*2':h=ih"
+                f":x='(iw-ow)/2+{amp:.2f}"
+                f"*exp(-abs((n/{fps:.3f})-{centre:.3f})"
+                f"/{width:.3f})"
+                f"*sin(((n/{fps:.3f})-{centre:.3f})*40)'"
+                ":y=0,"
+                f"scale={w}:{h}:flags=bicubic,")
+    return ""
+
+
 def _boundary_overlaps(transitions, count, fade=None):
     """fix216 single source of truth: boundary overlap list
     shared by video xfade and game-audio placement.
@@ -5936,6 +6172,30 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                 grade_deltas[i]
                 if isinstance(grade_deltas, (list, tuple))
                 and i < len(grade_deltas) else None)
+            # fix218: boundary masks (head = mask of the
+            # boundary into this clip, tail = mask of the
+            # boundary into the next), AI-judged per
+            # boundary in transitions[i-1]/[i] rows
+            # (type, seconds, mask, mask_s, mask_strength).
+            _mask218 = ""
+            _rows218 = transitions if isinstance(
+                transitions, (list, tuple)) else []
+            if i > 0 and i - 1 < len(_rows218) \
+                    and isinstance(_rows218[i - 1],
+                                   (list, tuple)) \
+                    and len(_rows218[i - 1]) >= 5:
+                _r218 = _rows218[i - 1]
+                _mask218 += _transition_mask_filter(
+                    _r218[2], _r218[3], _r218[4],
+                    _dur_i, 0.0, _nfps, _nw, _nh)
+            if i < len(_rows218) \
+                    and isinstance(_rows218[i],
+                                   (list, tuple)) \
+                    and len(_rows218[i]) >= 5:
+                _r218 = _rows218[i]
+                _mask218 += _transition_mask_filter(
+                    _r218[2], _r218[3], _r218[4],
+                    _dur_i, _dur_i, _nfps, _nw, _nh)
             vparts.append(
                 f"[{i}:v]" + _gpu_norm + _delta_eq +
                 # fix95: webm-derived clips carry ms-timebase PTS;
@@ -5947,6 +6207,7 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                 # sparse capture) made xfade offsets overshoot and
                 # the join shrank 57.28s -> 47.98s.
                 f"fps={_nfps:.3f},format=yuv420p,"
+                + _mask218 +
                 f"tpad=stop_mode=clone:stop=-1,"
                 f"trim=0:{_dur_i:.3f},"
                 # fix209: setsar=1 at END of chain (after
@@ -6345,6 +6606,28 @@ def _audio_mean_db(path):
         return float(m[-1]) if m else None
     except Exception:
         return None
+
+def _audio_mean_peak_db(path):
+    """fix218: mean+peak from ONE volumedetect decode
+    (was two full decodes of the same track)."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i",
+             str(path), "-map", "0:a:0", "-af",
+             "volumedetect", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
+            timeout=300)
+        _err = proc.stderr or ""
+        _m = re.findall(
+            r"mean_volume:\s*(-?[0-9.]+) dB", _err)
+        _p = re.findall(
+            r"max_volume:\s*(-?[0-9.]+) dB", _err)
+        return (float(_m[-1]) if _m else None,
+                float(_p[-1]) if _p else None)
+    except Exception:
+        return None, None
+
 
 def _sanitize_game_segment(seg, out_path, progress=print):
     """fix190: mute capture-garbage bursts in a game segment.
@@ -7944,24 +8227,54 @@ def _build_game_audio_track(shots, rendered, transitions,
     warped = []
     _used_match_ranges = []
     _dedup_total_s = 0.0
+    # fix218 speed: per-shot segment prep (sanitize scan,
+    # leading-silence, duration probe, onset detection)
+    # is independent per shot; run it in parallel and
+    # keep placement/dedup/assembly serial in shot order
+    # (identical windows, identical dedup state).
+    def _prep218(_j218, _entry218):
+        _i218, _shot218, _seg218, _dur218, _st218 = \
+            _entry218
+        _seg218, _san218 = _sanitize_game_segment(
+            _seg218, out_path.with_name(
+                f"{out_path.stem}_shot{_j218:02d}_clean.wav"),
+            progress=progress)
+        _ga218 = _shot218.get("game_audio") \
+            if isinstance(_shot218, dict) else None
+        _am218 = bool(isinstance(_ga218, dict)
+                      and _ga218.get("anchor_missing"))
+        _sil218 = _leading_silence_s(_seg218) \
+            if _am218 else 0.0
+        if _sil218 < 0.15:
+            _sil218 = 0.0
+        _src_dur218 = _audio_duration(_seg218)
+        _onsets218 = []
+        if anchored and _game_audio_bed_enabled():
+            _onsets218 = _detect_audio_onsets(_seg218)
+        return (_seg218, _sil218, _src_dur218,
+                _onsets218)
+    _t_prep218 = time.monotonic()
+    if len(entries) > 1:
+        with ThreadPoolExecutor(
+                max_workers=min(4, len(entries))) as _ex218:
+            _preps218 = list(_ex218.map(
+                lambda _a218: _prep218(*_a218),
+                enumerate(entries)))
+    else:
+        _preps218 = [_prep218(_j218, _e218)
+                     for _j218, _e218 in
+                     enumerate(entries)]
+    progress(
+        f"  [SPEED218] game_prep_parallel shots="
+        f"{len(entries)} wall="
+        f"{time.monotonic() - _t_prep218:.2f}s")
     for j, (i, shot, seg, dur, start) in enumerate(entries):
         # fix190: repair capture-garbage bursts before
         # placement/leveling so mean/peak measurements and
         # the mix never see full-scale noise (montage_43
         # crackle at 45.502/45.596/48.636s).
-        seg, _san = _sanitize_game_segment(
-            seg, out_path.with_name(
-                f"{out_path.stem}_shot{j:02d}_clean.wav"),
-            progress=progress)
-        ga = shot.get("game_audio") \
-            if isinstance(shot, dict) else None
-        anchor_missing = bool(
-            isinstance(ga, dict) and ga.get("anchor_missing"))
-        silence = _leading_silence_s(seg) \
-            if anchor_missing else 0.0
-        if silence < 0.15:
-            silence = 0.0
-        src_dur = _audio_duration(seg)
+        seg, silence, src_dur, _onsets_pre218 = \
+            _preps218[j]
         ramp = shot.get("speed_ramp") or {}
         # fix156: same target scaling as _render_shot_base
         # (_ramp_segments(ramp, total_dur, target_dur)).
@@ -7975,7 +8288,7 @@ def _build_game_audio_track(shots, rendered, transitions,
         if anchored and _game_audio_bed_enabled():
             # fix193: full-shot 1x bed anchored at kill
             # (Aimin form; no fades, continuous, bed only).
-            _onsets = _detect_audio_onsets(seg)
+            _onsets = _onsets_pre218
             windows, win_info = _game_audio_bed_window(
                 shot, src_dur, dur, segs, anchors=_onsets)
             if not windows:
@@ -8232,7 +8545,7 @@ def _build_game_audio_track(shots, rendered, transitions,
     # Overall pre-gain to mean -20dB (float WAV: peaks may
     # exceed 0dBFS here, the final limiter catches them;
     # no dynamic loudnorm on the track any more).
-    _raw_mean = _audio_mean_db(_raw)
+    _raw_mean, _raw_peak = _audio_mean_peak_db(_raw)
     # fix189: pre-gain targets active window audio at
     # -20dB mean (same level the warped track had during
     # sound); gap silence must not inflate the gain.
@@ -8258,7 +8571,6 @@ def _build_game_audio_track(shots, rendered, transitions,
     # +19.8dBFS into the mix.  Cap so the track peak
     # stays at or below -3dBFS (sanitize runs first, so
     # this only trims genuinely hot tracks).
-    _raw_peak = _audio_peak_db(_raw)
     if _raw_peak is not None:
         _gain = min(_gain, -3.0 - _raw_peak)
     _run([FFMPEG, "-y", "-hide_banner", "-nostats",
@@ -8401,6 +8713,9 @@ def _game_track_cache_key(shots, rendered, transitions):
             tuple(trans))
 
 
+_GAME_TRACK_CACHE_LOCK218 = threading.Lock()
+
+
 def _build_game_audio_track_cached(cache, shots, rendered,
                                    transitions, out_wav,
                                    progress=print):
@@ -8415,7 +8730,8 @@ def _build_game_audio_track_cached(cache, shots, rendered,
             shots, rendered, transitions, out_wav,
             progress=progress)
     key = _game_track_cache_key(shots, rendered, transitions)
-    hit = cache.get(key)
+    with _GAME_TRACK_CACHE_LOCK218:
+        hit = cache.get(key)
     if hit is not None:
         path, diag = hit
         if path is None or Path(str(path)).is_file():
@@ -8428,7 +8744,8 @@ def _build_game_audio_track_cached(cache, shots, rendered,
     path, diag = _build_game_audio_track(
         shots, rendered, transitions, out_wav,
         progress=progress)
-    cache[key] = (path, dict(diag))
+    with _GAME_TRACK_CACHE_LOCK218:
+        cache[key] = (path, dict(diag))
     return path, diag
 
 
@@ -8626,7 +8943,15 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                     else []), *fc_args,
                   "-map", "0:v:0", "-map", "[aout]",
                   "-c:v", "copy",
-                  "-c:a", "aac", "-b:a", "192k",
+                  # fix218: final AAC 192k -> 320k.  The
+                  # game stem is float32 WAV and BGM is
+                  # already lossy; 192k added a second
+                  # audible generation on top of the
+                  # +19dB-class game boost.  320k is the
+                  # last encode only (intermediates keep
+                  # 192k; they are discarded when the
+                  # assembled track is present).
+                  "-c:a", "aac", "-b:a", "320k",
                   "-shortest", "-movflags", "+faststart",
                   str(dest)])
         # 空/壊れた出力が成功扱いになっていないか確認する
@@ -8644,6 +8969,12 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         _attempt(out_path)
         # fix205: post-AAC true peak, target <=-1.0dBTP
         # (limiter ceiling is -1.5dB; this proves it).
+        progress(
+            "  [AUDIO-FORMAT] fix218 capture=s16le/48000/"
+            "stereo (WASAPI process loopback requested "
+            "PCM16) segment=s16le stem=pcm_f32le/48000 "
+            "resample=aresample48000(default swr) "
+            "final=aac320k/48000")
         _final_tp217 = _true_peak_dbtp(out_path)
         progress(
             "  [GAME_AUDIO] fix205 final_true_peak_dbtp="
@@ -10111,6 +10442,21 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             f"per_shot={[(r['shot_id'], r['kill_offset_ms'], r['peak_offset_ms']) for r in _bsr['shots']]}")
     except Exception as _bsr_exc:
         progress(f"  [BEAT_SYNC_REPORT] skipped: {_bsr_exc}")
+    if cfg.get("ai_required"):
+        _mask_bad218 = [
+            sh.get("shot_id") for sh in shots
+            if isinstance(sh, dict) and (
+                sh.get("ai_transition_mask") not in
+                _VALID_TRANSITION_MASKS218
+                or _safe_float(sh.get(
+                    "ai_transition_mask_seconds")) is None
+                or _safe_float(sh.get(
+                    "ai_transition_mask_strength")) is None)]
+        if _mask_bad218:
+            raise RuntimeError(
+                "fix218 transition_mask AIフィールド欠落 "
+                f"{_mask_bad218} のため描画しません"
+                "（演出判断はAI必須、プログラム補完なし）")
     try:
         _tmp_ctx = tempfile.TemporaryDirectory(
             prefix="montage-", ignore_cleanup_errors=True)
@@ -10147,12 +10493,30 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             _mcfg = dict(_pm["cfg"])
             _game_track = None
             try:
-                _game_track, _gt_diag = \
-                    _build_game_audio_track_cached(
-                        _game_track_cache, _pm["shots"],
-                        _pm["rendered"], _pm["transitions"],
-                        tmp / f"game_track_r{_pm['round']}.wav",
-                        progress=progress)
+                _gt_future218 = _pm.get(
+                    "game_track_future")
+                if _gt_future218 is not None:
+                    # fix218: built in parallel with the
+                    # xfade/critic wait (ffmpeg audio only,
+                    # no Ollama), joined here.
+                    _game_track, _gt_diag = \
+                        _gt_future218.result()
+                    _gt_ex218 = _pm.get(
+                        "game_track_executor")
+                    if _gt_ex218 is not None:
+                        _gt_ex218.shutdown(wait=False)
+                    progress(
+                        "  [SPEED218] game_track overlap "
+                        "joined at final mix")
+                else:
+                    _game_track, _gt_diag = \
+                        _build_game_audio_track_cached(
+                            _game_track_cache, _pm["shots"],
+                            _pm["rendered"],
+                            _pm["transitions"],
+                            tmp / f"game_track_r"
+                            f"{_pm['round']}.wav",
+                            progress=progress)
                 _diag = dict(
                     _mcfg.get("game_audio_diag") or {})
                 _diag.update(_gt_diag)
@@ -10383,16 +10747,28 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 else {}
             _transitions = [
                 (sh.get("ai_transition"),
-                 sh.get("ai_transition_seconds"))
-                if isinstance(sh, dict) else (None, None)
+                 sh.get("ai_transition_seconds"),
+                 sh.get("ai_transition_mask"),
+                 sh.get("ai_transition_mask_seconds"),
+                 sh.get("ai_transition_mask_strength"))
+                if isinstance(sh, dict)
+                else (None, None, None, None, None)
                 for sh in shots[1:]]
+            if round_idx == 0:
+                progress(
+                    "  [TRANSITION-MASK] boundaries="
+                    + str([(t[2], t[3], t[4])
+                           for t in _transitions]))
             # fix139: declared neg_no_xfade executes as
             # hard cuts (concat path in _xfade_chain).
             _negp = ((shot_plan.get("ai_master") or {})
                      .get("neg_profile") or [])
             if "neg_no_xfade" in _negp:
-                _transitions = [("cut", 0.0)] * len(
-                    _transitions)
+                # hard cuts, but the AI mask still masks
+                # the cut (that is its purpose)
+                _transitions = [
+                    ("cut", 0.0) + tuple(t[2:])
+                    for t in _transitions]
                 progress("  [RENDER] neg_no_xfade: "
                          "hard-cut concat (xfadeなし)")
             if _safe_float(_out_plan.get("beat_pulse")) is not None:
@@ -10413,6 +10789,36 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             # (LTK credits + hero tracking), so its fade-out
             # floor is longer; climax keeps the AI fade as-is.
             # fix210: no finale fade floor; fades prohibited.
+            # fix218 speed: start the game-audio track
+            # build now; it depends only on rendered
+            # durations + transitions, not on the graded
+            # video, so it overlaps the xfade encode and
+            # the critic Ollama wait instead of running
+            # serially at final mix.  Deep-copied inputs:
+            # critic may mutate shots for the next round
+            # (that round submits its own build; the cache
+            # keeps both).  Audio ffmpeg only -- director
+            # and critic Ollama models are never loaded
+            # together by this.
+            _gt_future218 = None
+            _gt_exec218 = None
+            if audio_file:
+                try:
+                    _gt_exec218 = ThreadPoolExecutor(
+                        max_workers=1)
+                    _gt_future218 = _gt_exec218.submit(
+                        _build_game_audio_track_cached,
+                        _game_track_cache,
+                        copy.deepcopy(shots),
+                        list(rendered),
+                        list(_transitions),
+                        tmp / f"game_track_r{round_idx}.wav",
+                        progress)
+                except Exception as _gt_exc218:
+                    progress(
+                        "  [SPEED218] game_track overlap "
+                        f"submit failed: {_gt_exc218}")
+                    _gt_future218 = None
             _t_xfade = time.monotonic()
             _grade_deltas = [
                 sh.get("critic_grade_delta")
@@ -10482,6 +10888,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     "rendered": list(rendered),
                     "transitions": list(_transitions),
                     "round": round_idx,
+                    "game_track_future": _gt_future218,
+                    "game_track_executor": _gt_exec218,
                 }
                 final_path = str(graded)
                 progress(
@@ -12046,9 +12454,83 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     cfg, adapt_info = _adapt_for_short_music(
         audio_file, cfg, progress)
     timings["adapt"] = round(time.monotonic() - t0, 2)
+    # fix218 speed: music analysis (audio file), replay
+    # event extraction (replay file) and reference-library
+    # check are independent inputs; run them in parallel
+    # instead of serially.  No Ollama model is involved,
+    # no quality change, results identical.  Progress
+    # callbacks already run from worker threads elsewhere
+    # (shot render / LUT audit).
+    _t_par218 = time.monotonic()
+    _par218 = {}
+    def _music218():
+        _t = time.monotonic()
+        _r = analyze_music(audio_file)
+        _par218["music_s"] = round(
+            time.monotonic() - _t, 2)
+        return _r
+    def _refs218():
+        _t = time.monotonic()
+        try:
+            from . import janetto_refs as _jr218
+            _r = _jr218.ensure_library(progress)
+            _par218["refs_s"] = round(
+                time.monotonic() - _t, 2)
+            return _r, None
+        except Exception as _exc218:
+            _par218["refs_s"] = round(
+                time.monotonic() - _t, 2)
+            return None, _exc218
+    _replay_diag218 = {}
+    _scan_last_pct = [-1.0]
+    def _ev_log218(msg):
+        text = "" if msg is None else str(msg)
+        if text.strip():
+            progress("  " + text)
+    def _ev_progress218(pct, cur, length, kill_count):
+        _p = _safe_float(pct)
+        if _p is None:
+            return
+        if _p >= 100.0 or _p - _scan_last_pct[0] >= 10.0:
+            _scan_last_pct[0] = _p
+            progress(
+                f"  replay scan: {_p:.0f}% "
+                f"({_safe_float(cur, 0.0):.0f}/"
+                f"{_safe_float(length, 0.0):.0f}s, "
+                f"kills={_safe_int(kill_count, 0)})")
+    def _replay218():
+        _t = time.monotonic()
+        try:
+            _ev = extract_replay_events(
+                replay_path,
+                diagnostics=_replay_diag218,
+                progress=_ev_progress218, log=_ev_log218)
+            _err = None
+        except Exception as _exc218:
+            _ev, _err = [], _exc218
+        _par218["replay_s"] = round(
+            time.monotonic() - _t, 2)
+        return _ev, _err
+    progress("Analyzing music + extracting replay "
+             "events (parallel, fix218)...")
+    with ThreadPoolExecutor(max_workers=3) as _ex218:
+        _f_music218 = _ex218.submit(_music218)
+        _f_refs218 = _ex218.submit(_refs218)
+        _f_replay218 = _ex218.submit(_replay218)
+        analysis = _f_music218.result()
+        _refs218_res, _refs218_exc = _f_refs218.result()
+        _events218, _replay218_exc = \
+            _f_replay218.result()
+    _par_wall218 = round(time.monotonic() - _t_par218, 2)
+    _par_sum218 = round(sum(_par218.values()), 2)
+    progress(
+        f"  [SPEED218] parallel_prep music="
+        f"{_par218.get('music_s')}s replay="
+        f"{_par218.get('replay_s')}s refs="
+        f"{_par218.get('refs_s')}s wall={_par_wall218}s "
+        f"serial_sum={_par_sum218}s saved_est="
+        f"{round(_par_sum218 - _par_wall218, 2)}s")
     t1 = time.monotonic()
-    progress("Analyzing music...")
-    analysis = analyze_music(audio_file)
     if not isinstance(analysis, dict):
         analysis = {}
     analysis["bpm"] = _safe_float(analysis.get("bpm"), 120.0)
@@ -12068,12 +12550,12 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         f"{analysis['duration']:.1f}s "
         f"({analysis.get('engine', '?')}"
         f"{', cache' if analysis.get('cache_hit') else ''})")
-    # fix101: janetto/lolnam reference frames auto-build so the
-    # critic actually compares against them (was: 未構築 forever
-    # unless the user ran --build by hand).
+    # fix101: janetto/lolnam reference frames auto-build
+    # (fix218: ran in parallel above).
     try:
-        from . import janetto_refs as _jr
-        _refs = _jr.ensure_library(progress)
+        if _refs218_exc is not None:
+            raise _refs218_exc
+        _refs = _refs218_res
         if _refs.get("ready"):
             progress(
                 "  [REFS] janetto/lolnam参照: "
@@ -12086,32 +12568,12 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                      "自動構築）")
     except Exception as _exc:
         progress(f"  [REFS] 参照確認をスキップ: {_exc}")
-    t1 = time.monotonic()
-    progress("Extracting replay events...")
-    replay_diag = {}
-    _scan_last_pct = [-1.0]
-
-    def _ev_log(msg):
-        text = "" if msg is None else str(msg)
-        if text.strip():
-            progress("  " + text)
-
-    def _ev_progress(pct, cur, length, kill_count):
-        p = _safe_float(pct)
-        if p is None:
-            return
-        if p >= 100.0 or p - _scan_last_pct[0] >= 10.0:
-            _scan_last_pct[0] = p
-            progress(
-                f"  replay scan: {p:.0f}% "
-                f"({_safe_float(cur, 0.0):.0f}/"
-                f"{_safe_float(length, 0.0):.0f}s, "
-                f"kills={_safe_int(kill_count, 0)})")
-
+    # fix218: replay extraction ran in parallel above.
+    replay_diag = _replay_diag218
     try:
-        events = extract_replay_events(
-            replay_path, diagnostics=replay_diag,
-            progress=_ev_progress, log=_ev_log)
+        if _replay218_exc is not None:
+            raise _replay218_exc
+        events = _events218
     except Exception as exc:
         progress(f"  [WARN] replay parse failed: "
                  f"{type(exc).__name__}: {exc}")
@@ -12121,8 +12583,13 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     if not isinstance(events, list):
         events = []
     events = [e for e in events if isinstance(e, dict)]
-    timings["replay_parse"] = round(
-        time.monotonic() - t1, 2)
+    timings["replay_parse"] = _par218.get(
+        "replay_s", round(time.monotonic() - t1, 2))
+    timings["music_analysis"] = _par218.get(
+        "music_s", timings.get("music_analysis"))
+    timings["parallel_prep_wall"] = _par_wall218
+    timings["parallel_prep_saved_est"] = round(
+        _par_sum218 - _par_wall218, 2)
     if not isinstance(replay_diag, dict):
         replay_diag = {}
     _kills_now = [e for e in events if e.get("type") == "kill"]
@@ -12596,6 +13063,10 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                   "ai_critic"), 0.0)
               for v in version_results.values()
               if isinstance(v, dict)), 2)
+    progress(
+        f"  [SPEED218] probe_cache="
+        f"{dict(_PROBE_CACHE_STATS218)} "
+        f"hit_rate={_cache_hit_rate(_PROBE_CACHE_STATS218['hit'], _PROBE_CACHE_STATS218['hit'] + _PROBE_CACHE_STATS218['miss'])}")
     progress(f"  Timings: {timings}")
     # fix145 speed visibility (targets for montage_32; quality
     # is never traded for speed): ai_master<=250 source_assign

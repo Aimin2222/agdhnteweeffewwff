@@ -146,6 +146,109 @@ VALID_EASINGS = ("linear", "ease_in", "ease_out", "ease_in_out",
 VALID_DISTANCE_BANDS = ("close", "mid", "far")
 VALID_PITCH_BANDS = ("low", "mid", "high")
 VALID_HEIGHT_TRANSITIONS = ("none", "rising", "falling")
+# fix218 (Aimin): scene-transition stop feeling is masked
+# by an AI-judged effect per boundary; zoom endpoint is
+# synced to the approach end (Lee Sin Q dash), not fixed
+# at the kill; merihari (static -> fast push -> hold/pull)
+# and zoom type are AI judgments per scene, never a flat
+# program profile.  Missing/invalid/out-of-range values
+# are named correction problems (re-ask, then stop);
+# the program supplies no default and clamps/merges none
+# of these fields.  Variety is a re-question target only,
+# then WARN-accept of the AI judgment.
+VALID_TRANSITION_MASKS = (
+    "none", "flash_mask", "dark_mask", "blur_mask",
+    "zoom_mask", "whip_mask", "glitch_mask",
+    "motion_blur_mask")
+VALID_ZOOM_TYPES = (
+    "approach_push", "snap_cut", "slow_push",
+    "pull_back_reveal", "orbit_zoom", "dolly_zoom",
+    "static_hold", "pull_then_push")
+VALID_ZOOM_ENDPOINT_TIMINGS = (
+    "approach_end", "kill", "post_kill", "beat")
+VALID_MERIHARI_PROFILES = (
+    "static_push_hold", "static_push_pull",
+    "push_hold_pull", "continuous_push", "hold_only")
+# fix218 zoom technique catalog ids: naming one executes
+# through zoom_type (render zoom envelope); a named id
+# that disagrees with zoom_type is a named correction,
+# never program-merged.
+TECHNIQUE_ZOOM_TYPE = {
+    "zoom_approach_push": "approach_push",
+    "zoom_snap_cut": "snap_cut",
+    "zoom_slow_push": "slow_push",
+    "zoom_pull_back_reveal": "pull_back_reveal",
+    "zoom_orbit": "orbit_zoom",
+    "zoom_dolly": "dolly_zoom",
+    "zoom_static_hold": "static_hold",
+    "zoom_pull_then_push": "pull_then_push",
+}
+FIX218_NUM_RANGES = {
+    "transition_mask_seconds": (0.0, 0.60),
+    "transition_mask_strength": (0.0, 1.0),
+    "zoom_endpoint_offset_s": (-1.5, 1.5),
+    "zoom_peak_pct": (0.0, 30.0),
+    "merihari_hold_before_s": (0.0, 2.0),
+    "merihari_push_seconds": (0.10, 2.5),
+    "merihari_hold_after_s": (0.0, 2.0),
+    "merihari_pull_seconds": (0.0, 2.5),
+    "merihari_strength": (0.0, 1.0),
+}
+FIX218_GUIDANCE = (
+    "- fix218遷移/ズーム/メリハリ（全て場面ごとにあなたが判断。"
+    "毎回同じにしない）: transition_maskはこのショットへの"
+    "境界で場面転換の止まり感を隠す効果"
+    "（none/flash_mask/dark_mask/blur_mask/zoom_mask/"
+    "whip_mask/glitch_mask/motion_blur_mask、"
+    "transition_mask_seconds 0-0.60、strength 0-1。"
+    "none以外はseconds>=0.05・strength>=0.05）。"
+    "zoom_typeはapproach_push（接近に同期した速い寄り）/"
+    "snap_cut（瞬間カットズーム）/slow_push（緩い寄り）/"
+    "pull_back_reveal（引いて全体を見せる）/orbit_zoom"
+    "（回り込みながら寄り引き）/dolly_zoom/static_hold"
+    "（静止保持）/pull_then_pushから場面で選ぶ"
+    "（techniquesにzoom_* idを入れるならzoom_typeと一致）。"
+    "zoom_endpoint_timingはズーム到達点"
+    "（approach_end=接近終了、例リー・シンQの突進が終わる"
+    "瞬間に寄り切る/kill/post_kill/beat）で、"
+    "zoom_endpoint_offset_sはキル基準の到達時刻"
+    "（approach_endは-1.5〜0、killは±0.15、post_killは"
+    "0〜1.5、beatは±1.5）。キル瞬間固定にせず接近速度に"
+    "合わせること。zoom_peak_pct 0-30。"
+    "merihari_profileはstatic_push_hold/static_push_pull/"
+    "push_hold_pull/continuous_push/hold_only、"
+    "merihari_hold_before_s 0-2（寄る前の静止）、"
+    "merihari_push_seconds 0.10-2.5（寄りの速さ。snap_cutは"
+    "0.40以下、slow_pushは0.80以上）、"
+    "merihari_hold_after_s 0-2（到達後の保持）、"
+    "merihari_pull_seconds 0-2.5（引き。pull系profileは"
+    "0より大きく）、merihari_strength 0-1（静と動の落差）。"
+    "静→速い寄り→保持/引きのメリハリを場面ごとに変え、"
+    "全ショット同じmask/zoom_type/profile/到達タイミングに"
+    "しない。push_in_rateと重ねるか0にするかもあなたが判断")
+def _fix218_schema(indent):
+    i = indent
+    return "\n".join([
+        f'{i}"transition_mask": "none|flash_mask|dark_mask|'
+        'blur_mask|zoom_mask|whip_mask|glitch_mask|'
+        'motion_blur_mask",',
+        f'{i}"transition_mask_seconds": 0.25, '
+        '"transition_mask_strength": 0.6,',
+        f'{i}"zoom_type": "approach_push|snap_cut|slow_push|'
+        'pull_back_reveal|orbit_zoom|dolly_zoom|static_hold|'
+        'pull_then_push",',
+        f'{i}"zoom_endpoint_timing": '
+        '"approach_end|kill|post_kill|beat", '
+        '"zoom_endpoint_offset_s": -0.4, "zoom_peak_pct": 14,',
+        f'{i}"merihari_profile": "static_push_hold|'
+        'static_push_pull|push_hold_pull|continuous_push|'
+        'hold_only",',
+        f'{i}"merihari_hold_before_s": 0.5, '
+        '"merihari_push_seconds": 0.5, '
+        '"merihari_hold_after_s": 0.4,',
+        f'{i}"merihari_pull_seconds": 0.8, '
+        '"merihari_strength": 0.7,',
+    ])
 # fix116 technique ids (DeepSeek catalog design, verified
 # against executable fields; each maps to a real field below)
 VALID_TECHNIQUES = (
@@ -241,6 +344,10 @@ VALID_TECHNIQUES = (
     # is neg_no_extra_fx, peripheral blur is fx_radial_blur /
     # fx_depth_blur with updated numbers.
     "cam_decisive_hold", "col_low_saturation_aftermath",
+    # fix218 zoom types (execute via zoom_type envelope)
+    "zoom_approach_push", "zoom_snap_cut", "zoom_slow_push",
+    "zoom_pull_back_reveal", "zoom_orbit", "zoom_dolly",
+    "zoom_static_hold", "zoom_pull_then_push",
 )
 # fix130 catalog audit removals: ids that still cannot execute
 # after director-side field mapping.  keyframe_camera only
@@ -367,7 +474,11 @@ for _sys, _ids in {
                "cam_follow_lead", "cam_follow_lag",
                "cam_subject_size", "cam_decisive_hold",
                "fx_skill_push",
-               "fx_skill_anticipation_zoom"),
+               "fx_skill_anticipation_zoom",
+               "zoom_approach_push", "zoom_snap_cut",
+               "zoom_slow_push", "zoom_pull_back_reveal",
+               "zoom_orbit", "zoom_dolly",
+               "zoom_static_hold", "zoom_pull_then_push"),
     "lens": ("fx_chromatic_aberration", "fx_lens_barrel",
              "fx_lens_pincushion", "fx_perspective_tilt",
              "fx_rotate_tilt", "chromatic_aberration",
@@ -2025,6 +2136,14 @@ TECHNIQUE_DESCRIPTIONS = {
     "cam_subject_size": "占有率を変え寄り引きの落差を作る",
     "cam_decisive_hold": "決め画を0.5-1.5s保持・シルエットを立てる山場",
     "col_low_saturation_aftermath": "彩度0.5-0.7・霧っぽい白で余韻を閉じる終盤",
+    "zoom_approach_push": "接近終了に同期し速く寄り切る突進・ダッシュ",
+    "zoom_snap_cut": "瞬間カットズームで衝撃を切る着弾・決め所",
+    "zoom_slow_push": "緩く長く寄る緊張・静かな接近",
+    "zoom_pull_back_reveal": "引いて全体と結果を見せる転換・余韻",
+    "zoom_orbit": "回り込みながら寄り引きする移動戦",
+    "zoom_dolly": "寄りと引きの落差で背景を伸ばす不穏な山場",
+    "zoom_static_hold": "ズーム静止で決め画を保持する場面",
+    "zoom_pull_then_push": "一度引いて溜めから一気に寄る反転",
 }
 # fix130 execution route for every catalog id.  Audit before:
 # 50/135 executable (16 kill-effect-mapped + 13 extra-filter +
@@ -2143,6 +2262,8 @@ for _ids, _route in (
         (("cinema_bars",), "director:ai_cinema_bar_fraction"),
         (("motion_blur_fx",), "director:ai_motion_blur"),
         (("tr_cut",), "director:ai_transition_seconds"),
+        (tuple(TECHNIQUE_ZOOM_TYPE),
+         "director:ai_zoom_type+render:zoom_envelope"),
         (("sfx_ducking", "aud_impact_duck"),
          "director:output_plan.sfx_ducking"),
         (("fade_in_out", "aud_fade_out_finale"),
@@ -2634,6 +2755,96 @@ def _valid_preset_names():
         return set()
 
 
+def fix218_field_problems(row):
+    """fix218 named problems for transition-mask / zoom /
+    merihari AI fields.  Missing, invalid, out-of-range
+    or mutually inconsistent values are named for the
+    correction re-question; nothing is defaulted,
+    clamped or merged by the program."""
+    row = row if isinstance(row, dict) else {}
+    probs = []
+    for field, valid in (
+            ("transition_mask", VALID_TRANSITION_MASKS),
+            ("zoom_type", VALID_ZOOM_TYPES),
+            ("zoom_endpoint_timing",
+             VALID_ZOOM_ENDPOINT_TIMINGS),
+            ("merihari_profile", VALID_MERIHARI_PROFILES)):
+        if row.get(field) not in valid:
+            probs.append(f"{field}:{row.get(field)}")
+    for field, (lo, hi) in FIX218_NUM_RANGES.items():
+        v = row.get(field)
+        if not _is_number(v):
+            probs.append(field)
+        elif not (lo <= float(v) <= hi):
+            probs.append(f"{field}:{v} not in [{lo},{hi}]")
+    def _num(field):
+        v = row.get(field)
+        return float(v) if _is_number(v) else None
+    mask = row.get("transition_mask")
+    if mask in VALID_TRANSITION_MASKS and mask != "none":
+        sec, st = (_num("transition_mask_seconds"),
+                   _num("transition_mask_strength"))
+        if sec is not None and sec < 0.05:
+            probs.append(
+                "transition_mask_seconds<0.05 with mask")
+        if st is not None and st < 0.05:
+            probs.append(
+                "transition_mask_strength<0.05 with mask")
+    timing, off = (row.get("zoom_endpoint_timing"),
+                   _num("zoom_endpoint_offset_s"))
+    if timing in VALID_ZOOM_ENDPOINT_TIMINGS \
+            and off is not None:
+        lo, hi = {"approach_end": (-1.5, 0.0),
+                  "kill": (-0.15, 0.15),
+                  "post_kill": (0.0, 1.5),
+                  "beat": (-1.5, 1.5)}[timing]
+        if not (lo <= off <= hi):
+            probs.append(
+                f"zoom_endpoint_offset_s:{off} "
+                f"inconsistent with {timing} [{lo},{hi}]")
+    ztype, push = row.get("zoom_type"), _num(
+        "merihari_push_seconds")
+    if push is not None:
+        if ztype == "snap_cut" and push > 0.40:
+            probs.append(
+                "merihari_push_seconds>0.40 with snap_cut")
+        if ztype == "slow_push" and push < 0.80:
+            probs.append(
+                "merihari_push_seconds<0.80 with slow_push")
+    profile = row.get("merihari_profile")
+    hold_b = _num("merihari_hold_before_s")
+    pull = _num("merihari_pull_seconds")
+    if hold_b is not None:
+        if profile in ("static_push_hold",
+                       "static_push_pull") and hold_b < 0.15:
+            probs.append(
+                "merihari_hold_before_s<0.15 with "
+                f"{profile}")
+        if profile == "continuous_push" and hold_b > 0.20:
+            probs.append(
+                "merihari_hold_before_s>0.20 with "
+                "continuous_push")
+    if pull is not None and profile in (
+            "static_push_pull", "push_hold_pull") \
+            and pull <= 0:
+        probs.append(
+            f"merihari_pull_seconds=0 with {profile}")
+    tech = row.get("techniques")
+    if isinstance(tech, list):
+        zoom_ids = [t for t in tech
+                    if t in TECHNIQUE_ZOOM_TYPE]
+        if len(zoom_ids) > 1:
+            probs.append(
+                "zoom_techniques_too_many:"
+                + "+".join(zoom_ids))
+        elif zoom_ids and ztype in VALID_ZOOM_TYPES \
+                and TECHNIQUE_ZOOM_TYPE[zoom_ids[0]] != ztype:
+            probs.append(
+                f"zoom_technique_conflict:{zoom_ids[0]}"
+                f"!=zoom_type:{ztype}")
+    return probs
+
+
 def missing_required_ai_fields(
         result, n_shots=None,
         allow_derived_camera_kill_moment=False,
@@ -2916,6 +3127,10 @@ def missing_required_ai_fields(
             if _profile["_clamped_fields"]:
                 ai["push_profile_clamped_fields"] = \
                     _profile["_clamped_fields"]
+        # fix218: transition mask / zoom / merihari are
+        # required AI decisions; named re-ask, no defaults.
+        missing += [f"shot-{i + 1:03d}:{p}"
+                    for p in fix218_field_problems(ai)]
         # fix130 camera_kill_moment: primary (hold/shake ok)
         # + optional secondary + intensity + timing, all the
         # AI's call.  Missing/invalid = named correction;
@@ -5577,6 +5792,18 @@ def diversity_problems(shots):
         problems.append("pitch_band_unique<2")
     if all(r.get("height_transition") == "none" for r in rows):
         problems.append("height_transition_all_none")
+    # fix218 variety: re-question target only; the caller
+    # WARN-accepts the AI judgment (never program-swapped).
+    for _f218 in ("transition_mask", "zoom_type",
+                  "zoom_endpoint_timing",
+                  "merihari_profile"):
+        _vals218 = [r.get(_f218) for r in rows
+                    if r.get(_f218)]
+        if len(_vals218) == len(rows) \
+                and len(set(_vals218)) < 2:
+            problems.append(
+                f"{_f218}_diversity_deadline:"
+                f"unique=1<2 all={_vals218[0]}")
     combos = {"->".join(r.get("viewpoint_sequence") or [])
               for r in rows}
     if len(rows) >= 6 and len(combos) < 3:
@@ -5775,6 +6002,12 @@ _DEADLINE_DIMENSION_MARKS = (
     ("slow", ("slow_usage_deadline", "slow_usage=")),
     ("camera_preset", ("camera_preset_concentration",
                        "camera_preset_max")),
+    ("transition_mask", ("transition_mask_diversity_deadline",)),
+    ("zoom_type", ("zoom_type_diversity_deadline",)),
+    ("zoom_endpoint_timing",
+     ("zoom_endpoint_timing_diversity_deadline",)),
+    ("merihari_profile",
+     ("merihari_profile_diversity_deadline",)),
 )
 
 
@@ -6073,6 +6306,20 @@ def diversity_deadline_problems(prev_choices, cand, index,
         problems.append(
             f"slow_usage_deadline:slow={slow_count}"
             f"<{_slow_target(total)},remaining={remaining}")
+    # fix218: name monotony while a spare shot remains
+    # (deadline type: best-of-2, then WARN-accept).
+    for _f218 in ("transition_mask", "zoom_type",
+                  "zoom_endpoint_timing",
+                  "merihari_profile"):
+        _vals218 = {r.get(_f218) for r in prev
+                    if r.get(_f218)}
+        if cand.get(_f218):
+            _vals218.add(cand.get(_f218))
+        if len(_vals218) == 1 and len(prev) >= 2 \
+                and remaining <= 1:
+            problems.append(
+                f"{_f218}_diversity_deadline:"
+                f"unique=1<2,remaining={remaining}")
     preset = cand.get("camera_preset")
     if preset:
         count = 1 + sum(
@@ -6138,6 +6385,15 @@ def diversity_allocation_note(prev_choices, index, total):
                 f"camera_preset={top}は{cnt}回使用済み"
                 f"(上限{_preset_cap(total)}、これ以上増やすと"
                 "最終ショットに制約が集中する)")
+    for _f218 in ("transition_mask", "zoom_type",
+                  "zoom_endpoint_timing",
+                  "merihari_profile"):
+        _vals218 = {r.get(_f218) for r in prev
+                    if r.get(_f218)}
+        if len(_vals218) == 1 and len(prev) >= 2:
+            needs.append(
+                f"{_f218}現在{sorted(_vals218)}のみ"
+                "（場面で別種も検討）")
     if not needs:
         return ("- 締切配分: 多様性の不足なし。"
                 f"残り{opportunities}ショット")
@@ -6288,6 +6544,22 @@ def _diversity_correction_text(problems, other_rows,
             "camera_preset必須: 同じpresetが全体の半分を"
             f"超えないこと。使用回数={dict(counts)}。"
             "使用回数の少ないpresetを選ぶこと")
+    for _f218, _valid218 in (
+            ("transition_mask", VALID_TRANSITION_MASKS),
+            ("zoom_type", VALID_ZOOM_TYPES),
+            ("zoom_endpoint_timing",
+             VALID_ZOOM_ENDPOINT_TIMINGS),
+            ("merihari_profile", VALID_MERIHARI_PROFILES)):
+        if f"{_f218}_diversity" in text:
+            _used218 = sorted({r.get(_f218) for r in rows
+                               if r.get(_f218)})
+            _unused218 = [v for v in _valid218
+                          if v not in _used218]
+            parts.append(
+                f"{_f218}多様性: 現在{_used218}のみ。"
+                "場面に合うなら未使用から選ぶこと: "
+                f"{_unused218}（意図した統一ならそのままでも"
+                "よいが、理由をreasonに書くこと）")
     if neg:
         extra = []
         if "neg_no_shake" in neg:
@@ -6422,7 +6694,14 @@ def _correction_prompt(prompt, missing):
         "subject_occupancy_target_pct, emphasis_primary, "
         "dominant_color, push_in_rate_pct_per_s, "
         "push_in_duration_s, push_in_curve, "
-        "pull_back_after_push), plus "
+        "pull_back_after_push, transition_mask, "
+        "transition_mask_seconds, "
+        "transition_mask_strength, zoom_type, "
+        "zoom_endpoint_timing, zoom_endpoint_offset_s, "
+        "zoom_peak_pct, merihari_profile, "
+        "merihari_hold_before_s, merihari_push_seconds, "
+        "merihari_hold_after_s, merihari_pull_seconds, "
+        "merihari_strength), plus "
         "neg (max 4 neg_* ids, separate from techniques; "
         "declared neg must not contradict techniques/fields), "
         "music_interpretation, shot_groups, "
@@ -6658,6 +6937,7 @@ def _build_prompt(shot_plan):
         '      "subject_occupancy_target_pct": 10,',
         '      "emphasis_primary": "push_in|color|shake|blur|glow|none",',
         '      "dominant_color": "gold|violet|cyan|orange|red|teal|white|mono",',
+        _fix218_schema('      '),
         '      "push_in_rate_pct_per_s": 25, "push_in_duration_s": 1.8,',
         '      "push_in_curve": "accelerate|ease_in_out|linear",',
         '      "pull_back_after_push": true,',
@@ -6742,6 +7022,7 @@ def _build_prompt(shot_plan):
         "（flash/ca_pulse/bloom_burst/zoom_punch/none）を"
         "ショットごとに変える。skillshot_colorも全ショット"
         "同じ色にしない",
+        FIX218_GUIDANCE,
         "- cinema_bar_fraction: 上下黒帯の割合 0〜0.15（0=黒帯なし。"
         "画を大きく見せたい通常キルは小さく、映画的に締めたい"
         "フィナーレだけ大きく）",
@@ -7642,6 +7923,23 @@ def _validate_and_apply(shot_plan, ai_result):
             shot["ai_dominant_color_derived"] = bool(
                 ai.get("dominant_color_derived"))
             applied += 1
+        # fix218: copy AI mask/zoom/merihari verbatim
+        # (range/enum checked by the gate; no clamp here).
+        for _f218, _v218 in (
+                ("transition_mask", VALID_TRANSITION_MASKS),
+                ("zoom_type", VALID_ZOOM_TYPES),
+                ("zoom_endpoint_timing",
+                 VALID_ZOOM_ENDPOINT_TIMINGS),
+                ("merihari_profile",
+                 VALID_MERIHARI_PROFILES)):
+            if ai.get(_f218) in _v218:
+                shot["ai_" + _f218] = ai[_f218]
+                applied += 1
+        for _f218 in FIX218_NUM_RANGES:
+            if _is_number(ai.get(_f218)):
+                shot["ai_" + _f218] = round(
+                    float(ai[_f218]), 3)
+                applied += 1
         _profile = clamp_push_profile(ai)
         shot["ai_push_in_rate_pct_per_s"] = \
             _profile["push_in_rate_pct_per_s"]
@@ -8533,6 +8831,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "subject_occupancy_target_pct": 10,',
         '      "emphasis_primary": "push_in|color|shake|blur|glow|none",',
         '      "dominant_color": "gold|violet|cyan|orange|red|teal|white|mono",',
+        _fix218_schema('      '),
         '      "push_in_rate_pct_per_s": 25, "push_in_duration_s": 1.8,',
         '      "push_in_curve": "accelerate|ease_in_out|linear",',
         '      "pull_back_after_push": true',
@@ -8595,6 +8894,7 @@ def build_master_prompt(analysis, kills, cfg):
         "- shots/edit_plan/output_plan/music_interpretationの"
         "全フィールド必須。欠けると訂正再質問の後、作成停止になる",
         "- camera_presetを3ショット連続で同じにしない",
+        FIX218_GUIDANCE,
         "- cinema_bar_fraction: 上下黒帯 0〜0.15（通常は小さく、"
         "フィナーレだけ大きく）",
     ]
@@ -8971,6 +9271,11 @@ def build_global_prompt(analysis, kills, cfg):
         "スキンのエフェクトだけ（画面全体ではない）。"
         "各shotでeffect_enhance_strength/window_before/"
         "window_afterをあなたが決める（0=強調なしも正当）",
+        "- fix218全体配分: 遷移マスク・ズーム種・到達"
+        "タイミング・メリハリは各shotでAIが決める。全体で"
+        "同じ種類ばかりにせず、接近の速い場面はapproach_end"
+        "到達、静かな場面はslow_push/static_hold、転換は"
+        "pull_back_reveal等、場面の緩急で配分すること",
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
         "white|mono）を先に配分。意味は各位置の支配色で、"
@@ -9475,6 +9780,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "push_in_duration_s 1〜2.5、push_in_curve "
         "accelerate|ease_in_out|linear、pull_back_after_push"
         "（寄ったら引くのが基本true）",
+        FIX218_GUIDANCE,
         "- 占有率と俯角は連動: 6%→pitch約55、18%→30、35%→20。"
         "distance_multも占有に合わせる（6%≈1.35/18%≈0.94）。"
         "寄りはonset集中区間に重ねること",
@@ -9550,6 +9856,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         '"push_in|color|shake|blur|glow|none",',
         '  "dominant_color": '
         '"gold|violet|cyan|orange|red|teal|white|mono",',
+        _fix218_schema('  '),
         '  "push_in_rate_pct_per_s": 25,',
         '  "push_in_duration_s": 1.8,',
         '  "push_in_curve": "accelerate|ease_in_out|linear",',
