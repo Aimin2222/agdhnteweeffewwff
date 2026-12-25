@@ -3257,7 +3257,12 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     _m218_present = [f for f in _m218_fields
                      if shot.get(f) is not None]
     _merihari218 = None
-    if _m218_present or cfg.get("ai_required"):
+    # fix233: a warn-accepted incomplete zoom/merihari
+    # set was dropped whole at apply (flagged); run the
+    # plain buildup instead of stopping.  An unflagged
+    # missing set under ai_required still stops named.
+    if (_m218_present or cfg.get("ai_required")) and not \
+            shot.get("ai_merihari_dropped_incomplete"):
         _bad218 = [f for f in _m218_fields
                    if shot.get(f) is None]
         _ranges218 = {
@@ -3346,9 +3351,12 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
         _curve = shot.get("ai_push_in_curve")
         if _curve == "linear":
             _shape = _u
-        elif _curve == "ease_in_out":
+        elif _curve in ("ease_in_out", "smoothstep"):
             _shape = f"({_u}*{_u}*(3-2*{_u}))"
-        else:  # accelerate (default janetto profile)
+        elif _curve == "ease_out":
+            # fix233: fast start, settle into the kill.
+            _shape = f"(1-(1-{_u})*(1-{_u}))"
+        else:  # accelerate / ease_in (fix233: same shape)
             _shape = f"({_u}*{_u})"
         if shot.get("ai_pull_back_after_push", True):
             _pull_f = max(2.0, _pdur * 0.8 * fps)
@@ -5507,6 +5515,17 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             "ai_merihari_pull_seconds",
             "ai_merihari_strength")
             if shot.get(f) is None]
+        # fix233: warn-accepted incomplete mask/envelope
+        # sets were dropped whole at apply (flagged).
+        if shot.get("ai_transition_mask_dropped_incomplete"):
+            _missing = [f for f in _missing
+                        if not f.startswith(
+                            "ai_transition_mask")]
+        if shot.get("ai_merihari_dropped_incomplete"):
+            _missing = [f for f in _missing
+                        if not (f.startswith("ai_zoom_")
+                                or f.startswith(
+                                    "ai_merihari_"))]
         if _missing:
             raise RuntimeError(
                 f"{shot.get('shot_id')}: AIフィールド欠落 "
@@ -10942,7 +10961,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     if cfg.get("ai_required"):
         _mask_bad218 = [
             sh.get("shot_id") for sh in shots
-            if isinstance(sh, dict) and (
+            if isinstance(sh, dict)
+            and not sh.get(
+                "ai_transition_mask_dropped_incomplete")
+            and (
                 sh.get("ai_transition_mask") not in
                 _VALID_TRANSITION_MASKS218
                 or _safe_float(sh.get(

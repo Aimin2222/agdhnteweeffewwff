@@ -3427,7 +3427,15 @@ VALID_FINALE_STYLES = ("climax", "lingering", "hero_hold",
                        "pull_back_fade")
 VALID_EMPHASIS_PRIMARY = ("push_in", "color", "shake", "blur",
                           "glow", "none")
-VALID_PUSH_CURVES = ("accelerate", "ease_in_out", "linear")
+# fix233: ease_in/ease_out/smoothstep are the easing
+# vocabulary the AI already uses for camera_keyframes
+# (VALID_EASINGS).  montage_58 shot-006 answered
+# push_in_curve=ease_in (the accelerate shape u^2) and
+# was hard-rejected for vocabulary only; the bloated
+# re-ask then degraded and dropped required fields.
+# Every name below executes a shape in one_click.
+VALID_PUSH_CURVES = ("accelerate", "ease_in", "ease_out",
+                     "ease_in_out", "smoothstep", "linear")
 OCCUPANCY_RANGE = (3.0, 50.0)       # % of frame height
 # PUSH_RATE_RANGE/PUSH_DURATION_RANGE: constants.py.
 SHOT_GROUP_MAX_KILLS = 4
@@ -6313,6 +6321,22 @@ _WARN_PROBLEM_MARKS224 = (
     "effect_enhance_window_before",
     "effect_enhance_window_after",
     "capture_passes", "transition_mask",
+    # fix233 (montage_58 shot-006): executable without
+    # these fields.  viewpoint_sequence derives from
+    # the AI preset (reconcile) or the preset executes
+    # alone; camera_keyframes/camera_segments invalid
+    # drops only the free/sequence declaration and the
+    # AI camera_preset executes; zoom/merihari (and
+    # transition_mask above) incomplete drops the whole
+    # envelope/mask at apply (flagged), never a program
+    # default.  camera_preset itself stays hard, as do
+    # push_in_* (fix232) and target_focus.
+    "viewpoint_sequence", "camera_keyframes",
+    "camera_segments",
+    "zoom_type", "zoom_endpoint_timing", "zoom_peak_pct",
+    "merihari_profile", "merihari_push_seconds",
+    "merihari_hold_after_s", "merihari_pull_seconds",
+    "merihari_strength",
 )
 
 
@@ -6343,6 +6367,111 @@ def relabel_shot_problems(problems, current_shot):
     return out
 
 
+def _correction_value_hints(problems):
+    """fix233: concrete valid values for the named fields
+    only.  montage_58 shot-006 was re-asked for
+    push_in_curve:ease_in without the correction ever
+    listing the accepted values, inside a 6069-token
+    prompt (budget 5000) that then degraded the answer.
+    A dictionary, not an assignment: the AI still picks."""
+    text = " ".join(str(x) for x in (problems or []))
+    hints = []
+    def _has(*marks):
+        return any(m in text for m in marks)
+    if _has("push_in_curve"):
+        hints.append(
+            "push_in_curveはaccelerate|ease_in|ease_out|"
+            "ease_in_out|smoothstep|linearのどれか1つ"
+            "（ease_in=後半加速）")
+    if _has("push_in_rate_pct_per_s"):
+        hints.append(
+            "push_in_rate_pct_per_sは数値（寄るなら20-35、"
+            "寄らないなら0）")
+    if _has("push_in_duration_s"):
+        hints.append("push_in_duration_sは1-2.5の数値")
+    if _has("pull_back_after_push"):
+        hints.append("pull_back_after_pushはtrue/false")
+    if _has("camera_preset"):
+        hints.append(
+            "camera_presetは出力形式のcamera_preset候補から"
+            "正確に1つ（必須。省略不可）")
+    if _has("viewpoint_sequence"):
+        hints.append(
+            "viewpoint_sequenceはpreset名1-3個のリスト")
+    if _has("camera_keyframes"):
+        hints.append(
+            "camera_keyframesはcamera_mode=free時のみ2-8件"
+            "（beat_offset/yaw/pitch/dist/easing、easingは"
+            "linear|ease_in|ease_out|ease_in_out|smoothstep）。"
+            "freeでないならcamera_mode=presetにすること")
+    if _has("camera_segments"):
+        hints.append(
+            "camera_segmentsはcamera_mode=preset_sequence時のみ"
+            "1-4件（beat_start<beat_end/preset/easing）。"
+            "使わないならcamera_mode=presetにすること")
+    if _has("zoom_type"):
+        hints.append("zoom_typeは" + "|".join(VALID_ZOOM_TYPES))
+    if _has("zoom_endpoint_timing"):
+        hints.append(
+            "zoom_endpoint_timingは"
+            + "|".join(VALID_ZOOM_ENDPOINT_TIMINGS)
+            + "、zoom_endpoint_offset_sは-1.5-1.5")
+    if _has("zoom_peak_pct"):
+        hints.append("zoom_peak_pctは0-30の数値")
+    if _has("merihari"):
+        hints.append(
+            "merihari_profileは"
+            + "|".join(VALID_MERIHARI_PROFILES)
+            + "、hold_before_s0-2/push_seconds0.10-2.5/"
+            "hold_after_s0-2/pull_seconds0-2.5/strength0-1")
+    if _has("transition_mask"):
+        hints.append(
+            "transition_maskは" + "|".join(VALID_TRANSITION_MASKS)
+            + "、seconds0-0.60/strength0-1"
+            "（noneなら両方0）")
+    if _has("capture_passes"):
+        hints.append(
+            "capture_passesは1-3件（preset/distance_band="
+            "close|mid|far/pitch_band=low|mid|high）")
+    if _has("effect_enhance"):
+        hints.append(
+            "effect_enhance_strength0-1/"
+            "window_before0.05-0.40/window_after0.10-0.60")
+    if _has("target_focus"):
+        hints.append(
+            "target_focusは{killer,victim}数値で合計>0、"
+            "target_focus_fallbackはkiller_only|victim_only|"
+            "raiseの値か優先順位リスト")
+    if _has("distance_band"):
+        hints.append(
+            "distance_bandはclose|mid|far、"
+            "camera_distance_multはclose0.75-1.0/mid1.0-1.2/"
+            "far1.2-1.35に合わせる")
+    if _has("pitch_band"):
+        hints.append(
+            "pitch_bandはlow|mid|high、camera_pitch_degは"
+            "low25-35/mid35-50/high50-65に合わせる")
+    if _has("camera_kill_moment", "shake_intensity"):
+        hints.append(
+            "camera_kill_momentはprimary_technique/"
+            "secondary_technique/intensity=weak|medium|strong/"
+            "timing=before|at|after、shake_intensityも"
+            "weak|medium|strong")
+    if _has("techniques"):
+        # ID-only catalog, and only when techniques itself
+        # is the named problem (fix233: the full catalog
+        # detail is what bloated every correction re-ask).
+        hints.append(
+            "techniquesは次のidから2-6個（IDのみ）: "
+            + "/".join(sorted(
+                x for x in VALID_TECHNIQUES
+                if x not in PRESENTATION_EXCLUDED_TECHNIQUES)))
+    if _has("neg_"):
+        hints.append(
+            "negは最大4個: " + "/".join(NEG_TECHNIQUES))
+    return hints
+
+
 def shortened_reask_prompt(shot_prompt, problems=(),
                           attempt=None):
     """fix232: JSON-parse-failure re-ask.  fix224 sent
@@ -6351,11 +6480,13 @@ def shortened_reask_prompt(shot_prompt, problems=(),
     near the end (~char 9237 of ~13212 measured), so
     the shortened ask never told the AI which fields
     to return.  Keep the schema tail plus the named
-    problems; drop the material in between."""
+    problems; drop the material in between.
+    fix233: also name the concrete valid values."""
     text = str(shot_prompt or "")
     idx = text.find("# 出力形式")
     schema = text[idx:] if idx >= 0 else text[-4000:]
     named = ", ".join(str(x) for x in (problems or [])[:16])
+    hints = _correction_value_hints(problems)
     return (
         "# 短縮再質問 (fix232"
         + (f" attempt={attempt}" if attempt is not None
@@ -6364,7 +6495,92 @@ def shortened_reask_prompt(shot_prompt, problems=(),
         "先に、reasonは書かず、shots 1件のJSONのみ短く"
         "返してください。"
         + (f"前回の不足/不正: {named}。" if named else "")
+        + (("具体値: " + "。".join(hints) + "。")
+           if hints else "")
         + "\n\n" + schema)
+
+
+# fix233: context lines kept in a correction re-ask, in
+# keep-priority order (later = dropped first when the
+# 5000-token shot budget would be exceeded).
+_CORRECTION_CONTEXT_PREFIXES = (
+    "# 対象:",
+    "- キル:",
+    "- 必須: dominant_color",
+    "- 全体neg_profile",
+    "- 構成配分",
+    "- 編集計画:",
+    "- 使用禁止（前ショットと同じ値）",
+    "- 前ショットまでの選択:",
+    "- 音楽文脈",
+)
+
+
+def correction_reask_prompt(shot_prompt, problems=(),
+                            attempt=None, extra="",
+                            instruction=None):
+    """fix233: slim correction re-ask within budget.
+
+    montage_58 shot-006: the correction re-ask resent the
+    whole shot prompt (catalog detail, usage table,
+    janetto material, diversity notes: 16058 chars /
+    6069 est. tokens, budget 5000) plus a correction
+    suffix, and the 4B answer degraded each attempt
+    (attempt1 only push_in_curve:ease_in wrong, attempt2
+    dropped camera_preset/camera_keyframes/zoom_*).
+    The AI already directed this shot once; a correction
+    only needs the named problems, their concrete valid
+    values, the shot context, and the required schema.
+    Catalog detail is dropped (technique IDs only, and
+    only when techniques itself is named); the schema
+    tail is always kept whole.  Extra correction text
+    (diversity dictionary etc.) is kept unless the
+    budget forces trimming it, never the schema."""
+    text = str(shot_prompt or "")
+    idx = text.find("# 出力形式")
+    schema = text[idx:] if idx >= 0 else text[-4000:]
+    named = ", ".join(str(x) for x in (problems or [])[:16])
+    hints = _correction_value_hints(problems)
+    header = (
+        "# 訂正再質問 (fix233"
+        + (f" attempt={attempt}" if attempt is not None
+           else "") + ")\n"
+        + (f"前回の不足/不正: {named}。\n" if named else "")
+        + ((instruction or (
+            "前回の選択（camera_preset/techniques/色/速度等）"
+            "は維持し、不足/不正のフィールドだけ直すこと。"))
+           + "shots 1件に全必須フィールドを入れてJSONのみ"
+           "返してください。reasonは省略可"
+           "（書くなら40字以内）。")
+        + (("\n具体値: " + "。".join(hints) + "。")
+           if hints else ""))
+    context = []
+    for prio, prefix in enumerate(
+            _CORRECTION_CONTEXT_PREFIXES):
+        for line in text.splitlines():
+            if line.startswith(prefix):
+                context.append((prio, line))
+                break
+    extra = str(extra or "").strip()
+    budget = PROMPT_BUDGET_TOKENS["shot"]
+    def _assemble(ctx, ext):
+        parts = [header]
+        parts += [line for _prio, line in ctx]
+        if ext:
+            parts.append(ext)
+        parts.append(schema)
+        return "\n".join(parts)
+    while context and estimate_tokens(
+            _assemble(context, extra)) > budget:
+        context.pop()  # lowest keep-priority last
+    out = _assemble(context, extra)
+    while extra and estimate_tokens(out) > budget:
+        # Trim extra correction prose only; header (named
+        # problems + concrete values) and schema stay.
+        excess = estimate_tokens(out) - budget
+        extra = extra[:max(0, len(extra) - excess * 2 - 16)]
+        out = _assemble(context, extra)
+    return out
 
 
 def classify_validation_problems(problems, current_shot=None):
@@ -7038,7 +7254,9 @@ def _correction_prompt(prompt, missing):
         "shake_intensity (weak|medium|strong), "
         "subject_occupancy_target_pct, emphasis_primary, "
         "dominant_color, push_in_rate_pct_per_s, "
-        "push_in_duration_s, push_in_curve, "
+        "push_in_duration_s, push_in_curve "
+         "(accelerate|ease_in|ease_out|ease_in_out|"
+         "smoothstep|linear), "
         "pull_back_after_push, transition_mask, "
         "transition_mask_seconds, "
         "transition_mask_strength, zoom_type, "
@@ -7349,7 +7567,7 @@ def _build_prompt(shot_plan):
         '      "dominant_color": "gold|violet|cyan|orange|red|teal|white|mono",',
         _fix218_schema('      '),
         '      "push_in_rate_pct_per_s": 25, "push_in_duration_s": 1.8,',
-        '      "push_in_curve": "accelerate|ease_in_out|linear",',
+        '      "push_in_curve": "accelerate|ease_in|ease_out|ease_in_out|smoothstep|linear",',
         '      "pull_back_after_push": true,',
         '      "reason": "日本語で理由"',
         '    }',
@@ -8249,14 +8467,50 @@ def _validate_and_apply(shot_plan, ai_result):
         if ai.get("beat_effect") in VALID_BEAT_EFFECTS:
             shot["ai_beat_effect"] = ai["beat_effect"]
             applied += 1
-        if ai.get("camera_mode") in VALID_CAMERA_MODES:
-            shot["ai_camera_mode"] = ai["camera_mode"]
+        # fix233: free/preset_sequence with missing or
+        # invalid keyframes/segments is warn-accepted at
+        # validation; executing it would raise in
+        # generate_free_keys/generate_segment_keys.  Drop
+        # only that declaration and execute the AI's own
+        # camera_preset (mode=preset); no program choice.
+        _kf233 = ai.get("camera_keyframes")
+        _kf_ok233 = (
+            isinstance(_kf233, list)
+            and 2 <= len(_kf233) <= 8
+            and all(isinstance(k, dict)
+                    and _is_number(k.get("beat_offset"))
+                    and _is_number(k.get("yaw"))
+                    and _is_number(k.get("pitch"))
+                    and _is_number(k.get("dist"))
+                    and k.get("easing") in VALID_EASINGS
+                    for k in _kf233))
+        _seg233 = ai.get("camera_segments")
+        _seg_ok233 = (
+            isinstance(_seg233, list)
+            and 1 <= len(_seg233) <= 4
+            and all(isinstance(s, dict)
+                    and _is_number(s.get("beat_start"))
+                    and _is_number(s.get("beat_end"))
+                    and s["beat_end"] > s["beat_start"]
+                    and (not valid_presets
+                         or s.get("preset") in valid_presets)
+                    and s.get("easing") in VALID_EASINGS
+                    for s in _seg233))
+        _mode233 = ai.get("camera_mode")
+        if _mode233 == "free" and not _kf_ok233:
+            shot["ai_camera_keyframes_dropped_invalid"] = True
+            _mode233 = "preset"
+        if _mode233 == "preset_sequence" and not _seg_ok233:
+            shot["ai_camera_segments_dropped_invalid"] = True
+            _mode233 = "preset"
+        if _mode233 in VALID_CAMERA_MODES:
+            shot["ai_camera_mode"] = _mode233
             applied += 1
-        if isinstance(ai.get("camera_segments"), list):
-            shot["ai_camera_segments"] = ai["camera_segments"][:4]
+        if _seg_ok233:
+            shot["ai_camera_segments"] = _seg233[:4]
             applied += 1
-        if isinstance(ai.get("camera_keyframes"), list):
-            shot["ai_camera_keyframes"] = ai["camera_keyframes"][:8]
+        if _kf_ok233:
+            shot["ai_camera_keyframes"] = _kf233[:8]
             applied += 1
         # fix229: optional AI camera jumps (instant angle/
         # distance/height switch).  Missing/empty = none;
@@ -8406,21 +8660,57 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         # fix218: copy AI mask/zoom/merihari verbatim
         # (range/enum checked by the gate; no clamp here).
-        for _f218, _v218 in (
-                ("transition_mask", VALID_TRANSITION_MASKS),
-                ("zoom_type", VALID_ZOOM_TYPES),
-                ("zoom_endpoint_timing",
-                 VALID_ZOOM_ENDPOINT_TIMINGS),
-                ("merihari_profile",
-                 VALID_MERIHARI_PROFILES)):
-            if ai.get(_f218) in _v218:
-                shot["ai_" + _f218] = ai[_f218]
-                applied += 1
-        for _f218 in FIX218_NUM_RANGES:
-            if _is_number(ai.get(_f218)):
-                shot["ai_" + _f218] = round(
-                    float(ai[_f218]), 3)
-                applied += 1
+        # fix233: an incomplete set is warn-accepted at
+        # validation, so it must not reach render as a
+        # partial set (the ai_required gates there raise
+        # on any missing field).  Drop the whole
+        # mask/envelope set and flag it; render then runs
+        # without that envelope instead of stopping, and
+        # no program default replaces the AI judgment.
+        # A complete-but-inconsistent set (e.g. offset vs
+        # timing label) still copies and executes as-is.
+        def _num_in233(field):
+            _lo233, _hi233 = FIX218_NUM_RANGES[field]
+            return (_is_number(ai.get(field))
+                    and _lo233 <= float(ai[field]) <= _hi233)
+        _mask_ok233 = (
+            ai.get("transition_mask")
+            in VALID_TRANSITION_MASKS
+            and _num_in233("transition_mask_seconds")
+            and _num_in233("transition_mask_strength"))
+        if _mask_ok233:
+            shot["ai_transition_mask"] = ai["transition_mask"]
+            for _f233 in ("transition_mask_seconds",
+                          "transition_mask_strength"):
+                shot["ai_" + _f233] = round(
+                    float(ai[_f233]), 3)
+            applied += 3
+        else:
+            shot["ai_transition_mask_dropped_incomplete"] = True
+        _zoom_num233 = (
+            "zoom_endpoint_offset_s", "zoom_peak_pct",
+            "merihari_hold_before_s", "merihari_push_seconds",
+            "merihari_hold_after_s", "merihari_pull_seconds",
+            "merihari_strength")
+        _zoom_ok233 = (
+            ai.get("zoom_type") in VALID_ZOOM_TYPES
+            and ai.get("zoom_endpoint_timing")
+            in VALID_ZOOM_ENDPOINT_TIMINGS
+            and ai.get("merihari_profile")
+            in VALID_MERIHARI_PROFILES
+            and all(_num_in233(_f233)
+                    for _f233 in _zoom_num233))
+        if _zoom_ok233:
+            for _f233 in ("zoom_type",
+                          "zoom_endpoint_timing",
+                          "merihari_profile"):
+                shot["ai_" + _f233] = ai[_f233]
+            for _f233 in _zoom_num233:
+                shot["ai_" + _f233] = round(
+                    float(ai[_f233]), 3)
+            applied += 3 + len(_zoom_num233)
+        else:
+            shot["ai_merihari_dropped_incomplete"] = True
         _profile = clamp_push_profile(ai)
         shot["ai_push_in_rate_pct_per_s"] = \
             _profile["push_in_rate_pct_per_s"]
@@ -9324,7 +9614,7 @@ def build_master_prompt(analysis, kills, cfg):
         '      "dominant_color": "gold|violet|cyan|orange|red|teal|white|mono",',
         _fix218_schema('      '),
         '      "push_in_rate_pct_per_s": 25, "push_in_duration_s": 1.8,',
-        '      "push_in_curve": "accelerate|ease_in_out|linear",',
+        '      "push_in_curve": "accelerate|ease_in|ease_out|ease_in_out|smoothstep|linear",',
         '      "pull_back_after_push": true',
         '    }',
         '  ],',
@@ -10129,7 +10419,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "キル/拍/着弾で高速切替、無し[]",
         # fix168: per-shot saturation/contrast choices get
         # the same numeric gap material (AI judgment only).
-        "- 色: 土台維持、climax/finaleだけ跳ねさせる",
+        # fix233: duplicate colour-base line dropped
+        # (color_base_note above states it; budget).
         MOTION_TARGET_COMPACT,
         JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
@@ -10350,7 +10641,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         _fix218_schema('  '),
         '  "push_in_rate_pct_per_s": 25,',
         '  "push_in_duration_s": 1.8,',
-        '  "push_in_curve": "accelerate|ease_in_out|linear",',
+        '  "push_in_curve": "accelerate|ease_in|ease_out|ease_in_out|smoothstep|linear",',
         '  "pull_back_after_push": true,',
         '  "reason": "演出理由を日本語1文40字以内"',
         "}]}",
@@ -11302,27 +11593,20 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         shot_prompt, shot_problems,
                         attempt=attempt)
                 elif attempt:
-                    ask_prompt = shot_prompt + (
-                        "\n\n# 訂正\n前回の不足/不正: "
-                        + ", ".join(shot_problems[:16])
-                        # fix153 trim: concrete dictionaries
-                        # below carry the field mechanics.
-                        + "。shots 1件に全必須フィールドを入れて"
-                        "JSONのみ返してください。"
-                        "distance_band_mismatchなら"
-                        "camera_distance_multをバンド範囲内"
-                        "(close 0.75-1.0/mid 1.0-1.2/"
-                        "far 1.2-1.35)に、"
-                        "pitch_band_mismatchなら"
-                        "camera_pitch_degを範囲内"
-                        "(low 25-35/mid 35-50/high 50-65)"
-                        "に合わせること。"
-                        "techniquesはカタログidを2-6個、系統を"
-                        "散らすこと。未知id・7個以上・kill_effect"
-                        "変換id3個以上・衝突ペアは落とすこと。"
-                        "camera_kill_momentとshake_intensityも必須。"
-                        + (("。" + _correction_hint)
-                           if _correction_hint else "")
+                    # fix233: slim correction re-ask (schema
+                    # + context + named problems/concrete
+                    # values, budget 5000) instead of the
+                    # whole shot prompt + suffix (montage_58
+                    # shot-006: 6069 tokens, answer degraded
+                    # and dropped required fields).  The
+                    # fix209 "do not repeat techniques"
+                    # suffix now only rides fx_min/diversity
+                    # corrections it was written for; on a
+                    # missing-field correction it forced
+                    # needless churn of a valid choice.
+                    _extra233 = (
+                        (("。" + _correction_hint)
+                         if _correction_hint else "")
                         + _fx_min_correction_text(
                             shot_problems,
                             global_result.get("neg_profile"))
@@ -11340,7 +11624,19 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             prev_output=_prev_cand209,
                             eligible_ids=fx_min_eligible_ids(
                                 global_result.get("neg_profile")),
-                            attempt=attempt) if _cs209 else ""))
+                            attempt=attempt)
+                           if _cs209 and any(
+                               _m233 in " ".join(
+                                   str(_x233) for _x233
+                                   in shot_problems)
+                               for _m233 in (
+                                   "fx_min", "diversity",
+                                   "deadline",
+                                   "technique_conflict"))
+                           else ""))
+                    ask_prompt = correction_reask_prompt(
+                        shot_prompt, shot_problems,
+                        attempt=attempt, extra=_extra233)
                 if _prompt_guard209 is not None:
                     _ph209, _dup209 = _prompt_guard209.check(
                         ask_prompt)
@@ -12231,28 +12527,36 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             global_result, kills, _gi, _others,
                             analysis=analysis,
                             progress=progress)
-                        _gprompt += (
-                            "\n\n# 訂正（カメラ多様性hard gate）\n"
-                            "全体計画が多様性条件を満たして"
-                            "いません: "
-                            + ", ".join(_gate_problems)
-                            + "。使用回数表は他ショット全体の"
-                            "実測です。このショットを再演出して"
-                            "JSONのみ返してください。"
-                            + _diversity_correction_text(
-                                _gate_problems,
-                                [shots[j] for j in
-                                 range(len(shots))
-                                 if j != _gi],
-                                global_result.get(
-                                    "neg_profile"))
-                            + "回り込み・離れて寄る・緩急・"
-                            "スロー(spd_slow_kill)も選択肢です。"
-                            "neg_no_shakeはシェイクだけ禁止で、"
-                            "スローは許可されています。"
-                            + (f"前回の再質問回答の問題: "
-                               f"{_feedback}。必ず直すこと。"
-                               if _feedback else ""))
+                        # fix233: same slim correction
+                        # re-ask as the per-shot path (the
+                        # gate re-ask also resent the whole
+                        # shot prompt over budget).
+                        _gprompt = correction_reask_prompt(
+                            _gprompt, _gate_problems,
+                            attempt=_gatt + 1,
+                            extra=(
+                                _diversity_correction_text(
+                                    _gate_problems,
+                                    [shots[j] for j in
+                                     range(len(shots))
+                                     if j != _gi],
+                                    global_result.get(
+                                        "neg_profile"))
+                                + "回り込み・離れて寄る・緩急・"
+                                "スロー(spd_slow_kill)も"
+                                "選択肢です。neg_no_shakeは"
+                                "シェイクだけ禁止で、スローは"
+                                "許可されています。"
+                                + (f"前回の再質問回答の問題: "
+                                   f"{_feedback}。必ず直すこと。"
+                                   if _feedback else "")),
+                            instruction=(
+                                "全体計画が多様性条件を満たして"
+                                "いません。使用回数表は他"
+                                "ショット全体の実測です。"
+                                "多様性不足の次元だけ変え、"
+                                "このショットを再演出する"
+                                "こと。"))
                         try:
                             # fix153: gate calls were
                             # invisible in timing logs.
