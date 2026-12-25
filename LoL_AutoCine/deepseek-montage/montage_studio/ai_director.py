@@ -6107,6 +6107,65 @@ def split_deadline_problems(problems):
     return structural, deadline
 
 
+# fix224 (Aimin: 演出の合格不合格判定はいらない。止まるのは
+# 実行できない時だけ): validation problems split into
+# (a) hard = execution impossible (missing/type/range that
+# breaks filming/render), (b) presentation pass/fail
+# (diversity/monotony/tier/lut/fx_min/colour-plan taste),
+# (c) contradictory but executable (neg/technique conflict,
+# zoom endpoint vs timing, camera_kill_moment secondary).
+# (b)+(c) WARN-accept immediately (0 re-questions, within
+# the max-1 cap); montage_57 burned attempt1-10 re-asking
+# exactly these, incl. past checkpointed shots that a
+# current-shot retry can never change (orbit_left x9).
+_WARN_PROBLEM_MARKS224 = (
+    "neg_conflict", "technique_conflict", "diversity",
+    "deadline", "concentration", "repeat3", "fx_min",
+    "dominant_color_plan_mismatch", "dominant_color",
+    "emphasis_primary", ":tier", ":lut",
+    "skillshot_color", "skillshot_timing", "beat_effect",
+    "transition_in", "motion_blur", "height_transition",
+    "shake_intensity", "zoom_endpoint_offset_s",
+    "camera_kill_moment.secondary_technique",
+    "camera_kill_moment.intensity",
+    "camera_kill_moment.timing",
+    "camera_kill_moment.hold_shake_conflict",
+    "transition_mask_seconds<", "transition_mask_strength<",
+    "merihari_push_seconds>", "merihari_push_seconds<",
+    "merihari_hold_before_s", "merihari_pull_seconds=0",
+    "zoom_techniques_too_many", "zoom_technique_conflict",
+    "techniques_too_many", "kill_effect_techniques_too_many",
+    "techniques_unknown", "techniques_excluded",
+    "neg_unknown", "neg_too_many", "neg_no_rapid_cut",
+    "distance_band", "pitch_band", "kill_effect",
+    "camera_mode", "camera_track_target",
+)
+
+
+def classify_validation_problems(problems, current_shot=None):
+    """fix224: (hard, warn) split.  A problem naming a
+    different shot than current_shot is always warn: past
+    checkpointed shots cannot be fixed by re-asking the
+    current one (montage_57 attempt10 shot-010 died on
+    shot-001 zoom offset + orbit_left x9 concentration)."""
+    hard, warn = [], []
+    for prob in problems or []:
+        text = str(prob)
+        past = False
+        if current_shot is not None and text.startswith(
+                "shot-"):
+            try:
+                past = int(text[5:8]) != int(current_shot)
+            except ValueError:
+                past = False
+        if past or is_deadline_problem(text) or any(
+                m in text for m in _WARN_PROBLEM_MARKS224):
+            warn.append(prob)
+        else:
+            hard.append(prob)
+    return hard, warn
+
+
 def camera_gate_requestion_plan(gate_problems, asked_dims):
     """fix153: (rounds, dims) for the assembled gate.
 
@@ -6441,6 +6500,13 @@ def diversity_allocation_note(prev_choices, index, total):
             f"(現在{slow}/{_slow_target(total)}、"
             f"残り{opportunities})")
     if presets:
+        # fix224: always show preset use counts so the AI
+        # can see concentration building (orbit_left x9 in
+        # montage_57 was invisible until the cap fired).
+        needs.append(
+            "camera_preset使用回数: " + ", ".join(
+                f"{k}x{v}" for k, v in
+                presets.most_common()))
         top, cnt = presets.most_common(1)[0]
         if cnt >= _preset_cap(total) - 1:
             needs.append(
@@ -7155,7 +7221,17 @@ def _loads_ai_json(text):
     if start < 0:
         raise ValueError("AI response has no JSON object")
     t = t[start:]
-    for cand in (t, re.sub(r",\s*([}\]])", r"\1", t)):
+    # fix224: missing-comma shapes (montage_57 shot-002
+    # "Expecting ',' delimiter" at char 2222 even at
+    # num_predict=1000) and incomplete trailing key/value.
+    _comma_fixed = re.sub(r"}\s*{", "},{", t)
+    _comma_fixed = re.sub(
+        r'([0-9"}\]])\s*("[A-Za-z_][A-Za-z0-9_]*"\s*:)',
+        r"\1,\2", _comma_fixed)
+    for cand in (t, re.sub(r",\s*([}\]])", r"\1", t),
+                 _comma_fixed,
+                 re.sub(r",\s*([}\]])", r"\1",
+                        _comma_fixed)):
         try:
             return json.loads(cand)
         except ValueError:
@@ -7189,10 +7265,16 @@ def _loads_ai_json(text):
         cand += '"'
     cand = re.sub(r",\s*$", "", cand)
     cand = re.sub(r':\s*$', ': null', cand)
+    # fix224: drop a trailing incomplete "key" with no value
+    cand = re.sub(r',\s*"[^"]*"?\s*$', "", cand)
     cand += "".join("}" if c == "{" else "]"
                     for c in reversed(stack))
     cand = re.sub(r",\s*([}\]])", r"\1", cand)
-    return json.loads(cand)
+    obj = json.loads(cand)
+    print("  [JSON-REPAIR] truncated AI JSON repaired "
+          f"(chars={len(t)} stack_depth={len(stack)})",
+          flush=True)
+    return obj
 
 
 _LAST_OLLAMA_STATS = {}
@@ -9972,6 +10054,8 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         '  "pull_back_after_push": true,',
         '  "reason": "演出理由を日本語1文40字以内"',
         "}]}",
+        "- 出力順: 必須フィールドを先に、reasonは最後"
+        "（省略可・40字以内）。JSONを途中で切らないこと",
         "- 全フィールド必須。範囲: distance_mult0.75-1.35 "
         "pitch25-65 yaw-30-30 saturation0.95-1.15 "
         + ("contrast0.98-1.12 bloom=0 flash=0 "
@@ -10812,6 +10896,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             # else named stop).  Saves a 35-58s call that
             # montage_56 kept burning on the same answer.
             _problem_sigs221 = []
+            _parse_fail224 = False
 
             def _append_candidate(_cand, _attempt,
                                   _deadline_problems=()):
@@ -10874,7 +10959,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             shot_problems)
                 _attempts_used = attempt + 1
                 ask_prompt = shot_prompt
-                if attempt:
+                if _parse_fail224 and attempt:
+                    # fix224: JSON parse failure -> shortened
+                    # re-ask (required fields first, no
+                    # reason), not the same long prompt.
+                    ask_prompt = (
+                        shot_prompt[:2500]
+                        + "\n\n# 短縮再質問 (fix224)\n"
+                        "前回JSONが途中で切れた。必須フィールド"
+                        "を先に、reasonは書かず、shots 1件の"
+                        "JSONのみ短く返してください。")
+                elif attempt:
                     ask_prompt = shot_prompt + (
                         "\n\n# 訂正\n前回の不足/不正: "
                         + ", ".join(shot_problems[:16])
@@ -10943,6 +11038,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             f"shot-{i + 1:03d}", ask_prompt))
                 except Exception as exc:
                     shot_problems = [f"inference failed: {exc}"]
+                    _parse_fail224 = True
                     if _candidates and attempt >= 1:
                         break
                     continue
@@ -11071,6 +11167,29 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     if _col_name not in shot_problems:
                         shot_problems = list(shot_problems) + [
                             _col_name]
+                # fix224: (b) presentation pass/fail and
+                # (c) contradictory-but-executable problems
+                # WARN-accept the AI candidate at once; only
+                # (a) execution-impossible problems re-ask.
+                _hard224, _warn224 = \
+                    classify_validation_problems(shot_problems)
+                if _warn224 and not _hard224:
+                    _append_candidate(cand, attempt, _warn224)
+                    progress(
+                        f"  [VALIDATION-WARN-ACCEPT] shot-"
+                        f"{i + 1:03d} attempt={attempt} "
+                        f"problems={_warn224[:6]} "
+                        "WARN: presentation judgment is the "
+                        "AI's; accepted without re-question "
+                        "(fix224)")
+                    break
+                if _warn224:
+                    progress(
+                        f"  [VALIDATION-WARN-ACCEPT] shot-"
+                        f"{i + 1:03d} attempt={attempt} "
+                        f"warn={_warn224[:6]} "
+                        f"hard_reask={_hard224[:6]} (fix224)")
+                    shot_problems = _hard224
                 if shot_problems:
                     _structural, _deadline = \
                         split_deadline_problems(shot_problems)
@@ -11982,6 +12101,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                    if "camera_preset_repeat3" not in m
                    and ":technique_conflict:" not in m
                    and "neg_no_rapid_cut" not in m]
+        # fix224: assembled (b)/(c) problems WARN-accept;
+        # only execution-impossible fields stop the run.
+        missing, _warn224 = classify_validation_problems(
+            missing)
+        if _warn224:
+            progress(
+                "  [VALIDATION-WARN-ACCEPT] assembled "
+                f"problems={_warn224[:8]} WARN: AI "
+                "judgment accepted (fix224)")
         if repeat3:
             progress("  [AI-MASTER] WARN preset 3連続: "
                      + ", ".join(repeat3))
