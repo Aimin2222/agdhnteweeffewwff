@@ -6300,7 +6300,71 @@ _WARN_PROBLEM_MARKS224 = (
     "neg_unknown", "neg_too_many", "neg_no_rapid_cut",
     "distance_band", "pitch_band", "kill_effect",
     "camera_mode", "camera_track_target",
+    # fix232 (montage_58): executable presentation fields.
+    # effect_enhance_* only copies when numeric (absent =
+    # no enhancement), capture_passes absent/invalid =
+    # base pass only (derived from the AI preset+bands by
+    # reconcile; invalid rows are not copied at apply),
+    # transition_mask absent/None = no mask.  None of
+    # these can make filming/render impossible, so a
+    # missing one must not burn a 35-58s re-question and
+    # then die on a later JSON parse failure.
+    "effect_enhance_strength",
+    "effect_enhance_window_before",
+    "effect_enhance_window_after",
+    "capture_passes", "transition_mask",
 )
+
+
+def _problem_shot_number(text):
+    """fix232: shot number a problem names, or None."""
+    m = re.search(r"shot-(\d+)", str(text))
+    return int(m.group(1)) if m else None
+
+
+def relabel_shot_problems(problems, current_shot):
+    """fix232: single-candidate validation
+    (missing_required_ai_fields({"shots": [cand]}, 1))
+    numbers its only row shot-001 whatever shot is
+    actually being asked, so montage_58 shot-002's own
+    missing fields logged as shot-001:* and read as a
+    past shot's problems.  Rewrite the label to the
+    shot really being validated; field names unchanged,
+    so hard/warn classification sees the truth."""
+    out = []
+    for prob in problems or []:
+        text = str(prob)
+        if _problem_shot_number(text) is not None:
+            text = re.sub(
+                r"shot-\d+",
+                f"shot-{int(current_shot):03d}", text,
+                count=1)
+        out.append(text)
+    return out
+
+
+def shortened_reask_prompt(shot_prompt, problems=(),
+                          attempt=None):
+    """fix232: JSON-parse-failure re-ask.  fix224 sent
+    shot_prompt[:2500], which is Tier1 principles + the
+    usage table: the output schema (field names) sits
+    near the end (~char 9237 of ~13212 measured), so
+    the shortened ask never told the AI which fields
+    to return.  Keep the schema tail plus the named
+    problems; drop the material in between."""
+    text = str(shot_prompt or "")
+    idx = text.find("# 出力形式")
+    schema = text[idx:] if idx >= 0 else text[-4000:]
+    named = ", ".join(str(x) for x in (problems or [])[:16])
+    return (
+        "# 短縮再質問 (fix232"
+        + (f" attempt={attempt}" if attempt is not None
+           else "") + ")\n"
+        "前回JSONが途中で切れたか壊れた。必須フィールドを"
+        "先に、reasonは書かず、shots 1件のJSONのみ短く"
+        "返してください。"
+        + (f"前回の不足/不正: {named}。" if named else "")
+        + "\n\n" + schema)
 
 
 def classify_validation_problems(problems, current_shot=None):
@@ -6308,17 +6372,23 @@ def classify_validation_problems(problems, current_shot=None):
     different shot than current_shot is always warn: past
     checkpointed shots cannot be fixed by re-asking the
     current one (montage_57 attempt10 shot-010 died on
-    shot-001 zoom offset + orbit_left x9 concentration)."""
+    shot-001 zoom offset + orbit_left x9 concentration).
+    fix232: callers must pass current_shot (the per-shot
+    call site never did, so this rule never fired) and
+    relabel single-candidate problems first, or the
+    current shot's own problems masquerade as shot-001.
+    Hard = current-shot execution-impossible only."""
     hard, warn = [], []
+    cur = None
+    if current_shot is not None:
+        cur = _problem_shot_number(current_shot) \
+            if isinstance(current_shot, str) \
+            else int(current_shot)
     for prob in problems or []:
         text = str(prob)
-        past = False
-        if current_shot is not None and text.startswith(
-                "shot-"):
-            try:
-                past = int(text[5:8]) != int(current_shot)
-            except ValueError:
-                past = False
+        num = _problem_shot_number(text)
+        past = cur is not None and num is not None \
+            and num != cur
         if past or is_deadline_problem(text) or any(
                 m in text for m in _WARN_PROBLEM_MARKS224):
             warn.append(prob)
@@ -8264,9 +8334,22 @@ def _validate_and_apply(shot_plan, ai_result):
                     ai.get("kill_effect"))
             shot["ai_kill_camera_techniques"] = \
                 _row_kill_camera_techniques(ai)
-        if isinstance(ai.get("capture_passes"), list):
-            shot["ai_capture_passes"] = ai["capture_passes"][:3]
+        _passes232 = ai.get("capture_passes")
+        if isinstance(_passes232, list) and _passes232 \
+                and all(isinstance(_p, dict)
+                        and _p.get("preset") in valid_presets
+                        and _p.get("distance_band")
+                        in VALID_DISTANCE_BANDS
+                        and _p.get("pitch_band")
+                        in VALID_PITCH_BANDS
+                        for _p in _passes232[:3]):
+            shot["ai_capture_passes"] = _passes232[:3]
             applied += 1
+        elif _passes232 is not None:
+            # fix232: warn-accepted missing/invalid passes
+            # execute as the base pass only; copying an
+            # invalid band would raise at filming time.
+            shot["ai_capture_passes_dropped_invalid"] = True
         # fix130 composition execution.  An explicit AI
         # occupancy target converts to filming distance and
         # coupled pitch (arithmetic execution of the AI's
@@ -10645,6 +10728,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         "  [MUSIC-PEAK] WARN accept cached "
                         "AI judgment: "
                         + "; ".join(_cache_peak))
+                # fix232: a cached warn-accepted plan must
+                # not be rejected (full re-ask) for the
+                # same executable presentation fields.
+                missing, _warn232 = \
+                    classify_validation_problems(missing)
+                if _warn232:
+                    progress(
+                        "  [VALIDATION-WARN-ACCEPT] cache "
+                        f"problems={_warn232[:8]} (fix232)")
                 if not missing:
                     progress(f"  [AI-MASTER] cache hit (key={key})")
                     return plan
@@ -10666,13 +10758,29 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     and len(_sh) <= n and all(
                         isinstance(r, dict) for r in _sh):
                 _bad221 = []
-                for _r221 in _sh:
-                    _bad221 += [
-                        x for x in missing_required_ai_fields(
-                            {"shots": [_r221]}, 1,
-                            allow_derived_camera_kill_moment=True,
-                            neg_profile=_g.get("neg_profile"))
-                        if ":technique_conflict:" not in x]
+                for _i221, _r221 in enumerate(_sh):
+                    # fix232: warn-accepted rows (executable
+                    # presentation fields missing) must
+                    # resume, not discard the checkpoint.
+                    _hard221, _warn221 = \
+                        classify_validation_problems(
+                            relabel_shot_problems([
+                                x for x in
+                                missing_required_ai_fields(
+                                    {"shots": [_r221]}, 1,
+                                    allow_derived_camera_kill_moment=True,
+                                    neg_profile=_g.get(
+                                        "neg_profile"))
+                                if ":technique_conflict:"
+                                not in x], _i221 + 1),
+                            current_shot=_i221 + 1)
+                    _bad221 += _hard221
+                    if _warn221:
+                        progress(
+                            "  [VALIDATION-WARN-ACCEPT] "
+                            f"checkpoint shot-{_i221 + 1:03d} "
+                            f"problems={_warn221[:6]} "
+                            "(fix232)")
                 if _bad221:
                     progress(
                         "  [AI-CHECKPOINT] discard invalid "
@@ -11148,7 +11256,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 })
                 return _score
 
-            for attempt in range(3):  # fix220 cap
+            # fix232: a JSON parse failure on the last
+            # attempt gets one shortened re-ask instead of
+            # dying (montage_58 attempt2); hard-problem
+            # attempts stay capped at 3 (fix220).
+            for attempt in range(4):
+                if attempt == 3 and not _parse_fail224:
+                    break
                 # fix220: attempts capped at 3/shot.
                 # montage_56 burned 5 attempts x 35-58s on
                 # shot-009 (neg/diversity/structural mix)
@@ -11180,15 +11294,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 _attempts_used = attempt + 1
                 ask_prompt = shot_prompt
                 if _parse_fail224 and attempt:
-                    # fix224: JSON parse failure -> shortened
-                    # re-ask (required fields first, no
-                    # reason), not the same long prompt.
-                    ask_prompt = (
-                        shot_prompt[:2500]
-                        + "\n\n# 短縮再質問 (fix224)\n"
-                        "前回JSONが途中で切れた。必須フィールド"
-                        "を先に、reasonは書かず、shots 1件の"
-                        "JSONのみ短く返してください。")
+                    # fix224/fix232: JSON parse failure ->
+                    # shortened re-ask carrying the output
+                    # schema (not shot_prompt[:2500], which
+                    # has no field names), named problems.
+                    ask_prompt = shortened_reask_prompt(
+                        shot_prompt, shot_problems,
+                        attempt=attempt)
                 elif attempt:
                     ask_prompt = shot_prompt + (
                         "\n\n# 訂正\n前回の不足/不正: "
@@ -11275,6 +11387,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     if _candidates and attempt >= 1:
                         break
                     continue
+                _parse_fail224 = False
                 # Work on a copy: validation/derivation must
                 # never mutate the AI's answer object itself.
                 cand = copy.deepcopy(cand)
@@ -11289,11 +11402,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # whole plan.  Only when nothing can be
                 # derived does the named correction retry /
                 # stop apply.
-                shot_problems = missing_required_ai_fields(
-                    {"shots": [cand]}, 1,
-                    allow_derived_camera_kill_moment=True,
-                    neg_profile=global_result.get(
-                        "neg_profile"))
+                shot_problems = relabel_shot_problems(
+                    missing_required_ai_fields(
+                        {"shots": [cand]}, 1,
+                        allow_derived_camera_kill_moment=True,
+                        neg_profile=global_result.get(
+                            "neg_profile")), i + 1)
                 # A cancelling technique pair is named by
                 # missing_required_ai_fields, but in this
                 # flow it is a scored diversity violation
@@ -11321,13 +11435,14 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     cand, _nacts = reconcile_neg_conflicts(
                         cand, global_result.get(
                             "neg_profile"))
-                    shot_problems = [
+                    shot_problems = relabel_shot_problems([
                         p for p in missing_required_ai_fields(
                             {"shots": [cand]}, 1,
                             allow_derived_camera_kill_moment=True,
                             neg_profile=global_result.get(
                                 "neg_profile"))
-                        if ":technique_conflict:" not in p]
+                        if ":technique_conflict:" not in p],
+                        i + 1)
                     progress(
                         f"  [NEG-NUMERIC-RECONCILE] "
                         f"shot-{i + 1:03d} attempt={attempt} "
@@ -11392,8 +11507,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 # WARN-accept the AI candidate at once; only
                 # (a) execution-impossible problems re-ask.
                 _hard224, _warn224 = \
-                    classify_validation_problems(shot_problems)
+                    classify_validation_problems(
+                        shot_problems, current_shot=i + 1)
                 if _warn224 and not _hard224:
+                    # fix232: format-repair from the AI's
+                    # own fields (capture_passes from
+                    # preset+bands etc.) before accepting.
+                    cand, _ract232 = \
+                        reconcile_shot_candidate(
+                            cand, global_result.get(
+                                "neg_profile"))
+                    if _ract232:
+                        progress(
+                            f"  [SHOT-RECONCILE] shot-"
+                            f"{i + 1:03d} attempt={attempt} "
+                            f"actions={_ract232} (fix232)")
                     _append_candidate(cand, attempt, _warn224)
                     progress(
                         f"  [VALIDATION-WARN-ACCEPT] shot-"
@@ -11609,6 +11737,18 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     _recheck = [p for p in _recheck
                                 if ":technique_conflict:"
                                 not in p]
+                    # fix232: warn-class remainder accepts.
+                    _recheck, _rw232 = \
+                        classify_validation_problems(
+                            relabel_shot_problems(
+                                _recheck, i + 1),
+                            current_shot=i + 1)
+                    if _rw232:
+                        progress(
+                            "  [VALIDATION-WARN-ACCEPT] "
+                            f"reconcile shot-{i + 1:03d} "
+                            f"problems={_rw232[:6]} "
+                            "(fix232)")
                     # fix145: reconcile must not resurrect an
                     # fx-less climax/finale or a colour that
                     # contradicts the global plan.
@@ -11679,11 +11819,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 _fixed, _actions = reconcile_neg_conflicts(
                     _neg_only_candidates[0][2],
                     global_result.get("neg_profile"))
-                _recheck = missing_required_ai_fields(
-                    {"shots": [_fixed]}, 1,
-                    allow_derived_camera_kill_moment=True,
-                    neg_profile=global_result.get(
-                        "neg_profile"))
+                _recheck = relabel_shot_problems(
+                    missing_required_ai_fields(
+                        {"shots": [_fixed]}, 1,
+                        allow_derived_camera_kill_moment=True,
+                        neg_profile=global_result.get(
+                            "neg_profile")), i + 1)
                 # fix148: same fx_min / colour-plan recheck as
                 # the reconcile path above; without it
                 # montage_32 shot-010 slipped through neg-only
@@ -11707,9 +11848,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         != _plan_colours[i]:
                     _recheck = list(_recheck) + [
                         "dominant_color_plan_mismatch"]
-                # fix153: deadline-only recheck is eligible.
+                # fix153/fix232: deadline/warn-only
+                # recheck is eligible; hard only blocks.
                 _recheck_struct, _recheck_dl = \
-                    split_deadline_problems(_recheck)
+                    classify_validation_problems(
+                        _recheck, current_shot=i + 1)
                 if not _recheck_struct:
                     progress(
                         f"  [NEG-RECONCILE] shot-{i + 1:03d} "
@@ -11777,14 +11920,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         reconcile_shot_candidate(
                             _cand,
                             global_result.get("neg_profile"))
-                    _recheck = [
-                        x for x in
-                        missing_required_ai_fields(
-                            {"shots": [_fixed]}, 1,
-                            allow_derived_camera_kill_moment=True,
-                            neg_profile=global_result.get(
-                                "neg_profile"))
-                        if ":technique_conflict:" not in x]
+                    _recheck = classify_validation_problems(
+                        relabel_shot_problems([
+                            x for x in
+                            missing_required_ai_fields(
+                                {"shots": [_fixed]}, 1,
+                                allow_derived_camera_kill_moment=True,
+                                neg_profile=global_result.get(
+                                    "neg_profile"))
+                            if ":technique_conflict:"
+                            not in x], i + 1),
+                        current_shot=i + 1)[0]
                     if _recheck:
                         continue
                     if fx_min_problem(
@@ -11917,15 +12063,18 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                         _cand,
                                         global_result.get(
                                             "neg_profile"))
-                                _recheck = [
-                                    x for x in
-                                    missing_required_ai_fields(
-                                        {"shots": [_fixed]}, 1,
-                                        allow_derived_camera_kill_moment=True,
-                                        neg_profile=global_result.get(
-                                            "neg_profile"))
-                                    if ":technique_conflict:"
-                                    not in x]
+                                _recheck = \
+                                    classify_validation_problems(
+                                        relabel_shot_problems([
+                                            x for x in
+                                            missing_required_ai_fields(
+                                                {"shots": [_fixed]}, 1,
+                                                allow_derived_camera_kill_moment=True,
+                                                neg_profile=global_result.get(
+                                                    "neg_profile"))
+                                            if ":technique_conflict:"
+                                            not in x], i + 1),
+                                        current_shot=i + 1)[0]
                                 # fix153: deadline-only
                                 # remainder is eligible.
                                 if _recheck or fx_min_problem(
@@ -12143,14 +12292,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             _feedback = "shots[0]が無い"
                             continue
                         _gcand = copy.deepcopy(_gcand)
-                        _gprobs = [
+                        _gprobs = relabel_shot_problems([
                             p for p in
                             missing_required_ai_fields(
                                 {"shots": [_gcand]}, 1,
                                 allow_derived_camera_kill_moment=True,
                                 neg_profile=global_result.get(
                                     "neg_profile"))
-                            if ":technique_conflict:" not in p]
+                            if ":technique_conflict:" not in p],
+                            _gi + 1)
                         # dominant allocation + fx_min recheck
                         # (fix146 re-question skipped both, so
                         # a re-chosen shot could break the
@@ -12175,6 +12325,18 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                 is_finale=(_gi == n - 1)):
                             _gprobs.append(
                                 "fx_min:climax_finale_needs_fx")
+                        # fix232: warn-class problems do not
+                        # invalidate a gate re-choice.
+                        _gprobs, _gw232 = \
+                            classify_validation_problems(
+                                _gprobs,
+                                current_shot=_gi + 1)
+                        if _gw232:
+                            progress(
+                                "  [VALIDATION-WARN-ACCEPT] "
+                                f"camera-gate shot-{_gi + 1:03d} "
+                                f"problems={_gw232[:6]} "
+                                "(fix232)")
                         if _gprobs:
                             progress(
                                 "  [CAMERA-GATE] re-question "
