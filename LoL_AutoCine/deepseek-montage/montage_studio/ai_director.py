@@ -6332,7 +6332,15 @@ _WARN_PROBLEM_MARKS224 = (
     "techniques_unknown", "techniques_excluded",
     "neg_unknown", "neg_too_many", "neg_no_rapid_cut",
     "distance_band", "pitch_band", "kill_effect",
-    "camera_mode", "camera_track_target",
+    "camera_mode",
+    # fix237 (montage_59 attempt1, 1223.7s): camera_track_
+    # target was warn here, so shot-002 was WARN-accepted
+    # without it and filming hard-stopped in replay_film
+    # (ai_camera_track_target required, no dropped-flag
+    # escape).  Filming-execution fields are hard at the
+    # AI stage: re-ask that shot only, never warn-accept
+    # into a filming failure.  See
+    # EXECUTION_REQUIRED_FIELDS237 below.
     # fix232 (montage_58): executable presentation fields.
     # effect_enhance_* only copies when numeric (absent =
     # no enhancement), capture_passes absent/invalid =
@@ -6447,6 +6455,11 @@ def _correction_value_hints(problems):
         hints.append(
             "camera_presetは出力形式のcamera_preset候補から"
             "正確に1つ（必須。省略不可）")
+    if _has("camera_track_target"):
+        hints.append(
+            "camera_track_targetはprotagonist|victim|"
+            "midpointのどれか1つ（必須。省略不可、"
+            "無いと撮影できない）")
     if _has("viewpoint_sequence"):
         hints.append(
             "viewpoint_sequenceはpreset名1-3個のリスト")
@@ -6635,6 +6648,34 @@ def correction_reask_prompt(shot_prompt, problems=(),
     return out
 
 
+# fix237: fields filming cannot execute without (replay_
+# film / solve_camera raise under ai_required, and apply
+# has no dropped-incomplete escape for them).  A current-
+# shot problem naming one is always hard, whatever warn
+# mark its text also matches; the per-shot loop then
+# re-asks only that shot.  Past-shot problems stay warn
+# in classify (fix224: re-asking the current shot cannot
+# fix them) -- checkpoint resume re-judges those shots
+# themselves instead (fix237 hole replacement below),
+# and assembled/cache classification (no current_shot)
+# keeps them hard so they never reach filming.
+EXECUTION_REQUIRED_FIELDS237 = (
+    "camera_preset", "camera_track_target",
+    "target_focus", "target_focus_fallback")
+
+
+def _problem_field237(text):
+    m = re.match(r"shot-\d+:([a-z_]+)", str(text))
+    return m.group(1) if m else None
+
+
+def execution_required_problems237(problems):
+    """fix237: subset naming a filming-execution field."""
+    return [p for p in (problems or [])
+            if _problem_field237(p)
+            in EXECUTION_REQUIRED_FIELDS237]
+
+
 def classify_validation_problems(problems, current_shot=None):
     """fix224: (hard, warn) split.  A problem naming a
     different shot than current_shot is always warn: past
@@ -6657,7 +6698,10 @@ def classify_validation_problems(problems, current_shot=None):
         num = _problem_shot_number(text)
         past = cur is not None and num is not None \
             and num != cur
-        if past or is_deadline_problem(text) or any(
+        if not past and _problem_field237(text) \
+                in EXECUTION_REQUIRED_FIELDS237:
+            hard.append(prob)
+        elif past or is_deadline_problem(text) or any(
                 m in text for m in _WARN_PROBLEM_MARKS224):
             warn.append(prob)
         else:
@@ -8787,9 +8831,29 @@ def _validate_and_apply(shot_plan, ai_result):
                 ("skillshot_timing", "ai_skillshot_timing",
                  VALID_SS_TIMINGS),
                 ("skillshot_color", "ai_skillshot_color",
-                 VALID_SS_COLORS)):
+                 VALID_SS_COLORS),
+                # fix237: lut/motion_blur/beat_effect were
+                # warn-accepted (fix224) but render raises
+                # on their absence with no dropped escape
+                # (montage_59 shot-002 lacked lut +
+                # motion_blur too, so fixing filming
+                # alone would have fallen at render).
+                # Absent = that effect absent, flagged.
+                ("lut", "ai_lut", VALID_LUTS),
+                ("motion_blur", "ai_motion_blur",
+                 VALID_MOTION_BLUR),
+                ("beat_effect", "ai_beat_effect",
+                 VALID_BEAT_EFFECTS)):
             if ai.get(_f235) not in _valid235:
                 _dropped235.append(_ai235)
+        # fix237: kill_effect absent/invalid with no
+        # technique-mapped effect is the same render-hard
+        # hole; flag it dropped (no kill effect fires).
+        if not effective_kill_effects(
+                shot.get("ai_techniques")
+                or ai.get("techniques"),
+                ai.get("kill_effect")):
+            _dropped235.append("ai_kill_effect")
         if _dropped235:
             shot["ai_presentation_dropped_incomplete"] = \
                 sorted(set(_dropped235))
@@ -11125,6 +11189,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         _ckpt221 = _checkpoint_get(key)
         _ckpt_global = None
         _ckpt_shots = []
+        _ckpt_bad237 = set()
         if _ckpt221:
             _g = _ckpt221.get("global_result")
             _sh = _ckpt221.get("shots")
@@ -11132,6 +11197,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     and len(_sh) <= n and all(
                         isinstance(r, dict) for r in _sh):
                 _bad221 = []
+                _bad_idx237 = {}
                 for _i221, _r221 in enumerate(_sh):
                     # fix232: warn-accepted rows (executable
                     # presentation fields missing) must
@@ -11149,6 +11215,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                 not in x], _i221 + 1),
                             current_shot=_i221 + 1)
                     _bad221 += _hard221
+                    if _hard221:
+                        _bad_idx237[_i221] = _hard221
                     if _warn221:
                         progress(
                             "  [VALIDATION-WARN-ACCEPT] "
@@ -11156,10 +11224,22 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             f"problems={_warn221[:6]} "
                             "(fix232)")
                 if _bad221:
+                    # fix237: do not discard the whole
+                    # checkpoint (montage_59 shot-002 had
+                    # no camera_track_target after a warn
+                    # accept; every other shot was valid).
+                    # Keep global + valid shots and re-
+                    # judge only the hard-problem shots
+                    # in the per-shot loop below.
+                    _ckpt_global = _g
+                    _ckpt_shots = copy.deepcopy(_sh)
+                    _ckpt_bad237 = set(_bad_idx237)
                     progress(
-                        "  [AI-CHECKPOINT] discard invalid "
-                        f"checkpoint shots={len(_sh)} "
-                        f"problems={_bad221[:4]}")
+                        "  [AI-CHECKPOINT] rejudge only "
+                        f"shots={sorted(i + 1 for i in _ckpt_bad237)} "
+                        f"reused={len(_sh) - len(_ckpt_bad237)}"
+                        f"/{len(_sh)} problems={_bad221[:4]} "
+                        "(fix237)")
                 else:
                     _ckpt_global = _g
                     _ckpt_shots = copy.deepcopy(_sh)
@@ -11538,15 +11618,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             "global_result": copy.deepcopy(global_result),
             "shots": copy.deepcopy(_ckpt_shots)})
         shots = copy.deepcopy(_ckpt_shots)
-        prev_choices = [_prev_choice_row(r) for r in shots]
+        # fix237: prev_choices is rebuilt in shot order
+        # inside the loop so a re-judged checkpoint shot
+        # sees only the shots before it (valid or newly
+        # re-judged), never itself or later shots.
+        prev_choices = []
         diversity_selection = []
         _attempt_counts = []
         _adopted_at_0 = 0
         if shots:
+            _reused237 = len(shots) - len(_ckpt_bad237)
             progress(
                 f"  [AI-CHECKPOINT] reused_shots="
-                f"{len(shots)}/{n} asking remaining "
-                f"{n - len(shots)}")
+                f"{_reused237}/{n} asking "
+                f"{n - _reused237} "
+                f"(rejudge={sorted(i + 1 for i in _ckpt_bad237)})")
         # fix153: diversity dimensions already named in a
         # per-shot correction; CAMERA-GATE must not
         # re-question the same dimensions (double jeopardy).
@@ -11554,7 +11640,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         _roles = [r.get("role") for r in
                   _normalized_kill_order_reasons(
                       global_result, order)]
-        for i in range(len(shots), n):
+        for i in range(n):
+            if i < len(shots) and i not in _ckpt_bad237:
+                prev_choices.append(
+                    _prev_choice_row(shots[i]))
+                continue
             shot_prompt = build_shot_prompt(
                 global_result, kills, i, prev_choices,
                 analysis=analysis, progress=progress)
@@ -12538,7 +12628,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 f"score={_chosen['score']} "
                 f"raw={_chosen['raw_count']} mode={_mode} "
                 f"violations={_chosen['violations']}")
-            shots.append(row)
+            if i < len(shots):
+                # fix237: replace the re-judged checkpoint
+                # shot in place; later valid shots stand.
+                shots[i] = row
+            else:
+                shots.append(row)
             # fix221: persist finished shots immediately;
             # an abort after this line reuses them.
             _checkpoint_set(key, {

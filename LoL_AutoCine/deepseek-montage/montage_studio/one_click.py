@@ -5526,7 +5526,11 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # cube LUT (regenerated neutral-safe in fix110) plus AI
     # saturation/contrast.  No program tint/colorbalance layer.
     if cfg.get("ai_required") and shot.get("ai_lut") not in (
-            "warm", "greencut", "sun", "haze"):
+            "warm", "greencut", "sun", "haze") and \
+            "ai_lut" not in (
+                shot.get(
+                    "ai_presentation_dropped_incomplete")
+                or []):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_lutが無い/不正なため"
             "描画しません（演出判断はAI必須）")
@@ -5605,7 +5609,11 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         z_expr = _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg)
         _be = shot.get("ai_beat_effect")
         if cfg.get("ai_required") and _be not in (
-                "none", "camera_pulse", "effect_pulse", "both"):
+                "none", "camera_pulse", "effect_pulse", "both") \
+                and "ai_beat_effect" not in (
+                    shot.get(
+                        "ai_presentation_dropped_incomplete")
+                    or []):
             raise RuntimeError(
                 f"{shot.get('shot_id')}: ai_beat_effectが無い/"
                 "不正なため描画しません（演出判断はAI必須）")
@@ -5646,7 +5654,10 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     _ke = _ke_names[0] if _ke_names else None
     _log_kill_effects_130(shot, _effs)
     if cfg.get("ai_required") and (
-            not _ke_names or any(
+            (not _ke_names and "ai_kill_effect" not in (
+                shot.get(
+                    "ai_presentation_dropped_incomplete")
+                or [])) or any(
                 e not in _VALID_KILL_EFFECTS_130
                 for e in _ke_names)):
         raise RuntimeError(
@@ -5654,7 +5665,11 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             "ため描画しません（演出判断はAI必須）")
     _mb = shot.get("ai_motion_blur")
     if cfg.get("ai_required") and _mb not in (
-            "none", "low", "medium", "strong"):
+            "none", "low", "medium", "strong") and \
+            "ai_motion_blur" not in (
+                shot.get(
+                    "ai_presentation_dropped_incomplete")
+                or []):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_motion_blurが無い/不正な"
             "ため描画しません（演出判断はAI必須）")
@@ -12707,6 +12722,38 @@ def _capture_pass_extra_budget(cfg=None):
     return None if val is None else max(0, int(val))
 
 
+def filming_execution_problems237(shots):
+    """fix237: shots filming cannot execute (ai_required).
+
+    montage_59 attempt1 warn-accepted shot-002 without
+    camera_track_target at the AI stage and hard-stopped
+    mid-filming after 1223.7s.  The AI stage now re-asks
+    such shots; this preflight is the last guard so any
+    remaining hole fails named BEFORE any shot is filmed,
+    never part-way through source_assign.
+    """
+    problems = []
+    for shot in shots or []:
+        if not isinstance(shot, dict):
+            continue
+        sid = shot.get("shot_id")
+        if shot.get("ai_camera_track_target") not in (
+                "protagonist", "victim", "midpoint"):
+            problems.append(f"{sid}:camera_track_target")
+        tf = shot.get("ai_target_focus")
+        if not (isinstance(tf, dict)
+                and isinstance(tf.get("killer"), (int, float))
+                and isinstance(tf.get("victim"), (int, float))
+                and max(0.0, float(tf["killer"]))
+                + max(0.0, float(tf["victim"])) > 0):
+            problems.append(f"{sid}:target_focus")
+        if not shot.get("ai_target_focus_fallback"):
+            problems.append(f"{sid}:target_focus_fallback")
+        if not shot.get("ai_camera_preset"):
+            problems.append(f"{sid}:camera_preset")
+    return problems
+
+
 def _film_3d_shots(vplan, version_name, target_path, progress,
                    cfg=None):
     """Film needed shots; set render_source/source_offset per shot.
@@ -14017,6 +14064,21 @@ def _one_click_pipeline_impl(replay_path=None, recording_path=None,
             # fix92: film 3D shots from .rofl via Replay API when no
             # pre-recorded 3D video. Shared cache across versions.
             if rep_film_ok and not rep_ok and version_name in ("replayonly", "multiangle"):
+                # fix237 preflight: never start filming a
+                # plan with an execution-required hole.
+                if vcfg.get("ai_required"):
+                    _exec237 = filming_execution_problems237(
+                        vplan.get("shots")
+                        if isinstance(vplan, dict) else [])
+                    if _exec237:
+                        raise RuntimeError(
+                            "撮影実行必須フィールド欠落 "
+                            f"{_exec237} のため撮影を開始しません"
+                            "（AI段階で該当ショットだけ再判断"
+                            "してください fix237）")
+                    progress(
+                        "  [FILM-PREFLIGHT] execution fields "
+                        "ok for all shots (fix237)")
                 try:
                     _film_3d_shots(vplan, version_name, target_path, progress, cfg=vcfg)
                 except Exception as _fexc:
@@ -14345,7 +14407,10 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     _ke = _ke_names[0] if _ke_names else None
     _log_kill_effects_130(shot, _effs)
     if cfg.get("ai_required") and (
-            not _ke_names or any(
+            (not _ke_names and "ai_kill_effect" not in (
+                shot.get(
+                    "ai_presentation_dropped_incomplete")
+                or [])) or any(
                 e not in _VALID_KILL_EFFECTS_130
                 for e in _ke_names)):
         raise RuntimeError(
