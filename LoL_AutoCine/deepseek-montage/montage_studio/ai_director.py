@@ -2677,7 +2677,12 @@ def missing_required_ai_fields(
         "camera_base_yaw_deg", "camera_pitch_deg", "punch_strength", "speed_ramp_slow",
         "speed_ramp_fast", "skillshot_emphasis", "saturation",
         "contrast", "bloom_opacity", "shake", "flash_brightness",
-        "cinema_bar_fraction")
+        "cinema_bar_fraction",
+        # fix215: effect-only enhancement window/strength are
+        # AI decisions; missing = named re-ask, never defaults.
+        "effect_enhance_strength",
+        "effect_enhance_window_before",
+        "effect_enhance_window_after")
     _presets_seq = []
     _colors_seq = []
     for i, ai in enumerate(shots):
@@ -3763,8 +3768,18 @@ def normalize_base_grade(value):
               if c in VALID_DOMINANT_COLORS][:3]
     if lut not in VALID_LUTS and not family:
         return None
+    # fix215: one fixed base saturation/contrast for all
+    # shots when the AI declares them in base_grade.
+    _sat = value.get("saturation")
+    _con = value.get("contrast")
     return {"lut": lut if lut in VALID_LUTS else None,
             "dominant_family": family,
+            "saturation": (round(max(0.80, min(1.35,
+                float(_sat))), 3) if _is_number(_sat)
+                else None),
+            "contrast": (round(max(0.90, min(1.30,
+                float(_con))), 3) if _is_number(_con)
+                else None),
             "reason": str(value.get("reason") or "")[:200]}
 
 
@@ -6622,6 +6637,9 @@ def _build_prompt(shot_plan):
         '      "contrast": 1.08,',
         '      "speed_ramp_fast": 1.08,',
         '      "skillshot_emphasis": 0.7,',
+        '      "effect_enhance_strength": 0.7,',
+        '      "effect_enhance_window_before": 0.15,',
+        '      "effect_enhance_window_after": 0.35,',
         '      "skillshot_timing": "pre_kill|kill|post_kill",',
         '      "cinema_bar_fraction": 0.06,',
         '      "viewpoint_sequence": ["wide_establish", "push_in"],',
@@ -7462,6 +7480,15 @@ def _validate_and_apply(shot_plan, ai_result):
         if ai.get("skillshot_timing") in VALID_SS_TIMINGS:
             shot["ai_skillshot_timing"] = ai["skillshot_timing"]
             applied += 1
+        # fix215: AI effect-only enhancement decision.
+        for _ef, _lo, _hi in (
+                ("effect_enhance_strength", 0.0, 1.0),
+                ("effect_enhance_window_before", 0.05, 0.40),
+                ("effect_enhance_window_after", 0.10, 0.60)):
+            if _is_number(ai.get(_ef)):
+                shot["ai_" + _ef] = round(
+                    max(_lo, min(_hi, float(ai[_ef]))), 3)
+                applied += 1
         emph = ai.get("skillshot_emphasis")
         if _is_number(emph):
             emph = round(max(0.0, min(1.0, emph)), 3)
@@ -8539,6 +8566,11 @@ def build_global_prompt(analysis, kills, cfg):
         "（ベース色系統1〜2色）を宣言し、通常ショットは"
         "その色味を維持する。色味をショットごとに"
         "バラバラにしない。差し色はclimax/hot/finaleだけ",
+        "- 色の前提（fix215）: 土台グレードは全体で固定し"
+        "ショットごとに動かさない。強化するのはスキル/"
+        "スキンのエフェクトだけ（画面全体ではない）。"
+        "各shotでeffect_enhance_strength/window_before/"
+        "window_afterをあなたが決める（0=強調なしも正当）",
         "- dominant_color_plan必須: kill_orderと同じ個数で"
         "各位置の支配色（gold|violet|cyan|orange|red|teal|"
         "white|mono）を先に配分。意味は各位置の支配色で、"
@@ -8611,6 +8643,7 @@ def build_global_prompt(analysis, kills, cfg):
         f'  "dominant_color_plan": [<支配色 x{n}件>],',
         '  "base_grade": {"lut": "warm|greencut|sun|haze", '
         '"dominant_family": [<ベース色1〜2件>], '
+        '"saturation": 1.08, "contrast": 1.08, '
         '"reason": "全体の色味の理由"},',
         '  "finale_style": '
         '"climax|lingering|hero_hold|pull_back_fade",',

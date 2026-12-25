@@ -2784,7 +2784,9 @@ def _select_lut(shot, cfg):
     # fix109: LUT choice is an AI creative decision.  No ai_lut
     # means no LUT; the program must not auto-select sun/warm/
     # greencut from shot flags.
-    _ai_lut = shot.get("ai_lut")
+    # fix215: fixed base LUT (AI global base_grade) wins over
+    # per-shot lut so the base does not move shot to shot.
+    _ai_lut = cfg.get("ai_base_lut") or shot.get("ai_lut")
     if not (isinstance(_ai_lut, str) and _ai_lut):
         return None
     name = _ai_lut
@@ -3294,16 +3296,24 @@ def _skillshot_fx(shot, kill_rel, cfg=None):
 
 
 def _skillshot_wash_filter(fx):
-    """fix125 color_wash: AI-colour balance wash gated to a
-    +-0.40s window around the (beat-snapped) skill centre."""
+    """fix215 color_wash: effect pixels only.
+
+    Was fix125 whole-screen colorbalance (base moved shot to
+    shot). Now the AI emphasis lifts saturation/brightness
+    only inside the luminance x saturation effect mask
+    (HUD/minimap excluded), hue preserved. AI colour name is
+    kept in the plan/log; execution no longer tints the base.
+    """
     if not fx:
         return None
-    r, g, b = _SKILLSHOT_WASH[fx["color"]]
+    try:
+        from . import effect_peak as _ep
+    except Exception:
+        return None
     e = fx["emphasis"]
-    return (f"colorbalance=rs={r * e:.3f}:gs={g * e:.3f}:"
-            f"bs={b * e:.3f}:rh={r * e * 0.6:.3f}:"
-            f"gh={g * e * 0.6:.3f}:bh={b * e * 0.6:.3f}:"
-            f"enable='lt(abs(t-{fx['center']:.3f}),0.40)'")
+    branch = (f"eq=saturation={1 + 0.45 * e:.3f}"
+              f":brightness={0.06 * e:.3f}")
+    return _ep.effect_mask_graph("w", branch, fx["center"], 0.20)
 
 
 def _skillshot_glow_graph(fx, w, h, sigma, opacity=None):
@@ -5161,8 +5171,14 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     # chosen (safety clamp only, no program ramp/boost).
     _ss_pulse = _skillshot_pulse(shot, kill_rel, cfg=cfg)
     _ss_fx = _skillshot_fx(shot, kill_rel, cfg=cfg)
-    if _safe_float(shot.get("ai_saturation")) is not None:
-        _sat = _clamp(shot.get("ai_saturation"), 0.80, 1.35, 1.0)
+    _base_sat = _safe_float(cfg.get("ai_base_saturation"))
+    if _base_sat is not None or _safe_float(
+            shot.get("ai_saturation")) is not None:
+        # fix215: base saturation fixed for all shots when
+        # declared; per-shot value is legacy/climax only.
+        _sat = _clamp(_base_sat if _base_sat is not None
+                      else shot.get("ai_saturation"),
+                      0.80, 1.35, 1.0)
         _sat_expr = f"{_sat:.3f}"
         _be2 = shot.get("ai_beat_effect")
         _bper2 = _safe_float(cfg.get("_beat_period"))
@@ -5183,9 +5199,12 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                 f"+{_ss_pulse[1]:.3f}*exp(-pow("
                 f"(t-{_ss_pulse[0]:.3f})/0.24,2))")
         eq_parts.append(f"saturation='{_sat_expr}'")
-    if _safe_float(shot.get("ai_contrast")) is not None:
+    _base_con = _safe_float(cfg.get("ai_base_contrast"))
+    if _base_con is not None or _safe_float(
+            shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
-            shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
+            _base_con if _base_con is not None
+            else shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
     # fix156: skip a provably identity eq layer (flash 0,
     # saturation 1, contrast 1, no pulse terms).  Any real
     # AI value keeps the layer exactly as before.
@@ -9227,6 +9246,24 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             "soft_only=true cinema_bars=kept")
     except Exception as _cb_exc:
         progress(f"  [COLOR_BASE] skipped ({_cb_exc})")
+    # fix215: wire AI fixed base grade into cfg for all shots.
+    _bg = (shot_plan.get("ai_master") or {}).get(
+        "base_grade") or {}
+    if isinstance(_bg, dict) and (
+            _bg.get("lut") or _bg.get("saturation") is not None
+            or _bg.get("contrast") is not None):
+        cfg = dict(cfg)
+        if _bg.get("lut"):
+            cfg["ai_base_lut"] = _bg["lut"]
+        if _bg.get("saturation") is not None:
+            cfg["ai_base_saturation"] = _bg["saturation"]
+        if _bg.get("contrast") is not None:
+            cfg["ai_base_contrast"] = _bg["contrast"]
+        progress(f"  [COLOR_BASE] fixed base lut="
+                 f"{cfg.get('ai_base_lut')} sat="
+                 f"{cfg.get('ai_base_saturation')} con="
+                 f"{cfg.get('ai_base_contrast')} "
+                 "effect_only=true")
     # fix111: measured beat grid for AI beat_effect execution
     _bs = measure_beat_sync(
         shots, music.get("beats") or [],

@@ -863,14 +863,102 @@ def _gauss(t_var, centre, width):
     return (f"exp(-pow(({t_var}-{centre:.3f})/{width:.3f},2))")
 
 
-def emphasis_filters(shot):
-    """ffmpeg filter fragments executing the AI's choice.
+def effect_mask_expr(strength=1.0, center=None, width=0.15):
+    """fix215: luminance x saturation mask (0..1), HUD excluded.
 
-    Times are shot-relative source time (the coordinate the
-    shot render filters already use for kill_rel).  Smooth
-    gaussian envelopes only: no on/off steps, no
-    tmix-with-enable, no chroma shift.  Returns [] when the
-    AI judged none / failed / no candidates.
+    Bright saturated pixels only (skill/skin VFX proxy; lolnam
+    measured median 0.71% of frame). Bottom HUD band, bottom-
+    right minimap and top scoreboard band are forced to 0 so
+    HP/UI elements there never enhance. HP bars over champions
+    cannot be excluded spatially; the AI time window limits it.
+    geq expression over r/g/b in 0..255, X/Y/W/H/T available.
+    """
+    mx = "max(max(r(X,Y),g(X,Y)),b(X,Y))/255"
+    mn = "min(min(r(X,Y),g(X,Y)),b(X,Y))/255"
+    sat = f"if(gt({mx},0.001),({mx}-{mn})/{mx},0)"
+    lum = ("(0.2126*r(X,Y)+0.7152*g(X,Y)"
+           "+0.0722*b(X,Y))/255")
+    mask = (f"clip(({lum}-0.35)/0.25,0,1)"
+            f"*clip(({sat}-0.35)/0.30,0,1)")
+    excl = ("(1-lt(0.88*H,Y))*(1-gt(0.06*H,Y))"
+            "*(1-lt(0.78*W,X)*lt(0.72*H,Y))")
+    env = "1"
+    if center is not None:
+        env = _gauss("T", center, max(0.06, width))
+    return f"255*{strength:.3f}*{mask}*{excl}*{env}"
+
+
+def effect_mask_graph(tag, branch, center, width):
+    """fix215 fast mask graph (geq measured 55.8s/2s@1080p VM,
+    too slow). Mask = |enhanced-base| difference: saturation
+    lift changes only saturated pixels, grey/base pixels diff
+    ~0, so alpha follows effect pixels in their own colour.
+    HUD/minimap/scoreboard bands blacked on the mask, feather
+    gblur, AI window envelope via alpha fades."""
+    fade_in = max(0.10, width * 2)
+    st = max(0.0, center - fade_in)
+    return (
+        f"format=gbrp,split[{tag}base][{tag}src];"
+        f"[{tag}src]{branch}[{tag}enh];"
+        f"[{tag}enh]split[{tag}enh2][{tag}diffsrc];"
+        f"[{tag}base]split[{tag}base2][{tag}diffbase];"
+        f"[{tag}diffsrc][{tag}diffbase]"
+        f"blend=all_mode=difference,scale=iw/2:ih/2,format=gray,"
+        "eq=contrast=3.0:brightness=-0.35,"
+        "drawbox=x=0:y=ih*0.88:w=iw:h=ih*0.12:color=black:t=fill,"
+        "drawbox=x=0:y=0:w=iw:h=ih*0.06:color=black:t=fill,"
+        "drawbox=x=iw*0.78:y=ih*0.72:w=iw*0.22:h=ih*0.28:"
+        "color=black:t=fill,gblur=sigma=3,scale=iw*2:ih*2:flags=bilinear,format=yuva420p,"
+        f"fade=t=in:st={st:.3f}:d={fade_in:.3f}:alpha=1,"
+        f"fade=t=out:st={center + width:.3f}:"
+        f"d={fade_in:.3f}:alpha=1,alphaextract[{tag}mask];"
+        f"[{tag}enh2][{tag}mask]alphamerge[{tag}fx];"
+        f"[{tag}base2][{tag}fx]overlay=format=auto,"
+        "format=yuv420p")
+
+
+def effect_mask_stats(rgb, strength=1.0):
+    """fix215 log metrics on an (h,w,3) 0..1 array.
+
+    Returns mask_pct (mask>0.5 share), non-effect mean colour
+    change if enhanced by saturation lift, effect change.
+    Measurement only; mirrors effect_mask_expr thresholds.
+    """
+    import numpy as np
+    a = np.asarray(rgb, dtype=np.float64)
+    mx = a.max(axis=2); mn = a.min(axis=2)
+    sat = np.where(mx > 1e-6, (mx - mn) / np.maximum(mx, 1e-6), 0)
+    lum = 0.2126*a[:,:,0] + 0.7152*a[:,:,1] + 0.0722*a[:,:,2]
+    mask = (np.clip((lum-0.35)/0.25,0,1)
+            * np.clip((sat-0.35)/0.30,0,1))
+    h, w = mask.shape
+    mask[int(h*0.88):,:] = 0; mask[:int(h*0.06),:] = 0
+    mask[int(h*0.72):, int(w*0.78):] = 0
+    grey = lum[:,:,None]
+    enh = np.clip(grey + (a-grey)*(1+0.55*strength), 0, 1)
+    out = a + (enh-a)*mask[:,:,None]
+    change = np.abs(out-a).mean(axis=2)
+    sel = mask > 0.5
+    return {
+        "mask_pct": round(float(sel.mean()*100), 3),
+        "mask_mean": round(float(mask.mean()), 4),
+        "non_effect_change": round(
+            float(change[~sel].mean()) if (~sel).any() else 0.0, 4),
+        "effect_change": round(
+            float(change[sel].mean()) if sel.any() else 0.0, 4),
+    }
+
+
+def emphasis_filters(shot):
+    """fix215: AI-chosen emphasis, effect pixels only.
+
+    Base grade is fixed: no whole-screen saturation/brightness/
+    gamma lift and no dim_before (that moved the base). The
+    enhanced branch (hue-preserving saturation/brightness in
+    the pixel's own colour direction) is composited through
+    the luminance x saturation mask, HUD/minimap excluded,
+    inside the AI window envelope only. Outside mask/window
+    pixels are the untouched base.
     """
     rec = (shot or {}).get("effect_peak") or {}
     ai = rec.get("ai") or {}
@@ -888,47 +976,23 @@ def emphasis_filters(shot):
     strength = max(0.0, min(1.0, _f(ai.get("strength"), 0.0)))
     if strength <= 0.0:
         return []
-    wb = _f(ai.get("window_before"), 0.15)
-    wa = _f(ai.get("window_after"), 0.35)
+    wb = _f(ai.get("window_before"), None)
+    wa = _f(ai.get("window_after"), None)
+    if wb is None or wa is None:
+        # fix215: window is an AI decision; missing = no
+        # program-completed window (recorded upstream).
+        return []
     width = max(0.06, (wb + wa) / 4.0)
-    env = _gauss("t", peak, width)
-    filters = []
-    if ai.get("dim_before"):
-        # Janetto contrast: slightly pale just before the
-        # peak so the flash reads as a jump, not a level.
-        dim_env = _gauss("t", peak - wb - 0.10, 0.16)
-        filters.append(
-            f"eq=saturation='1-{0.28 * strength:.3f}*{dim_env}'"
-            f":brightness='{-0.035 * strength:.3f}*{dim_env}'"
-            ":eval=frame")
     emphasis = ai.get("emphasis")
-    sat_lift = 0.0
-    bright_lift = 0.0
-    if emphasis in ("color_bloom", "color_only"):
-        sat_lift = 0.55 * strength  # fix181: m42 QA weak
-    if emphasis in ("color_bloom", "light_only"):
-        bright_lift = 0.10 * strength  # fix181
-    parts = []
-    if sat_lift:
-        parts.append(f"saturation='1+{sat_lift:.3f}*{env}'")
-    if bright_lift:
-        parts.append(f"brightness='{bright_lift:.3f}*{env}'")
-    if emphasis in ("color_bloom", "color_only"):
-        # Push gamma toward the measured effect hue: lower
-        # gamma brightens that channel inside the envelope.
-        rgb = cand.get("color_rgb") or [0.5, 0.5, 0.5]
-        mx = max(rgb) or 1.0
-        for name, comp in zip(("gamma_r", "gamma_g",
-                               "gamma_b"), rgb):
-            push = 0.22 * strength * (comp / mx - 0.35)  # fix181
-            if abs(push) < 0.01:
-                continue
-            parts.append(
-                f"{name}='1-{push:.3f}*{env}'")
-    if parts:
-        filters.append("eq=" + ":".join(parts) + ":eval=frame")
-    return filters
-
+    sat_lift = 0.55 * strength if emphasis in (
+        "color_bloom", "color_only") else 0.0
+    bright_lift = 0.10 * strength if emphasis in (
+        "color_bloom", "light_only") else 0.0
+    if not sat_lift and not bright_lift:
+        return []
+    branch = (f"eq=saturation={1+sat_lift:.3f}"
+              f":brightness={bright_lift:.3f}")
+    return [effect_mask_graph("ep", branch, peak, width)]
 
 def map_source_to_output(t, segments):
     """Map source-relative time through speed segments."""
@@ -963,6 +1027,10 @@ def measure_window_delta(video, peak_out_t, ffmpeg="ffmpeg"):
             # fix181: local glow metrics too (full-frame mean
             # dilutes a local flash; montage_42 QA read weak).
             vals[label] = {
+                # fix215 mask log: mask % / non-effect change
+                **({"mask_" + k: v for k, v in
+                    effect_mask_stats(frames[0]).items()}
+                   if label == "peak" else {}),
                 "saturation": round(
                     float(m["mean_sat"][0]), 4),
                 "luminance": round(
