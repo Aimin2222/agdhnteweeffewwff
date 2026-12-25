@@ -2,10 +2,21 @@
 from __future__ import annotations
 
 import math
+import os
+
+try:
+    from .constants import DISTANCE_MULT_RANGE, PITCH_MAX_DEG, PITCH_MIN_DEG
+except ImportError:  # direct script execution
+    from constants import DISTANCE_MULT_RANGE, PITCH_MAX_DEG, PITCH_MIN_DEG  # noqa: F401
 
 # fix222: janetto median ~2.1deg/s is material, not a cap.
-# AI-declared orbit/whip must reach execution (360deg rule);
-# flicker guard is accel smoothing in replay_film.
+# fix229 (Aimin): rotation rate caps abolished -- a whip
+# move is >100deg/s and the cap made it impossible.  The
+# old values stay as the restore point: set
+# MONTAGE_CAMERA_RATE_LIMIT=1 (or pass explicit caps /
+# cfg camera_yaw_rate_max etc.) to bring them back.
+# Safety limits that remain: pitch range, distance floor,
+# ground-height clamp in replay_film.
 YAW_RATE_MAX = 12.0
 PITCH_RATE_MAX = 8.0
 ANGULAR_MAX = 14.0
@@ -156,7 +167,9 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
     yaw_offset_deg = max(-30.0, min(30.0, _finite(yaw_offset_deg, 0.0)))
     base_yaw_deg = _base_yaw(base_yaw_deg)
     if pitch_deg is not None:
-        pitch_deg = max(25.0, min(65.0, _finite(pitch_deg, 45.0)))  # fix115
+        pitch_deg = max(PITCH_MIN_DEG,
+                        min(PITCH_MAX_DEG,
+                            _finite(pitch_deg, 45.0)))  # fix115
     # fix108: preset is an AI decision; missing/invalid -> raise
     # (no program-side creative default).
     if not isinstance(preset_name, str) \
@@ -176,7 +189,9 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
         raise ValueError(
             f"camera_distance_multが無い/不正です: {dist_mult!r}"
             "（AI必須）")
-    mult = max(0.75, min(1.35, _finite(dist_mult, 1.0)))
+    mult = max(DISTANCE_MULT_RANGE[0],
+               min(DISTANCE_MULT_RANGE[1],
+                   _finite(dist_mult, 1.0)))
     # Cap the key count so a corrupt duration/fps cannot try to
     # build an unbounded list (10 min at 60fps is far beyond a
     # single shot).
@@ -206,12 +221,14 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
         pitch = pitch0 + (pitch1 - pitch0) * ease
         if pitch_deg is not None:
             # AI pitch is the base angle; preset motion delta kept
-            pitch = max(25.0, min(65.0, pitch_deg + (pitch - pitch0)))  # fix115
+            pitch = max(PITCH_MIN_DEG, min(
+                PITCH_MAX_DEG, pitch_deg + (pitch - pitch0)))
         # fix116: AI height_transition executes as a +-10deg
         # pitch ramp across the shot (rising=climb, falling=descend).
         if height_transition in ("rising", "falling"):
             _hd = 10.0 if height_transition == "rising" else -10.0
-            pitch = max(25.0, min(65.0, pitch + _hd * ease))
+            pitch = max(PITCH_MIN_DEG,
+                        min(PITCH_MAX_DEG, pitch + _hd * ease))
         dist = max(DIST_FLOOR,
                    (dist0 + (dist1 - dist0) * ease) * mult)
         keys.append({
@@ -224,15 +241,26 @@ def generate_preset_keys(preset_name, kill_rel, total_dur, fps,
     return keys
 
 
-def apply_rate_limits(keys, yaw_rate_max=_YAW_RATE_MAX,
-                       pitch_rate_max=_PITCH_RATE_MAX,
-                       angular_max=_ANGULAR_MAX,
+def _rate_cap(value, legacy):
+    """fix229: None = no rotation cap (default).  Explicit
+    value wins; MONTAGE_CAMERA_RATE_LIMIT=1 restores the
+    legacy cap.  0/negative also means no cap."""
+    if value is None:
+        if os.environ.get("MONTAGE_CAMERA_RATE_LIMIT") == "1":
+            return legacy
+        return None
+    cap = _finite(value, None)
+    return cap if cap is not None and cap > 0 else None
+
+
+def apply_rate_limits(keys, yaw_rate_max=None,
+                       pitch_rate_max=None,
+                       angular_max=None,
                        dist_log_max=_DIST_LOG_RATE_MAX):
     keys = _clean_keys(keys)
-    yaw_rate_max = max(0.0, _finite(yaw_rate_max, _YAW_RATE_MAX))
-    pitch_rate_max = max(
-        0.0, _finite(pitch_rate_max, _PITCH_RATE_MAX))
-    angular_max = max(0.0, _finite(angular_max, _ANGULAR_MAX))
+    yaw_rate_max = _rate_cap(yaw_rate_max, _YAW_RATE_MAX)
+    pitch_rate_max = _rate_cap(pitch_rate_max, _PITCH_RATE_MAX)
+    angular_max = _rate_cap(angular_max, _ANGULAR_MAX)
     dist_log_max = max(
         0.0, _finite(dist_log_max, _DIST_LOG_RATE_MAX))
     if len(keys) < 2:
@@ -243,19 +271,21 @@ def apply_rate_limits(keys, yaw_rate_max=_YAW_RATE_MAX,
         cur = dict(keys[i])
         dt = max(1e-4, cur["t"] - prev["t"])
         dyaw = cur["yaw"] - prev["yaw"]
-        max_dyaw = yaw_rate_max * dt
+        max_dyaw = (yaw_rate_max * dt
+                    if yaw_rate_max else abs(dyaw))
         if abs(dyaw) > max_dyaw:
             cur["yaw"] = round(
                 prev["yaw"] + max_dyaw * (1 if dyaw > 0 else -1), 3)
         dpitch = cur["pitch"] - prev["pitch"]
-        max_dpitch = pitch_rate_max * dt
+        max_dpitch = (pitch_rate_max * dt
+                      if pitch_rate_max else abs(dpitch))
         if abs(dpitch) > max_dpitch:
             cur["pitch"] = round(
                 prev["pitch"] + max_dpitch * (1 if dpitch > 0 else -1), 3)
         d_ang = math.hypot(
             cur["yaw"] - prev["yaw"],
             cur["pitch"] - prev["pitch"]) / dt
-        if d_ang > angular_max:
+        if angular_max and d_ang > angular_max:
             scale = angular_max / d_ang
             cur["yaw"] = round(
                 prev["yaw"] + (cur["yaw"] - prev["yaw"]) * scale, 3)
@@ -281,6 +311,12 @@ def compute_velocity_profile(keys):
                 "velocity_change_frames": 0}
     velocities = []
     for i in range(1, len(keys)):
+        if keys[i].get("whip") or keys[i - 1].get("whip"):
+            # fix229: AI-declared whip move is intentional
+            # presentation, not a flicker spike.  Its real
+            # peak rate is in the jump record.
+            velocities.append(0.0)
+            continue
         dt = max(1e-4, keys[i]["t"] - keys[i - 1]["t"])
         dyaw = keys[i]["yaw"] - keys[i - 1]["yaw"]
         dpitch = keys[i]["pitch"] - keys[i - 1]["pitch"]
@@ -371,7 +407,8 @@ def generate_free_keys(keyframes, total_dur, fps, beat_period=None,
     for k in rows[:8]:
         pts.append((max(0.0, _finite(k.get("beat_offset"), 0.0)) * period,
                     _base_yaw(base_yaw_deg) + _clamp(_finite(k.get("yaw"), 0.0), -60, 60),
-                    _clamp(_finite(k.get("pitch"), 45.0), 25, 65),  # fix115
+                    _clamp(_finite(k.get("pitch"), 45.0),
+                           PITCH_MIN_DEG, PITCH_MAX_DEG),
                     _clamp(_finite(k.get("dist"), 1800.0), 950, 2600),
                     k.get("easing") if k.get("easing") in
                     ("linear", "ease_in", "ease_out",
@@ -449,3 +486,223 @@ def generate_segment_keys(segments, kill_rel, total_dur, fps,
                         cur[f] = cur[f] * (1 - u) + track[i][f] * u
         out.append(cur if cur is not None else dict(key))
     return out
+
+
+# fix229: AI-declared camera jump (instant angle/distance/
+# height switch inside one shot, Aimin: teleport-like snappy
+# camera).  The AI decides trigger/timing/destination/count
+# (or none); the program only clamps to safety bounds and
+# records what it did.  No pass/fail gate: malformed entries
+# are dropped with a named reason, never a re-question.
+CAMERA_JUMP_MAX = 3
+CAMERA_JUMP_MIN_SEPARATION_S = 0.30
+CAMERA_JUMP_TRIGGERS = ("kill", "beat", "skill_hit", "time")
+
+
+def normalize_camera_jumps(raw):
+    """(jumps, dropped) cleaned/clamped AI camera_jumps.
+
+    Each jump: trigger kill|beat|skill_hit|time, offset_s
+    (kill/skill_hit: seconds from that anchor; beat/time:
+    shot-relative seconds), yaw_delta_deg (-180..180),
+    optional pitch_deg (25..65) and dist_mult (0.6..1.6).
+    Missing/empty -> ([], []): not using jumps is a valid
+    AI choice and stays bit-identical to the old path."""
+    jumps, dropped = [], []
+    if raw is None or raw == []:
+        return jumps, dropped
+    if not isinstance(raw, (list, tuple)):
+        return jumps, [f"camera_jumps_not_list:{type(raw).__name__}"]
+    for row in raw:
+        if len(jumps) >= CAMERA_JUMP_MAX:
+            dropped.append("camera_jump_over_max3")
+            break
+        if not isinstance(row, dict):
+            dropped.append("camera_jump_not_dict")
+            continue
+        trigger = row.get("trigger")
+        if trigger not in CAMERA_JUMP_TRIGGERS:
+            dropped.append(f"camera_jump_bad_trigger:{trigger!r}")
+            continue
+        yaw_delta = _clamp(_finite(row.get("yaw_delta_deg"), 0.0),
+                           -180.0, 180.0)
+        pitch = row.get("pitch_deg")
+        pitch = (_clamp(_finite(pitch, 40.0),
+                        PITCH_MIN_DEG, PITCH_MAX_DEG)
+                 if isinstance(pitch, (int, float))
+                 and not isinstance(pitch, bool) else None)
+        dist_mult = row.get("dist_mult")
+        dist_mult = (_clamp(_finite(dist_mult, 1.0), 0.6, 1.6)
+                     if isinstance(dist_mult, (int, float))
+                     and not isinstance(dist_mult, bool) else None)
+        if yaw_delta == 0.0 and pitch is None \
+                and dist_mult in (None, 1.0):
+            dropped.append("camera_jump_no_change")
+            continue
+        jumps.append({
+            "duration_s": round(_clamp(
+                _finite(row.get("duration_s"), 0.3),
+                0.15, 0.5), 3),
+            "trigger": trigger,
+            "offset_s": round(_clamp(
+                _finite(row.get("offset_s"), 0.0), -3.0, 10.0), 3),
+            "yaw_delta_deg": round(yaw_delta, 2),
+            "pitch_deg": (round(pitch, 2)
+                          if pitch is not None else None),
+            "dist_mult": (round(dist_mult, 3)
+                          if dist_mult is not None else None),
+        })
+    return jumps, dropped
+
+
+def resolve_camera_jump_times(jumps, kill_rel, total_dur,
+                              beat_times_rel=None,
+                              skill_hit_rel=None):
+    """(resolved, dropped) with shot-relative at_s per jump.
+
+    beat: offset_s is the shot-relative target, snapped to
+    the nearest measured beat when one is within 0.25s
+    (AI chose beat timing; the grid only locates it).
+    skill_hit falls back to the kill anchor when no cast
+    time is known, recorded as anchor=kill_proxy.
+    Safety only: inside [0.15, total-0.15], >=0.30s apart."""
+    total_dur = max(0.3, _finite(total_dur, 3.0))
+    kill_rel = max(0.0, min(total_dur, _finite(kill_rel, 0.0)))
+    beats = sorted(_finite(b, -1.0)
+                   for b in (beat_times_rel or []))
+    beats = [b for b in beats if 0.0 <= b <= total_dur]
+    resolved, dropped = [], []
+    for jump in jumps or []:
+        trigger = jump.get("trigger")
+        offset = _finite(jump.get("offset_s"), 0.0)
+        anchor = trigger
+        if trigger == "kill":
+            at = kill_rel + offset
+        elif trigger == "skill_hit":
+            if skill_hit_rel is None:
+                at = kill_rel + offset
+                anchor = "kill_proxy"
+            else:
+                at = _finite(skill_hit_rel, kill_rel) + offset
+        elif trigger == "beat":
+            at = offset
+            near = min(beats, key=lambda b: abs(b - at),
+                       default=None)
+            if near is not None and abs(near - at) <= 0.25:
+                at = near
+                anchor = "beat_snapped"
+            else:
+                anchor = "beat_unsnapped"
+        else:  # time
+            at = offset
+        at = _clamp(at, 0.15, max(0.15, total_dur - 0.15))
+        if any(abs(at - r["at_s"])
+               < CAMERA_JUMP_MIN_SEPARATION_S
+               for r in resolved):
+            dropped.append(
+                f"camera_jump_too_close:{trigger}@{at:.2f}")
+            continue
+        row = dict(jump)
+        row["at_s"] = round(at, 3)
+        row["anchor"] = anchor
+        resolved.append(row)
+    resolved.sort(key=lambda r: r["at_s"])
+    return resolved, dropped
+
+
+def apply_camera_jumps(keys, resolved):
+    """(keys, records): whip move at each resolved jump.
+
+    fix229 (sub reference): the teleport feel is not a
+    1-frame hard cut but a 0.2-0.5s ultra-fast camera move
+    with motion blur, concentrated at skill-hit/kill
+    peaks.  The shift (yaw delta cumulative, pitch landing
+    on pitch_deg, dist scaling by dist_mult) eases in with
+    smoothstep over duration_s; keys inside the window are
+    marked whip=True so filming smoothing/kinematics and
+    the render blur window treat them as intentional.
+    No re-film, no extra filming time.  No jumps -> keys
+    returned unchanged."""
+    keys = [dict(k) for k in (keys or [])]
+    records = []
+    if not keys or not resolved:
+        return keys, records
+    # cumulative shift state before/after each whip
+    state = {"yaw": 0.0, "pitch": 0.0, "dist": 1.0}
+    pending = sorted(resolved, key=lambda r: r["at_s"])
+    active = None  # (jump, from_state, to_state)
+    for key in keys:
+        while pending and key["t"] >= pending[0]["at_s"]:
+            jump = pending.pop(0)
+            dur = _clamp(_finite(jump.get("duration_s"), 0.3),
+                         0.15, 0.5)
+            from_state = dict(state)
+            to_state = dict(state)
+            to_state["yaw"] = (state["yaw"]
+                               + (jump.get("yaw_delta_deg")
+                                  or 0.0))
+            if jump.get("pitch_deg") is not None:
+                to_state["pitch"] = (jump["pitch_deg"]
+                                     - key["pitch"])
+            if jump.get("dist_mult") is not None:
+                to_state["dist"] = (state["dist"]
+                                    * jump["dist_mult"])
+            active = (jump, dur, from_state, to_state)
+            records.append({
+                "trigger": jump.get("trigger"),
+                "anchor": jump.get("anchor"),
+                "at_s": jump["at_s"],
+                "duration_s": dur,
+                "key_t": round(key["t"], 3),
+                "yaw_delta_deg": jump.get("yaw_delta_deg"),
+                "pitch_deg": jump.get("pitch_deg"),
+                "dist_mult": jump.get("dist_mult"),
+                "motion_blur": "whip_window",
+                "peak_yaw_rate_deg_s": round(
+                    1.5 * abs(jump.get("yaw_delta_deg") or 0.0)
+                    / dur, 1),
+                "from": {
+                    "yaw": round(key["yaw"] + from_state["yaw"], 2),
+                    "pitch": round(
+                        key["pitch"] + from_state["pitch"], 2),
+                    "dist": round(
+                        key["dist"] * from_state["dist"], 1)},
+                "to": {
+                    "yaw": round(key["yaw"] + to_state["yaw"], 2),
+                    "pitch": round(_clamp(
+                        key["pitch"] + to_state["pitch"],
+                        PITCH_MIN_DEG, PITCH_MAX_DEG), 2),
+                    "dist": round(max(
+                        DIST_FLOOR,
+                        key["dist"] * to_state["dist"]), 1)}})
+            key["whip_start"] = True
+        if active is not None:
+            jump, dur, from_state, to_state = active
+            u = (key["t"] - jump["at_s"]) / dur
+            if u >= 1.0:
+                state = to_state
+                active = None
+                key["whip_end"] = True
+            else:
+                u = max(0.0, u)
+                e = u * u * (3.0 - 2.0 * u)
+                state = {
+                    "yaw": from_state["yaw"] + e * (
+                        to_state["yaw"] - from_state["yaw"]),
+                    "pitch": from_state["pitch"] + e * (
+                        to_state["pitch"] - from_state["pitch"]),
+                    "dist": from_state["dist"] * (
+                        to_state["dist"]
+                        / max(1e-9, from_state["dist"])) ** e}
+                key["whip"] = True
+        key["yaw"] = round(key["yaw"] + state["yaw"], 3)
+        key["pitch"] = round(_clamp(
+            key["pitch"] + state["pitch"],
+            PITCH_MIN_DEG, PITCH_MAX_DEG), 3)
+        key["dist"] = round(max(
+            DIST_FLOOR, key["dist"] * state["dist"]), 1)
+    for jump in pending:
+        records.append({"trigger": jump.get("trigger"),
+                        "at_s": jump["at_s"],
+                        "dropped": "camera_jump_after_last_key"})
+    return keys, records

@@ -28,6 +28,11 @@ import copy, hashlib, json, math, os, re, ssl, time
 import urllib.error, urllib.request
 from pathlib import Path
 
+try:
+    from .constants import PITCH_MAX_DEG, PITCH_MIN_DEG
+except ImportError:  # direct script execution
+    from constants import PITCH_MAX_DEG, PITCH_MIN_DEG  # noqa: F401
+
 REPLAY_API = os.environ.get("MONTAGE_REPLAY_API", "https://127.0.0.1:2999")
 
 class ReplayFilmError(RuntimeError):
@@ -934,8 +939,9 @@ def two_shot_distance(separation, preset_dist, close_up=False):
     (ADC kills are typically 500-700 apart)."""
     sep = max(0.0, float(separation or 0.0))
     if close_up:
-        # fix222: AI explicitly declared close-up (occupancy
-        # >=25% or distance_mult<=0.85); victim may leave
+        # fix222/226: AI declared close-up (occupancy>=15%
+        # or distance_mult<=0.95; fix226 lowered from 25/0.85
+        # after montage_57 far/high orbit monotony); victim may leave
         # frame by AI judgment, floor only guards clipping.
         required = 950.0 + 0.35 * sep
         return max(float(preset_dist or 0.0),
@@ -1014,6 +1020,16 @@ except Exception:  # direct-module import fallback
     PITCH_RATE_MAX = 8.0
 ANGULAR_ACCEL_MAX = 60.0  # deg/s^2
 
+
+def _rotation_caps():
+    """fix229 (Aimin): rotation caps abolished by default
+    (whip is >100deg/s).  MONTAGE_CAMERA_RATE_LIMIT=1
+    restores yaw12/pitch8/accel60.  Ground-height and
+    pitch-range safety clamps are separate and stay."""
+    if os.environ.get("MONTAGE_CAMERA_RATE_LIMIT") == "1":
+        return YAW_RATE_MAX, PITCH_RATE_MAX, ANGULAR_ACCEL_MAX
+    return None, None, None
+
 def _limit_kinematics(rot_vals, times):
     """Clamp yaw/pitch velocity+acceleration of dense keys.
 
@@ -1023,16 +1039,18 @@ def _limit_kinematics(rot_vals, times):
     Values are never rounded (quantisation steps flicker)."""
     if len(rot_vals) < 2:
         return list(rot_vals), 0
+    yaw_cap, pitch_cap, accel_cap = _rotation_caps()
+    if yaw_cap is None and pitch_cap is None:
+        return [tuple(v) for v in rot_vals], 0
     out = [tuple(rot_vals[0])]
     vel = [0.0, 0.0]
     clamped = 0
     for i in range(1, len(rot_vals)):
         dt = max(1e-4, times[i] - times[i - 1])
         row = list(rot_vals[i])
-        for a, rate_max in ((0, YAW_RATE_MAX),
-                            (1, PITCH_RATE_MAX)):
+        for a, rate_max in ((0, yaw_cap), (1, pitch_cap)):
             want = (row[a] - out[-1][a]) / dt
-            dv = ANGULAR_ACCEL_MAX * dt
+            dv = accel_cap * dt
             v = max(vel[a] - dv, min(vel[a] + dv, want))
             v = max(-rate_max, min(rate_max, v))
             if abs(v - want) > 1e-9:
@@ -1065,6 +1083,39 @@ def _smooth_key_values(values, radius=1, passes=2):
     pts[0], pts[-1] = first, last
     return pts
 
+def _jump_segments(picked):
+    """[(lo, hi, is_whip)] ranges split at whip boundaries.
+
+    fix229: whip keys (0.2-0.5s ultra-fast move) form
+    their own segment and are never smoothed or
+    kinematic-limited; the segments before/after smooth
+    as before.  No whip -> one normal segment."""
+    starts = [0]
+    for i, k in enumerate(picked):
+        if i > 0 and isinstance(k, dict) and (
+                k.get("whip_start") or k.get("whip_end")):
+            starts.append(i)
+    out = []
+    for n, s in enumerate(starts):
+        hi = starts[n + 1] if n + 1 < len(starts) \
+            else len(picked)
+        is_whip = any(
+            isinstance(picked[i], dict)
+            and picked[i].get("whip")
+            for i in range(s, hi))
+        out.append((s, hi, is_whip))
+    return out
+
+
+def _smooth_by_segment(values, segments):
+    out = list(values)
+    for lo, hi, is_whip in segments:
+        if is_whip:
+            continue  # exact whip keys, no smoothing
+        out[lo:hi] = _smooth_key_values(values[lo:hi])
+    return out
+
+
 def build_sequence(shot, target, focus_track=None,
                    killer_track=None, victim_track=None,
                    progress=None):
@@ -1080,6 +1131,21 @@ def build_sequence(shot, target, focus_track=None,
     picked = list(keys[::step])
     if picked[-1] is not keys[-1]:
         picked.append(keys[-1])
+    # fix229: AI whip boundary keys (start/end) must
+    # survive dense-key picking, or the fast move spreads
+    # over the picking interval and loses its snap.
+    _jump_idx = [i for i, k in enumerate(keys)
+                 if isinstance(k, dict) and (
+                     k.get("whip_start") or k.get("whip_end"))]
+    if _jump_idx:
+        _keep = {id(k) for k in picked}
+        for _i in _jump_idx:
+            for _j in (_i - 1, _i):
+                if 0 <= _j < len(keys) \
+                        and id(keys[_j]) not in _keep:
+                    picked.append(keys[_j])
+                    _keep.add(id(keys[_j]))
+        picked.sort(key=lambda k: float(k.get("t") or 0.0))
     pos, rot, fov = [], [], []
     _height_clamps = []
     # fix124: env-gated 1-shot blend experiment (default
@@ -1113,8 +1179,8 @@ def build_sequence(shot, target, focus_track=None,
             _close = bool(
                 (_occ is not None and not shot.get(
                     "ai_subject_occupancy_derived")
-                 and float(_occ) >= 25.0)
-                or (_dm is not None and float(_dm) <= 0.85))
+                 and float(_occ) >= 15.0)
+                or (_dm is not None and float(_dm) <= 0.95))
             dist_floors.append(two_shot_distance(
                 sep, 0.0, close_up=_close))
         else:
@@ -1133,7 +1199,8 @@ def build_sequence(shot, target, focus_track=None,
         # fix115: pitch floor 25deg (was 40; nearClip object-erase
         # now guards foreground geometry, so low angles are safe).
         # Min height: dist>=950 & pitch>=25 -> dy>=401 units.
-        pitch = math.radians(max(25.0, min(65.0, float(k.get("pitch") or 40.0))))
+        pitch = math.radians(max(PITCH_MIN_DEG, min(
+            PITCH_MAX_DEG, float(k.get("pitch") or 40.0))))
         dist = max(950.0, dist_floor, float(k.get("dist") or 1100.0))
         horiz = dist * math.cos(pitch)
         dy = dist * math.sin(pitch)
@@ -1148,16 +1215,21 @@ def build_sequence(shot, target, focus_track=None,
                     "value": {"x": tx + dx, "y": ty + dy, "z": tz + dz}})
         rot.append({"time": round(t, 6), "blend": _blend, "value": {
             "x": math.degrees(math.atan2(-dx, -dz)),
-            "y": max(25.0, min(65.0, math.degrees(math.atan2(dy, max(1.0, horiz))))),
+            "y": max(PITCH_MIN_DEG, min(PITCH_MAX_DEG,
+                math.degrees(math.atan2(dy, max(1.0, horiz))))),
             "z": 0.0}})
         fov.append({"time": round(t, 6), "blend": _blend, "value": 40.0})
     # fix118: smooth dense keys (count unchanged) + deadband so
     # sub-unit jitter is not sent as motion; then re-derive
     # rotation pitch from the smoothed geometry for consistency.
-    _pos_vals = _smooth_key_values(
+    _segments = _jump_segments(picked)
+    _pos_vals = _smooth_by_segment(
         [(e["value"]["x"], e["value"]["y"], e["value"]["z"])
-         for e in pos])
+         for e in pos], _segments)
+    _seg_starts = {lo for lo, _hi, _w in _segments}
     for i in range(1, len(_pos_vals)):
+        if i in _seg_starts:
+            continue  # fix229: never merge across a whip
         if math.dist(_pos_vals[i], _pos_vals[i - 1]) < 0.5:
             _pos_vals[i] = _pos_vals[i - 1]
     for entry, (x, y, z), (_fx, _fy, _fz) in zip(
@@ -1177,17 +1249,26 @@ def build_sequence(shot, target, focus_track=None,
             while yaw_deg - prev < -180.0:
                 yaw_deg += 360.0
         _rot_vals.append((yaw_deg, v["y"], v["z"]))
-    _rot_vals = _smooth_key_values(_rot_vals)
+    _rot_vals = _smooth_by_segment(_rot_vals, _segments)
     # fix119: LPF 6Hz + velocity/acceleration caps on the
     # dense rotation keys (count unchanged, no rounding).
+    # fix229: per jump segment, so the caps reset at an
+    # AI-declared jump instead of ramping across it.
     _times = [e["time"] for e in rot]
-    _dt = ((_times[1] - _times[0])
-           if len(_times) > 1 else 0.05)
-    _rot_vals = _lpf_zero_phase(_rot_vals, _dt, 6.0)
-    _rot_vals, _kin_clamped = _limit_kinematics(
-        _rot_vals, _times)
+    _kin_clamped = 0
+    for _lo, _hi, _is_whip in _segments:
+        if _is_whip:
+            continue  # exact whip keys
+        _seg_times = _times[_lo:_hi]
+        _dt = ((_seg_times[1] - _seg_times[0])
+               if len(_seg_times) > 1 else 0.05)
+        _seg = _lpf_zero_phase(_rot_vals[_lo:_hi], _dt, 6.0)
+        _seg, _clamped = _limit_kinematics(_seg, _seg_times)
+        _kin_clamped += _clamped
+        _rot_vals[_lo:_hi] = _seg
     for entry, (x, y, z) in zip(rot, _rot_vals):
-        entry["value"] = {"x": x, "y": max(25.0, min(65.0, y)),
+        entry["value"] = {"x": x, "y": max(
+            PITCH_MIN_DEG, min(PITCH_MAX_DEG, y)),
                           "z": z}
     if progress is not None:
         _abs_ys = [e["value"]["y"] for e in pos]
@@ -1199,6 +1280,20 @@ def build_sequence(shot, target, focus_track=None,
                  f" focus_y={min(_focus_ys):.0f}.."
                  f"{max(_focus_ys):.0f}"
                  f" kin_clamp={_kin_clamped}")
+        # fix229: intentional whip windows, recorded so a
+        # fast angle switch in the video can be told apart
+        # from foreign-frame flicker (defect).
+        for _lo, _hi, _is_whip in _segments:
+            if not _is_whip:
+                continue
+            progress(
+                f"  [CAM-WHIP] {shot.get('shot_id')} "
+                f"at_rel={float(picked[_lo].get('t') or 0.0):.3f}s "
+                f"abs={_times[_lo]:.3f}s "
+                f"yaw={_rot_vals[_lo - 1][0]:.1f}->"
+                f"{_rot_vals[_hi - 1][0]:.1f} "
+                f"pitch={_rot_vals[_lo - 1][1]:.1f}->"
+                f"{_rot_vals[_hi - 1][1]:.1f}")
     # fix124: env-gated 1-shot static-camera diagnostic
     # (default off).  Middle-key pose on every key; times and
     # blend are untouched so only camera motion is removed.

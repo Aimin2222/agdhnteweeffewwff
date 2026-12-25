@@ -37,6 +37,31 @@ except ImportError:  # direct script execution / partial vendoring
     import threading
     MODEL_LOCK = threading.RLock()
 
+try:
+    from .constants import (
+        BLOOM_CAP, BGM_VOLUME_RANGE, CINEMA_BAR_DEFAULT,
+        CINEMA_BAR_MAX, CONTRAST_RANGE, DISTANCE_MULT_RANGE,
+        FLASH_CAP, GAME_VOLUME_RANGE, PITCH_MAX_DEG,
+        PITCH_MIN_DEG, PUSH_DEFAULT_DURATION_S,
+        PUSH_DERIVED_RATE, PUSH_DURATION_RANGE,
+        PUSH_RATE_RANGE, SATURATION_APPLY_RANGE,
+        SATURATION_BASE_RANGE, SHAKE_CAP,
+        SHOT_DURATION_MIN_S, SPEED_FAST_RANGE,
+        SPEED_SLOW_RANGE, VALID_TRANSITIONS,
+        VALID_TRANSITION_MASKS, XFADE_DURATION)
+except ImportError:  # direct script execution
+    from constants import (  # noqa: F401
+        BLOOM_CAP, BGM_VOLUME_RANGE, CINEMA_BAR_DEFAULT,
+        CINEMA_BAR_MAX, CONTRAST_RANGE, DISTANCE_MULT_RANGE,
+        FLASH_CAP, GAME_VOLUME_RANGE, PITCH_MAX_DEG,
+        PITCH_MIN_DEG, PUSH_DEFAULT_DURATION_S,
+        PUSH_DERIVED_RATE, PUSH_DURATION_RANGE,
+        PUSH_RATE_RANGE, SATURATION_APPLY_RANGE,
+        SATURATION_BASE_RANGE, SHAKE_CAP,
+        SHOT_DURATION_MIN_S, SPEED_FAST_RANGE,
+        SPEED_SLOW_RANGE, VALID_TRANSITIONS,
+        VALID_TRANSITION_MASKS, XFADE_DURATION)
+
 
 def _env_int(name, default, lo, hi):
     """Int env var that can never crash import (bad/empty value)
@@ -59,7 +84,7 @@ OLLAMA_URL = (os.environ.get(
 # fix104: montage_6実測。45秒ではコールドロード+長大マスター
 # プロンプト生成に足りず AI-MASTER/AI director/critic が連鎖
 # timeout し、演出が全部ルールfallbackになった (Aimin指摘
-# 「ほんとにAIにやらせてるんよね」)。既定150秒。
+# 「ほんとにAIにやらせてるんよね」)。既定240秒 (旧150秒表記を修正)。
 AI_TIMEOUT = _env_int("MONTAGE_AI_TIMEOUT", 240, 1, 3600)
 
 
@@ -100,17 +125,32 @@ def _safe_progress(progress):
             pass
     return emit
 
+
+_EXCEPT_LOG_SEEN = set()
+
+
+def _except_log(tag, exc, once=False):
+    """cleanup-C: a swallowed failure that can change AI
+    material / cache reuse (full re-ask) / model residency
+    is named, never silent.  Fallback behaviour unchanged;
+    only the cause becomes visible."""
+    if once:
+        if tag in _EXCEPT_LOG_SEEN:
+            return
+        _EXCEPT_LOG_SEEN.add(tag)
+    try:
+        print(f"  [EXCEPT-LOG] {tag}: "
+              f"{type(exc).__name__}: {exc}", flush=True)
+    except Exception:
+        pass
+
 VALID_TIERS = ("quiet", "medium", "hot")
 # fix160: haze = brighter/paler/white-haze base candidate
 # (janetto latest-30 material). Candidate only: the AI
 # may ignore it; program never selects a LUT.
 VALID_LUTS = ("warm", "greencut", "sun", "haze")
-# fix116: executable xfade transitions (Premiere/Resolve names)
-VALID_TRANSITIONS = ("cut", "fade", "fadeblack", "fadewhite",
-                     "wipeleft", "wiperight", "wipeup",
-                     "wipedown", "slideleft", "slideright",
-                     "dissolve", "zoomin", "pixelize",
-                     "circleopen", "radial", "hblur")
+# fix116: VALID_TRANSITIONS lives in constants.py
+# (single source; xfade list derives from it).
 VALID_CAMERA_STYLES = ("orbit", "push_in", "pull_out", "crane")
 VALID_VIGNETTES = ("PI/6", "PI/5", "PI/4", "PI/3")
 VALID_SS_COLORS = ("gold", "violet", "cyan", "orange", "red")
@@ -156,10 +196,7 @@ VALID_HEIGHT_TRANSITIONS = ("none", "rising", "falling")
 # the program supplies no default and clamps/merges none
 # of these fields.  Variety is a re-question target only,
 # then WARN-accept of the AI judgment.
-VALID_TRANSITION_MASKS = (
-    "none", "flash_mask", "dark_mask", "blur_mask",
-    "zoom_mask", "whip_mask", "glitch_mask",
-    "motion_blur_mask")
+# VALID_TRANSITION_MASKS: constants.py (single source).
 VALID_ZOOM_TYPES = (
     "approach_push", "snap_cut", "slow_push",
     "pull_back_reveal", "orbit_zoom", "dolly_zoom",
@@ -1469,7 +1506,9 @@ def _champion_material_from_cfg(cfg):
     except Exception:
         try:
             import champion_dict as _cd  # type: ignore
-        except Exception:
+        except Exception as _exc:
+            _except_log("champion_material_import", _exc,
+                        once=True)
             _CHAMPION_MATERIAL_TEXT = ""
             return ""
     _CHAMPION_MATERIAL_TEXT = _cd.champion_material_text(
@@ -1808,10 +1847,12 @@ KILL_EFFECT_SYSTEMS = {
     "monochrome_flash": "color", "color_invert": "color",
     "none": "none",
 }
-DISTANCE_BAND_RANGES = {"close": (0.75, 1.0), "mid": (1.0, 1.2),
-                        "far": (1.2, 1.35)}
-PITCH_BAND_RANGES = {"low": (25.0, 35.0), "mid": (35.0, 50.0),
-                     "high": (50.0, 65.0)}
+DISTANCE_BAND_RANGES = {"close": (DISTANCE_MULT_RANGE[0], 1.0),
+                        "mid": (1.0, 1.2),
+                        "far": (1.2, DISTANCE_MULT_RANGE[1])}
+PITCH_BAND_RANGES = {"low": (PITCH_MIN_DEG, 35.0),
+                     "mid": (35.0, 50.0),
+                     "high": (50.0, PITCH_MAX_DEG)}
 
 # fix116 (Aimin): the AI may not know the executable technique
 # vocabulary.  Present the catalog as AI choices at the first
@@ -2031,7 +2072,8 @@ TECHNIQUE_DESCRIPTIONS = {
     "high_crane_cam": "俯瞰で全体を見せる導入・フィナーレ",
     "close_quarter_cam": "密着寄りでスキルVFXを見せる近接戦",
     "wide_establish_cam": "引きで状況説明する導入・静かな区間",
-    "viewpoint_switch": "1ショット内で視点を切り替え局面転換",
+    "viewpoint_switch": "1ショット内で視点切替。camera_jumps="
+                        "0.2-0.4秒の超高速移動+ブラーで角度切替",
     "capture_passes": "複数パターン撮りcriticが選ぶ山場",
     "height_rising": "高さが上がり解放感を出す終盤",
     "height_falling": "高さが下がり緊張を高める接近",
@@ -2393,13 +2435,104 @@ def technique_usage_table(prev_choices, banned=None):
     return "\n".join(lines)
 
 
-def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
-    """fix130 compressed catalog WITH 1-line descriptions.
+# fix228 (Aimin): split the catalog by technique family
+# with headed sections so the AI does not have to read
+# everything every shot.  No compression, no batching,
+# per-shot judgment unchanged (11 shots = 11 looks).
+# Scene-relevant families come first with detail; the
+# rest are ID-only lists.  Every id stays selectable --
+# ID-only is presentation, never a narrowed choice set.
+_CATALOG_SYSTEM_ORDER = (
+    "camera", "lens", "temporal", "color", "light",
+    "spatial", "transition", "audio", "masking",
+    "character_follow", "skill_emphasis")
+_CATALOG_SYSTEM_LABELS = {
+    "camera": "カメラ", "lens": "レンズ",
+    "temporal": "速度・時間", "color": "色",
+    "light": "光", "spatial": "空間・揺れ",
+    "transition": "遷移", "audio": "音量",
+    "masking": "マスク",
+    "character_follow": "キャラ追従",
+    "skill_emphasis": "スキル強調",
+}
+# Scene type -> families shown in detail.  Single source
+# for the featured core systems below (_FEATURED_BY_SECTION
+# aliases this) so presentation and selection cannot drift.
+_CATALOG_DETAIL_BY_SECTION = {
+    "intro": ("camera", "color", "audio", "lens"),
+    "outro": ("camera", "color", "transition", "audio"),
+    "build": ("camera", "transition", "light", "temporal"),
+    "climax": ("spatial", "temporal", "color",
+               "skill_emphasis"),
+    "drop": ("spatial", "light", "temporal", "camera"),
+    "high": ("camera", "spatial", "skill_emphasis",
+             "color"),
+    "quiet": ("camera", "color", "lens", "audio"),
+    "afterglow": ("camera", "color", "transition",
+                  "audio"),
+    "mid": ("camera", "color", "temporal",
+            "character_follow"),
+}
+
+
+def catalog_detail_systems(section_key="mid",
+                           skillshot=False,
+                           multi_kill=1):
+    """fix228: families detailed for this scene.
+
+    Base set from the music section; scene material adds
+    skill families for skillshot kills and spatial/camera
+    for multi-kills.  Material only -- the AI still picks
+    from every family, ID-only ones included."""
+    systems = list(_CATALOG_DETAIL_BY_SECTION.get(
+        section_key, _CATALOG_DETAIL_BY_SECTION["mid"]))
+    extra = []
+    if skillshot:
+        extra += ["character_follow", "skill_emphasis"]
+    try:
+        multi = int(multi_kill or 1)
+    except (TypeError, ValueError):
+        multi = 1
+    if multi >= 2:
+        extra += ["spatial", "camera"]
+    for sys_name in extra:
+        if sys_name not in systems:
+            systems.append(sys_name)
+    return tuple(systems)
+
+
+def _catalog_section_heading(sys_name, detail):
+    return (f"[{sys_name}]"
+            f"{_CATALOG_SYSTEM_LABELS[sys_name]}・"
+            f"{'詳細' if detail else 'IDのみ'}:")
+
+
+def _catalog_section_order(detail_systems):
+    """Detail families first (scene order), then the rest
+    in fixed family order.  None = every family detailed
+    in fixed order (global/master whole-plan catalog)."""
+    if detail_systems is None:
+        return [(s, True) for s in _CATALOG_SYSTEM_ORDER]
+    detail = tuple(detail_systems)
+    return ([(s, True) for s in detail]
+            + [(s, False) for s in _CATALOG_SYSTEM_ORDER
+               if s not in detail])
+
+
+def _compact_technique_catalog(prev_choices=None, banned=None, short=False,
+                               section_key=None, skillshot=False,
+                               multi_kill=1):
+    """fix130 catalog WITH 1-line descriptions, split by
+    family (fix228).
 
     Ids inside each system are ordered unused-first (by the
     usage counts of already-chosen shots), so the tail-of-
     list ids the AI never reached in montage_26 now lead.
-    Every id shown executes (TECHNIQUE_EXECUTION)."""
+    Every id shown executes (TECHNIQUE_EXECUTION).
+    section_key=None (global/master): every family detailed.
+    With a scene section_key, scene-relevant families are
+    detailed first and the rest drop to ID-only lists;
+    every id remains selectable either way."""
     counts = technique_usage_counts(prev_choices)
     order = {tid: i for i, tid in enumerate(VALID_TECHNIQUES)}
     groups = {}
@@ -2426,7 +2559,7 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "preset/transition_in/lutを決める",
         "[場面別] intro/outro=camera+color+audio"
         "(wide_establish,fx_depth_blur,col_cool_blue,"
-        "aud_fade_out_finale) build=camera+transition+light"
+        "aud_crossfade_cut) build=camera+transition+light"
         "(push_in,tr_dissolve,fx_skill_anticipation_zoom) "
         "drop/climax=spatial+temporal+color"
         "(shake_bass_pulse,fx_shockwave,spd_slow_kill,"
@@ -2438,6 +2571,8 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "fx_particle_burst,fx_anamorphic_streak,fade_black) "
         "multi_kill=camera+spatial(cam_orbit_sweep,"
         "shake_rotate_snap,fx_shockwave)",
+        "[系統別] 関係あり系統は詳細を先に、他系統は"
+        "IDのみで後に置く。IDのみも選択可（絞り込みでない）",
         "[スキル系] skillshot=0のショットでもスキル系"
         "technique(fx_skill_*/aud_skill_*等)は選んでよい"
         "（発動近似時刻で実行される）。skillshot_emphasisの"
@@ -2458,24 +2593,32 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
         "クランプ: push-in速度+20-35%/s上限、orbit<=2.1°/s、"
         "pitch25-65°",
         ]
-    for sys_name in ("camera", "lens", "temporal", "color",
-                     "light", "spatial", "transition", "audio",
-                     "masking", "character_follow",
-                     "skill_emphasis"):
+    detail_systems = (
+        None if section_key is None else
+        catalog_detail_systems(section_key, skillshot,
+                               multi_kill))
+    for sys_name, detail in _catalog_section_order(
+            detail_systems):
         ids = sorted(groups.get(sys_name, []),
                      key=lambda t: (counts.get(t, 0), order[t]))
-        if short:
+        if not ids:
+            continue
+        heading = _catalog_section_heading(sys_name, detail)
+        if not detail:
+            # fix228: ID-only family list; still selectable.
+            lines.append(heading + ",".join(ids))
+        elif short:
             # fix136 budget: id + <=10-char gloss; the
             # full 1-line descriptions stay in the global
             # catalog.  fix127 lesson (id-only = unused)
             # is kept by retaining a gloss per id.
             lines.append(
-                f"[{sys_name}] " + "; ".join(
+                heading + "; ".join(
                     f"{t}({TECHNIQUE_DESCRIPTIONS[t][:3]})"
                     for t in ids))
         else:
             lines.append(
-                f"[{sys_name}] " + "; ".join(
+                heading + "; ".join(
                     f"{t}({TECHNIQUE_DESCRIPTIONS[t]})"
                     for t in ids))
     lines += [
@@ -2501,21 +2644,8 @@ def _compact_technique_catalog(prev_choices=None, banned=None, short=False):
 # carry descriptions + usage counts, the remaining ~129
 # are ID-only by category.  Featured rotates per shot so
 # different ids get described across the montage.
-_FEATURED_BY_SECTION = {
-    "intro": ("camera", "color", "audio", "lens"),
-    "outro": ("camera", "color", "transition", "audio"),
-    "build": ("camera", "transition", "light", "temporal"),
-    "climax": ("spatial", "temporal", "color",
-               "skill_emphasis"),
-    "drop": ("spatial", "light", "temporal", "camera"),
-    "high": ("camera", "spatial", "skill_emphasis",
-             "color"),
-    "quiet": ("camera", "color", "lens", "audio"),
-    "afterglow": ("camera", "color", "transition",
-                  "audio"),
-    "mid": ("camera", "color", "temporal",
-            "character_follow"),
-}
+# fix228: single source with the catalog split above.
+_FEATURED_BY_SECTION = _CATALOG_DETAIL_BY_SECTION
 _SYSTEM_ENERGY = {
     "spatial": 0.9, "light": 0.85, "skill_emphasis": 0.8,
     "temporal": 0.7, "masking": 0.6, "lens": 0.55,
@@ -2584,8 +2714,19 @@ def featured_techniques(prev_choices=None, banned=None,
 
 def featured_catalog_text(prev_choices=None, banned=None,
                           section_key="mid", index=0,
-                          energy=0.5, progress=None):
-    """Featured 35 with descriptions+usage, rest ID-only."""
+                          energy=0.5, progress=None,
+                          skillshot=False, multi_kill=1):
+    """fix228 split catalog for one shot.
+
+    Families are headed sections, scene-relevant families
+    first (featured ids marked * with usage counts), other
+    families ID-only after.  Every non-banned id stays
+    selectable, ID-only included.  Descriptions live in
+    the global catalog (_compact_technique_catalog with a
+    scene section_key shows them for relevant families);
+    repeating them per shot measured +323..574 est.
+    tokens/shot, against the split's speed purpose.
+    Per-shot judgment count is unchanged."""
     counts = technique_usage_counts(prev_choices)
     featured, layers = featured_techniques(
         prev_choices, banned, section_key, index, energy)
@@ -2594,26 +2735,39 @@ def featured_catalog_text(prev_choices=None, banned=None,
     # fix140 camera monotony: present featured sorted by
     # usage ascending so unused ids are read first.
     featured = sorted(featured, key=lambda t: counts.get(t, 0))
-    lines = [
-        "# 技術カタログ（全165件可。featured35優先、残りIDのみ。"
-        "2-6個、kill_effect変換id最大2、衝突ペア禁止）",
-        "[featured] " + "; ".join(
-            t + (f"(使用x{counts[t]})" if counts.get(t)
-                 else "") for t in featured),
-    ]
-    rest = [t for t in VALID_TECHNIQUES
-            if t not in featured and t not in banned]
-    groups = {}
-    for t in rest:
-        groups.setdefault(TECHNIQUE_SYSTEMS[t], []).append(t)
-    for sys_name in ("camera", "lens", "temporal", "color",
-                     "light", "spatial", "transition",
-                     "audio", "masking", "character_follow",
-                     "skill_emphasis"):
-        if groups.get(sys_name):
-            lines.append(f"[{sys_name}] "
-                         + ",".join(groups[sys_name]))
     _feat_set = set(featured)
+    detail_systems = catalog_detail_systems(
+        section_key, skillshot, multi_kill)
+    selectable = [t for t in VALID_TECHNIQUES
+                  if t not in banned]
+    lines = [
+        f"# 技術カタログ系統別（全{len(selectable)}件可、"
+        "*featured35優先。関係あり系統を先に、"
+        "IDのみ系統も選択可。2-6個、kill_effect変換id"
+        "最大2、衝突ペア禁止）",
+    ]
+    rest = [t for t in selectable if t not in _feat_set]
+    for sys_name, detail in _catalog_section_order(
+            detail_systems):
+        feat = [t for t in featured
+                if TECHNIQUE_SYSTEMS[t] == sys_name]
+        others = [t for t in selectable
+                  if TECHNIQUE_SYSTEMS[t] == sys_name
+                  and t not in _feat_set]
+        if not feat and not others:
+            continue
+        parts = []
+        for t in feat:
+            part = "*" + t
+            if detail and counts.get(t):
+                part += f"(使用x{counts[t]})"
+            parts.append(part)
+        parts += others
+        heading = (
+            f"[{sys_name}]"
+            f"{_CATALOG_SYSTEM_LABELS[sys_name]}・"
+            f"{'関係あり' if detail else 'IDのみ'}:")
+        lines.append(heading + ",".join(parts))
     lines.append(
         "[衝突ペア禁止] " + ", ".join(
             f"{a}+{b}" for a, b in TECHNIQUE_CONFLICTS
@@ -2623,7 +2777,8 @@ def featured_catalog_text(prev_choices=None, banned=None,
         f"  [CATALOG_SELECT] shot={int(index) + 1} "
         f"section={section_key} featured={len(featured)} "
         f"core={[t for t in featured if layers.get(t) == 'core'][:4]}"
-        f"... rest_id_only={len(rest)}")
+        f"... rest_id_only={len(rest)} "
+        f"detail={','.join(detail_systems)}")
     return "\n".join(lines)
 
 
@@ -2726,8 +2881,10 @@ def _cache_dir():
     p = base / ".cache" / "montage_studio" / "ai_director"
     try:
         p.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        pass  # cache is best-effort; reads/writes handle failure
+    except OSError as _exc:
+        # cache is best-effort; reads/writes handle failure,
+        # but a broken cache dir means a full AI re-ask
+        _except_log("ai_cache_dir_mkdir", _exc, once=True)
     return p
 
 
@@ -2753,6 +2910,7 @@ _TECHNIQUE_CATALOG_FINGERPRINT = hashlib.sha256(
      + "|".join(f"{k}:{v}" for k, v in
                 TECHNIQUE_DESCRIPTIONS.items())
      + "|" + DIVERSITY_SELECTION_POLICY
+     + "|fix228-split-v1|fix229-camera-jump-v1"
      + "|" + _PROMPT_MATERIAL_HASH).encode(
         "utf-8")).hexdigest()[:12]
 
@@ -2771,8 +2929,9 @@ def _cache_key(shot_plan):
              "prompt_hash": _PROMPT_MATERIAL_HASH,
              "plan": shot_plan},
             sort_keys=True, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as _exc:
         # Circular refs / exotic keys: cache simply misses.
+        _except_log("ai_cache_key_payload", _exc, once=True)
         payload = repr((CACHE_VERSION, AI_MODEL,
                         DIVERSITY_SELECTION_POLICY,
                         type(shot_plan)))
@@ -2801,7 +2960,9 @@ def _valid_preset_names():
     try:
         from .camera_presets import CAMERA_PRESETS
         return set(CAMERA_PRESETS.keys())
-    except Exception:
+    except Exception as _exc:
+        _except_log("valid_preset_names_import", _exc,
+                    once=True)
         return set()
 
 
@@ -3268,8 +3429,7 @@ VALID_EMPHASIS_PRIMARY = ("push_in", "color", "shake", "blur",
                           "glow", "none")
 VALID_PUSH_CURVES = ("accelerate", "ease_in_out", "linear")
 OCCUPANCY_RANGE = (3.0, 50.0)       # % of frame height
-PUSH_RATE_RANGE = (20.0, 35.0)      # %/s, janetto measured
-PUSH_DURATION_RANGE = (1.0, 2.5)    # s
+# PUSH_RATE_RANGE/PUSH_DURATION_RANGE: constants.py.
 SHOT_GROUP_MAX_KILLS = 4
 SHOT_GROUP_MAX_SECONDS = 25.0
 # occupancy anchors the AI is shown: wide 6 / chase 10 /
@@ -3297,7 +3457,8 @@ def distance_mult_from_occupancy(pct):
     if not _is_number(pct) or float(pct) <= 0:
         return None
     mult = 1.35 * (6.0 / float(pct)) ** (1.0 / 3.0)
-    return round(max(0.75, min(1.35, mult)), 3)
+    return round(max(DISTANCE_MULT_RANGE[0],
+                     min(DISTANCE_MULT_RANGE[1], mult)), 3)
 
 
 def pitch_from_occupancy(pct):
@@ -3322,7 +3483,7 @@ def pitch_from_occupancy(pct):
                 break
     raw = y0 + (y1 - y0) * (x - math.log(x0)) / (
         math.log(x1) - math.log(x0))
-    clamped = max(25.0, min(65.0, raw))
+    clamped = max(PITCH_MIN_DEG, min(PITCH_MAX_DEG, raw))
     return {"raw_deg": round(raw, 2),
             "pitch_deg": round(clamped, 2),
             "clamp_applied": abs(clamped - raw) > 0.01}
@@ -3365,7 +3526,7 @@ def clamp_push_profile(row):
                 clamped.append("push_in_rate_pct_per_s")
             rate = c
     else:
-        rate = 25.0 if wants_push else 0.0
+        rate = PUSH_DERIVED_RATE if wants_push else 0.0
         derived.append("push_in_rate_pct_per_s")
     dur = row.get("push_in_duration_s")
     if _is_number(dur):
@@ -3376,7 +3537,7 @@ def clamp_push_profile(row):
             clamped.append("push_in_duration_s")
         dur = c
     else:
-        dur = 1.8
+        dur = PUSH_DEFAULT_DURATION_S
         derived.append("push_in_duration_s")
     curve = row.get("push_in_curve")
     if curve not in VALID_PUSH_CURVES:
@@ -4039,10 +4200,12 @@ def normalize_base_grade(value):
     _con = value.get("contrast")
     return {"lut": lut if lut in VALID_LUTS else None,
             "dominant_family": family,
-            "saturation": (round(max(0.80, min(1.35,
+            "saturation": (round(max(SATURATION_BASE_RANGE[0],
+                min(SATURATION_BASE_RANGE[1],
                 float(_sat))), 3) if _is_number(_sat)
                 else None),
-            "contrast": (round(max(0.90, min(1.30,
+            "contrast": (round(max(CONTRAST_RANGE[0],
+                min(CONTRAST_RANGE[1],
                 float(_con))), 3) if _is_number(_con)
                 else None),
             "reason": str(value.get("reason") or "")[:200]}
@@ -5015,10 +5178,8 @@ def _technique_systems_of(row):
     return {TECHNIQUE_SYSTEMS[t] for t in _technique_ids(row)}
 
 
-# fix222 unified caps (were duplicated literals).
-BLOOM_CAP = 0.25
-FLASH_CAP = 0.25
-CINEMA_BAR_DEFAULT = round(65.0 / 1080.0, 6)
+# fix222 caps (BLOOM_CAP/FLASH_CAP/CINEMA_BAR_DEFAULT)
+# moved to constants.py as the single source.
 SEVERE_VIOLATION_KINDS = frozenset(
     k for k, w in VIOLATION_WEIGHTS.items() if w >= 8)
 
@@ -6864,7 +7025,8 @@ def _cache_get(key):
                 return None
             plan = data.get("plan")
             return plan if isinstance(plan, dict) else None
-    except Exception:
+    except Exception as _exc:
+        _except_log("ai_plan_cache_read", _exc, once=True)
         return None
     return None
 
@@ -6884,8 +7046,8 @@ def _cache_set(key, data):
                  "plan": data},
                 ensure_ascii=False, indent=2),
             encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as _exc:
+        _except_log("ai_plan_cache_write", _exc, once=True)
 
 
 def _checkpoint_path(key):
@@ -6921,7 +7083,8 @@ def _checkpoint_get(key):
             return None
         ck = data.get("checkpoint")
         return ck if isinstance(ck, dict) else None
-    except Exception:
+    except Exception as _exc:
+        _except_log("ai_checkpoint_read", _exc, once=True)
         return None
 
 
@@ -6943,7 +7106,8 @@ def _checkpoint_set(key, payload):
             encoding="utf-8")
         os.replace(tmp, p)
         return True
-    except Exception:
+    except Exception as _exc:
+        _except_log("ai_checkpoint_write", _exc, once=True)
         return False
 
 
@@ -6994,13 +7158,16 @@ def _build_prompt(shot_plan):
             preset_menu_text, get_preset_names)
         preset_options = preset_menu_text()
         preset_names = "|".join(get_preset_names())
-    except ImportError:
+    except ImportError as _exc:
+        _except_log("build_prompt_preset_import", _exc,
+                    once=True)
         preset_options = "  - orbit_right"
         preset_names = "orbit_right"
     try:
         from . import janetto_refs as _jr
         _ref_status = _jr.status()
-    except Exception:
+    except Exception as _exc:
+        _except_log("janetto_refs_status", _exc, once=True)
         _ref_status = {"ready": False, "categories": {}}
     _ref_line = (
         "# 参照フレーム: janetto/lolnam参照ライブラリ構築済み "
@@ -7314,8 +7481,9 @@ def _post_ollama(payload, url, timeout):
                     "(stream closed, server generation cancelled)")
             try:
                 r.fp.raw._sock.settimeout(max(1.0, remaining))
-            except Exception:
-                pass
+            except Exception as _exc:
+                _except_log("ollama_socket_settimeout", _exc,
+                            once=True)
             if not hasattr(r, "readline"):
                 raw = r.read()
                 body = json.loads(raw) if raw else {}
@@ -7334,7 +7502,9 @@ def _post_ollama(payload, url, timeout):
                 raise ValueError("ollama response too large")
             try:
                 body = json.loads(line)
-            except ValueError:
+            except ValueError as _exc:
+                _except_log("ollama_stream_line_parse", _exc,
+                            once=True)
                 continue
             if not isinstance(body, dict):
                 continue
@@ -7647,32 +7817,39 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
     if "low_angle" in tech or "low_hero" in tech \
             or "cam_crane_down" in tech \
             or "cam_tilt_up" in tech:
-        _ceil("ai_camera_pitch_deg", 35.0, 25.0, 65.0)
+        _ceil("ai_camera_pitch_deg", 35.0,
+              PITCH_MIN_DEG, PITCH_MAX_DEG)
     if "high_crane" in tech or "high_crane_cam" in tech \
             or "crane_cam" in tech or "cam_crane_up" in tech \
             or "cam_tilt_down" in tech:
-        _floor("ai_camera_pitch_deg", 50.0, 25.0, 65.0)
+        _floor("ai_camera_pitch_deg", 50.0,
+               PITCH_MIN_DEG, PITCH_MAX_DEG)
     if "close_quarter_cam" in tech or "close_cam" in tech:
-        _ceil("ai_camera_distance_mult", 1.0, 0.75, 1.35)
+        _ceil("ai_camera_distance_mult", 1.0, DISTANCE_MULT_RANGE[0],
+               DISTANCE_MULT_RANGE[1])
     if "wide_establish" in tech or "wide_cam" in tech \
             or "wide_establish_cam" in tech \
             or "cam_pull_back_fast" in tech \
             or "cam_pull_back_slow" in tech \
             or "cam_fov_wide" in tech:
-        _floor("ai_camera_distance_mult", 1.2, 0.75, 1.35)
+        _floor("ai_camera_distance_mult", 1.2, DISTANCE_MULT_RANGE[0],
+               DISTANCE_MULT_RANGE[1])
     if "cam_push_quick" in tech or "cam_push_in_fast" in tech:
         _floor("ai_punch", 0.18, 0.04, 0.30)
-        _ceil("ai_camera_distance_mult", 1.05, 0.75, 1.35)
+        _ceil("ai_camera_distance_mult", 1.05, DISTANCE_MULT_RANGE[0],
+               DISTANCE_MULT_RANGE[1])
     if "cam_push_in_slow" in tech:
         _floor("ai_punch", 0.08, 0.04, 0.30)
-        _ceil("ai_camera_distance_mult", 1.15, 0.75, 1.35)
+        _ceil("ai_camera_distance_mult", 1.15, DISTANCE_MULT_RANGE[0],
+               DISTANCE_MULT_RANGE[1])
     if "cam_push_in_after_kill" in tech:
         _floor("ai_punch", 0.14, 0.04, 0.30)
     if "punch_in" in tech:
         _floor("ai_punch", 0.18, 0.04, 0.30)
     if "cam_dolly_zoom" in tech:
         _floor("ai_punch", 0.18, 0.04, 0.30)
-        _floor("ai_camera_distance_mult", 1.15, 0.75, 1.35)
+        _floor("ai_camera_distance_mult", 1.15, DISTANCE_MULT_RANGE[0],
+               DISTANCE_MULT_RANGE[1])
     if "cam_fov_narrow" in tech:
         _floor("ai_punch", 0.14, 0.04, 0.30)
     if "cam_fov_wide" in tech:
@@ -7682,7 +7859,8 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
     if "cam_hold_angle" in tech:
         _set("ai_camera_hold_angle", True)
     if "cam_subject_size" in tech:
-        _ceil("ai_camera_distance_mult", 1.0, 0.75, 1.35)
+        _ceil("ai_camera_distance_mult", 1.0, DISTANCE_MULT_RANGE[0],
+               DISTANCE_MULT_RANGE[1])
         _set("ai_subject_size_technique", True)
     if "cam_follow_lag" in tech:
         _set("ai_camera_follow_offset", -1.0)
@@ -7705,7 +7883,8 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
         else None
     if tech and any(t in tech for t in (
             "speed_ramp_fast", "speed_up", "spd_ramp_up")):
-        _floor("ai_speed_fast", 1.10, 1.0, 1.40)
+        _floor("ai_speed_fast", 1.10, SPEED_FAST_RANGE[0],
+               SPEED_FAST_RANGE[1])
         if isinstance(segs, list) and segs \
                 and isinstance(segs[0], dict):
             segs[0]["speed"] = shot["ai_speed_fast"]
@@ -7729,18 +7908,21 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
                 applied.append("speed_ramp")
     # colour / light / beat / skill emphasis
     if "saturation_boost" in tech:
-        _floor("ai_saturation", 1.20, 0.80, 1.80)
+        _floor("ai_saturation", 1.20, SATURATION_APPLY_RANGE[0],
+               SATURATION_APPLY_RANGE[1])
     if "contrast_boost" in tech:
-        _floor("ai_contrast", 1.18, 0.90, 1.30)
+        _floor("ai_contrast", 1.18, CONTRAST_RANGE[0],
+               CONTRAST_RANGE[1])
     if "cinema_bars" in tech:
-        _floor("ai_cinema_bar_fraction", 0.10, 0.0, 0.15)
+        _floor("ai_cinema_bar_fraction", 0.10, 0.0,
+               CINEMA_BAR_MAX)
     if "beat_pulse" in tech or "beat_pulse_fx" in tech:
         _set("ai_beat_effect", "both")
     if "skillshot_emphasis" in tech:
         _floor("ai_skillshot_emphasis", 0.80, 0.0, 1.0)
     if "skill_glow" in tech:
         _floor("ai_skillshot_emphasis", 0.70, 0.0, 1.0)
-        _floor("ai_bloom_opacity", 0.20, 0.0, 0.25)
+        _floor("ai_bloom_opacity", 0.20, 0.0, BLOOM_CAP)
     if "motion_blur_fx" in tech or "cam_whip_pan" in tech:
         if shot.get("ai_motion_blur") in (None, "none", "low"):
             _set("ai_motion_blur", "medium")
@@ -7753,7 +7935,7 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
                    "strong": 1.10}.get(intensity, 0.70)
     if any(t in tech for t in SHAKE_TECHNIQUES) \
             or "shake" in tech or "shake_fx" in tech:
-        _floor("ai_shake", shake_floor, 0.0, 1.5)
+        _floor("ai_shake", shake_floor, 0.0, SHAKE_CAP)
     # audio techniques -> per-shot direction fields; the
     # consumed global output_plan merge is
     # _merge_audio_techniques_into_output_plan.
@@ -7767,8 +7949,10 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
     if "bgm_balance" in tech:
         # fix210: balance by lowering BGM only; game audio is
         # never amplified (cap at unity, attenuation only).
-        _ceil("ai_bgm_volume", 0.65, 0.25, 0.90)
-        _ceil("ai_game_volume", 1.0, 0.20, 1.0)
+        _ceil("ai_bgm_volume", 0.65, BGM_VOLUME_RANGE[0],
+              BGM_VOLUME_RANGE[1])
+        _ceil("ai_game_volume", 1.0, GAME_VOLUME_RANGE[0],
+              GAME_VOLUME_RANGE[1])
     return applied
 
 
@@ -7807,7 +7991,9 @@ def _validate_and_apply(shot_plan, ai_result):
     try:
         from .camera_presets import CAMERA_PRESETS
         valid_presets = set(CAMERA_PRESETS.keys())
-    except ImportError:
+    except ImportError as _exc:
+        _except_log("validate_preset_import", _exc,
+                    once=True)
         valid_presets = set()
     ai_shots = ai_result.get("shots")
     by_id = {row.get("shot_id"): row
@@ -7852,7 +8038,8 @@ def _validate_and_apply(shot_plan, ai_result):
         cd = ai.get("camera_distance_mult")
         if _is_number(cd):
             shot["ai_camera_distance_mult"] = round(
-                max(0.75, min(1.35, cd)), 3)
+                max(DISTANCE_MULT_RANGE[0],
+                    min(DISTANCE_MULT_RANGE[1], cd)), 3)
             applied += 1
         # fix98 AI camera: angle / pitch / tracking target, clamped
         yaw_off = ai.get("camera_yaw_offset_deg")
@@ -7869,7 +8056,8 @@ def _validate_and_apply(shot_plan, ai_result):
         pitch = ai.get("camera_pitch_deg")
         if _is_number(pitch):
             shot["ai_camera_pitch_deg"] = round(
-                max(25.0, min(65.0, pitch)), 2)  # fix115
+                max(PITCH_MIN_DEG,
+                    min(PITCH_MAX_DEG, pitch)), 2)  # fix115
             applied += 1
         if ai.get("camera_track_target") in VALID_TRACK_TARGETS:
             shot["ai_camera_track_target"] = ai["camera_track_target"]
@@ -7899,7 +8087,8 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         slow = ai.get("speed_ramp_slow")
         if _is_number(slow):
-            slow = max(0.50, min(0.85, slow))
+            slow = max(SPEED_SLOW_RANGE[0],
+                       min(SPEED_SLOW_RANGE[1], slow))
             ramp = shot.get("speed_ramp")
             if not isinstance(ramp, dict):
                 ramp = {}
@@ -7927,7 +8116,7 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         sh = ai.get("shake")
         if _is_number(sh):
-            shot["ai_shake"] = round(max(0.0, min(1.5, sh)), 2)
+            shot["ai_shake"] = round(max(0.0, min(SHAKE_CAP, sh)), 2)
             applied += 1
         fb = ai.get("flash_brightness")
         if _is_number(fb):
@@ -7938,16 +8127,20 @@ def _validate_and_apply(shot_plan, ai_result):
         sat = ai.get("saturation")
         if _is_number(sat):
             shot["ai_saturation"] = round(
-                max(0.80, min(1.80, sat)), 3)  # render caps at 1.35 (anti-purple)
+                max(SATURATION_APPLY_RANGE[0],
+                    min(SATURATION_APPLY_RANGE[1], sat)), 3)
+            # render caps at 1.35 (anti-purple)
             applied += 1
         con = ai.get("contrast")
         if _is_number(con):
             shot["ai_contrast"] = round(
-                max(0.90, min(1.30, con)), 3)
+                max(CONTRAST_RANGE[0],
+                    min(CONTRAST_RANGE[1], con)), 3)
             applied += 1
         fast = ai.get("speed_ramp_fast")
         if _is_number(fast):
-            fast = round(max(1.00, min(1.40, fast)), 3)
+            fast = round(max(SPEED_FAST_RANGE[0],
+                             min(SPEED_FAST_RANGE[1], fast)), 3)
             shot["ai_speed_fast"] = fast
             ramp = shot.get("speed_ramp")
             segs = ramp.get("segments") if isinstance(ramp, dict) else None
@@ -7994,6 +8187,13 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 1
         if isinstance(ai.get("camera_keyframes"), list):
             shot["ai_camera_keyframes"] = ai["camera_keyframes"][:8]
+            applied += 1
+        # fix229: optional AI camera jumps (instant angle/
+        # distance/height switch).  Missing/empty = none;
+        # normalize/clamp happens at key generation with
+        # named drop records, never a validation gate.
+        if isinstance(ai.get("camera_jumps"), list):
+            shot["ai_camera_jumps"] = ai["camera_jumps"][:3]
             applied += 1
         if ai.get("motion_blur") in VALID_MOTION_BLUR:
             shot["ai_motion_blur"] = ai["motion_blur"]
@@ -8157,7 +8357,7 @@ def _validate_and_apply(shot_plan, ai_result):
         # legacy rows keep the 65px@1080 default.
         _cbf = ai.get("cinema_bar_fraction")
         shot["ai_cinema_bar_fraction"] = round(
-            max(0.0, min(0.15, float(_cbf))), 6) \
+            max(0.0, min(CINEMA_BAR_MAX, float(_cbf))), 6) \
             if _is_number(_cbf) else CINEMA_BAR_DEFAULT
         applied += 1
         if ai.get("reason"):
@@ -8836,7 +9036,8 @@ def validate_edit_output_plan(result, n_shots, total):
                     _g.get("kill_positions") or []) > 1
                     else 7.5)
                 e["shot_duration_seconds"] = _clamp_num(
-                    row["shot_duration_seconds"], 3.2, _cap, 5.2)
+                    row["shot_duration_seconds"],
+                    SHOT_DURATION_MIN_S, _cap, 5.2)
             if _is_number(row.get("pre_kill_seconds")):
                 e["pre_kill_seconds"] = _clamp_num(
                     row["pre_kill_seconds"], 2.0, 5.5, 4.0)
@@ -8849,7 +9050,8 @@ def validate_edit_output_plan(result, n_shots, total):
             if _is_number(row.get("transition_seconds")):
                 # Aimin rule: crossfade never exceeds 0.15s
                 e["transition_seconds"] = _clamp_num(
-                    row["transition_seconds"], 0.0, 0.15, 0.15)
+                    row["transition_seconds"], 0.0,
+                    XFADE_DURATION, XFADE_DURATION)
             _profile = normalize_neg_list(
                 result.get("neg_profile"), NEG_PROFILE_MAX,
                 "neg_profile")[0]
@@ -8875,10 +9077,12 @@ def validate_edit_output_plan(result, n_shots, total):
         output["sfx_ducking"] = "none"
         if _is_number(out_raw.get("bgm_volume")):
             output["bgm_volume"] = _clamp_num(
-                out_raw["bgm_volume"], 0.25, 0.90, 0.55)
+                out_raw["bgm_volume"], BGM_VOLUME_RANGE[0],
+                BGM_VOLUME_RANGE[1], 0.55)
         if _is_number(out_raw.get("game_volume")):
             output["game_volume"] = _clamp_num(
-                out_raw["game_volume"], 0.20, 1.0, 0.90)
+                out_raw["game_volume"], GAME_VOLUME_RANGE[0],
+                GAME_VOLUME_RANGE[1], 0.90)
         if _is_number(out_raw.get("beat_pulse")):
             output["beat_pulse"] = _clamp_num(
                 out_raw["beat_pulse"], 0.0, 1.0, 0.5)
@@ -8907,7 +9111,9 @@ def build_master_prompt(analysis, kills, cfg):
             preset_menu_text, get_preset_names)
         preset_options = preset_menu_text()
         preset_names = "|".join(get_preset_names())
-    except ImportError:
+    except ImportError as _exc:
+        _except_log("build_master_preset_import", _exc,
+                    once=True)
         preset_options = "  - orbit_right"
         preset_names = "orbit_right"
     lines = [
@@ -9728,7 +9934,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         from .camera_presets import preset_menu_text, get_preset_names
         preset_options = "  " + "|".join(get_preset_names())  # fix220 trim
         preset_names = "|".join(get_preset_names())
-    except ImportError:
+    except ImportError as _exc:
+        _except_log("build_shot_preset_import", _exc,
+                    once=True)
         preset_options = "  - orbit_right"
         preset_names = "orbit_right"
     # fix220 trim: prev-2 summary compact (was ~250 tokens)
@@ -9829,11 +10037,16 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
          if _alloc_colour else
          "- dominant_color は全体計画の配分に合わせること"),
         color_base_note(global_plan),
+        # fix226: montage_57 far/high + foreground trees +
+        # 5.7s/shot. Material only, no pass/fail gate.
+        "- fix226:占有15%以上で寄る、木・壁が前景を塞ぐ画角回避、"
+        "3.8-5.0秒。camera_jumps最大3"
+        "[{trigger:kill/beat/skill_hit/time,offset_s,"
+        "duration_s,yaw_delta_deg,pitch_deg,dist_mult}]"
+        "キル/拍/着弾で高速切替、無し[]",
         # fix168: per-shot saturation/contrast choices get
         # the same numeric gap material (AI judgment only).
-        "- 色数値材料（判断はAI）: janetto中央値彩度0.34/輝度"
-        "0.41、montage_42実測0.467/0.243（濃く暗い）。通常は"
-        "土台維持、climax/finaleだけ色相/彩度を跳ねさせる",
+        "- 色: 土台維持、climax/finaleだけ跳ねさせる",
         MOTION_TARGET_COMPACT,
         JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
@@ -9912,7 +10125,10 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
             prev_choices, banned=_banned,
             section_key=ctx['section_key'], index=index,
             energy=ctx.get('energy_at') or 0.5,
-            progress=progress),
+            progress=progress,
+            skillshot=bool(k.get('skillshot')),
+            multi_kill=max(1, min(99, int(_finite(
+                k.get('multi_kill_count'), 1))))),
         (lambda _prims: (
             "- キル時カメラprimary使用回数: "
             + (", ".join(f"{k}x{v}" for k, v in
@@ -10020,6 +10236,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f'{0 if _no_flash else 0.15},',
         '  "cinema_bar_fraction": 0.06,',
         '  "viewpoint_sequence": ["wide_establish", "push_in"],',
+        '  "camera_jumps": [],',
         ('  "kill_effect": "zoom_punch|ca_pulse|edge_pop|'
          'radial_blur|none",' if _no_flash else
          '  "kill_effect": "flash|ca_pulse|bloom_burst|zoom_punch|lens_barrel|lens_pincushion|edge_pop|monochrome_flash|color_invert|light_streak|afterimage|radial_blur|perspective_tilt|rotate_tilt|none",'),
@@ -10084,8 +10301,9 @@ def _unload_ollama(model, url):
             method="POST")
         with urllib.request.urlopen(req, timeout=30) as r:
             r.read(100000)
-    except Exception:
-        pass
+    except Exception as _exc:
+        # director may stay resident into critic/render
+        _except_log("ollama_unload_failed", _exc)
 
 
 def _global_correction_hint(result, n):
@@ -10886,7 +11104,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             try:
                 from .stabilize209 import PromptGuard as _PG209
                 from .stabilize209 import corrective_suffix as _cs209
-            except Exception:
+            except Exception as _exc:
+                _except_log("prompt_guard_import", _exc,
+                            once=True)
                 _PG209 = _cs209 = None
             _prompt_guard209 = _PG209() if _PG209 else None
             _prev_cand209 = None

@@ -668,89 +668,6 @@ def apply_critic_feedback(shot_plan, evaluations, cfg,
     return shot_plan, changed
 
 
-def critic_round(shot_plan, video_path, cfg, tmp_dir,
-                  progress=print):
-    """fix92: 全例外 catch で完成扱い。"""
-    if not cfg.get("critic_enabled", True):
-        progress("  [CRITIC] disabled")
-        return shot_plan, 0
-    try:
-        return _critic_round_inner(
-            shot_plan, video_path, cfg, tmp_dir,
-            progress)
-    except Exception as exc:
-        # fix110: BaseException swallowed KeyboardInterrupt too.
-        progress(
-            f"  [CRITIC] aborting: "
-            f"{type(exc).__name__}: {exc}")
-        return shot_plan, 0
-
-
-def _critic_round_inner(shot_plan, video_path, cfg, tmp_dir,
-                         progress=print):
-    ffmpeg = cfg.get("ffmpeg", "ffmpeg")
-    evaluations = {}
-    shots = shot_plan.get("shots") or []
-    eval_count = 0
-    abort_on_timeout = cfg.get(
-        "critic_abort_on_timeout", True)
-    for shot in shots:
-        if shot.get("ai_tier") == "quiet":
-            progress(f"  [CRITIC] skip "
-                     f"{shot['shot_id']} (quiet)")
-            continue
-        frames = extract_shot_frames(
-            video_path, shot, tmp_dir, ffmpeg)
-        if not frames:
-            progress(
-                f"  [CRITIC] no frames for "
-                f"{shot['shot_id']}")
-            continue
-        try:
-            ev = evaluate_shot(
-                shot, frames, cfg, progress)
-        except TimeoutError as exc:
-            if abort_on_timeout:
-                progress(
-                    f"  [CRITIC] TIMEOUT at "
-                    f"{shot['shot_id']} - aborting, "
-                    f"keeping current output: {exc}")
-                return shot_plan, 0
-            progress(f"  [CRITIC] timeout "
-                     f"{shot['shot_id']}, skipping")
-            continue
-        if ev:
-            evaluations[shot["shot_id"]] = ev
-            eval_count += 1
-            progress(
-                f"  [CRITIC] {shot['shot_id']}: "
-                f"vivid={ev.get('vividness')}, "
-                f"color={ev.get('color_harmony')}, "
-                f"motion={ev.get('motion_energy')}, "
-                f"adj={ev.get('adjustments')}")
-    if not evaluations:
-        progress("  [CRITIC] no evaluations")
-        return shot_plan, 0
-    if diag["identical_scores"]:
-        # fix102: identical scores are not evidence; do not boost
-        diag["changed"] = 0
-        diag["rerender"] = False
-        diag["boosted_shots"] = []
-        diag["error"] = "identical_scores"
-        shot_plan["critic"] = diag
-        if isinstance(diagnostics, dict):
-            diagnostics.update(diag)
-        progress(f"  [CRITIC] {len(evaluations)} evaluated, "
-                 "0 boosted (identical scores, not trusted)")
-        return shot_plan, 0
-    shot_plan, changed = apply_critic_feedback(
-        shot_plan, evaluations, cfg, progress)
-    progress(
-        f"  [CRITIC] {eval_count} evaluated, "
-        f"{changed} boosted")
-    return shot_plan, changed
-
-
 def status(ollama_url=None, model=None):
     if not VLM_ENABLED:
         return {"available": False, "reason": "disabled"}
@@ -772,10 +689,10 @@ def status(ollama_url=None, model=None):
 # --- Muse minimal compatibility layer (fix93) ---
 # DeepSeek web file above is verbatim. Existing app/tests call
 # MODEL_LOCK/_vlm_payload/_json_from_text/_normalise_evaluation/
-# diagnostics, which the DeepSeek file does not provide, and its
-# critic_round skips quiet shots / boosts high scores. The wrappers
-# below only connect those interfaces; DeepSeek evaluate_shot/_ask_vlm
-# (think:false, timeout propagation) are used as-is.
+# diagnostics, which the DeepSeek file does not provide. The
+# wrappers below only connect those interfaces; DeepSeek
+# evaluate_shot/_ask_vlm (think:false, timeout propagation)
+# are used as-is.
 try:
     from .model_gate import MODEL_LOCK
 except Exception:  # pragma: no cover
@@ -794,7 +711,6 @@ _VALID_ADJUSTMENTS = ("boost_bloom", "increase_contrast",
                       "more_saturation", "stronger_shake",
                       "stronger_zoom")
 _deepseek_apply_critic_feedback = apply_critic_feedback
-_deepseek_critic_round = critic_round
 
 
 def _vlm_payload(prompt, images, model):
@@ -1606,14 +1522,6 @@ def _validate_reselect(raw_ids, raw_removed, current_ids,
                 a in added or b in added):
             return None, None, f"conflict:{a}+{b}"
     return added, removed, ""
-
-
-def _validate_reselect_ids(raw_ids, current_ids, systems_map,
-                           conflicts):
-    """fix128-compatible wrapper: (added_ids, "") or (None, error)."""
-    added, _removed, error = _validate_reselect(
-        raw_ids, [], current_ids, systems_map, conflicts)
-    return added, error
 
 
 def reselect_shot_techniques(shot, evaluation, cfg, frames=None,

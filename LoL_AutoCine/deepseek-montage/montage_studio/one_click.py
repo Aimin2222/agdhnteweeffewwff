@@ -23,6 +23,25 @@ try:
 except ImportError:  # direct script execution / partial vendoring
     import killscene as _killscene
 
+try:
+    from .constants import (
+        BLOOM_RENDER_CAP, CINEMA_BAR_DEFAULT, CINEMA_BAR_MAX,
+        CONTRAST_RANGE, FLASH_RENDER_CAP, KILL_FLASH_DEFAULT,
+        PUSH_DEFAULT_DURATION_S, PUSH_DURATION_RANGE,
+        PUSH_RATE_RANGE, SATURATION_BASE_RANGE, SHAKE_CAP,
+        SHOT_DURATION_MIN_S, SPEED_SLOW_RANGE,
+        VALID_TRANSITION_MASKS, XFADE_DURATION,
+        XFADE_TRANSITIONS)
+except ImportError:  # direct script execution
+    from constants import (  # noqa: F401
+        BLOOM_RENDER_CAP, CINEMA_BAR_DEFAULT, CINEMA_BAR_MAX,
+        CONTRAST_RANGE, FLASH_RENDER_CAP, KILL_FLASH_DEFAULT,
+        PUSH_DEFAULT_DURATION_S, PUSH_DURATION_RANGE,
+        PUSH_RATE_RANGE, SATURATION_BASE_RANGE, SHAKE_CAP,
+        SHOT_DURATION_MIN_S, SPEED_SLOW_RANGE,
+        VALID_TRANSITION_MASKS, XFADE_DURATION,
+        XFADE_TRANSITIONS)
+
 
 
 class _MasterAlreadyApplied(Exception):
@@ -146,6 +165,30 @@ def _safe_print(*args, **kwargs):
         print(*args, **kwargs)
     except Exception:
         pass
+
+
+_EXCEPT_LOG_SEEN = set()
+
+
+def _except_log(tag, exc, progress=None, once=False):
+    """cleanup-C: a swallowed failure that can change the
+    finished video / AI material / re-ask cost is named,
+    never silent.  Fallback behaviour is unchanged; only
+    the cause becomes visible.  once=True for hot
+    measurement helpers (one broken tool = one line)."""
+    if once:
+        if tag in _EXCEPT_LOG_SEEN:
+            return
+        _EXCEPT_LOG_SEEN.add(tag)
+    msg = (f"  [EXCEPT-LOG] {tag}: "
+           f"{type(exc).__name__}: {exc}")
+    if callable(progress):
+        try:
+            progress(msg)
+            return
+        except Exception:
+            pass
+    _safe_print(msg, flush=True)
 
 
 def _wrap_progress(progress):
@@ -367,8 +410,10 @@ def _sanitize_cfg(cfg):
         out["preset"] = d["preset"]
     out["parallel_workers"] = int(_clamp(
         out.get("parallel_workers"), 1, 16, d["parallel_workers"]))
+    # fix225: critic is one round only (Aimin decision);
+    # old settings cannot resurrect a second round.
     out["critic_max_rounds"] = int(_clamp(
-        out.get("critic_max_rounds"), 0, 5, d["critic_max_rounds"]))
+        out.get("critic_max_rounds"), 0, 1, d["critic_max_rounds"]))
     out["vlm_timeout"] = int(_clamp(
         out.get("vlm_timeout"), 1, 3600, d["vlm_timeout"]))
     out["ref_frames_per_shot"] = int(_clamp(
@@ -495,7 +540,7 @@ FFPROBE = (FFMPEG[:-len("ffmpeg.exe")] + "ffprobe.exe"
            else "ffprobe")
 FPS = 60
 
-XFADE_DURATION = 0.15
+# XFADE_DURATION: constants.py (single source).
 KILL_FLASH_SECONDS = 0.16
 SKILLSHOT_ZOOM_BOOST = 1.40
 PARALLEL_WORKERS = 4
@@ -509,7 +554,7 @@ DEFAULT_CONFIG = {
     "post_kill_seconds": 1.2,
     "min_shot_seconds": 1.6,
     "pre_roll_freeze_max": 5.0,
-    "cinema_bar_fraction": 0.060185,  # fix163: 65px@1080 fixed
+    "cinema_bar_fraction": CINEMA_BAR_DEFAULT,  # 65px@1080
     "vignette": None,
     "film_grain": 0,
     "zoom_into_kill": (1.00, 1.07),
@@ -558,7 +603,7 @@ DEFAULT_CONFIG = {
     "zoom_breath_enabled": True,
     "shake_amplitude": 10.0,
     "shake_frequency": 55.0,
-    "kill_flash_brightness": 0.18,  # fix104: 0.45は白飛び (montage_6)
+    "kill_flash_brightness": KILL_FLASH_DEFAULT,  # fix104
     "skillshot_overlay_alpha": 0.22,
     "critic_enabled": True,
     # fix164: effect-peak emphasis (AI-judged).  Env
@@ -574,9 +619,8 @@ DEFAULT_CONFIG = {
         "MONTAGE_VLM_MODEL", "qwen3-vl-janetto-v3:latest"),
     "vlm_url": os.environ.get(
         "MONTAGE_OLLAMA_URL", "http://127.0.0.1:11434"),
-    # fix96: 30秒では VLM のコールドロード+推論に足りず
-    # 実機で毎回 timeout していた (暖機時実測21秒)。初回だけ長く
-    # 待ち、timeout 時は従来どおり即中止して完成扱いにする。
+    # fix96: 30秒では足りず既定60秒 (暖機時実測21秒)。
+    # 実効timeoutはcritic側で更に引き上げられる (割れ項目)。
     "vlm_timeout": _env_int("MONTAGE_VLM_TIMEOUT", 60),
     "use_janetto_refs": True,
     "ref_frames_per_shot": 1,  # fix102c: 3 refs -> VLM empty
@@ -587,7 +631,9 @@ def _configured_ai_model():
     """Actual director model name (env override respected, new default)."""
     try:
         from .ai_director import AI_MODEL as _m
-    except Exception:
+    except Exception as _exc:
+        _except_log("configured_ai_model_import", _exc,
+                    once=True)
         _m = ""
     return (str(_m or "").strip()
             or os.environ.get("MONTAGE_AI_MODEL", "").strip()
@@ -934,7 +980,8 @@ def _parse_replay(replay_path):
         except Exception:
             from montage_studio import replay_events as _re
         res = _re.collect_replay_events(replay_path)
-    except Exception:
+    except Exception as _exc:
+        _except_log("parse_replay_failed", _exc)
         return {}
     if not isinstance(res, dict):
         return {}
@@ -997,7 +1044,8 @@ def _speed_ramp(dur, kill_rel, is_final, energy_curve=None,
         energy = _clamp(energy_curve[idx], 0.0, 1.0, 0.5)
         climax_slow = 0.80 - 0.30 * energy
     # Janetto-scale ramp: never go below 0.50x (0.42x read as a freeze).
-    climax_slow = max(0.50, min(0.85, climax_slow))
+    climax_slow = max(SPEED_SLOW_RANGE[0],
+                      min(SPEED_SLOW_RANGE[1], climax_slow))
     if skillshot:
         climax_slow = max(0.50, min(climax_slow, 0.55))
     slow_half = 0.45 if not skillshot else 0.55
@@ -1380,9 +1428,10 @@ def plan_shots(events, music, cfg, selected_kills=None,
     for i in range(len(selected_kills)):
         d = _safe_float(_edit_row(i).get("shot_duration_seconds"))
         _grp = _edit_row(i).get("group_kill_positions") or []
-        _cap = 15.0 if len(_grp) > 1 else 7.5
+        _cap = 12.5 if len(_grp) > 1 else 6.5  # fix226 short
         ai_durs.append(
-            max(3.2, min(_cap, d)) if d is not None else shot_dur)
+            max(SHOT_DURATION_MIN_S, min(_cap, d))
+            if d is not None else shot_dur)
     if ai_durs and sum(ai_durs) > duration + 0.5 and duration > 0:
         scale = duration / sum(ai_durs)
         ai_durs = [max(2.8, round(d * scale, 3)) for d in ai_durs]
@@ -1587,17 +1636,20 @@ def solve_camera_for_shots(shot_plan, cfg):
     try:
         from . import camera_solver as cs
         has_solve_smooth = hasattr(cs, "solve_smooth")
-    except Exception:
+    except Exception as _exc:
+        _except_log("camera_solver_import", _exc, once=True)
         cs = None
         has_solve_smooth = False
     try:
         from .camera_presets import (
             generate_preset_keys, generate_sequence_keys,
             generate_free_keys, generate_segment_keys,
-            apply_rate_limits,
+            apply_rate_limits, normalize_camera_jumps,
+            resolve_camera_jump_times, apply_camera_jumps,
             compute_velocity_profile, CAMERA_PRESETS)
         has_presets = True
-    except Exception:
+    except Exception as _exc:
+        _except_log("camera_presets_import", _exc, once=True)
         CAMERA_PRESETS = {}
         has_presets = False
 
@@ -1656,7 +1708,88 @@ def solve_camera_for_shots(shot_plan, cfg):
                            (j - idx) % len(filtered)))
         return filtered[best]
 
+    def _apply_ai_camera_jumps(keys, shot, kill_rel, total_dur):
+        """fix229: AI camera_jumps -> key discontinuity.
+
+        Applied after rate limits (limits must not smooth
+        the jump away).  Beat anchor uses the measured beat
+        grid + output_start; skill_hit uses the measured
+        cast time when present.  Records + dropped reasons
+        land on shot["camera"]["camera_jumps"] (direction
+        JSON) and the log; no jumps -> keys unchanged."""
+        jumps, dropped = normalize_camera_jumps(
+            shot.get("ai_camera_jumps"))
+        if not jumps and not dropped:
+            return keys
+        period = _safe_float(cfg.get("_beat_period"))
+        first = _safe_float(cfg.get("_beat_first"))
+        out_start = _safe_float(shot.get("output_start"))
+        beat_times = None
+        if period and period > 0 and first is not None \
+                and out_start is not None:
+            beat_times = []
+            _b = first + int((out_start - first)
+                             / period) * period
+            while _b < out_start + total_dur + period:
+                if 0.0 <= _b - out_start <= total_dur:
+                    beat_times.append(
+                        round(_b - out_start, 3))
+                _b += period
+        skill_hit_rel = None
+        _cast = None
+        for _k in ("ai_skill_cast_time", "skill_cast_time"):
+            _cast = _safe_float(shot.get(_k))
+            if _cast is not None:
+                break
+        if _cast is None:
+            for _ev in shot.get("events") or []:
+                if isinstance(_ev, dict):
+                    _cast = _safe_float(
+                        _ev.get("skill_cast_time"))
+                    if _cast is not None:
+                        break
+        _anchor = _safe_float(shot.get("anchor_time"))
+        if _cast is not None and _anchor is not None:
+            _delta = _anchor - _cast
+            if 0.0 <= _delta <= 3.0:
+                skill_hit_rel = kill_rel - _delta
+        resolved, dropped2 = resolve_camera_jump_times(
+            jumps, kill_rel, total_dur,
+            beat_times_rel=beat_times,
+            skill_hit_rel=skill_hit_rel)
+        keys, records = apply_camera_jumps(keys, resolved)
+        shot["camera"]["camera_jumps"] = {
+            "declared": jumps, "records": records,
+            "dropped": dropped + dropped2}
+        for _r in records:
+            _safe_print(
+                f"  [CAM-WHIP] {shot.get('shot_id')} "
+                f"trigger={_r.get('trigger')} "
+                f"anchor={_r.get('anchor')} "
+                f"at_rel={_r.get('at_s')}s "
+                f"yaw {_r.get('from', {}).get('yaw')}->"
+                f"{_r.get('to', {}).get('yaw')} "
+                f"pitch {_r.get('from', {}).get('pitch')}->"
+                f"{_r.get('to', {}).get('pitch')} "
+                f"dist {_r.get('from', {}).get('dist')}->"
+                f"{_r.get('to', {}).get('dist')}"
+                + (f" dropped={_r['dropped']}"
+                   if _r.get("dropped") else ""))
+        for _d in dropped + dropped2:
+            _safe_print(
+                f"  [CAM-WHIP-DROP] {shot.get('shot_id')} {_d}")
+        return keys
+
     def _build_preset_keys(preset_name, shot, is_first_shot):
+        keys = _build_preset_keys_inner(
+            preset_name, shot, is_first_shot)
+        kill_rel = max(0.1, shot["anchor_time"] - shot["start"])
+        total_dur = max(0.3, shot["end"] - shot["start"])
+        return _apply_ai_camera_jumps(
+            keys, shot, kill_rel, total_dur)
+
+    def _build_preset_keys_inner(preset_name, shot,
+                                 is_first_shot):
         kill_rel = max(0.1, shot["anchor_time"] - shot["start"])
         total_dur = max(0.3, shot["end"] - shot["start"])
         if shot.get("ai_camera_mode") == "preset_sequence":
@@ -1676,7 +1809,12 @@ def solve_camera_for_shots(shot_plan, cfg):
                            if isinstance(
                                shot.get("ai_camera_pitch_deg"),
                                (int, float)) else None))
-            keys = apply_rate_limits(keys)
+            keys = apply_rate_limits(
+                keys,
+                yaw_rate_max=cfg.get("camera_yaw_rate_max"),
+                pitch_rate_max=cfg.get(
+                    "camera_pitch_rate_max"),
+                angular_max=cfg.get("camera_angular_max"))
             return list(keys)
         if shot.get("ai_camera_mode") == "free":
             keys = generate_free_keys(
@@ -1686,7 +1824,12 @@ def solve_camera_for_shots(shot_plan, cfg):
                 base_yaw_deg=_clamp(
                     shot.get("ai_camera_base_yaw_deg"),
                     -180.0, 180.0, 0.0))
-            keys = apply_rate_limits(keys)
+            keys = apply_rate_limits(
+                keys,
+                yaw_rate_max=cfg.get("camera_yaw_rate_max"),
+                pitch_rate_max=cfg.get(
+                    "camera_pitch_rate_max"),
+                angular_max=cfg.get("camera_angular_max"))
             return list(keys)
         _vp = shot.get("ai_viewpoint_sequence")
         if isinstance(_vp, list) and len(_vp) >= 2:
@@ -1707,7 +1850,12 @@ def solve_camera_for_shots(shot_plan, cfg):
                                (int, float)) else None),
                 height_transition=shot.get(
                     "ai_height_transition"))
-            keys = apply_rate_limits(keys)
+            keys = apply_rate_limits(
+                keys,
+                yaw_rate_max=cfg.get("camera_yaw_rate_max"),
+                pitch_rate_max=cfg.get(
+                    "camera_pitch_rate_max"),
+                angular_max=cfg.get("camera_angular_max"))
             if not isinstance(keys, (list, tuple)) or not keys:
                 raise ValueError("sequence keys empty")
             return list(keys)
@@ -1729,7 +1877,12 @@ def solve_camera_for_shots(shot_plan, cfg):
                            shot.get("ai_camera_pitch_deg"),
                            (int, float)) else None),
             height_transition=shot.get("ai_height_transition"))
-        keys = apply_rate_limits(keys)
+        keys = apply_rate_limits(
+                keys,
+                yaw_rate_max=cfg.get("camera_yaw_rate_max"),
+                pitch_rate_max=cfg.get(
+                    "camera_pitch_rate_max"),
+                angular_max=cfg.get("camera_angular_max"))
         if not isinstance(keys, (list, tuple)) or not keys:
             raise ValueError("preset keys empty")
         return list(keys)
@@ -1926,8 +2079,9 @@ def solve_camera_for_shots(shot_plan, cfg):
                 try:
                     shot["camera"]["velocity_profile"] = \
                         compute_velocity_profile(keys)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _except_log("velocity_profile", _exc,
+                                once=True)
             hermite_count += 1
         else:
             fallback_count += 1
@@ -1998,12 +2152,15 @@ def _probe_video_info(path):
              "-show_format", "-show_streams", str(path)],
             capture_output=True, text=True, timeout=30,
             encoding="utf-8", errors="replace")
-    except Exception:
+    except Exception as _exc:
         # ffprobe 欠如/タイムアウト等。呼び出し側の既定値に倒す。
+        _except_log("probe_video_info_run", _exc, once=True)
         return None
     try:
         data = json.loads(proc.stdout or "")
-    except Exception:
+    except Exception as _exc:
+        _except_log("probe_video_info_parse", _exc,
+                    once=True)
         return None
     if not isinstance(data, dict):
         return None
@@ -2097,7 +2254,9 @@ def _has_audio_stream(path):
              "-of", "csv=p=0", str(path)],
             capture_output=True, text=True, timeout=30,
             encoding="utf-8", errors="replace")
-    except Exception:
+    except Exception as _exc:
+        _except_log("has_audio_stream_probe", _exc,
+                    once=True)
         return False
     return any(line.strip() == "audio"
                for line in (proc.stdout or "").splitlines())
@@ -3174,9 +3333,12 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     # added zoom is capped so the victim stays in frame.
     _rate = _safe_float(shot.get("ai_push_in_rate_pct_per_s"))
     if _rate is not None and _rate > 0:
-        _rate = max(20.0, min(35.0, _rate))
+        _rate = max(PUSH_RATE_RANGE[0],
+                    min(PUSH_RATE_RANGE[1], _rate))
         _pdur = _clamp(shot.get("ai_push_in_duration_s"),
-                       1.0, 2.5, 1.8)
+                       PUSH_DURATION_RANGE[0],
+                       PUSH_DURATION_RANGE[1],
+                       PUSH_DEFAULT_DURATION_S)
         _amp = min(0.35, _rate * _pdur / 100.0)
         _push_f = max(2.0, _pdur * fps)
         _u = (f"clip((in-({kill_f}-{_push_f:.1f}))"
@@ -3349,9 +3511,9 @@ def _cinema_bar222(shot=None, cfg=None):
         v = _safe_float(shot.get("ai_cinema_bar_fraction"))
     if v is None and isinstance(cfg, dict):
         v = _safe_float(cfg.get("cinema_bar_fraction"))
-    if v is None or abs(v - 65.0 / 1080.0) < 1e-6:
-        v = 65.0 / 1080.0
-    return max(0.0, min(0.15, v))
+    if v is None or abs(v - CINEMA_BAR_DEFAULT) < 1e-6:
+        v = CINEMA_BAR_DEFAULT
+    return max(0.0, min(CINEMA_BAR_MAX, v))
 
 def _skillshot_pulse(shot, kill_rel, cfg=None):
     """fix114: execute the AI skillshot emphasis/colour/timing.
@@ -3536,7 +3698,8 @@ def _skillshot_wash_filter(fx):
         return None
     try:
         from . import effect_peak as _ep
-    except Exception:
+    except Exception as _exc:
+        _except_log("skillshot_wash_import", _exc, once=True)
         return None
     # fix222: explicit AI strength wins; explicit 0 =
     # no enhancement (legitimate), absent = legacy
@@ -3587,6 +3750,31 @@ def _tmix_filter(motion_blur):
     return {"low": "tmix=frames=2:weights='3 1'",
             "medium": "tmix=frames=2:weights='2 1'",
             "strong": "tmix=frames=2:weights='1 1'"}.get(motion_blur)
+
+
+def _whip_blur_filter(shot):
+    """fix229: tmix only inside AI whip windows.
+
+    The whip move (0.2-0.5s, >100deg/s) reads as a snap
+    with motion blur; outside the window no blur is added
+    (whole-shot tmix was the fps-feel killer, fix112)."""
+    records = ((shot.get("camera") or {})
+               .get("camera_jumps") or {}).get("records") or []
+    windows = []
+    for r in records:
+        if not isinstance(r, dict) or r.get("dropped"):
+            continue
+        at = _safe_float(r.get("at_s"))
+        dur = _safe_float(r.get("duration_s"), 0.3)
+        if at is None:
+            continue
+        windows.append(
+            f"between(t\\,{at:.3f}\\,{at + dur:.3f})")
+    if not windows:
+        return None
+    enable = "+".join(windows)
+    return ("tmix=frames=3:weights='1 2 1'"
+            f":enable='{enable}'")
 
 
 def _shake_freq_rad(cfg):
@@ -3732,7 +3920,8 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
                   "-i", str(in_video),
                   "-map", "0:v:0", "-map", "0:a?",
                   "-c", "copy", str(out_video)])
-        except Exception:
+        except Exception as _exc:
+            _except_log("grade_copy_fallback", _exc, progress)
             shutil.copyfile(str(in_video), str(out_video))
         return
     fc = ";".join(filters)
@@ -3774,7 +3963,9 @@ def _grade_final_video(in_video, out_video, cfg, beat_times,
                   "-i", str(in_video),
                   "-map", "0:v:0", "-map", "0:a?",
                   "-c", "copy", str(out_video)])
-        except Exception:
+        except Exception as _exc:
+            _except_log("grade_ungraded_copy_fallback",
+                        _exc, progress)
             shutil.copyfile(str(in_video), str(out_video))
         return
     progress(
@@ -3793,7 +3984,9 @@ def _effective_kill_effect(shot):
     """
     try:
         from .ai_director import TECHNIQUE_KILL_EFFECT
-    except Exception:
+    except Exception as _exc:
+        _except_log("kill_effect_map_import", _exc,
+                    once=True)
         TECHNIQUE_KILL_EFFECT = {}
     for t in shot.get("ai_techniques") or []:
         if t in TECHNIQUE_KILL_EFFECT:
@@ -3861,14 +4054,18 @@ def _effective_kill_effects(shot):
     declared = shot.get("ai_kill_effect")
     try:
         from .ai_director import TECHNIQUE_KILL_EFFECT
-    except Exception:
+    except Exception as _exc:
+        _except_log("kill_effects_map_import", _exc,
+                    once=True)
         TECHNIQUE_KILL_EFFECT = {}
     names = None
     try:
         from .ai_director import effective_kill_effects
         names = list(effective_kill_effects(techs, declared)
                      or [])
-    except Exception:
+    except Exception as _exc:
+        _except_log("effective_kill_effects_failed", _exc,
+                    once=True)
         names = None
     if names is None:
         names = []
@@ -4035,10 +4232,11 @@ def _glow_opacity_budget(shot, kill_rel=None, cfg=None,
     the cap (execution safety; which effects fire is still
     the AI's choice).  Returns dict with scaled values."""
     shot = shot if isinstance(shot, dict) else {}
-    bloom = _clamp(shot.get("ai_bloom_opacity"), 0.0, 0.40,
-                   bloom_default)
+    bloom = _clamp(shot.get("ai_bloom_opacity"), 0.0,
+                   BLOOM_RENDER_CAP, bloom_default)
     if shot.get("ai_bloom_opacity") is None:
-        bloom = _clamp(bloom_default, 0.0, 0.40, 0.0)
+        bloom = _clamp(bloom_default, 0.0,
+                       BLOOM_RENDER_CAP, 0.0)
     glow = 0.0
     kr = kill_rel
     if kr is None:
@@ -4083,8 +4281,9 @@ def _log_unknown_techniques(shot):
         known |= set(getattr(_ad, "VALID_TECHNIQUES", ()) or ())
         known |= set(getattr(
             _ad, "TECHNIQUE_KILL_EFFECT", {}) or {})
-    except Exception:
-        pass
+    except Exception as _exc:
+        _except_log("unknown_technique_catalog_import",
+                    _exc, once=True)
     unknown = [t for t in techs if t not in known]
     if unknown:
         _log_once_130(
@@ -5184,11 +5383,15 @@ def _effect_peak_filters(shot):
     except Exception:
         try:
             import effect_peak as _ep  # type: ignore
-        except Exception:
+        except Exception as _exc:
+            _except_log("effect_peak_filters_import", _exc,
+                        once=True)
             return []
     try:
         return _ep.emphasis_filters(shot)
-    except Exception:
+    except Exception as _exc:
+        _except_log("effect_peak_filters_failed", _exc,
+                    once=True)
         return []
 
 
@@ -5196,7 +5399,8 @@ def _effect_peak_qa(shots, rendered_by_idx, cfg, progress):
     """fix164 post-render QA numbers per emphasised shot."""
     try:
         from . import effect_peak as _ep
-    except Exception:
+    except Exception as _exc:
+        _except_log("effect_peak_qa_import", _exc, once=True)
         return
     for i, shot in enumerate(shots):
         rec = (shot or {}).get("effect_peak") or {}
@@ -5307,13 +5511,14 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             raise RuntimeError(
                 f"{shot.get('shot_id')}: AIフィールド欠落 "
                 f"{_missing} のため描画しません（演出判断はAI必須）")
-    # fix118: flash cap 0.20->0.10 (montage_14 shot-001 flash+
-    # effect_pulse produced the luma jump pairs).  AI value is
-    # still honoured proportionally below the safety cap.
+    # Render flash safety cap is FLASH_RENDER_CAP (0.20;
+    # the old fix118 comment said 0.10, code never matched).
     kfb = _clamp(
-        shot.get("ai_flash_brightness"), 0.0, 0.20,
-        cfg.get("kill_flash_brightness", 0.18))
-    shake_scale = _clamp(shot.get("ai_shake"), 0.0, 1.5, 1.0)
+        shot.get("ai_flash_brightness"), 0.0,
+        FLASH_RENDER_CAP,
+        cfg.get("kill_flash_brightness", KILL_FLASH_DEFAULT))
+    shake_scale = _clamp(shot.get("ai_shake"), 0.0,
+                         SHAKE_CAP, 1.0)
     shake_amp = min(14.0, cfg.get("shake_amplitude", 10.0)
                     * shake_scale)
     shake_freq = _shake_freq_rad(cfg)
@@ -5393,6 +5598,11 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     if _mb_filter and source_kind != "recording" \
             and "motion_blur" not in _blur_dropped:
         filters.append(_mb_filter)
+    # fix229: whip-window blur regardless of whole-shot
+    # motion_blur choice (window is 0.2-0.5s only).
+    _whip_filter = _whip_blur_filter(shot)
+    if _whip_filter and source_kind != "recording":
+        filters.append(_whip_filter)
     bright_terms = []
     flash_width = 0.11 if is_skill else 0.09  # fix121 restored
     if not _ke_names or any(
@@ -5431,7 +5641,7 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         # declared; per-shot value is legacy/climax only.
         _sat = _clamp(_base_sat if _base_sat is not None
                       else shot.get("ai_saturation"),
-                      0.80, 1.35, 1.0)
+                      0.90, 1.25, 1.0)  # fix226 base fixed, no blowout
         _sat_expr = f"{_sat:.3f}"
         _be2 = shot.get("ai_beat_effect")
         _bper2 = _safe_float(cfg.get("_beat_period"))
@@ -5457,7 +5667,8 @@ def _render_shot_base(shot, source_video, cfg, out_path,
             shot.get("ai_contrast")) is not None:
         eq_parts.append("contrast={:.3f}".format(_clamp(
             _base_con if _base_con is not None
-            else shot.get("ai_contrast"), 0.90, 1.30, 1.0)))
+            else shot.get("ai_contrast"), CONTRAST_RANGE[0],
+            CONTRAST_RANGE[1], 1.0)))
     # fix156: skip a provably identity eq layer (flash 0,
     # saturation 1, contrast 1, no pulse terms).  Any real
     # AI value keeps the layer exactly as before.
@@ -5838,7 +6049,8 @@ def _apply_speed_ramp_per_segment(in_path, out_path, ramp, fps,
                   "-i", str(in_path),
                   "-map", "0:v:0", "-map", "0:a?",
                   "-c", "copy", str(out_path)])
-        except Exception:
+        except Exception as _exc:
+            _except_log("speed_ramp_copy_fallback", _exc)
             shutil.copyfile(str(in_path), str(out_path))
         return
     parts = _ramp_filter_parts(segs, fps, has_audio, target_dur)
@@ -5894,17 +6106,10 @@ def _critic_grade_eq(delta):
     return ("eq=" + ":".join(parts) + ",") if parts else ""
 
 
-_VALID_XFADE_TRANSITIONS = (
-    "fade", "fadeblack", "fadewhite", "wipeleft",
-    "wiperight", "wipeup", "wipedown", "slideleft",
-    "slideright", "dissolve", "zoomin", "pixelize",
-    "circleopen", "radial", "hblur")
-
-
-_VALID_TRANSITION_MASKS218 = (
-    "none", "flash_mask", "dark_mask", "blur_mask",
-    "zoom_mask", "whip_mask", "glitch_mask",
-    "motion_blur_mask")
+# Single source: constants.py.  Xfade list is the director
+# vocabulary minus "cut"; masks identical to director list.
+_VALID_XFADE_TRANSITIONS = XFADE_TRANSITIONS
+_VALID_TRANSITION_MASKS218 = VALID_TRANSITION_MASKS
 
 
 def _transition_mask_filter(mask, seconds, strength,
@@ -6023,7 +6228,8 @@ def _xfade_chain_impl(clips_and_durations, out_path,
         for item in clips_and_durations:
             try:
                 path, dur = item
-            except (TypeError, ValueError):
+            except (TypeError, ValueError) as _exc:
+                _except_log("xfade_clip_skipped", _exc)
                 continue
             if path:
                 clips.append(
@@ -6532,8 +6738,15 @@ def _black_segments(path, min_dur=0.5):
              f"scale=320:-2,blackdetect=d={min_dur}:pix_th=0.10",
              "-an", "-f", "null", "-"],
             capture_output=True, text=True, timeout=300)
-    except Exception:
+    except Exception as _exc:
+        _except_log("black_segments_detect", _exc,
+                    once=True)
         return []
+    if proc.returncode:
+        _except_log(
+            "black_segments_decode_rc",
+            RuntimeError(f"ffmpeg rc={proc.returncode}"),
+            once=True)
     segs = []
     for m in re.finditer(
             r"black_start:([0-9.]+) black_end:([0-9.]+)",
@@ -6687,7 +6900,8 @@ def _audio_mean_db(path):
         m = re.findall(r"mean_volume:\s*(-?[0-9.]+) dB",
                        proc.stderr or "")
         return float(m[-1]) if m else None
-    except Exception:
+    except Exception as _exc:
+        _except_log("audio_mean_db", _exc, once=True)
         return None
 
 def _audio_mean_peak_db(path):
@@ -6708,7 +6922,8 @@ def _audio_mean_peak_db(path):
             r"max_volume:\s*(-?[0-9.]+) dB", _err)
         return (float(_m[-1]) if _m else None,
                 float(_p[-1]) if _p else None)
-    except Exception:
+    except Exception as _exc:
+        _except_log("audio_mean_peak_db", _exc, once=True)
         return None, None
 
 
@@ -6840,7 +7055,8 @@ def _audio_peak_db(path):
         m = re.findall(r"max_volume:\s*(-?[0-9.]+) dB",
                        proc.stderr or "")
         return float(m[-1]) if m else None
-    except Exception:
+    except Exception as _exc:
+        _except_log("audio_peak_db", _exc, once=True)
         return None
 
 
@@ -7152,7 +7368,9 @@ def _audio_segment_mean_db(path, start_s, duration_s):
         m = re.findall(r"mean_volume:\s*(-?[0-9.]+) dB",
                        proc.stderr or "")
         return float(m[-1]) if m else None
-    except Exception:
+    except Exception as _exc:
+        _except_log("audio_segment_mean_db", _exc,
+                    once=True)
         return None
 
 
@@ -7534,12 +7752,86 @@ def _true_peak_dbtp(path):
              "ebur128=peak=true", "-vn", "-f", "null", "-"],
             capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=300)
-        m = re.findall(r"True peak:\s*(-?[0-9.]+) dBFS",
-                       proc.stderr or "")
+        m = re.findall(
+            r"True peak:\s*(?:Peak:\s*)?(-?[0-9.]+) dBFS",
+            proc.stderr or "")
         return float(m[-1]) if m else None
-    except Exception:
+    except Exception as _exc:
+        _except_log("true_peak_dbtp", _exc, once=True)
         return None
 
+
+
+def _loudness_measure(path):
+    """fix230: (integrated LUFS, true peak dBTP), one
+    ebur128 pass.  The lufs_target diag field was
+    record-only (never set, never used); post-mix
+    measurement now drives the remix loop."""
+    try:
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats", "-i",
+             str(path), "-map", "0:a:0", "-af",
+             "ebur128=peak=true", "-vn", "-f", "null", "-"],
+            capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=300)
+        err = proc.stderr or ""
+        m = re.findall(r"I:\s*(-?[0-9.]+) LUFS", err)
+        tp = re.findall(
+            r"True peak:\s*(?:Peak:\s*)?(-?[0-9.]+) dBFS",
+            err)
+        return (float(m[-1]) if m else None,
+                float(tp[-1]) if tp else None)
+    except Exception as _exc:
+        _except_log("loudness_measure", _exc, once=True)
+        return None, None
+
+
+def _integrated_lufs(path):
+    return _loudness_measure(path)[0]
+
+
+def _lufs_remix_adjust(measured_lufs, target_lufs,
+                       true_peak_dbtp=None,
+                       bgm_cut_available_db=None):
+    """fix230 pure: one remix step toward target LUFS.
+
+    Shortfall is split: game gain up + BGM cut down (BGM
+    back up toward its uncut level), never a uniform
+    master raise and never ducking.  Too loud reverses.
+    Each side moves at most 3dB per remix (max 2 remixes
+    in the caller).  Peak ceiling: when true peak is
+    already above -1.5dBTP and we would raise level, add
+    up to 2dB extra limiter instead of clipping."""
+    measured = _safe_float(measured_lufs)
+    target = _safe_float(target_lufs)
+    if measured is None or target is None:
+        return None
+    delta = target - measured
+    if abs(delta) <= 0.5:
+        return {"delta_db": round(delta, 2),
+                "game_gain_db": 0.0, "bgm_cut_delta_db": 0.0,
+                "limiter_extra_db": 0.0, "done": True}
+    half = max(-3.0, min(3.0, delta / 2.0))
+    # BGM side can only move while a cut remains to give
+    # back (raising) -- if none, game side takes the rest
+    # (still capped 6dB per remix), and vice versa.
+    bgm_move = half
+    avail = _safe_float(bgm_cut_available_db)
+    if delta > 0 and avail is not None:
+        bgm_move = max(0.0, min(half, avail))
+    game_move = max(-6.0, min(6.0, delta - bgm_move)) \
+        if delta > 0 else half
+    if delta < 0:
+        bgm_move = half
+    limiter_extra = 0.0
+    tp = _safe_float(true_peak_dbtp)
+    if delta > 0 and tp is not None and tp > -1.5:
+        limiter_extra = round(min(2.0, tp + 1.5), 2)
+    return {"delta_db": round(delta, 2),
+            "game_gain_db": round(game_move, 2),
+            "bgm_cut_delta_db": round(-bgm_move, 2),
+            "limiter_extra_db": limiter_extra,
+            "done": False}
 
 
 def _chunk_gap_metrics(windows, slot_dur):
@@ -8939,7 +9231,9 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             _cap_comp_db = max(-12.0, min(0.0, float(
                 os.environ.get(
                     "MONTAGE_GAME_CAPTURE_COMP_DB", 0))))
-        except Exception:
+        except Exception as _exc:
+            _except_log("game_capture_comp_db_parse", _exc,
+                        progress, once=True)
             _cap_comp_db = 0.0
         if _cap_comp_db:
             _game_eff_vol *= 10 ** (_cap_comp_db / 20.0)
@@ -8969,47 +9263,46 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
             f"bgm_volume={bgm_vol}->{_bgm_eff_vol:.3f}")
     _anorm = ("aresample=48000,"
               "aformat=sample_fmts=fltp:channel_layouts=stereo")
-    if game_has_audio:
-        fc = (
+    # fix230: LUFS target actually executed (was record-only
+    # lufs_target=None).  Default -16 LUFS, cfg/env override.
+    _lufs_target = _safe_float(cfg.get("audio_lufs_target"))
+    if _lufs_target is None:
+        try:
+            _lufs_target = float(os.environ.get(
+                "MONTAGE_LUFS_TARGET", -16.0))
+        except (TypeError, ValueError):
+            _lufs_target = -16.0
+    _lufs_target = max(-24.0, min(-10.0, _lufs_target))
+
+    def _build_fc(bgm_eff, game_eff, limiter_limit=0.841):
+        if game_has_audio:
+            return (
+                f"[1:a]atrim=start={m_start:.3f}:"
+                f"duration={m_dur:.3f},"
+                f"asetpts=PTS-STARTPTS,{_anorm},"
+                f"{_skill_audio_volume_filter(cfg, round(bgm_eff, 4))}[bgm];"
+                f"[{_game_input}]{_anorm},"
+                # fix161: fixed balance only, no sidechain
+                # ducking / asplit (Aimin).
+                f"volume={game_eff:.4f}[game];"
+                f"[bgm][game]amix=inputs=2:duration=longest:"
+                # fix156: normalize=0; fix190 ceiling before
+                # dynamics; fix191 no master loudness raise.
+                f"normalize=0:dropout_transition=0,"
+                "alimiter=limit=0.891:level=0:latency=1,"
+                + ("alimiter=limit=0.841:level=0:latency=1,"
+                   if abs(limiter_limit - 0.841) < 1e-9 else
+                   f"alimiter=limit={limiter_limit:.3f}:"
+                   "level=0:latency=1,")
+                + "aresample=48000,"
+                f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]")
+        return (
             f"[1:a]atrim=start={m_start:.3f}:"
             f"duration={m_dur:.3f},"
             f"asetpts=PTS-STARTPTS,{_anorm},"
-            f"{_skill_audio_volume_filter(cfg, round(_bgm_eff_vol, 4))}[bgm];"
-            f"[{_game_input}]{_anorm},"
-            # fix144: explicit a:0 (never optional a?).
-            # fix161: fixed balance only, no sidechain
-            # ducking / asplit (Aimin: do not lower BGM
-            # in response to game audio).
-            f"volume={_game_eff_vol:.4f}[game];"
-            f"[bgm][game]amix=inputs=2:duration=longest:"
-            # fix156: normalize=0 (amix default halved both
-            # inputs and dropout_transition warped levels
-            # when one input ended); loudnorm once, then a
-            # true-peak limiter at -1.5dB (0.841) and back
-            # to 48kHz (loudnorm upsamples to 192kHz).
-            f"normalize=0:dropout_transition=0,"
-            # fix190: ceiling BEFORE single-pass dynamic
-            # loudnorm; an over-full-scale transient made
-            # loudnorm crush + duck the whole mix ~20dB
-            # for 40-80ms (montage_43 crackle holes).
-            "alimiter=limit=0.891:level=0:latency=1,"
-            # fix191: NO final master loudness raise
-            # (loudnorm I=-14 removed).  Aimin 2026-12-23:
-            # balance by lowering BGM only, output as-is,
-            # he adjusts playback volume himself.  The
-            # limiters stay as a ceiling only (they never
-            # raise level).
-            "alimiter=limit=0.841:level=0:latency=1,"
-            "aresample=48000,"
-            f"atrim=0:{max(vid_dur, m_dur):.3f}[aout]"
-        )
-    else:
-        fc = (
-            f"[1:a]atrim=start={m_start:.3f}:"
-            f"duration={m_dur:.3f},"
-            f"asetpts=PTS-STARTPTS,{_anorm},"
-            f"{_skill_audio_volume_filter(cfg, bgm_vol)}[aout]"
-        )
+            f"{_skill_audio_volume_filter(cfg, bgm_vol)}[aout]")
+
+    fc = _build_fc(_bgm_eff_vol, _game_eff_vol)
     out_path = Path(str(out_mp4)) if out_mp4 else Path(
         "montage.mp4")
     try:
@@ -9017,8 +9310,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     except OSError:
         pass  # ffmpeg 側のエラー/代替名リトライに任せる
 
-    def _attempt(dest):
-        with _fc_args(fc) as fc_args:
+    def _attempt(dest, fc_text=None):
+        with _fc_args(fc_text or fc) as fc_args:
             _run([FFMPEG, "-y", "-hide_banner", "-nostats",
                   "-i", str(video_with_game),
                   "-i", str(audio_file),
@@ -9050,6 +9343,56 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
 
     try:
         _attempt(out_path)
+        # fix230: measure integrated LUFS of the finished
+        # mix; shortfall -> remix (max 2) splitting the
+        # correction between game gain and BGM cut, peak
+        # ceiling via up to 2dB extra limiter, then a
+        # named warning if still short.  No ducking, no
+        # uniform master raise.
+        if game_has_audio:
+            _bgm_cur, _game_cur = _bgm_eff_vol, _game_eff_vol
+            for _remix in range(3):
+                _measured, _tp_now = _loudness_measure(
+                    out_path)
+                _adj = _lufs_remix_adjust(
+                    _measured, _lufs_target, _tp_now,
+                    bgm_cut_available_db=(
+                        20.0 * math.log10(
+                            bgm_vol / _bgm_cur)
+                        if _bgm_cur > 0 else 0.0))
+                progress(
+                    "  [LUFS] fix230 "
+                    f"attempt={_remix} measured={_measured} "
+                    f"target={_lufs_target} "
+                    f"true_peak_dbtp={_tp_now} adjust={_adj}")
+                if _adj is None or _adj["done"]:
+                    break
+                if _remix >= 2:
+                    progress(
+                        "  [LUFS-WARN] lufs_target_unreached "
+                        f"measured={_measured} "
+                        f"target={_lufs_target} after 2 "
+                        "remixes (peak ceiling / caps)")
+                    _degraded222(
+                        "lufs_target_unreached",
+                        f"measured={_measured} "
+                        f"target={_lufs_target}", progress)
+                    break
+                _game_cur *= 10 ** (
+                    _adj["game_gain_db"] / 20.0)
+                # BGM cut delta: negative raises BGM back
+                # toward (never above) its uncut level.
+                _bgm_cur = min(
+                    bgm_vol, _bgm_cur * 10 ** (
+                        -_adj["bgm_cut_delta_db"] / 20.0))
+                _limit = 0.841 * 10 ** (
+                    -_adj["limiter_extra_db"] / 20.0)
+                _tmp_out = out_path.with_name(
+                    out_path.stem + ".remix" + out_path.suffix)
+                _attempt(_tmp_out, _build_fc(
+                    _bgm_cur, _game_cur, _limit))
+                _tmp_out.replace(out_path)
+            _bgm_eff_vol, _game_eff_vol = _bgm_cur, _game_cur
         # fix205: post-AAC true peak, target <=-1.0dBTP
         # (limiter ceiling is -1.5dB; this proves it).
         progress(
@@ -9114,7 +9457,10 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                     f"  [WARN] {out_path} に書けなかったため "
                     f"{alt} に保存しました ({exc})")
                 return str(alt)
-            except Exception:
+            except Exception as _alt_exc:
+                _except_log(
+                    f"mix_alt_output_{i}_failed", _alt_exc,
+                    progress)
                 # fix157: montage_35 left _1.._9 0-byte files
                 # when the mix itself (not a file lock) failed
                 # on every alt name. Remove failed alts.
@@ -9969,27 +10315,93 @@ def _hashable_shot(value):
     return value
 
 
-def _shot_render_hash(shot, cfg):
-    """fix113: identity of everything that changes a shot's
-    rendered pixels, for critic-round reuse of unboosted
-    shots.  Any doubt -> different hash -> re-render."""
-    try:
-        payload = json.dumps(
-            {"shot": _hashable_shot(shot),
-             "cfg": {k: cfg.get(k) for k in (
-                 "resolution", "fps", "bloom_enabled",
-                 "bloom_sigma", "shake_amplitude",
-                 "shake_frequency", "kill_ca_shift",
-                 "cinema_bar_fraction", "ai_required",
-                 "_beat_period", "_beat_first")},
-             # fix188: zoom resampling path changes pixels;
-             # env override must not reuse another mode's
-             # prerender/cache entry.
-             "zoom_mode": _zoom_mode(cfg)},
-            sort_keys=True, default=str)
-    except Exception:
+def _source_identity(path):
+    """fix231: material identity = path|size|mtime_ns.
+
+    A replaced source file at the same path must never
+    reuse stale prerender pixels."""
+    if not path:
         return None
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    try:
+        st = Path(str(path)).stat()
+        return (f"{Path(str(path)).resolve()}|{st.st_size}"
+                f"|{st.st_mtime_ns}")
+    except OSError:
+        return f"{path}|missing"
+
+
+def _cfg_fingerprint(cfg):
+    """fix231: hash of every scalar cfg value that can
+    change pixels (volatile runtime objects excluded)."""
+    if not isinstance(cfg, dict):
+        return None
+    keep = {}
+    for k, v in cfg.items():
+        if k in ("game_audio_diag",) or str(k).startswith(
+                ("_prerender", "_generation")):
+            continue
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            keep[k] = v
+        elif isinstance(v, (list, tuple)) and all(
+                isinstance(x, (str, int, float, bool))
+                for x in v):
+            keep[k] = list(v)
+    try:
+        payload = json.dumps(keep, sort_keys=True,
+                             default=str)
+    except Exception as _exc:
+        _except_log("cfg_fingerprint", _exc, once=True)
+        return None
+    return hashlib.sha256(
+        payload.encode("utf-8")).hexdigest()
+
+
+def _shot_render_fingerprint(shot, cfg):
+    """fix231: prerender/render reuse fingerprint =
+    whole shot + full cfg + source material identity.
+    Components stay separate so a mismatch can be named."""
+    try:
+        shot_payload = json.dumps(
+            _hashable_shot(shot), sort_keys=True,
+            default=str)
+        shot_hash = hashlib.sha256(
+            shot_payload.encode("utf-8")).hexdigest()
+    except Exception as _exc:
+        _except_log("shot_render_hash", _exc, once=True)
+        return None
+    return {"shot": shot_hash,
+            "cfg": _cfg_fingerprint(cfg),
+            "source": _source_identity(
+                (shot or {}).get("render_source")),
+            "zoom_mode": _zoom_mode(cfg)}
+
+
+def _prerender_reuse_decision(stored, shot, cfg):
+    """fix231 pure: (reuse, reason) for a prerender entry.
+
+    Reason names the first mismatched component instead
+    of silently re-rendering."""
+    if not isinstance(stored, dict):
+        return False, "no_fingerprint"
+    current = _shot_render_fingerprint(shot, cfg)
+    if current is None:
+        return False, "fingerprint_unavailable"
+    for part in ("shot", "cfg", "source", "zoom_mode"):
+        if stored.get(part) != current.get(part):
+            return False, f"{part}_changed"
+    return True, "match"
+
+
+def _shot_render_hash(shot, cfg):
+    """fix113/231: identity of everything that changes a
+    shot's rendered pixels.  Any doubt -> different hash
+    -> re-render."""
+    fp = _shot_render_fingerprint(shot, cfg)
+    if fp is None:
+        return None
+    return hashlib.sha256(json.dumps(
+        fp, sort_keys=True, default=str).encode(
+            "utf-8")).hexdigest()
 
 
 def _render_cache_key(index, shot, cfg):
@@ -10450,8 +10862,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
     if os.environ.get("MONTAGE_CRITIC_ROUNDS"):
         max_rounds = min(max_rounds, int(
             os.environ["MONTAGE_CRITIC_ROUNDS"]))
-    else:
-        max_rounds = min(max_rounds, 1)
+    # fix225: critic one round only; env/config may only
+    # lower it (0 = off), never raise it to a second round.
+    # The one boosted re-render after that single critic
+    # evaluation still runs (render round 2, cache reuse).
+    max_rounds = min(max_rounds, 1)
     # fix145: one extra partial round may run when post-rerender
     # evaluation reverts non-improved reselects.
     _final_round = max_rounds
@@ -10666,14 +11081,26 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                                 f"  [FENCE] {_sid} prerender "
                                 f"ok={not _err} "
                                 f"accepted={_accepted}")
+                        _reuse, _why = (
+                            _prerender_reuse_decision(
+                                _phash, shots[_pi], cfg)
+                            if isinstance(_phash, dict)
+                            else (False, "legacy_entry"))
+                        if _err:
+                            _why = f"prerender_error:{_err}"
+                        elif not (_path and Path(
+                                str(_path)).exists()):
+                            _why = "prerender_file_missing"
                         if (not _err and _path
                                 and Path(str(_path)).exists()
-                                and _phash == _shot_render_hash(
-                                    shots[_pi], cfg)
-                                and str(shots[_pi].get(
-                                    "render_source")) == _psrc):
+                                and _reuse):
                             rendered_by_idx[_pi] = (_path, _dur)
                             _pipe_used += 1
+                        else:
+                            progress(
+                                "  [PIPELINE] 先行render不採用 "
+                                f"{shots[_pi].get('shot_id')} "
+                                f"reason={_why}（通常render）")
                     except Exception as _pex:
                         progress(
                             "  [PIPELINE] 先行render失敗"
@@ -11003,7 +11430,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                 _reselected = [
                     sh for sh in shots
                     if sh.get("critic_reselected")]
-                if _reselected and not _revert_checked:
+                # fix225: revert re-evaluation would be a
+                # second critic evaluation; with one critic
+                # round it never runs.
+                if (_reselected and not _revert_checked
+                        and max_rounds > 1):
                     _revert_checked = True
                     try:
                         from . import video_critic as _vc
@@ -11279,8 +11710,9 @@ def analyze_music(audio_file):
                                 data.get("bpm"), 120.0)
                             data["cache_hit"] = True
                             return data
-            except Exception:
-                pass
+            except Exception as _exc:
+                _except_log("music_analysis_cache_read",
+                            _exc, once=True)
     except Exception:
         cache_file = None
     result = None
@@ -11328,8 +11760,10 @@ def analyze_music(audio_file):
                     "engine": "beat_this",
                     "cache_hit": False,
                 }
-    except Exception:
-        pass
+    except Exception as _exc:
+        # cause of the heuristic fallback below (fix222
+        # degraded note names the fallback, not the cause)
+        _except_log("beat_this_analyze_failed", _exc)
     if result is None:
         total = _audio_duration(audio_file)
         energy = _energy_curve(audio_file, total)
@@ -11369,8 +11803,9 @@ def analyze_music(audio_file):
                            ensure_ascii=False),
                 encoding="utf-8")
             os.replace(_tmp_cache, cache_file)
-        except Exception:
-            pass
+        except Exception as _exc:
+            _except_log("music_analysis_cache_write", _exc,
+                        once=True)
     return result
 
 
@@ -11382,7 +11817,8 @@ def _audio_duration(audio_file):
              str(audio_file)],
             capture_output=True, text=True, timeout=30,
             encoding="utf-8", errors="replace")
-    except Exception:
+    except Exception as _exc:
+        _except_log("audio_duration_probe", _exc, once=True)
         return 60.0
     dur = _safe_float((p.stdout or "").strip())
     if dur is None or dur < 0:
@@ -11403,7 +11839,13 @@ def _energy_curve(audio_file, total):
             capture_output=True, text=True, timeout=600,
             encoding="utf-8", errors="replace")
         stderr_text = p.stderr or ""
-    except Exception:
+        if p.returncode:
+            _except_log(
+                "energy_curve_decode_rc",
+                RuntimeError(f"ffmpeg rc={p.returncode}"),
+                once=True)
+    except Exception as _exc:
+        _except_log("energy_curve_decode", _exc, once=True)
         stderr_text = ""
     vals = []
     for line in stderr_text.splitlines():
@@ -11504,7 +11946,13 @@ def _onset_bpm(audio_file, total):
             capture_output=True, text=True, timeout=600,
             encoding="utf-8", errors="replace")
         text = p.stderr or ""
-    except Exception:
+        if p.returncode:
+            _except_log(
+                "onset_bpm_decode",
+                RuntimeError(f"ffmpeg rc={p.returncode}"),
+                once=True)
+    except Exception as _exc:
+        _except_log("onset_bpm_failed", _exc, once=True)
         return None, 0.0
     levels = []
     for line in text.splitlines():
@@ -11731,8 +12179,9 @@ def _film_checkpoint_write(clip_path, key):
                         "inputs": inputs},
                        ensure_ascii=False, indent=2),
             encoding="utf-8")
-    except Exception:
-        pass
+    except Exception as _exc:
+        _except_log("film_checkpoint_write", _exc,
+                    once=True)
 def _capture_pass_patterns(shot):
     """fix125: AI capture_passes patterns, deduped.
 
@@ -11885,7 +12334,9 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
     try:
         from .stabilize209 import GenerationFence as _GF210
         _fence210 = _GF210()
-    except Exception:
+    except Exception as _exc:
+        _except_log("generation_fence_import", _exc,
+                    progress, once=True)
         _fence210 = None
     vplan["_generation_fence"] = _fence210
     if version_name == "replayonly" and \
@@ -11946,15 +12397,22 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                             _pipe_futures.values()):
                         try:
                             _fut.result(timeout=600)
-                        except Exception:
-                            pass
+                        except Exception as _drain_exc:
+                            # prerender failure/timeout must
+                            # not vanish: retry may film
+                            # against live prerender work
+                            _except_log(
+                                "film_retry_prerender_drain",
+                                _drain_exc, progress)
                 # fresh wav next attempt: delete failed take
                 try:
                     Path(str(_out).replace(
                         ".webm", "_game.wav")).unlink(
                         missing_ok=True)
-                except Exception:
-                    pass
+                except Exception as _wav_exc:
+                    _except_log(
+                        "film_retry_stale_wav_unlink",
+                        _wav_exc, progress)
                 from .replay_film import is_api_alive as _alive
                 progress(
                     f"  [FILM-RETRY] api_alive={_alive()} "
@@ -11968,8 +12426,10 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                     try:
                         _rf_http("POST", _path, _payload,
                                  timeout=2.0)
-                    except Exception:
-                        pass
+                    except Exception as _reset_exc:
+                        _except_log(
+                            "film_retry_replay_reset"
+                            f"{_path}", _reset_exc, progress)
                 time.sleep(2.0)
         raise _last_exc
     for _i, shot in enumerate(shots):
@@ -12166,7 +12626,8 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
                         _safe_float(_pinfo.get("duration"),
                                     60.0),
                         bool(_pinfo.get("audio"))),
-                    _shot_render_hash(shot, _pcfg), str(clip))
+                        _shot_render_fingerprint(shot, _pcfg),
+                        str(clip))
                 progress(
                     f"  [PIPELINE] {shot.get('shot_id')} "
                     "render開始（撮影と並行）")
@@ -12820,7 +13281,9 @@ def _one_click_pipeline_impl(replay_path=None, recording_path=None,
         try:
             from . import ai_director as _ad
             _ai_reason = _ad.LAST_AI_MASTER_ERROR
-        except Exception:
+        except Exception as _exc:
+            _except_log("ai_master_error_read", _exc,
+                        progress, once=True)
             _ai_reason = ""
         raise RuntimeError(
             "AI演出 (AI-MASTER) を取得できなかったため、"
@@ -13085,8 +13548,9 @@ def _one_click_pipeline_impl(replay_path=None, recording_path=None,
             if on_plan is not None:
                 try:
                     on_plan(vplan)
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _except_log("on_plan_callback", _exc,
+                                progress)
             _prog219.done("source_assign"); _prog219.start("render")
             t1 = time.monotonic()
             progress(f"  {tag}Rendering final MP4 -> {target_path}")
@@ -13320,7 +13784,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     kf_b = kill_rel + 0.04
     shake_scale = shot.get("ai_shake", 1.0)
     shake_amp = min(14.0, cfg.get("shake_amplitude", 10.0)
-                    * _clamp(shake_scale, 0.0, 1.5, 1.0))
+                    * _clamp(shake_scale, 0.0, SHAKE_CAP, 1.0))
     shake_freq = _shake_freq_rad(cfg)
     if shake_amp > 0.5:
         shake_x = (
@@ -13342,8 +13806,10 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     # Was: between() brightness/saturation steps (on/off =
     # flicker shape), uncapped flash (default 0.45), and
     # ai_skillshot_emphasis/timing/color ignored entirely.
-    kfb = _clamp(shot.get("ai_flash_brightness"), 0.0, 0.20,
-                 cfg.get("kill_flash_brightness", 0.18))
+    kfb = _clamp(shot.get("ai_flash_brightness"), 0.0,
+                 FLASH_RENDER_CAP,
+                 cfg.get("kill_flash_brightness",
+                         KILL_FLASH_DEFAULT))
     _ss_fx = _skillshot_fx(shot, kill_rel, cfg=cfg)
     _ss_pulse = _skillshot_pulse(shot, kill_rel, cfg=cfg)
     bright = (f"{kfb:.3f}*exp(-pow((t-{kill_rel:.3f})"
@@ -13353,7 +13819,9 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     if _sat is None and is_skill:
         _sat = cfg.get("skillshot_saturation", 1.35)
     if _sat is not None:
-        _sat_expr = f"{_clamp(_sat, 0.80, 1.35, 1.0):.3f}"
+        _sat_v = _clamp(_sat, SATURATION_BASE_RANGE[0],
+                        SATURATION_BASE_RANGE[1], 1.0)
+        _sat_expr = f"{_sat_v:.3f}"
         if _ss_pulse and _ss_pulse[1] > 0:
             _sat_expr += (
                 f"+{_ss_pulse[1]:.3f}*exp(-pow("
@@ -13363,8 +13831,9 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     if _con is None and is_skill:
         _con = cfg.get("skillshot_contrast", 1.08)
     if _con is not None:
-        eq_parts.append(
-            f"contrast={_clamp(_con, 0.90, 1.30, 1.0):.3f}")
+        _con_v = _clamp(_con, CONTRAST_RANGE[0],
+                        CONTRAST_RANGE[1], 1.0)
+        eq_parts.append(f"contrast={_con_v:.3f}")
     filters.append(f"eq={':'.join(eq_parts)}:eval=frame")
     # fix119 kill effects beyond the bright family; fix120
     # defined _ke here (NameError on the render_3d path).
