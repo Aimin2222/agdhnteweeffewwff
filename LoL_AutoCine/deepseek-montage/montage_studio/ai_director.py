@@ -10931,7 +10931,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     _t0 = time.monotonic()
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,
-                        AI_TIMEOUT, num_predict=600,
+                        AI_TIMEOUT, num_predict=1000,
                         keep_alive="5m",
                         temperature=0.85 if attempt else None)
                     progress(
