@@ -3,10 +3,17 @@ from __future__ import annotations
 
 import math
 
-_YAW_RATE_MAX = 2.5
-_PITCH_RATE_MAX = 2.5
-_ANGULAR_MAX = 2.5
-_DIST_LOG_RATE_MAX = 0.10
+# fix222: janetto median ~2.1deg/s is material, not a cap.
+# AI-declared orbit/whip must reach execution (360deg rule);
+# flicker guard is accel smoothing in replay_film.
+YAW_RATE_MAX = 12.0
+PITCH_RATE_MAX = 8.0
+ANGULAR_MAX = 14.0
+DIST_LOG_RATE_MAX = 0.30
+_YAW_RATE_MAX = YAW_RATE_MAX
+_PITCH_RATE_MAX = PITCH_RATE_MAX
+_ANGULAR_MAX = ANGULAR_MAX
+_DIST_LOG_RATE_MAX = DIST_LOG_RATE_MAX
 DIST_FLOOR = 950.0
 
 CAMERA_PRESETS = {

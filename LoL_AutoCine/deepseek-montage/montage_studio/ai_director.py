@@ -195,37 +195,29 @@ FIX218_NUM_RANGES = {
     "merihari_strength": (0.0, 1.0),
 }
 FIX218_GUIDANCE = (
-    "- fix218遷移/ズーム/メリハリ（全て場面ごとにあなたが判断。"
-    "毎回同じにしない）: transition_maskはこのショットへの"
-    "境界で場面転換の止まり感を隠す効果"
+    "- fix218遷移/ズーム/メリハリ（場面ごとに判断、毎回同じに"
+    "しない）: transition_mask=境界の止まり感を隠す効果"
     "（none/flash_mask/dark_mask/blur_mask/zoom_mask/"
-    "whip_mask/glitch_mask/motion_blur_mask、"
-    "transition_mask_seconds 0-0.60、strength 0-1。"
-    "none以外はseconds>=0.05・strength>=0.05）。"
-    "zoom_typeはapproach_push（接近に同期した速い寄り）/"
-    "snap_cut（瞬間カットズーム）/slow_push（緩い寄り）/"
-    "pull_back_reveal（引いて全体を見せる）/orbit_zoom"
-    "（回り込みながら寄り引き）/dolly_zoom/static_hold"
-    "（静止保持）/pull_then_pushから場面で選ぶ"
-    "（techniquesにzoom_* idを入れるならzoom_typeと一致）。"
-    "zoom_endpoint_timingはズーム到達点"
-    "（approach_end=接近終了、例リー・シンQの突進が終わる"
-    "瞬間に寄り切る/kill/post_kill/beat）で、"
-    "zoom_endpoint_offset_sはキル基準の到達時刻"
-    "（approach_endは-1.5〜0、killは±0.15、post_killは"
-    "0〜1.5、beatは±1.5）。キル瞬間固定にせず接近速度に"
-    "合わせること。zoom_peak_pct 0-30。"
-    "merihari_profileはstatic_push_hold/static_push_pull/"
-    "push_hold_pull/continuous_push/hold_only、"
-    "merihari_hold_before_s 0-2（寄る前の静止）、"
-    "merihari_push_seconds 0.10-2.5（寄りの速さ。snap_cutは"
-    "0.40以下、slow_pushは0.80以上）、"
-    "merihari_hold_after_s 0-2（到達後の保持）、"
-    "merihari_pull_seconds 0-2.5（引き。pull系profileは"
-    "0より大きく）、merihari_strength 0-1（静と動の落差）。"
-    "静→速い寄り→保持/引きのメリハリを場面ごとに変え、"
-    "全ショット同じmask/zoom_type/profile/到達タイミングに"
-    "しない。push_in_rateと重ねるか0にするかもあなたが判断")
+    "whip_mask/glitch_mask/motion_blur_mask、seconds0-0.60・"
+    "strength0-1、none以外は両方>=0.05）。zoom_type="
+    "approach_push（接近同期の速い寄り）/snap_cut（瞬間カット）"
+    "/slow_push/pull_back_reveal（引いて全体）/orbit_zoom/"
+    "dolly_zoom/static_hold/pull_then_push（zoom_* idは"
+    "zoom_typeと一致）。zoom_endpoint_timing=到達点"
+    "（approach_end=接近終了、例リー・シンQ突進終了の瞬間に"
+    "寄り切る/kill/post_kill/beat）、offset_sはキル基準"
+    "（approach_end-1.5〜0、kill±0.15、post_kill0〜1.5、"
+    "beat±1.5）、zoom_peak_pct0-30。merihari_profile="
+    "static_push_hold/static_push_pull/push_hold_pull/"
+    "continuous_push/hold_only、hold_before0-2、"
+    "push_seconds0.10-2.5（snap_cut<=0.40、slow_push>=0.80）、"
+    "hold_after0-2、pull_seconds0-2.5（pull系は>0）、"
+    "strength0-1。static系はhold_before>=0.15、"
+    "continuous_pushはhold_before<=0.20。none時は"
+    "seconds/strength=0。出力例の数値は条件付きで、選んだ"
+    "type/profileに合わせて変えること（offset例0.0は全"
+    "timingで有効範囲内）。静→速い寄り→保持/引きを場面で"
+    "変える")
 def _fix218_schema(indent):
     i = indent
     return "\n".join([
@@ -239,11 +231,11 @@ def _fix218_schema(indent):
         'pull_then_push",',
         f'{i}"zoom_endpoint_timing": '
         '"approach_end|kill|post_kill|beat", '
-        '"zoom_endpoint_offset_s": -0.4, "zoom_peak_pct": 14,',
+        '"zoom_endpoint_offset_s": 0.0, "zoom_peak_pct": 14,',
         f'{i}"merihari_profile": "static_push_hold|'
         'static_push_pull|push_hold_pull|continuous_push|'
         'hold_only",',
-        f'{i}"merihari_hold_before_s": 0.5, '
+        f'{i}"merihari_hold_before_s": 0.2, '
         '"merihari_push_seconds": 0.5, '
         '"merihari_hold_after_s": 0.4,',
         f'{i}"merihari_pull_seconds": 0.8, '
@@ -637,9 +629,13 @@ NEG_SHOT_MAX = 4
 _NEG_BLOCKED_TECHNIQUES = {
     "neg_no_shake": frozenset(SHAKE_TECHNIQUES) | {
         "shake", "shake_fx", "fx_directional_shake"},
+    # fix221: fx_glow_soft converts to kill_effect
+    # bloom_burst, so offering it under neg_no_flash made
+    # the AI pick a guaranteed neg_conflict (review A-2).
     "neg_no_flash": frozenset({
         "flash", "flash_white", "bloom", "bloom_glow",
-        "fx_impact_frame", "fx_monochrome_flash"}),
+        "fx_impact_frame", "fx_monochrome_flash",
+        "fx_glow_soft"}),
     # fx_radial_blur (centre-protected, periphery only) and
     # fx_depth_blur (background ROI) stay allowed.
     "neg_no_fullscreen_blur": frozenset({
@@ -782,6 +778,48 @@ def neg_banned_techniques(neg_ids):
         if n == "neg_no_shake":
             banned |= set(SHAKE_TECHNIQUES)
     return banned
+
+
+def neg_exclusion_text(neg_profile=None, problems=None):
+    """fix220: explicit neg exclusions for prompt/correction.
+
+    montage_56: the AI kept declaring neg_no_flash /
+    neg_no_extra_fx while also picking bloom/fx ids, burning
+    35-58s per re-question.  Name each declared neg with the
+    exact ids/fields it excludes and, on correction, the
+    concrete conflict pairs: drop ONE side (the neg or the
+    offender) -- the AI chooses which; the program never
+    rewrites either side into a finished plan."""
+    neg = [n for n in (neg_profile or [])
+           if n in NEG_TECHNIQUES]
+    pairs = []
+    for prob in problems or []:
+        m = re.search(r"neg_conflict:([^\s,\]]+)", str(prob))
+        if m and m.group(1) not in pairs:
+            pairs.append(m.group(1))
+    if not neg and not pairs:
+        return ""
+    parts = []
+    if pairs:
+        parts.append(
+            "neg矛盾の訂正必須: " + ", ".join(pairs)
+            + " は同時選択禁止。どちらか一方を外すこと"
+            "（neg宣言を外すか、矛盾するtechnique/数値を"
+            "外すかはあなたの判断。両方残す回答は無効）")
+    for n in neg:
+        banned = sorted(neg_banned_techniques([n]))
+        extra = ""
+        if n == "neg_no_shake":
+            extra = "、shake=0"
+        elif n == "neg_no_flash":
+            extra = ("、flash/bloom数値=0・kill_effect="
+                     "flash/bloom_burst/monochrome_flash禁止")
+        elif n == "neg_no_extra_fx":
+            extra = "、fx_*最大1個"
+        elif n == "neg_no_kill_text":
+            extra = "、ai_textは空"
+        parts.append(f"{n}宣言中{extra}")
+    return "。".join(parts) + "。"
 
 
 def reconcile_neg_conflicts(row, neg_profile=None):
@@ -1197,14 +1235,49 @@ def neg_usage_text(prev_choices, neg_profile=None):
     """fix139: show how often each neg was already used so
     the AI sees restraint stacking (montage_28: all 8)."""
     counts = {t: 0 for t in NEG_TECHNIQUES}
+    # fix221: count each shot's OWN neg only.  Counting the
+    # global profile once per prev shot inflated every
+    # profile neg by len(prev) (review S-3).
     for c in prev_choices or []:
-        for t in effective_neg(c, neg_profile):
+        own, _p = normalize_neg_list(
+            (c or {}).get("neg") if isinstance(c, dict)
+            else None, 99, "neg")
+        for t in own:
             if t in counts:
                 counts[t] += 1
     return ("- neg使用: "
             + " ".join(f"{t[7:]}={counts[t]}"
                        for t in NEG_TECHNIQUES)
             + "（neg_profile最大4個）")
+
+
+def _prev_choice_row(row):
+    """fix221: the ONE prev_choices row shape.
+
+    Review S-3: the two hand-built copies omitted the
+    fix218 fields and per-shot neg, so diversity_deadline
+    saw unique=1 forever and fired on every late shot
+    (montage_56 root cause), and neg_usage counted only
+    the global profile.  Both call sites use this builder.
+    """
+    row = row if isinstance(row, dict) else {}
+    keys = (
+        "camera_preset", "viewpoint_sequence", "kill_effect",
+        "skillshot_color", "skillshot_emphasis", "tier",
+        "beat_effect", "camera_distance_mult",
+        "speed_ramp_fast", "speed_ramp_slow",
+        "distance_band", "pitch_band", "height_transition",
+        "techniques", "camera_kill_moment",
+        "shake_intensity", "dominant_color",
+        "emphasis_primary", "subject_occupancy_target_pct",
+        # fix221: fix218 diversity dimensions + own neg
+        "transition_mask", "zoom_type",
+        "zoom_endpoint_timing", "merihari_profile", "neg",
+        "shake", "bloom_opacity", "flash_brightness")
+    out = {k: copy.deepcopy(row.get(k)) for k in keys}
+    out["viewpoint_sequence_full"] = copy.deepcopy(
+        row.get("viewpoint_sequence"))
+    return out
 
 
 def fx_min_problem(row, role=None, is_finale=False):
@@ -1452,29 +1525,22 @@ JANETTO_SPEC_V31_TEXT = (
 # montage_42 shot prompts were 14.7-15.5k chars (ai ~80-100s
 # per shot).  Same measured numbers, shorter framing.
 JANETTO_TIER1_COMPACT = (
-    "# janetto原則(要約、全文は全体計画で提示済み): "
-    "1戦闘ワンカット/ワイド追走が基本・寄りは山場だけ"
-    "(+20-35%/s・1-2.5s・俯角56→20°)。"
+    "# janetto原則(要約): 1戦闘ワンカット/ワイド追走が基本・"
+    "寄りは山場だけ(+20-35%/s・1-2.5s・俯角56→20°)。"
     "シェイク/文字/全面ブラー/白フラッシュ無し(neg_*明示)、"
-    "山場はfx_*最低1個。色は1ベース維持・差し色は山場だけ。"
-    "フィナーレ余韻型。何もしないも正当。"
-    "キルはショット約75%位置。")
+    "山場はfx_*最低1個。色1ベース・差し色は山場だけ。"
+    "何もしないも正当。キルはショット約75%位置。")
 MOTION_TARGET_COMPACT = (
     "- 動き量材料(判断はAI): janetto中央値0.118、"
     "montage_42実測0.050で緩い。寄り/引き振幅・orbit sweep・"
     "高さ変化・kill前後speed差・climaxでpush/pull切替が候補。"
-    "静かな場面は静かでよい。山場だけ低角度push/orbit、"
-    "slow0.4-0.7→fast1.3-2.0、支配色相1shot跳ね、"
-    "未使用fx/cam/spd集中で対比。合わなければ無視可。")
+    "静かな場面は静かでよい。")
 JANETTO_SPEC_COMPACT = (
-    "- janetto spec要約(判断はAI、全文は全体計画で提示済み): "
-    "普段ワイド占有4-8%・俯角50-65°、山場だけ占有15-25%・"
-    "俯角25-40°へ寄るか色相転ばせ、終わったら引く。"
-    "hero級25-50%は1動画1回。回り込み中央値2.1°/s・上限目安"
-    "2.5°/s、寄り+20-35%/s・1-2.5s、引き-20〜-47%/s。"
-    "強調優先: 寄り>VFX発光>ブラー/DoF>白フラッシュ。"
-    "淡い一貫土台+山場だけ色相跳ね、1shot支配色相1つ。"
-    "プリセット候補16名は全体計画の材料参照。")
+    "- janetto spec要約(判断はAI): 普段ワイド占有4-8%・"
+    "俯角50-65°、山場だけ占有15-25%・俯角25-40°へ寄るか"
+    "色相転ばせ、終わったら引く。hero級25-50%は1動画1回。"
+    "回り込み中央値2.1°/s、寄り+20-35%/s、引き-20〜-47%/s。"
+    "強調優先: 寄り>VFX発光>ブラー/DoF>白フラッシュ。")
 
 def camera_allocation_material(prev_choices, index, n):
     """fix167: dynamic camera usage history as AI material.
@@ -1544,19 +1610,14 @@ def camera_allocation_material(prev_choices, index, n):
             f"意図があるなら続けてよいが、未使用preset "
             f"{unused} や役割候補から替える判断も材料として置く。")
     return (
-        f"- カメラ配分履歴（材料。判断はAI、強制なし）: "
-        f"位置={index + 1}/{n} {role_candidates}。"
-        f"preset使用回数と占有率: {share_text}。"
+        f"- カメラ配分（材料、判断はAI）: 位置={index + 1}/{n} "
+        f"{role_candidates}。preset使用: {share_text}。"
         f"未使用preset: {unused or 'なし'}。"
         f"viewpoint組み合わせ: {combo_text}。"
-        f"撮影方向(camera_base_yaw_deg)履歴: {dir_text}。"
-        f"未使用方向: {unused_dirs or 'なし'}"
-        f"（0=青側、±90=真横、180=赤側/背面。全方向から"
-        f"撮れる。同じ方向ばかりは単調だが、意図があれば"
-        f"同じでもよい。判断はAI）。"
-        f"{dom_note}"
-        f"同じpreset/viewpointの連続は単調に見えやすいが、"
-        f"意図があるなら同じでもよい。配分判断はあなたがする。")
+        f"撮影方向履歴: {dir_text}。未使用方向: "
+        f"{unused_dirs or 'なし'}（0=青側、±90=真横、"
+        f"180=赤側。全方向可、同じ方向ばかりは単調）"
+        f"{dom_note}")
 
 
 def _kill_xy(kill):
@@ -1655,17 +1716,12 @@ def camera_direction_material(kill, index, n, erow=None, ctx=None,
             "山場寄り" if importance >= 0.65 else
             "導入" if index == 0 else "つなぎ/中盤")
     return (
-        f"- カメラ方向材料（fix201、材料のみ・強制なし）: {pos_text}、"
-        f"{move_text}、skillshot={bool(kill.get('skillshot'))}、"
+        f"- カメラ方向材料（材料のみ）: {pos_text}、{move_text}、"
+        f"skillshot={bool(kill.get('skillshot'))}、"
         f"multi_kill={multi}、グループ{group_n}キル。"
-        f"{occ_text}。"
-        f"フィナーレ重要度={importance:.2f}（{role}）。"
-        "方向の選び方材料: スキルショット軌道は真横±90で画面に"
-        "沿って長く見え、軌道方向と視線が重なる方向では潰れる。"
-        "フィナーレ/山場は被害者が画面内に残る方向を優先、"
-        "つなぎは方向の多様性を優先してよい。"
-        "端リスク高の方向は地形/背景が寂しくなる可能性。"
-        "どの方向にするかは場面であなたが決める。")
+        f"{occ_text}。フィナーレ重要度={importance:.2f}。"
+        "軌道は真横±90で長く見え、視線と重なると短く見える。"
+        "方向はあなたが決める")
 
 
 NEG_CATALOG_TEXT = (
@@ -1713,8 +1769,7 @@ NEG_FEW_SHOT = ("# 選択例（janetto型。techniquesとnegは"
 def neg_few_shot(index=0):
     ex = NEG_FEW_SHOT_EXAMPLES[
         int(index) % len(NEG_FEW_SHOT_EXAMPLES)]
-    return ("# 選択例（janetto型。techniquesとnegは"
-            "別フィールド、例は写さず場面で選ぶ）\n" + ex)
+    return "# 選択例（写さず場面で選ぶ）\n" + ex
 
 
 _TIER2_BY_SECTION = {
@@ -1739,9 +1794,8 @@ def tier2_candidates(section_key):
     """fix131 Tier2: section-filtered candidate line."""
     cands = _TIER2_BY_SECTION.get(
         section_key, _TIER2_BY_SECTION["mid"])
-    return (f"# Tier2 場面別候補（section={section_key}）: "
-            f"{cands}。全カタログから選んでもよいが、"
-            "まずこの候補とneg_*を検討すること")
+    return (f"# Tier2候補（{section_key}）: {cands}。"
+            "全カタログ可、まず候補とneg_*を検討")
 
 
 KILL_EFFECT_SYSTEMS = {
@@ -2321,20 +2375,19 @@ def technique_usage_table(prev_choices, banned=None):
     fmt = lambda items: (", ".join(
         f"{k}x{v}" for k, v in items) or "なし")
     lines = [
-        "# 使用回数表（確定済みショットの実測。attempt0から"
-        "必ず見て選ぶこと）",
+        "# 使用回数表（実測、必ず見て選ぶ）",
         # fix146 budget: full count table crowded the prompt;
         # featured lines carry per-id counts, here only >=2.
         f"- technique使用回数(2回以上): "
         f"{fmt([(k, v) for k, v in used if v >= 2])}",
         "- 3回以上で使用禁止: "
         + (", ".join(banned) if banned else "なし"),
-        "- 未使用優先id（この中から場面に合うものを優先検討）: "
+        "- 未使用優先id: "
         + ", ".join(unused[:8])
         + (f"（他未使用{len(unused) - 8}件はカタログ先頭）"
            if len(unused) > 8 else ""),
-        "- 有効kill_effect使用回数（techniquesから実際に"
-        f"描画される分）: {fmt(sorted(eff_counts.items()))}"
+        "- 有効kill_effect使用回数: "
+        f"{fmt(sorted(eff_counts.items()))}"
         f" / 宣言kill_effect: {fmt(sorted(dec_counts.items()))}",
     ]
     return "\n".join(lines)
@@ -2542,14 +2595,11 @@ def featured_catalog_text(prev_choices=None, banned=None,
     # usage ascending so unused ids are read first.
     featured = sorted(featured, key=lambda t: counts.get(t, 0))
     lines = [
-        "# 技術カタログ（全165件選択可。説明付きfeatured"
-        "35件を優先検討、残りはIDのみだが選んでよい。"
-        "2-6個、kill_effect変換id最大2、衝突ペア禁止、"
-        "cam_hold_still=何もしないも正当）",
+        "# 技術カタログ（全165件可。featured35優先、残りIDのみ。"
+        "2-6個、kill_effect変換id最大2、衝突ペア禁止）",
         "[featured] " + "; ".join(
-            f"{t}({TECHNIQUE_DESCRIPTIONS[t][:4]}"
-            + (f"|使用x{counts[t]}" if counts.get(t) else "")
-            + ")" for t in featured),
+            t + (f"(使用x{counts[t]})" if counts.get(t)
+                 else "") for t in featured),
     ]
     rest = [t for t in VALID_TECHNIQUES
             if t not in featured and t not in banned]
@@ -4965,6 +5015,18 @@ def _technique_systems_of(row):
     return {TECHNIQUE_SYSTEMS[t] for t in _technique_ids(row)}
 
 
+# fix222 unified caps (were duplicated literals).
+BLOOM_CAP = 0.25
+FLASH_CAP = 0.25
+CINEMA_BAR_DEFAULT = round(65.0 / 1080.0, 6)
+SEVERE_VIOLATION_KINDS = frozenset(
+    k for k, w in VIOLATION_WEIGHTS.items() if w >= 8)
+
+def severe_diversity_violations(names):
+    return [n for n in (names or [])
+            if str(n).split(":", 1)[0]
+            in SEVERE_VIOLATION_KINDS]
+
 def candidate_violation_score(prev_choices, cand,
                               total_shots=None, shot_index=None,
                               energy_context=None):
@@ -6414,42 +6476,28 @@ def diversity_allocation_note(prev_choices, index, total):
               else "urgent（このショットで不足を減らす）"
               if _pressure >= 0.5
               else "warn（残りで分散して解消する）")
-    return ("- 締切配分（不足を残りショットへ分散すること。"
-            "最終ショットに全部残さない）: "
+    return ("- 締切配分（不足を残りへ分散、最終に残さない）: "
             f"pressure={_pressure:.2f} "
             f"(不足{_deficit}/残り{opportunities}) {_level}: "
             + "、".join(needs))
 
 
 def catalog_use_note(prev_choices, neg_profile=None):
-    """fix151 (Aimin): AI may judge everything in this area;
-    he wants the existing technique catalog used a lot,
-    including acceleration.  Encourage wide catalog use by
-    presentation (unused dictionary + speed accel/slow),
-    never by a hard stop for monotony alone."""
+    """fix151/220: encourage wide catalog use by presentation
+    (unused count + accel/slow dictionary), never a hard stop
+    for monotony.  fix220 trim: unused ids themselves are in
+    the usage table + featured/rest catalog above."""
     counts = technique_usage_counts(prev_choices)
     banned = neg_banned_techniques(neg_profile or []) \
         | PRESENTATION_EXCLUDED_TECHNIQUES
     unused = [t for t in VALID_TECHNIQUES
               if t not in banned and not counts.get(t)]
-    speed = [t for t in ("spd_ramp_up", "spd_ramp_down",
-                         "spd_slow_kill", "spd_hit_stop",
-                         "speed_ramp_fast", "speed_ramp_slow",
-                         "fx_skill_slow", "fx_time_dilation")
-             if t not in banned]
-    # fix153 prompt trim: the unused-id list duplicated
-    # the usage table (未使用優先id) + featured/rest
-    # catalog; keep the count + accel/slow dictionary.
-    return ("- 技術カタログ活用: 全演出はあなたの判断でよい。"
-            "既存の技術書（カタログ）をたくさん使うこと。"
-            f"未使用id {len(unused)}件（使用回数表の未使用優先id"
-            "とカタログ参照）。"
-            "同じidの繰り返しより未使用idを優先検討し、"
-            "系統を散らすこと。加速も含め緩急を付けること: "
-            f"速度系候補={speed}（加速spd_ramp_up/"
-            "speed_ramp_fast、スローspd_slow_kill/"
-            "speed_ramp_slow、キル前加速→キル瞬間スロー等、"
-            "場面であなたが選ぶ）")
+    return ("- 技術カタログ活用: 全演出はあなたの判断。"
+            f"未使用id{len(unused)}件（使用回数表・カタログ参照）"
+            "を優先検討し系統を散らすこと。加速も含め緩急を"
+            "付ける: spd_ramp_up/speed_ramp_fast（加速）、"
+            "spd_slow_kill/speed_ramp_slow（スロー）、"
+            "キル前加速→キル瞬間スロー等、場面で選ぶ")
 
 
 def _diversity_correction_text(problems, other_rows,
@@ -6772,6 +6820,65 @@ def _cache_set(key, data):
             encoding="utf-8")
     except Exception:
         pass
+
+
+def _checkpoint_path(key):
+    return _cache_dir() / f"{key}.checkpoint.json"
+
+
+def _checkpoint_get(key):
+    """fix221 per-shot AI checkpoint (review W-01).
+
+    montage_56 aborted twice and discarded ~31min of AI
+    direction because only the finished plan was cached.
+    The checkpoint is keyed by the same determining-input
+    key as the plan cache (music identity summary, kills
+    incl. killer/victim, preselect indices, model, catalog
+    and prompt fingerprints via _cache_key/_cache_inputs),
+    so any input change misses and the AI re-asks.  Reuse
+    is of the AI's own earlier answers, never program
+    completion.  MONTAGE_AI_CHECKPOINT=0 disables.
+    """
+    if os.environ.get("MONTAGE_AI_CHECKPOINT") == "0":
+        return None
+    try:
+        p = _checkpoint_path(key)
+        if not p.is_file():
+            return None
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        from .stabilize209 import cache_header_ok
+        if not cache_header_ok(
+                data.get("_checkpoint_header"),
+                _cache_inputs(key)):
+            return None
+        ck = data.get("checkpoint")
+        return ck if isinstance(ck, dict) else None
+    except Exception:
+        return None
+
+
+def _checkpoint_set(key, payload):
+    """Atomic best-effort checkpoint write (fix221)."""
+    if os.environ.get("MONTAGE_AI_CHECKPOINT") == "0":
+        return False
+    try:
+        from .stabilize209 import cache_key as _ck221
+        inputs = _cache_inputs(key)
+        p = _checkpoint_path(key)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {"_checkpoint_header": {
+                    "key": _ck221(inputs), "inputs": inputs},
+                 "checkpoint": payload},
+                ensure_ascii=False),
+            encoding="utf-8")
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        return False
 
 
 def _summarize_energy(curve, buckets=10):
@@ -7400,6 +7507,11 @@ def _apply_technique_field_effects(shot, techniques, ai=None):
 
     def _set(field, value):
         if shot.get(field) != value:
+            # fix222: record from/to, never silent overwrite
+            shot.setdefault(
+                "ai_technique_field_changes", []).append(
+                {"field": field, "from": shot.get(field),
+                 "to": value, "by": "technique"})
             shot[field] = value
             if field not in applied:
                 applied.append(field)
@@ -7729,7 +7841,7 @@ def _validate_and_apply(shot_plan, ai_result):
         bo = ai.get("bloom_opacity")
         if _is_number(bo):
             shot["ai_bloom_opacity"] = round(
-                max(0.0, min(0.25, bo)), 3)
+                max(0.0, min(BLOOM_CAP, bo)), 3)
             applied += 1
         sh = ai.get("shake")
         if _is_number(sh):
@@ -7738,7 +7850,7 @@ def _validate_and_apply(shot_plan, ai_result):
         fb = ai.get("flash_brightness")
         if _is_number(fb):
             shot["ai_flash_brightness"] = round(
-                max(0.0, min(0.25, fb)), 3)
+                max(0.0, min(FLASH_CAP, fb)), 3)
             applied += 1
         # fix99: colour / speed / skillshot emphasis are AI calls too.
         sat = ai.get("saturation")
@@ -7890,19 +8002,23 @@ def _validate_and_apply(shot_plan, ai_result):
             if not ai.get("subject_occupancy_derived"):
                 _mult = distance_mult_from_occupancy(_occ)
                 if _mult is not None:
-                    if shot.get("ai_camera_distance_mult") \
-                            is not None and abs(
-                                shot["ai_camera_distance_mult"]
-                                - _mult) > 0.15:
-                        shot["ai_occupancy_distance_adjusted"] \
-                            = {
-                            "from_mult": shot[
-                                "ai_camera_distance_mult"],
-                            "to_mult": _mult}
+                    # fix222: always record from/to (was
+                    # only when diff>0.15); occupancy is the
+                    # AI framing intent and wins, visibly.
+                    shot["ai_occupancy_distance_adjusted"] = {
+                        "from_mult": shot.get(
+                            "ai_camera_distance_mult"),
+                        "to_mult": _mult,
+                        "by": "occupancy"}
                     shot["ai_camera_distance_mult"] = _mult
                 _coupled = pitch_from_occupancy(_occ)
                 if _coupled:
                     shot["ai_pitch_coupled"] = _coupled
+                    shot["ai_occupancy_pitch_adjusted"] = {
+                        "from_deg": shot.get(
+                            "ai_camera_pitch_deg"),
+                        "to_deg": _coupled["pitch_deg"],
+                        "by": "occupancy"}
                     shot["ai_camera_pitch_deg"] = \
                         _coupled["pitch_deg"]
                     if _coupled["clamp_applied"]:
@@ -7954,9 +8070,13 @@ def _validate_and_apply(shot_plan, ai_result):
         if _profile["_clamped_fields"]:
             shot["ai_push_profile_clamped_fields"] = \
                 _profile["_clamped_fields"]
-        # fix163: cinema bars fixed 65px@1080 (Aimin),
-        # not an AI per-shot decision anymore.
-        shot["ai_cinema_bar_fraction"] = round(65.0 / 1080.0, 6)
+        # fix222: AI cinema_bar_fraction reflected
+        # (0-0.15, smaller allowed per Aimin); absent
+        # legacy rows keep the 65px@1080 default.
+        _cbf = ai.get("cinema_bar_fraction")
+        shot["ai_cinema_bar_fraction"] = round(
+            max(0.0, min(0.15, float(_cbf))), 6) \
+            if _is_number(_cbf) else CINEMA_BAR_DEFAULT
         applied += 1
         if ai.get("reason"):
             reasons = shot.get("ai_reasons")
@@ -8010,7 +8130,7 @@ def apply_ai_director(shot_plan, cfg, progress=print):
     try:
         key = _cache_key(shot_plan)
         n_plan = len(shot_plan.get("shots") or [])
-        cached = None if _orig_indices is not None else _cache_get(key)
+        cached = _cache_get(key)  # fix222: dead undefined-name branch removed
         if cached:
             missing = missing_required_ai_fields(
                 cached, n_plan,
@@ -9524,22 +9644,18 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
     erow = edit[index] if index < len(edit) else {}
     try:
         from .camera_presets import preset_menu_text, get_preset_names
-        preset_options = preset_menu_text()
+        preset_options = "  " + "|".join(get_preset_names())  # fix220 trim
         preset_names = "|".join(get_preset_names())
     except ImportError:
         preset_options = "  - orbit_right"
         preset_names = "orbit_right"
+    # fix220 trim: prev-2 summary compact (was ~250 tokens)
     prev = "; ".join(
-        f"shot{j + 1}: preset={c.get('camera_preset')},"
-        f"view={'->'.join(c.get('viewpoint_sequence') or [])},"
-        f"effect={c.get('kill_effect')}/有効"
-        f"{_row_effective_kill_effects(c)},"
-        f"tech={c.get('techniques')},"
-        f"color={c.get('skillshot_color')},"
-        f"tier={c.get('tier')},beat={c.get('beat_effect')},"
-        f"dist={c.get('camera_distance_mult')},"
-        f"emph={c.get('skillshot_emphasis')},"
-        f"fast={c.get('speed_ramp_fast')},"
+        f"shot{j + 1}:{c.get('camera_preset')}/"
+        f"{'->'.join(c.get('viewpoint_sequence') or [])}/"
+        f"{c.get('kill_effect')}/{c.get('skillshot_color')}/"
+        f"{c.get('tier')} tech={c.get('techniques')} "
+        f"fast={c.get('speed_ramp_fast')} "
         f"slow={c.get('speed_ramp_slow')}"
         for j, c in enumerate((prev_choices or [])[-2:],
                               start=max(0, len(prev_choices or []) - 2)))
@@ -9579,6 +9695,24 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
     _alloc_colour = (_alloc_colours[index]
                      if _alloc_colours
                      and index < len(_alloc_colours) else None)
+    # fix221: template candidate lists must obey the
+    # declared neg too (review A-3): shake primaries and
+    # emphasis_primary=shake under neg_no_shake were a
+    # guaranteed neg_conflict when copied.
+    _ckm_primaries = (
+        "cam_hold_still|cam_push_in_fast|cam_push_in_slow|"
+        "cam_push_in_after_kill|cam_orbit_reverse|"
+        "cam_orbit_accel|cam_hold_angle|cam_crane_up|"
+        "cam_crane_down|cam_tilt_up|cam_tilt_down|"
+        "cam_pull_back_fast|cam_pull_back_slow|"
+        "cam_fov_narrow|cam_fov_wide|cam_follow_lead|"
+        "cam_follow_lag|cam_subject_size"
+        + ("" if _no_shake else
+           "|shake_translate_x|shake_translate_y|"
+           "shake_rotate_snap|shake_sway|shake_bass_pulse"))
+    _emphasis_options = (
+        "push_in|color|blur|glow|none" if _no_shake
+        else "push_in|color|shake|blur|glow|none")
     lines = [
         # fix131 Tier1 principles at the head, then the
         # fix130 usage-count table (attempt 0).
@@ -9605,27 +9739,19 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f"emphasis_positions={erow.get('group_emphasis_positions') if isinstance(erow, dict) else None} "
         f"dominant_color={_alloc_colour} "
         f"finale_style={global_plan.get('finale_style')}",
-        (f"- 必須: dominant_color は全体計画の配分通り "
-         f'"{_alloc_colour}" を正確にそのまま出力すること'
-         f"（skillshot_color のコピー禁止。skillshot_color は"
-         f"別フィールドで、配分が mono/teal/white の時は"
-         f"skillshot_color と違ってよい。mono の実現方法: "
-         f"techniques に col_noir / fx_background_desat / "
-         f"fx_monochrome_flash / col_bleach_bypass の"
-         f"いずれか1つ以上を含めること"
-         f"（neg_profile で禁止されたものは除く））"
+        (f"- 必須: dominant_color=\"{_alloc_colour}\" を配分通り"
+         f"そのまま出力（skillshot_colorのコピー禁止、別"
+         f"フィールド。monoならtechniquesにcol_noir/"
+         f"fx_background_desat/col_bleach_bypassの1つ以上、"
+         f"neg禁止分は除く）"
          if _alloc_colour else
          "- dominant_color は全体計画の配分に合わせること"),
         color_base_note(global_plan),
         # fix168: per-shot saturation/contrast choices get
         # the same numeric gap material (AI judgment only).
-        "- 色数値材料（判断はAI）: janetto中央値 彩度0.34/"
-        "輝度0.41、最新montage_42実測0.467/0.243（彩度+37%・"
-        "輝度-41%で濃く暗い）。候補比較: haze+white/teal"
-        " sat0.95-1.00=最も淡い / sun+white/gold sat0.98-1.03 / "
-        "greencut+teal/white sat0.95-1.02 / warm sat1.05以上=濃い側。"
-        "通常shotは土台維持、climax/finaleだけ色相/彩度を跳ねさせる。"
-        "寄せるかどうかと数値はあなたの判断で、強制ではない",
+        "- 色数値材料（判断はAI）: janetto中央値彩度0.34/輝度"
+        "0.41、montage_42実測0.467/0.243（濃く暗い）。通常は"
+        "土台維持、climax/finaleだけ色相/彩度を跳ねさせる",
         MOTION_TARGET_COMPACT,
         JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
@@ -9652,30 +9778,22 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         f"climax_distance_beats={ctx['climax_distance_beats']} "
         f"onset_overlap_s={ctx['onset_overlap_s']} "
         f"onset_dense_in_shot_s={ctx['onset_dense_in_shot_s']}]",
-        "- エネルギー整合必須: climax/dropでtier=quiet・"
-        "emphasis<0.4禁止、quiet/introでhot+emphasis>0.85禁止、"
-        "finaleはhot必須。energy_at高=寄る・強く、低=引く・控えめ",
-        "- 緩急（目安、最終判断はあなた）: 高エネルギー/山場は"
-        "寄る・回転・kill_effect強・emphasis高・beat=both、"
-        "静か/導入/余韻は引く・effect控えめ・emphasis低。"
-        "全ショット同じ強さにせず視点組み合わせも変えること",
-        "- 高さ: pitch25〜65、山場/スキルキル25-35、導入/静か/"
-        "余韻55-65、通常40-48。42前後に固めず例の数値を写さない",
+        "- エネルギー整合: climax/dropでquiet・emphasis<0.4禁止、"
+        "quiet/introでhot+emphasis>0.85禁止、finaleはhot必須。"
+        "高=寄る・強く、低=引く・控えめ。全ショット同じ強さに"
+        "しない。pitch25〜65（山場25-35、導入/余韻55-65、"
+        "通常40-48、42前後に固めない）",
         f"- 使用済みviewpoint組み合わせ: {_combo_note or 'なし'}。"
         "同じ組み合わせの連続・全体の偏りは避けること",
         f"- 前ショットまでの選択: {prev or 'なし'}",
-        f"- バンド使用状況: distance使用済み={_used_db} "
-        f"pitch使用済み={_used_pb} 前ショット="
-        f"{_prev_band.get('distance_band')}/"
-        f"{_prev_band.get('pitch_band')}。全体でdistance_band・"
-        "pitch_bandとも2種以上、3連続同じバンド禁止、"
-        "height_transitionが全ショットnoneも禁止",
-        "- capture_passes: 撮るパターン1〜3件をあなたが決める"
-        "（全体予算内）。山場/フィナーレは2件以上でうち1件は"
-        "distance_band=close。preset/bandを変えcriticが選ぶ。"
-        "bandの実行数値: distance close=0.88/mid=1.10/far=1.27、"
-        "pitch low=30度/mid=42度/high=57度（この数値で撮影"
-        "される前提で選ぶ）",
+        f"- バンド: distance使用済み={_used_db} pitch={_used_pb} "
+        f"前={_prev_band.get('distance_band')}/"
+        f"{_prev_band.get('pitch_band')}。両bandとも全体2種以上、"
+        "3連続同じ禁止、height_transition全none禁止",
+        "- capture_passes: 撮るパターン1〜3件（山場/フィナーレは"
+        "2件以上、うち1件distance_band=close）。実行数値: "
+        "distance close0.88/mid1.10/far1.27、pitch low30/mid42/"
+        "high57度",
         tier2_candidates(ctx['section_key']),
         f"- 全体neg_profile（あなたが全体計画で宣言済み）: "
         f"{global_plan.get('neg_profile')}。このショット個別の"
@@ -9684,9 +9802,19 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         # fix139 budget: compact neg line in shot prompt
         # (full catalog text stays in the global prompt).
         # fix153 trim: short gloss (full text in global).
-        "- neg_*: " + " ".join(
-            f"{t}={NEG_DESCRIPTIONS[t].split('（')[0]}"
-            for t in NEG_TECHNIQUES),
+        "- neg_*（追加宣言可、最大4個）: "
+        + "/".join(NEG_TECHNIQUES),
+        neg_exclusion_text(_neg_profile),
+        # fix221: per-shot neg is declared in the same
+        # answer as the numerics, so the template values
+        # above must be zeroed by the AI itself when it
+        # declares the matching neg (review S-1).
+        "- このショットでnegを宣言する場合は対応値を同じ"
+        "回答で合わせること: neg_no_flashなら"
+        "bloom_opacity=0・flash_brightness=0・kill_effect"
+        "flash系禁止、neg_no_shakeならshake=0・シェイク"
+        "技法禁止、neg_no_extra_fxならfx_*最大1個"
+        "（bloom/flash数値は禁止されない）",
         neg_usage_text(prev_choices, _neg_profile),
         neg_few_shot(index),
         (f"- 宣言済みneg_profileに矛盾するtechnique idは"
@@ -9723,17 +9851,15 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         # chose kill_effect=none 10/10 under the abstract
         # "3 kinds overall" line; none is not a kind.
         (lambda _kinds, _cols, _combos: (
-            "- 多様性（実測）: 有効kill_effect現在"
-            f"{len(_kinds)}種{sorted(_kinds)}（noneは種に"
-            "数えない。全noneも可だが、使うなら全体で2種"
-            "以上必須）。未使用で選べる"
-            f"kill_effect: {eligible_kill_effects(_neg_profile, _kinds)}。"
-            f"skillshot_color現在{len(_cols)}種{sorted(_cols)}、"
-            "viewpoint組み合わせ現在"
-            f"{len(_combos)}種。全体条件（色2種以上・組み合わせ"
-            "3種以上/4連続禁止・スロー3割以上・preset半分以下・"
-            "preset3連続禁止）に残りで届かなくなる場合は"
-            "このショットで未使用の値を選ぶこと"))(
+            "- 多様性（実測）: kill_effect現在"
+            f"{len(_kinds)}種{sorted(_kinds)}（noneは種外。"
+            "全none可、使うなら全体2種以上）。未使用kill_effect: "
+            f"{eligible_kill_effects(_neg_profile, _kinds)}。"
+            f"skillshot_color{len(_cols)}種{sorted(_cols)}、"
+            f"viewpoint組み合わせ{len(_combos)}種。全体条件"
+            "（色2種以上・組み合わせ3種以上/4連続禁止・スロー"
+            "3割以上・preset半分以下/3連続禁止）に残りで届か"
+            "なくなる場合はこのショットで未使用値を選ぶ"))(
             {e for c in (prev_choices or [])
              for e in _row_effect_kinds(c)},
             {c.get("skillshot_color")
@@ -9743,11 +9869,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
              if _row_combo(c)}),
         diversity_allocation_note(prev_choices, index, n),
         catalog_use_note(prev_choices, _neg_profile),
-        "- 系統多様性必須: 系統4種以上、appearance系統4種以上、"
-        "同じ系統3連続禁止、light系有効kill_effect半分以下、"
-        "cam_orbit_sweep3割以下、同じid半分超・3回以上禁止、"
-        "キル時カメラ技法unique4種以上・hold比率0.4以下・"
-        "同じprimary3連続禁止（hold自体は減点しない）",
+        "- 系統多様性: 系統4種以上、同じ系統/id3連続禁止、"
+        "light系kill_effect半分以下、cam_orbit_sweep3割以下、"
+        "キル時カメラunique4種以上・hold比率0.4以下",
         "- techniquesは2-6個。未知id・7個以上・kill_effect"
         "変換id3個以上・衝突ペアは名前付き訂正になる。"
         "skillshot=0でもスキル系techniqueは選んでよい",
@@ -9759,31 +9883,23 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
          f"{prev_choices[-1].get('viewpoint_sequence')}"
          "。これらは必ず別の値を選ぶこと"
          if prev_choices else "- 多様性を意識すること"),
-        "- 速度の緩急: speed_ramp_fastは calm=1.00〜1.02 / "
-        "drive=1.06〜1.09 / surge=1.10〜1.12 から場面で選び、"
-        "speed_ramp_slowは shallow=0.75〜0.85 / deep=0.50〜0.65 "
-        "から選ぶ。全ショット等速（fast約1.0・slow約0.85）に"
-        "しない。キル前加速→キル瞬間スローの落差を作る",
-        "- 速度例(コピー禁止): quiet=1.01/0.80+spd_ramp_down、"
-        "build=1.07/0.70+spd_ramp_up、climax=1.11/0.58+"
-        "spd_slow_kill、outro=1.03/0.62+spd_ramp_down。"
-        "fast/slow横並び禁止。neg_no_shakeでもスローは許可",
-        "- motion_blurは滑らかさ優先で通常none/low、山場だけ"
-        "medium/strong。shake0〜1.5、キル時カメラはシェイク"
-        "必須ではなくcam_hold_still等も正当",
+        "- 速度: fast calm1.00〜1.02/drive1.06〜1.09/"
+        "surge1.10〜1.12、slow shallow0.75〜0.85/deep0.50〜0.65。"
+        "slow_usage判定はspeed_ramp_slow<=0.65か"
+        "spd_slow_killのみ（shallowは数えられない）。"
+        "全ショット等速にせずキル前加速→キル瞬間スローの落差。"
+        "例(コピー禁止): quiet1.01/0.80、climax1.11/0.58+"
+        "spd_slow_kill。neg_no_shakeでもスロー可",
+        "- motion_blur通常none/low、山場だけmedium/strong。"
+        "shake0〜1.5、cam_hold_stillも正当",
         "- 構成必須: subject_occupancy_target_pct（画面高比%、"
-        "ワイド6/追走10/山場18/ヒーロー35目安、あなたが選ぶ）、"
-        "emphasis_primary（push_in|color|shake|blur|glow|none、"
-        "キル強調は原則この1系統だけ、他は弱強度のみ）、"
-        "dominant_color（全体計画の配分に合わせる）、"
-        "push_in_rate_pct_per_s（寄るなら+20〜35、寄らないなら0）、"
-        "push_in_duration_s 1〜2.5、push_in_curve "
-        "accelerate|ease_in_out|linear、pull_back_after_push"
-        "（寄ったら引くのが基本true）",
+        "ワイド6/追走10/山場18/ヒーロー35目安）、emphasis_primary"
+        "（キル強調は原則1系統だけ）、dominant_color（配分通り）、"
+        "push_in_rate_pct_per_s（寄るなら+20〜35、他は0）、"
+        "push_in_duration_s1〜2.5、pull_back_after_push（基本true）",
         FIX218_GUIDANCE,
-        "- 占有率と俯角は連動: 6%→pitch約55、18%→30、35%→20。"
-        "distance_multも占有に合わせる（6%≈1.35/18%≈0.94）。"
-        "寄りはonset集中区間に重ねること",
+        "- 占有率と俯角連動: 6%→pitch約55、18%→30、35%→20。"
+        "distance_multも合わせる（6%≈1.35/18%≈0.94）",
         "",
         "# カメラプリセット",
         preset_options,
@@ -9812,12 +9928,14 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         '  "skillshot_timing": "pre_kill|kill|post_kill",',
         '  "saturation": 1.08,',
         '  "contrast": 1.08,',
+        # fix221: neg_no_extra_fx caps fx_* at 1 only; it
+        # does not ban bloom/flash numerics (review A-1).
         f'  "bloom_opacity": '
-        f'{0 if (_no_flash or _no_fx) else 0.16},',
+        f'{0 if _no_flash else 0.16},',
         f'  "shake": {0 if _no_shake else 0.8},',
         '  "shake_intensity": "weak|medium|strong",',
         f'  "flash_brightness": '
-        f'{0 if (_no_flash or _no_fx) else 0.15},',
+        f'{0 if _no_flash else 0.15},',
         '  "cinema_bar_fraction": 0.06,',
         '  "viewpoint_sequence": ["wide_establish", "push_in"],',
         ('  "kill_effect": "zoom_punch|ca_pulse|edge_pop|'
@@ -9838,22 +9956,13 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         '  "techniques": ["<camera系id>", "<appearance系id>",'
         ' "<color/audio系id>"],',
         '  "neg": ["<neg_* id、最大4個。無ければ空リスト>"],',
-        '  "camera_kill_moment": {"primary_technique":'
-        ' "cam_hold_still|cam_push_in_fast|cam_push_in_slow|'
-        'cam_push_in_after_kill|cam_orbit_reverse|'
-        'cam_orbit_accel|cam_hold_angle|cam_crane_up|'
-        'cam_crane_down|cam_tilt_up|cam_tilt_down|'
-        'cam_pull_back_fast|cam_pull_back_slow|'
-        'cam_fov_narrow|cam_fov_wide|cam_follow_lead|'
-        'cam_follow_lag|cam_subject_size|shake_translate_x|'
-        'shake_translate_y|shake_rotate_snap|shake_sway|'
-        'shake_bass_pulse",'
+        '  "camera_kill_moment": {"primary_technique": "'
+        + _ckm_primaries + '",',
         ' "secondary_technique": null,'
         ' "intensity": "weak|medium|strong",'
         ' "timing": "before|at|after"},',
         '  "subject_occupancy_target_pct": 10,',
-        '  "emphasis_primary": '
-        '"push_in|color|shake|blur|glow|none",',
+        '  "emphasis_primary": "' + _emphasis_options + '",',
         '  "dominant_color": '
         '"gold|violet|cyan|orange|red|teal|white|mono",',
         _fix218_schema('  '),
@@ -9861,7 +9970,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         '  "push_in_duration_s": 1.8,',
         '  "push_in_curve": "accelerate|ease_in_out|linear",',
         '  "pull_back_after_push": true,',
-        '  "reason": "このショットの演出理由を日本語で"',
+        '  "reason": "演出理由を日本語1文40字以内"',
         "}]}",
         "- 全フィールド必須。範囲: distance_mult0.75-1.35 "
         "pitch25-65 yaw-30-30 saturation0.95-1.15 "
@@ -10173,14 +10282,27 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
     _skillshot_count = sum(
         1 for k in kills if k.get("skillshot"))
     try:
+        # fix221: key carries every input that can change
+        # the direction (review W-18): music energy/beats
+        # summary, killer/victim identity, preselect
+        # indices.  Same key drives plan cache + per-shot
+        # checkpoint, so an input change invalidates both.
+        _an221 = analysis if isinstance(analysis, dict) else {}
         key = _cache_key({"master": {
-            "duration": _finite(
-                (analysis or {}).get("duration"), 0.0),
-            "bpm": _finite((analysis or {}).get("bpm"), 0.0),
+            "duration": _finite(_an221.get("duration"), 0.0),
+            "bpm": _finite(_an221.get("bpm"), 0.0),
+            "energy": _summarize_energy(
+                _an221.get("energy_curve") or [], 24),
+            "downbeats": [round(_finite(d, 0.0), 2)
+                          for d in (_an221.get("downbeats")
+                                    or [])[:80]],
             "kills": [[_finite(k.get("time"), 0.0),
                        bool(k.get("skillshot")),
-                       int(_finite(k.get("multi_kill_count"), 1))]
+                       int(_finite(k.get("multi_kill_count"), 1)),
+                       str(k.get("killer") or "")[:48],
+                       str(k.get("victim") or "")[:48]]
                       for k in kills],
+            "preselected": _orig_indices,
             "target": str(cfg.get("target_duration_seconds")),
         }})
         cached = _cache_get(key)
@@ -10227,12 +10349,67 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 progress(
                     "  [AI-MASTER] cache rejected ("
                     f"{', '.join(missing[:8])}), re-asking AI")
+        # fix221: per-shot checkpoint resume.  A matching
+        # checkpoint restores the AI's own global plan and
+        # every finished shot; only unfinished shots are
+        # asked again.  Invalid restored rows discard the
+        # checkpoint (named log, full re-ask).
+        _ckpt221 = _checkpoint_get(key)
+        _ckpt_global = None
+        _ckpt_shots = []
+        if _ckpt221:
+            _g = _ckpt221.get("global_result")
+            _sh = _ckpt221.get("shots")
+            if isinstance(_g, dict) and isinstance(_sh, list) \
+                    and len(_sh) <= n and all(
+                        isinstance(r, dict) for r in _sh):
+                _bad221 = []
+                for _r221 in _sh:
+                    _bad221 += [
+                        x for x in missing_required_ai_fields(
+                            {"shots": [_r221]}, 1,
+                            allow_derived_camera_kill_moment=True,
+                            neg_profile=_g.get("neg_profile"))
+                        if ":technique_conflict:" not in x]
+                if _bad221:
+                    progress(
+                        "  [AI-CHECKPOINT] discard invalid "
+                        f"checkpoint shots={len(_sh)} "
+                        f"problems={_bad221[:4]}")
+                else:
+                    _ckpt_global = _g
+                    _ckpt_shots = copy.deepcopy(_sh)
+                    progress(
+                        "  [AI-CHECKPOINT] resume "
+                        f"reused_shots={len(_ckpt_shots)}/{n} "
+                        "global=reused (same determining "
+                        "inputs; AI answers reused, not "
+                        "program-completed)")
         # ---- Phase 1: global ----
         prompt = build_global_prompt(analysis, kills, cfg)
         progress(f"  [AI-MASTER] asking {AI_MODEL} global plan "
                  f"(all {n} kills, music segment, edit plan)...")
-        result = None
+        result = copy.deepcopy(_ckpt_global) \
+            if _ckpt_global else None
         problems = []
+        order = []
+        if _ckpt_global:
+            for _idx221 in result.get("kill_order") or []:
+                if isinstance(_idx221, (int, float)) \
+                        and not isinstance(_idx221, bool) \
+                        and 0 <= int(_idx221) < n \
+                        and int(_idx221) not in order:
+                    order.append(int(_idx221))
+            if len(order) != n:
+                # checkpoint global does not cover this
+                # kill set: discard and ask fresh.
+                progress(
+                    "  [AI-CHECKPOINT] discard: kill_order "
+                    f"{len(order)}/{n}")
+                _ckpt_global = None
+                _ckpt_shots = []
+                result = None
+                order = []
         _neg_gate_retries = 0
         _best_global = None  # (n_problems, result)
         # fix146 speed: global is 1 attempt + 1 named
@@ -10244,7 +10421,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         # problem count is strictly decreasing (the run stops
         # otherwise anyway); a flat count stops at 2 as before.
         _global_problem_counts = []
-        for attempt in range(3):
+        for attempt in (range(3) if not _ckpt_global
+                        else range(0)):
             if attempt == 2 and not (
                     len(_global_problem_counts) >= 2
                     and _global_problem_counts[-1]
@@ -10570,11 +10748,21 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             f"category_ratios="
             f"{_cmetrics.get('category_ratios')}")
         # ---- Phase 2: per-shot detail ----
-        shots = []
-        prev_choices = []
+        # fix221: checkpoint the global plan immediately,
+        # then each finished shot below.
+        _checkpoint_set(key, {
+            "global_result": copy.deepcopy(global_result),
+            "shots": copy.deepcopy(_ckpt_shots)})
+        shots = copy.deepcopy(_ckpt_shots)
+        prev_choices = [_prev_choice_row(r) for r in shots]
         diversity_selection = []
         _attempt_counts = []
         _adopted_at_0 = 0
+        if shots:
+            progress(
+                f"  [AI-CHECKPOINT] reused_shots="
+                f"{len(shots)}/{n} asking remaining "
+                f"{n - len(shots)}")
         # fix153: diversity dimensions already named in a
         # per-shot correction; CAMERA-GATE must not
         # re-question the same dimensions (double jeopardy).
@@ -10582,7 +10770,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
         _roles = [r.get("role") for r in
                   _normalized_kill_order_reasons(
                       global_result, order)]
-        for i in range(n):
+        for i in range(len(shots), n):
             shot_prompt = build_shot_prompt(
                 global_result, kills, i, prev_choices,
                 analysis=analysis, progress=progress)
@@ -10618,6 +10806,12 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 _PG209 = _cs209 = None
             _prompt_guard209 = _PG209() if _PG209 else None
             _prev_cand209 = None
+            # fix221 same-error circuit: identical structural
+            # problem set twice = stop re-asking this shot
+            # (best candidate / reconcile selection below,
+            # else named stop).  Saves a 35-58s call that
+            # montage_56 kept burning on the same answer.
+            _problem_sigs221 = []
 
             def _append_candidate(_cand, _attempt,
                                   _deadline_problems=()):
@@ -10649,16 +10843,15 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 })
                 return _score
 
-            for attempt in range(5):
-                # fix147: attempts 3-4 are correction-only
-                # headroom when NO valid candidate exists yet
-                # (montage_33 shot-010 burned 3 attempts on
-                # sequential single problems: colour, then
-                # camera_kill_moment, then fx_min).  With a
-                # candidate in hand the old budget stands, so
-                # diversity best-of-N cost does not grow.
-                if attempt >= 3 and (_candidates or not shot_problems):
-                    break
+            for attempt in range(3):  # fix220 cap
+                # fix220: attempts capped at 3/shot.
+                # montage_56 burned 5 attempts x 35-58s on
+                # shot-009 (neg/diversity/structural mix)
+                # then aborted the whole run anyway; a 4th/
+                # 5th identical-style re-question rarely
+                # converges.  Reconcile/neg-only/deadline
+                # escapes below still rescue usable AI
+                # candidates; diversity alone WARN-accepts.
                 # fix153: attempts >=2 only for structural
                 # problems.  With an eligible candidate and
                 # only deadline/scored-diversity problems
@@ -10709,6 +10902,9 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         + _dominant_color_correction_text(
                             shot_problems,
                             global_result.get("neg_profile"))
+                        + neg_exclusion_text(
+                            global_result.get("neg_profile"),
+                            shot_problems)
                         + _diversity_correction_text(
                             shot_problems, prev_choices,
                             global_result.get("neg_profile"))
@@ -10735,7 +10931,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     _t0 = time.monotonic()
                     res = _ask_ollama(
                         ask_prompt, AI_MODEL, OLLAMA_URL,
-                        AI_TIMEOUT, num_predict=800,
+                        AI_TIMEOUT, num_predict=600,
                         keep_alive="5m",
                         temperature=0.85 if attempt else None)
                     progress(
@@ -10897,13 +11093,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             diversity_problem_dimensions(
                                 _deadline)
                         progress(
-                            f"  [DEADLINE-CANDIDATE] shot-"
+                            f"  [DEADLINE-WARN-ACCEPT] shot-"
                             f"{i + 1:03d} attempt={attempt} "
                             f"deadline={_deadline} "
-                            "eligible, accepted immediately "
-                            "(fix156: no deadline best-of-2; "
-                            "monotony alone does not stop "
-                            "completion)")
+                            "WARN: diversity deadline is a "
+                            "re-question target only; AI "
+                            "judgment accepted, never a hard "
+                            "fail (fix220, Aimin rule)")
                         break
                     _neg_gate_retries += sum(
                         1 for p in shot_problems
@@ -10948,6 +11144,17 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                         f"{cand.get('camera_distance_mult')} "
                         f"{cand.get('pitch_band')}/"
                         f"{cand.get('camera_pitch_deg')}")
+                    _sig221 = tuple(sorted(
+                        str(x) for x in _structural))
+                    if _sig221 and _sig221 in _problem_sigs221:
+                        progress(
+                            f"  [SAME-ERROR-CIRCUIT] "
+                            f"shot-{i + 1:03d} identical "
+                            f"structural problems x2 "
+                            f"{list(_sig221)[:4]}; stop "
+                            "re-asking (fix221)")
+                        break
+                    _problem_sigs221.append(_sig221)
                     continue
                 if not _had_ckm and isinstance(
                         cand.get("camera_kill_moment"), dict) \
@@ -11015,6 +11222,20 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     progress(
                         f"  [DIVERSITY-ACCEPT40] shot-"
                         f"{i + 1:03d} score={_score['score']}")
+                    break
+                # fix222: score>40 alone no longer buys a
+                # second 35-58s call. Only severe violations
+                # (weight>=8: conflict/unknown/energy/quota)
+                # justify best-of-2; accumulated minor
+                # monotony is WARN-accepted AI judgment.
+                if attempt == 0 and not \
+                        severe_diversity_violations(
+                            _score["violation_names"]):
+                    progress(
+                        f"  [DIVERSITY-ACCEPT222] shot-"
+                        f"{i + 1:03d} score={_score['score']} "
+                        "no severe violation; best-of-2 "
+                        "skipped, AI judgment accepted")
                     break
                 if attempt == 1:
                     progress(
@@ -11451,38 +11672,13 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 f"raw={_chosen['raw_count']} mode={_mode} "
                 f"violations={_chosen['violations']}")
             shots.append(row)
-            prev_choices.append({
-                "camera_preset": row.get("camera_preset"),
-                "viewpoint_sequence": row.get(
-                    "viewpoint_sequence"),
-                "kill_effect": row.get("kill_effect"),
-                "skillshot_color": row.get("skillshot_color"),
-                "skillshot_emphasis": row.get(
-                    "skillshot_emphasis"),
-                "tier": row.get("tier"),
-                "beat_effect": row.get("beat_effect"),
-                "camera_distance_mult": row.get(
-                    "camera_distance_mult"),
-                "speed_ramp_fast": row.get("speed_ramp_fast"),
-                "speed_ramp_slow": row.get("speed_ramp_slow"),
-                "distance_band": row.get("distance_band"),
-                "pitch_band": row.get("pitch_band"),
-                "height_transition": row.get(
-                    "height_transition"),
-                # fix119/fix128: diversity scoring needs these
-                "techniques": row.get("techniques"),
-                "camera_kill_moment":
-                    row.get("camera_kill_moment"),
-                "shake_intensity": row.get("shake_intensity"),
-                "viewpoint_sequence_full": row.get(
-                    "viewpoint_sequence"),
-                # fix130 composition scoring context
-                "dominant_color": row.get("dominant_color"),
-                "emphasis_primary": row.get(
-                    "emphasis_primary"),
-                "subject_occupancy_target_pct": row.get(
-                    "subject_occupancy_target_pct"),
-            })
+            # fix221: persist finished shots immediately;
+            # an abort after this line reuses them.
+            _checkpoint_set(key, {
+                "global_result": copy.deepcopy(global_result),
+                "shots": copy.deepcopy(shots)})
+            prev_choices.append(
+                _prev_choice_row(row))
             progress(f"  [AI-MASTER] shot-{i + 1:03d}/{n} "
                      f"preset={row.get('camera_preset')} "
                      f"effect={row.get('kill_effect')} "
@@ -11531,7 +11727,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             for _gate_round in range(_gate_rounds):
                 if not _gate_problems:
                     break
-                for _gi in list(_gate_offending[:8]):
+                for _gi in list(_gate_offending[:3]):  # fix222 cap 8->3
                     _feedback = ""
                     # fix153: one attempt per shot.
                     for _gatt in range(1):
@@ -11575,7 +11771,7 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                             _gt0 = time.monotonic()
                             _gres = _ask_ollama(
                                 _gprompt, AI_MODEL, OLLAMA_URL,
-                                AI_TIMEOUT, num_predict=800,
+                                AI_TIMEOUT, num_predict=600,
                                 keep_alive="5m",
                                 temperature=0.85)
                             progress(
@@ -11684,51 +11880,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                                 "選ぶこと")
                             continue
                         shots[_gi] = _gcand
-                        prev_choices[_gi] = {
-                            "camera_preset":
-                                _gcand.get("camera_preset"),
-                            "viewpoint_sequence":
-                                _gcand.get("viewpoint_sequence"),
-                            "kill_effect":
-                                _gcand.get("kill_effect"),
-                            "skillshot_color":
-                                _gcand.get("skillshot_color"),
-                            "skillshot_emphasis":
-                                _gcand.get(
-                                    "skillshot_emphasis"),
-                            "tier": _gcand.get("tier"),
-                            "beat_effect":
-                                _gcand.get("beat_effect"),
-                            "camera_distance_mult":
-                                _gcand.get(
-                                    "camera_distance_mult"),
-                            "speed_ramp_fast":
-                                _gcand.get("speed_ramp_fast"),
-                            "speed_ramp_slow":
-                                _gcand.get("speed_ramp_slow"),
-                            "distance_band":
-                                _gcand.get("distance_band"),
-                            "pitch_band":
-                                _gcand.get("pitch_band"),
-                            "height_transition":
-                                _gcand.get(
-                                    "height_transition"),
-                            "techniques":
-                                _gcand.get("techniques"),
-                            "camera_kill_moment":
-                                _gcand.get(
-                                    "camera_kill_moment"),
-                            "shake_intensity":
-                                _gcand.get("shake_intensity"),
-                            "dominant_color":
-                                _gcand.get("dominant_color"),
-                            "emphasis_primary":
-                                _gcand.get(
-                                    "emphasis_primary"),
-                            "subject_occupancy_target_pct":
-                                _gcand.get(
-                                    "subject_occupancy_target_pct"),
-                        }
+                        prev_choices[_gi] = \
+                            _prev_choice_row(_gcand)
                         progress(
                             "  [CAMERA-GATE] shot-"
                             f"{_gi + 1:03d} re-chosen by AI: "
@@ -11770,6 +11923,11 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             f"{color_base_metrics(shots, global_result.get('base_grade'), global_result.get('dominant_color_plan'))} "
             "soft_only=true (AI judgment final)")
         _unload_ollama(AI_MODEL, OLLAMA_URL)
+        # fix221: gate re-choices are finished AI answers
+        # too; checkpoint them before assembly.
+        _checkpoint_set(key, {
+            "global_result": copy.deepcopy(global_result),
+            "shots": copy.deepcopy(shots)})
         result = dict(global_result)
         result["neg_gate_retry_count"] = _neg_gate_retries
         result["neg_gate_raise_count"] = 0

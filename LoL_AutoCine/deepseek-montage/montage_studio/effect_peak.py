@@ -888,7 +888,9 @@ def effect_mask_expr(strength=1.0, center=None, width=0.15):
     return f"255*{strength:.3f}*{mask}*{excl}*{env}"
 
 
-def effect_mask_graph(tag, branch, center, width):
+def effect_mask_graph(tag, branch, center, width,
+                      window_before=None,
+                      window_after=None):
     """fix215 fast mask graph (geq measured 55.8s/2s@1080p VM,
     too slow). Mask = |enhanced-base| difference: saturation
     lift changes only saturated pixels, grey/base pixels diff
@@ -897,6 +899,16 @@ def effect_mask_graph(tag, branch, center, width):
     gblur, AI window envelope via alpha fades."""
     fade_in = max(0.10, width * 2)
     st = max(0.0, center - fade_in)
+    # fix222: AI asymmetric window honoured; fade length
+    # stays >=0.10s (anti-flicker envelope convention).
+    if window_before is not None:
+        fade_in = max(0.10, float(window_before))
+        st = max(0.0, center - fade_in)
+    _fade_out = fade_in
+    _out_st = center + width
+    if window_after is not None:
+        _fade_out = max(0.10, float(window_after))
+        _out_st = center
     return (
         f"format=gbrp,split[{tag}base][{tag}src];"
         f"[{tag}src]{branch}[{tag}enh];"
@@ -910,8 +922,8 @@ def effect_mask_graph(tag, branch, center, width):
         "drawbox=x=iw*0.78:y=ih*0.72:w=iw*0.22:h=ih*0.28:"
         "color=black:t=fill,gblur=sigma=3,scale=iw*2:ih*2:flags=bilinear,format=yuva420p,"
         f"fade=t=in:st={st:.3f}:d={fade_in:.3f}:alpha=1,"
-        f"fade=t=out:st={center + width:.3f}:"
-        f"d={fade_in:.3f}:alpha=1,alphaextract[{tag}mask];"
+        f"fade=t=out:st={_out_st:.3f}:"
+        f"d={_fade_out:.3f}:alpha=1,alphaextract[{tag}mask];"
         f"[{tag}enh2][{tag}mask]alphamerge[{tag}fx];"
         f"[{tag}base2][{tag}fx]overlay=format=auto,"
         "format=yuv420p")

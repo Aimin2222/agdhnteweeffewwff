@@ -2796,6 +2796,9 @@ def _select_lut(shot, cfg):
     luts = cfg.get("luts")
     fname = luts.get(name) if isinstance(luts, dict) else None
     if not fname or not isinstance(fname, (str, os.PathLike)):
+        _degraded222("lut_missing",
+                     f"{shot.get('shot_id')} ai_lut={name} "
+                     "file missing; no LUT applied")
         return None
     lut_dir = cfg.get("lut_dir", "luts")
     if not isinstance(lut_dir, (str, os.PathLike)) or not lut_dir:
@@ -2805,8 +2808,12 @@ def _select_lut(shot, cfg):
         if "'" in str(p) or "\x00" in str(p):
             return None
         if not p.is_file():
+            _degraded222("lut_missing",
+                         f"{shot.get('shot_id')} {p} absent")
             return None
         if not _inspect_lut_cube(str(p)).get("valid"):
+            _degraded222("lut_invalid",
+                         f"{shot.get('shot_id')} {p} invalid")
             return None
         return str(p)
     except (OSError, ValueError):
@@ -3318,6 +3325,34 @@ def _beat_params(beat_times, strength=0.5):
 
 
 
+def _degraded222(kind, message, progress=None):
+    """fix222: fallback that changes the finished video
+    is explicit: [DEGRADED] log + progress record.
+    Never silent, never labelled clean-complete."""
+    msg = f"  [DEGRADED] {kind}: {message}"
+    if progress is not None:
+        try:
+            progress(msg)
+        except Exception:
+            pass
+    _prog = globals().get("_ACTIVE_PROGRESS221")
+    if _prog is not None:
+        try:
+            _prog.degraded_note(kind, str(message))
+        except Exception:
+            pass
+    return msg
+
+def _cinema_bar222(shot=None, cfg=None):
+    v = None
+    if isinstance(shot, dict):
+        v = _safe_float(shot.get("ai_cinema_bar_fraction"))
+    if v is None and isinstance(cfg, dict):
+        v = _safe_float(cfg.get("cinema_bar_fraction"))
+    if v is None or abs(v - 65.0 / 1080.0) < 1e-6:
+        v = 65.0 / 1080.0
+    return max(0.0, min(0.15, v))
+
 def _skillshot_pulse(shot, kill_rel, cfg=None):
     """fix114: execute the AI skillshot emphasis/colour/timing.
 
@@ -3384,10 +3419,32 @@ def _skillshot_pulse(shot, kill_rel, cfg=None):
             cand = first + beat_idx * period - out_start
             if 0.0 <= cand <= kill_rel + 0.5:
                 center = cand
-        # snap centre to the nearest measured beat (output time)
-        snapped = first + round(
-            (out_start + center - first) / period) * period
-        center = max(0.0, snapped - out_start)
+            else:
+                # fix222: out-of-range beat_index is never
+                # silently discarded/clamped.
+                shot["ai_beat_index_out_of_range"] = {
+                    "beat_index": beat_idx,
+                    "candidate_center": round(cand, 3),
+                    "kill_rel": kill_rel}
+                _degraded222(
+                    "beat_index_out_of_range",
+                    f"{shot.get('shot_id')} beat_index="
+                    f"{beat_idx} cand={cand:.3f} outside "
+                    f"[0,{kill_rel + 0.5:.3f}]; unsnapped "
+                    "AI timing kept")
+        # fix222: 音ハメ snap only when AI chose it
+        # (beat_effect != none / explicit snap flag);
+        # otherwise AI timing stands unsnapped.
+        _snap = shot.get("ai_beat_snap")
+        if _snap is None:
+            # AI rows always carry beat_effect (required);
+            # "none" is the AI no-snap choice. Absent =
+            # legacy plan, keep historical snap.
+            _snap = shot.get("ai_beat_effect") != "none"
+        if _snap:
+            snapped = first + round(
+                (out_start + center - first) / period) * period
+            center = max(0.0, snapped - out_start)
     return (round(center, 3), round(0.30 * emph, 4),
             int(round(6 * emph)))
 
@@ -3424,15 +3481,20 @@ def _skillshot_fx(shot, kill_rel, cfg=None):
     named = any(t in ("fx_skill_glow", "color_wash",
                       "col_color_wash") for t in tech)
     emph = _safe_float(shot.get("ai_skillshot_emphasis"))
-    if emph is None and (named or shot.get("skillshot")):
+    # fix222: effect_enhance_* is the wash authority.
+    _enh = _safe_float(
+        shot.get("ai_effect_enhance_strength"))
+    if emph is None and (named or shot.get("skillshot")
+                         or (_enh or 0) > 0):
         emph = 0.6  # execution constant; AI chose the effect
     if emph is None:
         return None
     emph = max(0.0, min(1.0, emph))
     if emph <= 0.05:
-        if not named:
+        if not named and not (_enh or 0) > 0:
             return None
-        emph = 0.6  # AI named the effect; execution constant
+        if named:
+            emph = 0.6  # AI named the effect
     probe = dict(shot)
     probe["ai_skillshot_emphasis"] = emph
     if probe.get("ai_skillshot_timing") not in (
@@ -3451,6 +3513,13 @@ def _skillshot_fx(shot, kill_rel, cfg=None):
         color = "cyan"
     return {"center": pulse[0], "emphasis": emph,
             "color": color,
+            "effect_enhance_strength": _enh,
+            "effect_enhance_window_before": _safe_float(
+                shot.get(
+                    "ai_effect_enhance_window_before")),
+            "effect_enhance_window_after": _safe_float(
+                shot.get(
+                    "ai_effect_enhance_window_after")),
             "glow_opacity": round(min(0.32, 0.30 * emph), 3)}
 
 
@@ -3469,10 +3538,24 @@ def _skillshot_wash_filter(fx):
         from . import effect_peak as _ep
     except Exception:
         return None
-    e = fx["emphasis"]
+    # fix222: explicit AI strength wins; explicit 0 =
+    # no enhancement (legitimate), absent = legacy
+    # emphasis-driven wash for old plans/tests.
+    _enh = fx.get("effect_enhance_strength")
+    if _enh is not None:
+        e = max(0.0, min(1.0, float(_enh)))
+        if e <= 0.0:
+            return None
+    else:
+        e = fx["emphasis"]
     branch = (f"eq=saturation={1 + 0.45 * e:.3f}"
               f":brightness={0.06 * e:.3f}")
-    return _ep.effect_mask_graph("w", branch, fx["center"], 0.20)
+    return _ep.effect_mask_graph(
+        "w", branch, fx["center"], 0.20,
+        window_before=fx.get(
+            "effect_enhance_window_before"),
+        window_after=fx.get(
+            "effect_enhance_window_after"))
 
 
 def _skillshot_glow_graph(fx, w, h, sigma, opacity=None):
@@ -3618,7 +3701,7 @@ def _grade_filter_parts(cfg, beat_times, fps, in_label,
     # bars afterwards (montage_40: edge luminance oscillated
     # with the beat, bar thickness scaled with zoom breath,
     # so the fixed bars looked like they were moving).
-    _bar = 65.0 / 1080.0
+    _bar = _cinema_bar222(cfg=cfg)
     filters.append(
         f"{cur}drawbox=x=0:y=0:w=iw:h=ih*{_bar}:"
         "color=black:t=fill,"
@@ -5146,9 +5229,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         shot = {}
     fps = int(_clamp(fps, 1, 240, cfg["fps"]))
     w, h = cfg["resolution"]
-    # fix163: Aimin fixed cinema bars at 65px (1080p),
-    # scaled proportionally by height; no per-shot variation.
-    bar = 65.0 / 1080.0
+    # fix222: per-shot AI cinema_bar_fraction reflected
+    # (default 65px@1080 when absent).
+    bar = _cinema_bar222(shot, cfg)
     ss, dur, kill_rel, pad_before, total_dur = \
         _prepare_shot_timing(shot, source_duration, cfg)
     # fix125: the measured scale winner now drives the main
@@ -9018,9 +9101,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         return str(out_path)
     except Exception as exc:
         if "空でした" in str(exc):
-            progress(
-                f"  [WARN] BGMミックス結果が空のため"
-                f"映像のみ保存: {exc}")
+            _degraded222(
+                "mix_empty_video_only", exc, progress)
             return _copy_video_only()
         # 出力先がプレイヤー等でロックされている場合は別名で保存
         for i in range(1, 10):
@@ -9043,7 +9125,7 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                     pass
                 continue
         # BGMミックス自体が失敗しても映像だけは残す
-        progress(f"  [WARN] BGMミックス失敗、映像のみ保存: {exc}")
+        _degraded222("mix_failed_video_only", exc, progress)
         try:
             return _copy_video_only()
         except OSError as copy_exc:
@@ -10525,9 +10607,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                         "process_loopback"
                 _mcfg["game_audio_diag"] = _diag
             except Exception as _gt_exc:
-                progress(
-                    "  [GAME_AUDIO] track build failed: "
-                    f"{_gt_exc} mode=bgm_only WARNING")
+                _degraded222(
+                    "game_track_bgm_only",
+                    f"track build failed: {_gt_exc}",
+                    progress)
             final_path = _mix_bgm_with_game_audio(
                 _pm["graded"], audio_file, out_mp4, _mcfg,
                 music, progress=progress,
@@ -10655,9 +10738,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     shots[i].get("shot_id")
                     for i in range(len(shots))
                     if i not in rendered_by_idx]
-                progress(
-                    "  [RENDER-EXCLUDE] failed shots "
-                    f"excluded, recomposing: {_excluded}")
+                _degraded222(
+                    "shot_excluded",
+                    f"failed shots excluded, kill missing "
+                    f"in finished video: {_excluded}",
+                    progress)
                 shots = [shots[i] for i in range(len(shots))
                          if i in rendered_by_idx]
                 shot_plan["shots"] = shots
@@ -10710,9 +10795,10 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     shots[i].get("shot_id")
                     for i in range(len(shots))
                     if i not in rendered_by_idx]
-                progress(
-                    "  [RENDER-EXCLUDE] fix202 invalid clips "
-                    f"excluded, recomposing: {_excluded2}")
+                _degraded222(
+                    "shot_excluded_invalid",
+                    f"invalid clips excluded: {_excluded2}",
+                    progress)
                 _keep = sorted(rendered_by_idx)
                 shots = [shots[i] for i in _keep]
                 shot_plan["shots"] = shots
@@ -11268,6 +11354,10 @@ def analyze_music(audio_file):
             "engine": "heuristic",
             "cache_hit": False,
         }
+        _degraded222(
+            "music_heuristic",
+            "beat_this unavailable; heuristic beat grid "
+            "used and cached")
     if cache_file is not None:
         try:
             # 並行実行でキャッシュが壊れないよう原子的に書く
@@ -12268,7 +12358,7 @@ def write_direction_json(record, outputs, progress=print):
     return str(path)
 
 
-def one_click_pipeline(replay_path=None, recording_path=None,
+def _one_click_pipeline_impl(replay_path=None, recording_path=None,
                        recording_dir=None,
                        audio_file=None, out_mp4=None,
                        config=None, progress=None,
@@ -12450,10 +12540,38 @@ def one_click_pipeline(replay_path=None, recording_path=None,
             "レンダリングに失敗する可能性があります")
     timings = {}
     t0 = time.monotonic()
+    # fix219: counted stage progress visible from outside
+    # (<out>.progress.json/.log, 5s heartbeat, attempt).
+    from .progress219 import StageProgress as _SP219
+    _prog219 = _SP219(
+        out_mp4,
+        attempt=cfg.get("attempt")
+        or os.environ.get("MONTAGE_ATTEMPT") or 1)
+    _prog219.heartbeat_start()
+    # fix221: the wrapper below reads this to record
+    # finish("failed") on any exception (was: status stayed
+    # "running" forever, review progress219-1).
+    globals()["_ACTIVE_PROGRESS221"] = _prog219
+    _orig_progress219 = progress
+    def progress(msg, _o=_orig_progress219, _p=_prog219):
+        _p.message(msg)
+        if _p.hard_budget_s and \
+                time.monotonic() - _p.t0 > _p.hard_budget_s:
+            raise TimeoutError(
+                f"全体ハード予算超過 "
+                f"{time.monotonic() - _p.t0:.0f}s>"
+                f"{_p.hard_budget_s:.0f}s stage={_p.stage} "
+                f"waiting={_p.waiting_for} "
+                "(MONTAGE_HARD_BUDGET_S)")
+        _o(msg)
+    _prog219.start("adapt")
+    progress(f"  [PROGRESS219] stage=adapt 0/9 (0.0%) "
+             f"file={_prog219.json_path} log={_prog219.log_path}")
     progress("Checking music duration...")
     cfg, adapt_info = _adapt_for_short_music(
         audio_file, cfg, progress)
     timings["adapt"] = round(time.monotonic() - t0, 2)
+    _prog219.done("adapt"); _prog219.start("parallel_prep")
     # fix218 speed: music analysis (audio file), replay
     # event extraction (replay file) and reference-library
     # check are independent inputs; run them in parallel
@@ -12678,6 +12796,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
     master = None
     # fix122: AI master inference was outside Timings
     # (montage_17: 622s invisible).  Always record it.
+    _prog219.done("parallel_prep"); _prog219.start("ai_master")
     _t_ai_master = time.monotonic()
     if kills:
         try:
@@ -12723,6 +12842,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         segment = select_music_segment(
             analysis, cfg["target_duration_seconds"],
             cfg["climax_position"])
+    _prog219.done("ai_master"); _prog219.start("segment_planning")
     timings["segment_selection"] = round(
         time.monotonic() - t1, 2)
     progress(
@@ -12842,6 +12962,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 f"env={os.environ.get('MONTAGE_AI_DIRECTOR', '1')}, "
                 f"model={_default_ai_model}, "
                 f"vlm_model={vcfg.get('vlm_model')}")
+            _prog219.done("segment_planning"); _prog219.start("ai_director")
             t1 = time.monotonic()
             _rule_music = vplan.get("music")
             if isinstance(vplan.get("ai_master"), dict):
@@ -12909,6 +13030,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                 f"model={ai_model}, "
                 f"applied={ai_info.get('applied_fields', 0)}, "
                 f"error={ai_info.get('error', '')}")
+            _prog219.done("ai_director"); _prog219.start("camera_solve")
             t1 = time.monotonic()
             progress(f"  {tag}Solving camera keyframes...")
             try:
@@ -12924,6 +13046,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                         f"{type(exc).__name__}: {exc}") from exc
             v_timings["camera_solve"] = round(
                 time.monotonic() - t1, 2)
+            _prog219.done("camera_solve"); _prog219.start("source_assign")
             t1 = time.monotonic()
             progress(f"  {tag}Assigning render sources...")
             # replayonly: 3D replay only.  multiangle: recording + replay,
@@ -12964,6 +13087,7 @@ def one_click_pipeline(replay_path=None, recording_path=None,
                     on_plan(vplan)
                 except Exception:
                     pass
+            _prog219.done("source_assign"); _prog219.start("render")
             t1 = time.monotonic()
             progress(f"  {tag}Rendering final MP4 -> {target_path}")
             final = render_final_mp4(
@@ -13081,11 +13205,13 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         "(targets total<=1200 ai_master<=250 "
         "source_assign<=280)")
     # fix100: save the AI direction record next to the outputs
+    _prog219.done("render"); _prog219.start("finalize")
     _direction_json = write_direction_json(
         build_direction_record(
             _chosen_plan, master, segment, outputs,
             version_results, cfg, audio_file),
         outputs, progress)
+    _prog219.done("finalize"); _prog219.finish("done")
     return {
         "direction_json": _direction_json,
         "output": _main_output,
@@ -13112,6 +13238,25 @@ def one_click_pipeline(replay_path=None, recording_path=None,
         "target_player": cfg.get("target_player"),
         "timings": timings,
     }
+
+
+
+def one_click_pipeline(*args, **kwargs):
+    """fix221 wrapper: any exception is recorded in the
+    progress file as finish("failed", error) before it
+    propagates; a failed run never stays "running"."""
+    globals()["_ACTIVE_PROGRESS221"] = None
+    try:
+        return _one_click_pipeline_impl(*args, **kwargs)
+    except BaseException as _exc221:
+        _prog221 = globals().get("_ACTIVE_PROGRESS221")
+        if _prog221 is not None:
+            try:
+                _prog221.fail(
+                    f"{type(_exc221).__name__}: {_exc221}")
+            except Exception:
+                pass
+        raise
 
 
 def main(argv=None):
@@ -13160,7 +13305,7 @@ def _build_shot_filters(shot, cfg, kill_rel, fps,
     _vulkan_device_args() to the ffmpeg command and keep a
     CPU-segment fallback retry.
     """
-    bar = 65.0 / 1080.0  # fix163 fixed 65px@1080
+    bar = _cinema_bar222(shot, cfg)  # fix222 AI fraction
     w, h = cfg["resolution"]
     filters = []
     lut = _select_lut(shot, cfg)  # fix109: AI choice only

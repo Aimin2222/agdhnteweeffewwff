@@ -910,16 +910,22 @@ def _smooth_points(points, radius=2, passes=2):
 TRACK_VICTIM_WEIGHT = {"protagonist": 0.38, "midpoint": 0.50,
                        "victim": 0.62}
 
-def two_shot_focus(killer_pos, victim_pos, mode=None):
+def two_shot_focus(killer_pos, victim_pos, mode=None,
+                   victim_weight=None):
     if mode not in TRACK_VICTIM_WEIGHT:
         raise ReplayFilmError(
             f"AIのcamera_track_targetが無い/不正です: {mode!r}"
             "（演出判断はAI必須）")
     w = TRACK_VICTIM_WEIGHT[mode]
+    if victim_weight is not None:
+        try:
+            w = max(0.0, min(1.0, float(victim_weight)))
+        except (TypeError, ValueError):
+            pass
     return tuple((1.0 - w) * a + w * b
                  for a, b in zip(killer_pos, victim_pos))
 
-def two_shot_distance(separation, preset_dist):
+def two_shot_distance(separation, preset_dist, close_up=False):
     """Distance floor so killer+victim both fit at FOV40.
 
     Matches the good take's framing: dist ~1100 at FOV57 needs
@@ -927,11 +933,20 @@ def two_shot_distance(separation, preset_dist):
     Separation term widens further when the fight is spread out
     (ADC kills are typically 500-700 apart)."""
     sep = max(0.0, float(separation or 0.0))
+    if close_up:
+        # fix222: AI explicitly declared close-up (occupancy
+        # >=25% or distance_mult<=0.85); victim may leave
+        # frame by AI judgment, floor only guards clipping.
+        required = 950.0 + 0.35 * sep
+        return max(float(preset_dist or 0.0),
+                   min(1500.0, max(950.0, required)))
     required = 1250.0 + 0.65 * sep
     return max(float(preset_dist or 0.0),
                min(2300.0, max(1400.0, required)))
 
-MIN_CAMERA_HEIGHT = 700.0  # fix118 units above focus
+# fix222: 700 crushed AI low pitch (25deg->47deg). nearClip
+# object-erase + absolute floor 250 guard terrain burial.
+MIN_CAMERA_HEIGHT = 650.0  # units above focus
 # fix119: absolute-Y floor.  Ground is ~0 in LoL world units
 # (Aimin: ground 0 -> camera 1-2 above it); +250 keeps the
 # camera itself out of terrain even when the focus sits low.
@@ -989,9 +1004,15 @@ def _lpf_zero_phase(values, dt, cutoff_hz=6.0):
 # fix119 kinematics safety caps (janetto measured orbit
 # median 2.1deg/s, cap 2.5deg/s).  Execution-layer physical
 # limits only; the AI still chooses direction/framing.
-YAW_RATE_MAX = 2.5       # deg/s
-PITCH_RATE_MAX = 2.5     # deg/s
-ANGULAR_ACCEL_MAX = 20.0  # deg/s^2
+# fix222: single source in camera_presets (no double cap
+# at a different value); accel cap remains flicker guard.
+try:
+    from .camera_presets import (YAW_RATE_MAX,
+        PITCH_RATE_MAX)
+except Exception:  # direct-module import fallback
+    YAW_RATE_MAX = 12.0
+    PITCH_RATE_MAX = 8.0
+ANGULAR_ACCEL_MAX = 60.0  # deg/s^2
 
 def _limit_kinematics(rot_vals, times):
     """Clamp yaw/pitch velocity+acceleration of dense keys.
@@ -1080,9 +1101,22 @@ def build_sequence(shot, target, focus_track=None,
         if killer_track and victim_track:
             kp = _interp_track(killer_track, t)
             vp = _interp_track(victim_track, t)
-            focuses.append(two_shot_focus(kp, vp, track_mode))
+            _tf = shot.get("ai_target_focus") or {}
+            focuses.append(two_shot_focus(
+                kp, vp, track_mode,
+                victim_weight=_tf.get("victim")
+                if isinstance(_tf, dict) else None))
             sep = math.hypot(kp[0] - vp[0], kp[2] - vp[2])
-            dist_floors.append(two_shot_distance(sep, 0.0))
+            _occ = shot.get(
+                "ai_subject_occupancy_target_pct")
+            _dm = shot.get("ai_camera_distance_mult")
+            _close = bool(
+                (_occ is not None and not shot.get(
+                    "ai_subject_occupancy_derived")
+                 and float(_occ) >= 25.0)
+                or (_dm is not None and float(_dm) <= 0.85))
+            dist_floors.append(two_shot_distance(
+                sep, 0.0, close_up=_close))
         else:
             focuses.append(_interp_track(focus_track, t)
                            if focus_track else target)
