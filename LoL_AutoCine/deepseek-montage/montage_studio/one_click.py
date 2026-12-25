@@ -7175,6 +7175,286 @@ def _true_peak_dbtp(path):
         return None
 
 
+
+def _chunk_gap_metrics(windows, slot_dur):
+    """fix217 pure: chunk gap/duty/shortest for ANY window
+    placement (chunked bed already logged drift metrics;
+    single bed / anchored / dedup-split pieces did not, so
+    montage_54 ~10s crawling could not be checked per
+    shot).  Gaps are silent intervals between consecutive
+    pieces (>5ms); duty is union coverage of the slot."""
+    slot = max(0.0, _safe_float(slot_dur, 0.0) or 0.0)
+    rows = []
+    for w in windows or []:
+        if not isinstance(w, dict):
+            continue
+        a = _safe_float(w.get("out_start"))
+        b = _safe_float(w.get("out_end"))
+        if a is None or b is None or b <= a:
+            continue
+        rows.append((max(0.0, a),
+                     min(slot, b) if slot > 0 else b))
+    rows = [(a, b) for a, b in rows if b > a]
+    rows.sort()
+    if not rows:
+        return {"chunk_count": 0, "gaps_n": 0,
+                "gap_total_ms": round(slot * 1000.0, 1),
+                "gap_max_ms": round(slot * 1000.0, 1),
+                "gaps_per_s": 0.0, "duty": 0.0,
+                "shortest_piece_ms": 0.0,
+                "leading_gap_ms": round(slot * 1000.0, 1),
+                "trailing_gap_ms": 0.0}
+    union, cur_a, cur_b = 0.0, rows[0][0], rows[0][1]
+    for a, b in rows[1:]:
+        if a <= cur_b:
+            cur_b = max(cur_b, b)
+        else:
+            union += cur_b - cur_a
+            cur_a, cur_b = a, b
+    union += cur_b - cur_a
+    gaps = [rows[i + 1][0] - rows[i][1]
+            for i in range(len(rows) - 1)]
+    gaps = [g for g in gaps if g > 0.005]
+    pieces = [b - a for a, b in rows]
+    return {
+        "chunk_count": len(rows),
+        "gaps_n": len(gaps),
+        "gap_total_ms": round(sum(gaps) * 1000.0, 1),
+        "gap_max_ms": round(max(gaps, default=0.0)
+                            * 1000.0, 1),
+        "gaps_per_s": round(len(gaps) / slot, 3)
+        if slot > 0 else 0.0,
+        "duty": round(union / slot, 3) if slot > 0 else 0.0,
+        "shortest_piece_ms": round(min(pieces) * 1000.0, 1),
+        "leading_gap_ms": round(rows[0][0] * 1000.0, 1),
+        "trailing_gap_ms": round(
+            max(0.0, slot - rows[-1][1]) * 1000.0, 1),
+    }
+
+
+def _zero_cross_shift(samples, rate, t_s,
+                      max_shift_s=0.005):
+    """fix217 pure: nearest zero crossing to t_s within
+    +-max_shift_s in a mono sample sequence.  Returns the
+    shift in seconds (0.0 when t already crosses / no
+    crossing in range).  No fade is involved: the cut
+    point itself moves to where the waveform is ~0, so
+    the hard join step shrinks instead of being ramped."""
+    rate = int(rate or 0)
+    if rate <= 0 or samples is None:
+        return 0.0
+    n = len(samples)
+    if n < 2:
+        return 0.0
+    centre = int(round(max(0.0, _safe_float(t_s, 0.0)
+                           or 0.0) * rate))
+    span = max(1, int(round(max_shift_s * rate)))
+    best = None
+    for i in range(max(1, centre - span),
+                   min(n, centre + span + 1)):
+        a, b = samples[i - 1], samples[i]
+        if a == 0 or b == 0 or (a < 0) != (b < 0):
+            # minimise the hard-join step on BOTH sides
+            # (prev last sample -> silence -> next first
+            # sample), tie-break nearest to the planned cut
+            cand = (max(abs(a), abs(b)),
+                    abs(i - centre), i)
+            if best is None or cand < best:
+                best = cand
+    if best is None:
+        return 0.0
+    return round((best[2] - centre) / rate, 6)
+
+
+def _load_s16_wav(path):
+    """(rate, channels, array('h')) or None.  Game segment
+    wavs are PCM16 (onset/sanitize paths assume the same)."""
+    try:
+        import array as _array
+        import wave as _wave
+        with _wave.open(str(path), "rb") as wf:
+            ch, sw, rate = (wf.getnchannels(),
+                            wf.getsampwidth(),
+                            wf.getframerate())
+            raw = wf.readframes(wf.getnframes())
+        if sw != 2 or ch < 1 or rate <= 0:
+            return None
+        samples = _array.array("h")
+        samples.frombytes(raw[:len(raw) // 2 * 2])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        return rate, ch, samples
+    except Exception:
+        return None
+
+
+def _apply_zero_cross_chunk_joins(windows, seg_path,
+                                  slot_dur,
+                                  max_shift_s=0.005):
+    """fix217: move shared chunk-join cut points to the
+    nearest zero crossing within +-5ms, WITHOUT any fade
+    (click-guard fade is NOT authorised).  Only joins
+    where prev.src_end == next.src_start (the bed chunk
+    partition) move, and both sides move by the same
+    shift, so: anchors stay exact, the output gap is
+    unchanged, no source range is doubled or dropped,
+    and dedup results are preserved.  Returns
+    (windows, diag); unreadable segment -> unchanged."""
+    diag = {"joins_n": 0, "adjusted_n": 0,
+            "max_abs_shift_ms": 0.0, "shifts_ms": []}
+    rows = [dict(w) for w in (windows or [])
+            if isinstance(w, dict)]
+    if len(rows) < 2:
+        return rows, diag
+    loaded = _load_s16_wav(seg_path)
+    if loaded is None:
+        diag["unreadable"] = True
+        return rows, diag
+    rate, ch, samples = loaded
+    frames = len(samples) // ch
+
+    def _mono(i):
+        base = i * ch
+        return sum(samples[base:base + ch]) / ch
+
+    slot = _safe_float(slot_dur, 0.0) or 0.0
+    for prev, nxt in zip(rows, rows[1:]):
+        pe = _safe_float(prev.get("src_end"))
+        ns = _safe_float(nxt.get("src_start"))
+        if pe is None or ns is None or abs(pe - ns) > 0.001:
+            continue
+        diag["joins_n"] += 1
+        # mono view around the join only (+-10ms margin)
+        centre = int(round(pe * rate))
+        lo = max(0, centre - int(rate * 0.01) - 2)
+        hi = min(frames, centre + int(rate * 0.01) + 2)
+        if hi - lo < 2:
+            continue
+        mono = [_mono(i) for i in range(lo, hi)]
+        shift = _zero_cross_shift(
+            mono, rate, (centre - lo) / rate, max_shift_s)
+        if not shift:
+            continue
+        new_bound = pe + shift
+        # safety: pieces stay >=15ms, anchors stay inside
+        # their piece, output stays inside the slot.
+        if new_bound - prev["src_start"] < 0.015:
+            continue
+        if nxt["src_end"] - new_bound < 0.015:
+            continue
+        pa = _safe_float(prev.get("anchor_src"))
+        if pa is not None and pa > new_bound:
+            continue
+        na = _safe_float(nxt.get("anchor_src"))
+        if na is not None and na < new_bound:
+            continue
+        if prev["out_end"] + shift < 0.0:
+            continue
+        if slot > 0 and nxt["out_start"] + shift > slot:
+            continue
+        prev["src_end"] = round(new_bound, 6)
+        prev["out_end"] = round(prev["out_end"] + shift, 6)
+        nxt["src_start"] = round(new_bound, 6)
+        nxt["out_start"] = round(
+            nxt["out_start"] + shift, 6)
+        diag["adjusted_n"] += 1
+        diag["shifts_ms"].append(round(shift * 1000.0, 2))
+        diag["max_abs_shift_ms"] = max(
+            diag["max_abs_shift_ms"],
+            round(abs(shift) * 1000.0, 2))
+    return rows, diag
+
+
+def _limiter_proxy_stats(bgm_samples, game_samples,
+                         ceilings=(0.891, 0.841)):
+    """fix217 pure: pre-limiter mix statistics (proxy for
+    limiter action; alimiter exposes no gain-reduction
+    meter).  Inputs are the gained BGM/game sample
+    sequences exactly as amix would sum them
+    (normalize=0).  ceiling_hit_pct = % of samples whose
+    |sum| exceeds each ceiling; gain-reduction proxy =
+    overshoot above the final 0.841 ceiling, max and
+    mean over hit samples.  Measurement only; levels and
+    the limiter chain are unchanged."""
+    bgm = bgm_samples or []
+    game = game_samples or []
+    n = max(len(bgm), len(game))
+    if n == 0:
+        return None
+    ceilings = tuple(ceilings)
+    hits = [0] * len(ceilings)
+    peak = 0.0
+    sumsq = 0.0
+    final_ceiling = ceilings[-1]
+    gr_sum_db = 0.0
+    gr_hits = 0
+    for i in range(n):
+        x = (bgm[i] if i < len(bgm) else 0.0) \
+            + (game[i] if i < len(game) else 0.0)
+        ax = abs(x)
+        if ax > peak:
+            peak = ax
+        sumsq += x * x
+        for j, c in enumerate(ceilings):
+            if ax > c:
+                hits[j] += 1
+        if ax > final_ceiling:
+            gr_hits += 1
+            gr_sum_db += 20.0 * math.log10(
+                ax / final_ceiling)
+    rms = math.sqrt(sumsq / n)
+    return {
+        "samples_n": n,
+        "pre_peak_linear": round(peak, 4),
+        "pre_peak_dbfs": round(
+            20.0 * math.log10(peak), 2) if peak > 0
+        else None,
+        "pre_rms_dbfs": round(
+            20.0 * math.log10(rms), 2) if rms > 0 else None,
+        "crest_db": round(
+            20.0 * math.log10(peak / rms), 2)
+        if peak > 0 and rms > 0 else None,
+        "ceiling_hit_pct": {
+            str(c): round(100.0 * hits[j] / n, 4)
+            for j, c in enumerate(ceilings)},
+        "gain_reduction_proxy_max_db": round(
+            20.0 * math.log10(peak / final_ceiling), 2)
+        if peak > final_ceiling else 0.0,
+        "gain_reduction_proxy_mean_hit_db": round(
+            gr_sum_db / gr_hits, 3) if gr_hits else 0.0,
+    }
+
+
+def _decode_audio_f32(path, start_s, duration_s, gain):
+    """Decode gained stereo f32 samples for the limiter
+    proxy; None on any failure (log-only measurement,
+    never blocks the mix)."""
+    try:
+        import array as _array
+        dur = max(0.1, min(3600.0,
+                           _safe_float(duration_s, 0.1)
+                           or 0.1))
+        proc = subprocess.run(
+            [FFMPEG, "-hide_banner", "-nostats",
+             "-ss", f"{max(0.0, _safe_float(start_s, 0.0) or 0.0):.3f}",
+             "-t", f"{dur:.3f}", "-i", str(path),
+             "-map", "0:a:0", "-af",
+             "aresample=48000,"
+             f"volume={_safe_float(gain, 1.0) or 0.0:.6f}",
+             "-ac", "2", "-f", "f32le", "-"],
+            capture_output=True, timeout=300)
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        samples = _array.array("f")
+        samples.frombytes(
+            proc.stdout[:len(proc.stdout) // 4 * 4])
+        if sys.byteorder == "big":
+            samples.byteswap()
+        return samples
+    except Exception:
+        return None
+
+
 def _game_audio_bed_window(shot, src_dur, slot_dur, segs,
                            anchors=None):
     """fix193 pure planner: full-shot 1x game-audio bed.
@@ -7554,8 +7834,10 @@ def _anchored_window_graph(windows, slot_dur):
     labels = []
     for k, w in enumerate(windows):
         length = max(0.01, w["src_end"] - w["src_start"])
-        chain = (f"[s{k}]atrim=start={w['src_start']:.3f}:"
-                 f"end={w['src_end']:.3f},"
+        # fix217: 6-decimal atrim so +-5ms zero-cross join
+        # shifts are not rounded away at ms precision.
+        chain = (f"[s{k}]atrim=start={w['src_start']:.6f}:"
+                 f"end={w['src_end']:.6f},"
                  "asetpts=PTS-STARTPTS,aresample=48000")
         fade_in = min(w.get("fade_in") or 0.0, length / 2)
         fade_out = min(w.get("fade_out") or 0.0, length / 2)
@@ -7750,6 +8032,20 @@ def _build_game_audio_track(shots, rendered, transitions,
                     f"fix205 dedup_s={_dd} "
                     f"outside_window_events="
                     f"{win_info.get('outside_window_events', 0)}")
+        # fix217: zero-cross chunk joins (no fade) after
+        # dedup, then gap/duty/shortest metrics for every
+        # placement (single bed/anchored lacked them).
+        _zc217 = {"joins_n": 0, "adjusted_n": 0,
+                  "max_abs_shift_ms": 0.0, "shifts_ms": []}
+        if windows:
+            windows, _zc217 = \
+                _apply_zero_cross_chunk_joins(
+                    windows, seg, dur)
+        _chunk217 = _chunk_gap_metrics(windows, dur)
+        progress(
+            f"  [GAME_AUDIO] shot={i + 1} fix217 "
+            f"chunk_metrics={_chunk217} "
+            f"zero_cross={_zc217}")
         # fix214: log dedup bypass reason per shot
         # (montage_51 7-8s doubled-audio measurement:
         # bed_1x, dedup_total=0, autocorr weak; cause
@@ -7836,6 +8132,8 @@ def _build_game_audio_track(shots, rendered, transitions,
             "dur": dur, "start": start, "mean_db": mean_db,
             "slot_mean_db": slot_mean_db,
             "placement": placement, "windows": windows,
+            "chunk_metrics": _chunk217,
+            "zero_cross": _zc217,
             "onsets_n": len(_onsets),
             "fallback": win_info.get("fallback"),
             "drift": win_info.get("drift"),
@@ -7984,8 +8282,34 @@ def _build_game_audio_track(shots, rendered, transitions,
          "placement": w["placement"],
          "onsets_n": w.get("onsets_n"),
          "fallback": w["fallback"],
+         "chunk_metrics": w.get("chunk_metrics"),
+         "zero_cross": w.get("zero_cross"),
          "windows": w["windows"]}
         for w in warped]
+    # fix217 aggregate chunk intermittency across shots.
+    _cms217 = [w.get("chunk_metrics") or {}
+               for w in warped]
+    diag["fix217_chunk_metrics"] = {
+        "duty_min": min((c.get("duty", 1.0)
+                         for c in _cms217), default=None),
+        "gap_max_ms_max": max(
+            (c.get("gap_max_ms", 0.0) for c in _cms217),
+            default=None),
+        "shortest_piece_ms_min": min(
+            (c.get("shortest_piece_ms", 0.0)
+             for c in _cms217), default=None),
+        "gaps_total_n": sum(c.get("gaps_n", 0)
+                            for c in _cms217),
+        "zero_cross_adjusted_total": sum(
+            (w.get("zero_cross") or {}).get(
+                "adjusted_n", 0) for w in warped),
+        "zero_cross_joins_total": sum(
+            (w.get("zero_cross") or {}).get(
+                "joins_n", 0) for w in warped),
+    }
+    progress(
+        "  [GAME_AUDIO] fix217 chunk_metrics_agg="
+        f"{diag['fix217_chunk_metrics']}")
     mean_db = _audio_mean_db(out_path)
     # fix189: balance input on the active-audio basis
     # (see _mix_bgm_with_game_audio); mean_db stays the
@@ -8073,7 +8397,7 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return ("fix212-audio-planA", tuple(parts),
+    return ("fix217-audio-zc", tuple(parts),
             tuple(trans))
 
 
@@ -8320,13 +8644,46 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         _attempt(out_path)
         # fix205: post-AAC true peak, target <=-1.0dBTP
         # (limiter ceiling is -1.5dB; this proves it).
+        _final_tp217 = _true_peak_dbtp(out_path)
         progress(
             "  [GAME_AUDIO] fix205 final_true_peak_dbtp="
-            f"{_true_peak_dbtp(out_path)}")
+            f"{_final_tp217}")
         progress(
             "  [GAME_AUDIO] fix216 final_mean_db="
             f"{_audio_mean_db(out_path)} "
             f"final_peak_db={_audio_peak_db(out_path)}")
+        # fix217 limiter action proxy (montage_54 howling
+        # candidate: boosted game + BGM sum into dual
+        # alimiter, no gain-reduction log existed).
+        # Decode the gained stems as amix summed them and
+        # measure ceiling hits / overshoot.  Log only:
+        # levels, ceilings and chain are unchanged, and a
+        # measurement failure never fails the mix.
+        if game_has_audio:
+            try:
+                _proxy_dur = max(vid_dur, m_dur)
+                _bgm_s = _decode_audio_f32(
+                    audio_file, m_start, _proxy_dur,
+                    round(_bgm_eff_vol, 4))
+                _game_s = _decode_audio_f32(
+                    game_track if _track_ok
+                    else video_with_game,
+                    0.0, _proxy_dur, _game_eff_vol)
+                _proxy = _limiter_proxy_stats(
+                    _bgm_s, _game_s) \
+                    if _bgm_s is not None \
+                    and _game_s is not None else None
+                progress(
+                    "  [LIMITER] fix217 ceilings="
+                    "[0.891,0.841] "
+                    f"pre_limiter_proxy={_proxy} "
+                    f"final_true_peak_dbtp={_final_tp217} "
+                    f"game_boost_db="
+                    f"{_bal.get('game_boost_db') if game_has_audio else None}")
+            except Exception as _lim_exc:
+                progress(
+                    "  [LIMITER] fix217 proxy unavailable: "
+                    f"{type(_lim_exc).__name__}: {_lim_exc}")
         return str(out_path)
     except Exception as exc:
         if "空でした" in str(exc):
@@ -11444,6 +11801,11 @@ def build_direction_record(plan, master, segment, outputs,
             "music_interpretation"),
         "music_analysis_summary": (ai_master or {}).get(
             "music_analysis_summary"),
+        # fix217: post-shift music verification record
+        "music_peak_verification": (ai_master or {}).get(
+            "music_peak_verification"),
+        "music_segment_shifts": (ai_master or {}).get(
+            "music_segment_shifts"),
         "edit_plan": (ai_master or {}).get("edit_plan"),
         "output_plan": (ai_master or {}).get("output_plan"),
         "master_reason": (master or {}).get("reason")

@@ -7843,6 +7843,340 @@ def segment_fill(result):
     return round(total / dur, 3)
 
 
+# fix217: music climax verification (montage_54: segment may
+# not be the climactic part; system could not prove "best").
+# Program only measures the AI-chosen segment against the
+# measured energy curve; it never chooses/replaces the
+# section.  Missing every top peak, or a same-length-window
+# mean-energy percentile in the bottom decile, is a named
+# re-question to the AI, then WARN-accept of AI judgment
+# (diversity/scene-repeat gate type).  A flat/unreliable
+# energy curve never triggers it (montage_49/50 constant
+# energy_at warning sign: flat material cannot judge).
+MUSIC_PEAK_PERCENTILE_MIN = 10.0
+MUSIC_ENERGY_FLAT_RANGE = 0.05
+
+
+def _energy_buckets(curve, total, bucket_s=5.0):
+    """(start_s, width_s, mean) grid buckets of the curve."""
+    curve = [_finite(v, 0.5) for v in (curve or [])]
+    total = max(0.0, _finite(total, 0.0))
+    if not curve or total <= 0:
+        return []
+    period = total / len(curve)
+    per = max(1, int(round(bucket_s / max(period, 1e-6))))
+    out = []
+    for i in range(0, len(curve), per):
+        seg = curve[i:i + per]
+        out.append((round(i * period, 3),
+                    round(len(seg) * period, 3),
+                    round(sum(seg) / len(seg), 4)))
+    return out
+
+
+def _top_peak_buckets(buckets, top=5):
+    """Top grid buckets that are actually peaks: above the
+    median bucket mean (a song with only 4 loud buckets
+    must not list a quiet base bucket as a top peak just
+    to fill five slots; montage_54 verification would
+    then credit a quiet segment with containing a peak).
+    Always returns at least the highest bucket."""
+    if not buckets:
+        return []
+    means = sorted(b[2] for b in buckets)
+    median = means[len(means) // 2]
+    ranked = sorted(buckets, key=lambda b: -b[2])
+    picked = [b for b in ranked if b[2] > median][:top]
+    return sorted(picked or ranked[:1])
+
+
+def _top_energy_windows(curve, total, win_s=5.0, top=5):
+    """fix217 finer AI material: sliding win_s mean-energy
+    windows (0.5s step), top non-overlapping, with centre.
+    The 5s grid bucket start can sit up to 5s before the
+    actual peak mass; the sliding window locates it."""
+    curve = [_finite(v, 0.5) for v in (curve or [])]
+    total = max(0.0, _finite(total, 0.0))
+    if not curve or total <= 0:
+        return []
+    period = total / len(curve)
+    n = max(1, int(round(win_s / max(period, 1e-6))))
+    if n >= len(curve):
+        return [{"start_s": 0.0,
+                 "centre_s": round(total / 2.0, 2),
+                 "mean": round(sum(curve) / len(curve), 3)}]
+    prefix = [0.0]
+    for v in curve:
+        prefix.append(prefix[-1] + v)
+    step = max(1, int(round(0.5 / max(period, 1e-6))))
+    cand = []
+    for i in range(0, len(curve) - n + 1, step):
+        cand.append(((prefix[i + n] - prefix[i]) / n, i))
+    cand.sort(key=lambda x: (-x[0], x[1]))
+    picked = []
+    for mean, i in cand:
+        start = i * period
+        if any(abs(start - q["start_s"]) < win_s
+               for q in picked):
+            continue
+        picked.append({
+            "start_s": round(start, 2),
+            "centre_s": round(start + n * period / 2.0, 2),
+            "mean": round(mean, 3)})
+        if len(picked) >= top:
+            break
+    picked.sort(key=lambda q: q["start_s"])
+    return picked
+
+
+def music_peak_verification(analysis, start, duration,
+                            interp=None, edit_plan=None,
+                            kill_order_reasons=None):
+    """fix217 measured verification of the AI music segment.
+
+    Segment mean/max energy percentile vs ALL same-length
+    sliding windows, measured-peak / top-peak containment,
+    AI climax vs measured peak delta, climax-role kill vs
+    AI climax / measured peak delta.  Measurement only:
+    no section is chosen, moved or completed here."""
+    analysis = analysis if isinstance(analysis, dict) else {}
+    total = max(0.0, _finite(analysis.get("duration"), 0.0))
+    start = max(0.0, _finite(start, 0.0))
+    duration = max(0.0, _finite(duration, 0.0))
+    end = start + duration
+    curve = [_finite(v, 0.5)
+             for v in (analysis.get("energy_curve") or [])]
+    interp = interp if isinstance(interp, dict) else {}
+    out = {
+        "segment_start_s": round(start, 3),
+        "segment_end_s": round(end, 3),
+        "segment_duration_s": round(duration, 3),
+        "segment_mean_energy": None,
+        "segment_max_energy": None,
+        "energy_percentile": None,
+        "energy_max_percentile": None,
+        "windows_n": 0,
+        "measured_peak_at_s": None,
+        "measured_peak_centre_s": None,
+        "contains_measured_peak": None,
+        "top_peaks_at_s": [],
+        "top_peak_centres_s": [],
+        "top_peaks_in_segment_s": [],
+        "contains_top_peak": None,
+        "ai_climax_time_s": (
+            round(float(interp["climax_time"]), 3)
+            if _is_number(interp.get("climax_time"))
+            else None),
+        "ai_drop_time_s": (
+            round(float(interp["drop_time"]), 3)
+            if _is_number(interp.get("drop_time"))
+            else None),
+        "ai_climax_vs_measured_delta_s": None,
+        "climax_kill_position": None,
+        "climax_kill_abs_s": None,
+        "climax_kill_vs_ai_climax_delta_s": None,
+        "climax_kill_vs_measured_delta_s": None,
+        "energy_range": None,
+        "energy_flat": None,
+        "reliable": False,
+        "percentile_threshold": MUSIC_PEAK_PERCENTILE_MIN,
+    }
+    if total <= 0 or duration <= 0 or len(curve) < 10:
+        return out
+    period = total / len(curve)
+    buckets = _energy_buckets(curve, total, 5.0)
+    if not buckets:
+        return out
+    means = [b[2] for b in buckets]
+    out["energy_range"] = round(max(means) - min(means), 4)
+    out["energy_flat"] = bool(
+        out["energy_range"] < MUSIC_ENERGY_FLAT_RANGE)
+    peak = max(buckets, key=lambda b: b[2])
+    peak_centre = min(total, peak[0] + peak[1] / 2.0)
+    out["measured_peak_at_s"] = round(peak[0], 2)
+    out["measured_peak_centre_s"] = round(peak_centre, 2)
+    out["contains_measured_peak"] = bool(
+        start <= peak_centre <= end)
+    top_sorted = _top_peak_buckets(buckets)
+    out["top_peaks_at_s"] = [round(b[0], 2)
+                             for b in top_sorted]
+    out["top_peak_centres_s"] = [
+        round(min(total, b[0] + b[1] / 2.0), 2)
+        for b in top_sorted]
+    out["top_peaks_in_segment_s"] = [
+        round(b[0], 2) for b in top_sorted
+        if start <= min(total, b[0] + b[1] / 2.0) <= end]
+    out["contains_top_peak"] = bool(
+        out["top_peaks_in_segment_s"])
+    # same-length sliding windows (one-sample step)
+    n = max(1, min(len(curve),
+                   int(round(duration / max(period, 1e-6)))))
+    i0 = max(0, min(len(curve) - n,
+                    int(round(start / max(period, 1e-6)))))
+    seg = curve[i0:i0 + n]
+    seg_mean = sum(seg) / len(seg)
+    seg_max = max(seg)
+    out["segment_mean_energy"] = round(seg_mean, 4)
+    out["segment_max_energy"] = round(seg_max, 4)
+    prefix = [0.0]
+    for v in curve:
+        prefix.append(prefix[-1] + v)
+    win_means = [(prefix[i + n] - prefix[i]) / n
+                 for i in range(len(curve) - n + 1)]
+    # window max via monotonic deque would be O(n) too;
+    # curve is ~2/s so a bounded scan is fine, but cap the
+    # work for pathological lengths by striding windows.
+    stride = 1
+    while len(win_means) // stride > 20000:
+        stride += 1
+    sampled = win_means[::stride]
+    out["windows_n"] = len(sampled)
+    out["energy_percentile"] = round(
+        100.0 * sum(1 for w in sampled if w <= seg_mean)
+        / max(1, len(sampled)), 2)
+    win_maxes = [max(curve[i:i + n])
+                 for i in range(0, len(curve) - n + 1,
+                                stride)]
+    out["energy_max_percentile"] = round(
+        100.0 * sum(1 for w in win_maxes if w <= seg_max)
+        / max(1, len(win_maxes)), 2)
+    out["reliable"] = bool(not out["energy_flat"]
+                           and duration < total * 0.98)
+    if out["ai_climax_time_s"] is not None:
+        out["ai_climax_vs_measured_delta_s"] = round(
+            out["ai_climax_time_s"] - peak_centre, 3)
+    # climax-role kill output position inside the segment
+    reasons = kill_order_reasons         if isinstance(kill_order_reasons, list) else []
+    edit = edit_plan if isinstance(edit_plan, list) else []
+    climax_positions = [
+        i for i, r in enumerate(reasons)
+        if isinstance(r, dict) and r.get("role") == "climax"]
+    if climax_positions and edit:
+        offsets, acc = [], 0.0
+        for i, row in enumerate(edit):
+            offsets.append(acc)
+            if not isinstance(row, dict):
+                acc = None
+                break
+            d = row.get("shot_duration_seconds")
+            if not _is_number(d):
+                acc = None
+                break
+            acc += float(d)
+            if i + 1 < len(edit) and isinstance(
+                    edit[i + 1], dict) and _is_number(
+                    edit[i + 1].get("transition_seconds")):
+                acc -= max(0.0, min(0.15, float(
+                    edit[i + 1]["transition_seconds"])))
+        if acc is not None:
+            cands = []
+            for pos in climax_positions:
+                if pos >= len(edit) or not isinstance(
+                        edit[pos], dict):
+                    continue
+                pre = edit[pos].get("pre_kill_seconds")
+                if not _is_number(pre):
+                    continue
+                cands.append((pos, start + offsets[pos]
+                              + float(pre)))
+            if cands:
+                ref = out["ai_climax_time_s"]
+                pos, kill_abs = min(
+                    cands,
+                    key=lambda c: abs(c[1] - ref)
+                    if ref is not None else c[0])
+                out["climax_kill_position"] = pos
+                out["climax_kill_abs_s"] = round(kill_abs, 3)
+                if ref is not None:
+                    out["climax_kill_vs_ai_climax_delta_s"] = \
+                        round(kill_abs - ref, 3)
+                out["climax_kill_vs_measured_delta_s"] = round(
+                    kill_abs - peak_centre, 3)
+    return out
+
+
+def music_peak_problems(verification):
+    """fix217 named re-question problems (diversity type).
+
+    Caller re-questions the AI once with these names, then
+    WARN-accepts AI judgment; the program never chooses
+    the section itself.  Flat/unreliable material and a
+    segment covering ~the whole song never trigger."""
+    v = verification if isinstance(verification, dict) else {}
+    if not v.get("reliable"):
+        return []
+    problems = []
+    seg = (f"{v.get('segment_start_s')}-"
+           f"{v.get('segment_end_s')}s")
+    if not v.get("contains_top_peak"):
+        problems.append(
+            "music_peak_miss:選んだ区間" + seg
+            + "が実測エネルギーの上位ピーク"
+            + f"{v.get('top_peaks_at_s')}s（中心"
+            + f"{v.get('top_peak_centres_s')}s、実測最大"
+            + f"{v.get('measured_peak_centre_s')}s）を"
+            "1つも含んでいない。盛り上がりを含むよう"
+            "music_start/music_durationを見直すか、静かな"
+            "区間が意図ならmusic_interpretation.reasonに"
+            "その理由を明記して同じ区間を再提示すること"
+            "（区間を選ぶのはあなた。プログラムは選ばない）")
+    pct = v.get("energy_percentile")
+    if _is_number(pct) and pct < MUSIC_PEAK_PERCENTILE_MIN:
+        problems.append(
+            "music_peak_percentile_low:選んだ区間" + seg
+            + f"の平均エネルギーは同尺の全窓の中で"
+            + f"{pct}パーセンタイル（下位"
+            + f"{MUSIC_PEAK_PERCENTILE_MIN:.0f}%未満、"
+            + f"窓数{v.get('windows_n')}）。より盛り上がる"
+            "区間へmusic_start/music_durationを見直すか、"
+            "静かな区間が意図ならmusic_interpretation."
+            "reasonに明記して同じ区間を再提示すること"
+            "（プログラムは区間を選ばない）")
+    return problems
+
+
+def music_peak_log_line(verification, shifts=None,
+                        attempt=None):
+    """fix217 one-line [MUSIC-PEAK] verification log."""
+    v = verification if isinstance(verification, dict) else {}
+    parts = ["  [MUSIC-PEAK]"]
+    if attempt is not None:
+        parts.append(f"attempt={attempt}")
+    parts += [
+        f"segment={v.get('segment_start_s')}-"
+        f"{v.get('segment_end_s')}s",
+        f"mean_energy={v.get('segment_mean_energy')}",
+        f"max_energy={v.get('segment_max_energy')}",
+        f"percentile={v.get('energy_percentile')}",
+        f"max_percentile={v.get('energy_max_percentile')}",
+        f"windows_n={v.get('windows_n')}",
+        f"measured_peak_at={v.get('measured_peak_at_s')}",
+        f"measured_peak_centre="
+        f"{v.get('measured_peak_centre_s')}",
+        f"contains_measured_peak="
+        f"{v.get('contains_measured_peak')}",
+        f"top_peaks_at={v.get('top_peaks_at_s')}",
+        f"top_peaks_in_segment="
+        f"{v.get('top_peaks_in_segment_s')}",
+        f"contains_top_peak={v.get('contains_top_peak')}",
+        f"ai_climax={v.get('ai_climax_time_s')}",
+        f"ai_climax_vs_measured_delta_s="
+        f"{v.get('ai_climax_vs_measured_delta_s')}",
+        f"climax_kill_pos={v.get('climax_kill_position')}",
+        f"climax_kill_abs={v.get('climax_kill_abs_s')}",
+        f"climax_kill_vs_ai_climax_delta_s="
+        f"{v.get('climax_kill_vs_ai_climax_delta_s')}",
+        f"climax_kill_vs_measured_delta_s="
+        f"{v.get('climax_kill_vs_measured_delta_s')}",
+        f"energy_flat={v.get('energy_flat')}",
+        f"reliable={v.get('reliable')}",
+    ]
+    if isinstance(shifts, dict) and shifts:
+        parts.append(f"shifts={shifts}")
+    return " ".join(parts)
+
+
+
 def summarize_music_analysis(analysis):
     """Measured music facts handed to the AI to interpret.
 
@@ -7882,6 +8216,25 @@ def summarize_music_analysis(analysis):
         climax_t = max(buckets, key=lambda x: x[1])[0] if buckets else None
     else:
         climax_t = None
+    # fix217 finer material: bucket centres (start can be
+    # up to 5s before the peak mass), sliding top windows,
+    # and flat-curve flag so the AI knows when the energy
+    # material cannot distinguish sections.
+    _b5 = _energy_buckets(curve, total, 5.0)
+    _top5 = _top_peak_buckets(_b5)
+    if _top5:
+        peaks = [round(b[0], 1) for b in _top5]
+    _peak_centres = [round(min(total, b[0] + b[1] / 2.0), 2)
+                     for b in _top5]
+    _climax_centre = None
+    if _b5:
+        _pb = max(_b5, key=lambda b: b[2])
+        _climax_centre = round(
+            min(total, _pb[0] + _pb[1] / 2.0), 2)
+    _means5 = [b[2] for b in _b5]
+    _energy_flat = bool(_means5 and max(_means5)
+                        - min(_means5)
+                        < MUSIC_ENERGY_FLAT_RANGE)
     return {
         "duration": round(total, 1),
         "bpm": round(_finite(analysis.get("bpm"), 120.0), 1),
@@ -7895,8 +8248,13 @@ def summarize_music_analysis(analysis):
         "phrase_boundaries_at": [round(float(d), 1) for d in
                                  downbeats[::4][:40]],
         "energy_peaks_at": peaks,
+        "energy_peak_centres_at": _peak_centres,
+        "energy_top_windows_5s": _top_energy_windows(
+            curve, total),
+        "energy_flat": _energy_flat,
         "quiet_at": quiet,
         "climax_candidate_at": climax_t,
+        "climax_candidate_centre_at": _climax_centre,
         # fix130: onset-concentration (music mountain)
         # windows so push-in intervals can overlap them.
         "onset_dense_windows": onset_dense_windows(analysis),
@@ -8039,15 +8397,11 @@ def build_master_prompt(analysis, kills, cfg):
     lo, hi = _master_target_range(cfg, total, len(kills))
     shot_s = _master_shot_seconds(cfg)
     curve = analysis.get("energy_curve") or []
-    # Energy in 5-second buckets with timestamps, so the AI can
-    # actually choose where the music segment starts.
-    buckets = []
-    if isinstance(curve, (list, tuple)) and curve and total > 0:
-        per = max(1, int(round(5.0 / max(total / len(curve), 1e-6))))
-        for i in range(0, len(curve), per):
-            seg = [_finite(v, 0.5) for v in curve[i:i + per]]
-            t = i * total / len(curve)
-            buckets.append(f"{t:.0f}s:{sum(seg) / len(seg):.2f}")
+    # fix217: energy in 2-second buckets (was 5s; a short
+    # drop/chorus hit was diluted) with timestamps, so the
+    # AI can actually choose where the segment starts.
+    buckets = [f"{b[0]:.0f}s:{b[2]:.2f}"
+               for b in _energy_buckets(curve, total, 2.0)]
     try:
         from .camera_presets import (
             preset_menu_text, get_preset_names)
@@ -8077,7 +8431,7 @@ def build_master_prompt(analysis, kills, cfg):
         f"- kill_orderには全{len(kills)}件を重複なく並べること"
         "（最後がフィナーレ）。1件でも落とすと不可。"
         "音楽区間はショット合計と一致させること（fill 90〜102%）",
-        f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
+        f"- エネルギー(2秒ごと): {' '.join(buckets[:180])}",
         "- ダウンビート時刻(秒): " + " ".join(
             f"{_finite(b, 0.0):.1f}" for b in
             (analysis.get("downbeats") or [])[:80])
@@ -8272,7 +8626,22 @@ def validate_master_plan(result, analysis, kills, cfg):
     start = _finite(result.get("music_start"), -1.0)
     if start < 0:
         return None
+    # fix217: record every program shift of the AI segment
+    # (clamp/snap/phrase/fill) so the post-shift peak
+    # re-check below is auditable in the log/direction.
+    _shifts217 = {
+        "ai_start_s": round(start, 3),
+        "ai_duration_s": round(
+            _finite(result.get("music_duration"), 0.0), 3),
+        "clamped_duration_s": round(duration, 3),
+        "snap_shift_s": 0.0,
+        "phrase_shift_s": 0.0,
+        "fill_duration_delta_s": 0.0,
+        "fill_start_shift_s": 0.0,
+    }
     start = max(0.0, min(start, max(0.0, total - duration)))
+    _shifts217["clamp_start_shift_s"] = round(
+        start - _shifts217["ai_start_s"], 3)
     # Snap the AI-chosen start to the nearest downbeat/beat the
     # program measured (execution detail, +-0.6s only).
     grid = [b for b in (analysis.get("downbeats")
@@ -8281,6 +8650,8 @@ def validate_master_plan(result, analysis, kills, cfg):
     if grid:
         near = min(grid, key=lambda b: abs(b - start))
         if abs(near - start) <= 0.6:
+            _shifts217["snap_shift_s"] = round(
+                float(near) - start, 3)
             start = float(near)
     # fix163: end on a phrase boundary (every 4 downbeats).
     # Shift start (duration/edit sum preserved) by <=4s so
@@ -8295,6 +8666,7 @@ def validate_master_plan(result, analysis, kills, cfg):
         _shift = _near_end - _end
         if 0.05 < abs(_shift) <= 4.0 and \
                 0.0 <= start + _shift <= total - duration:
+            _shifts217["phrase_shift_s"] = round(_shift, 3)
             start = start + _shift
     order_raw = result.get("kill_order")
     if not isinstance(order_raw, list) or not order_raw:
@@ -8316,8 +8688,13 @@ def validate_master_plan(result, analysis, kills, cfg):
     # segment and shots disagree, so this is execution only.
     _fill = segment_fill(result)
     if _fill is not None and _fill > 1.02:
+        _pre_fill_start, _pre_fill_dur = start, duration
         duration = min(total, duration * _fill)
         start = max(0.0, min(start, max(0.0, total - duration)))
+        _shifts217["fill_duration_delta_s"] = round(
+            duration - _pre_fill_dur, 3)
+        _shifts217["fill_start_shift_s"] = round(
+            start - _pre_fill_start, 3)
     shots_raw = result.get("shots")
     shots = []
     for i in range(len(order)):
@@ -8335,6 +8712,17 @@ def validate_master_plan(result, analysis, kills, cfg):
     mood = result.get("mood")
     interp, edit, output = validate_edit_output_plan(
         result, len(order), total)
+    _shifts217["final_start_s"] = round(start, 3)
+    _shifts217["final_duration_s"] = round(duration, 3)
+    _shifts217["total_start_shift_s"] = round(
+        start - _shifts217["ai_start_s"], 3)
+    # fix217: re-check AFTER snap/phrase/fill shifts; the
+    # verified segment is the executed one, not the raw ask.
+    _peak_verification217 = music_peak_verification(
+        analysis, start, duration, interp=interp,
+        edit_plan=edit,
+        kill_order_reasons=_normalized_kill_order_reasons(
+            result, order))
     _groups, _gprob, _gderived = normalize_shot_groups(
         result.get("shot_groups"), len(order),
         kill_order=order)
@@ -8358,6 +8746,8 @@ def validate_master_plan(result, analysis, kills, cfg):
         "reason": str(result.get("reason") or "")[:300],
         # fix101: AI music interpretation / edit / output plan
         "music_interpretation": interp,
+        "music_peak_verification": _peak_verification217,
+        "music_segment_shifts": _shifts217,
         "music_analysis_summary": summarize_music_analysis(analysis),
         "edit_plan": edit,
         "output_plan": output,
@@ -8465,13 +8855,9 @@ def build_global_prompt(analysis, kills, cfg):
     lo, hi = _master_target_range(cfg, total, len(kills))
     n = len(kills)
     curve = analysis.get("energy_curve") or []
-    buckets = []
-    if isinstance(curve, (list, tuple)) and curve and total > 0:
-        per = max(1, int(round(5.0 / max(total / len(curve), 1e-6))))
-        for i in range(0, len(curve), per):
-            seg = [_finite(v, 0.5) for v in curve[i:i + per]]
-            buckets.append(f"{i * total / len(curve):.0f}s:"
-                           f"{sum(seg) / len(seg):.2f}")
+    # fix217: 2s buckets (was 5s) as AI material.
+    buckets = [f"{b[0]:.0f}s:{b[2]:.2f}"
+               for b in _energy_buckets(curve, total, 2.0)]
     lines = [
         JANETTO_TIER1, "",
         # fix136 budget: Tier1 only in global (style
@@ -8512,7 +8898,7 @@ def build_global_prompt(analysis, kills, cfg):
         "2.0〜5.5（キル前を十分見せる）。finaleは余韻長め",
         "- 音ハメ: kill_onは原則downbeat、cut_onはbeatかdownbeat。"
         "BPM200級は倍テンポの可能性、ダウンビート間隔を正とする",
-        f"- エネルギー(5秒ごと): {' '.join(buckets[:120])}",
+        f"- エネルギー(2秒ごと): {' '.join(buckets[:180])}",
         "- ダウンビート時刻(秒): " + " ".join(
             f"{_finite(b, 0.0):.1f}" for b in
             (analysis.get("downbeats") or [])[:80]),
@@ -8530,6 +8916,14 @@ def build_global_prompt(analysis, kills, cfg):
         "曲全体の山（energy_peaks_at/climax_candidate_at）を"
         "使うなら、その時刻を含むようmusic_start/music_durationを"
         "選ぶこと。区間外のclimax_timeは訂正再質問になる",
+        "- fix217検証: 選んだ区間は実測エネルギーで検証される"
+        "（同尺全窓のパーセンタイル、上位ピーク包含、climax"
+        "キルとの差）。上位ピークを1つも含まない/下位10%未満"
+        "の区間は名前付きで再質問する。静かな区間が意図なら"
+        "reasonに明記して再提示すればその判断を採用する。"
+        "プログラムが区間を選ぶことはない。解析要約の"
+        "energy_peak_centres_at/energy_top_windows_5sが"
+        "ピーク中心の実測位置",
         # fix130 composition layer: battle-unit grouping,
         # dominant colour allocation, finale style, onset
         # mountain synchronisation (all AI choices).
@@ -9504,6 +9898,22 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     cached.get("shots") or [],
                     skillshot_count=_skillshot_count)
                 missing += [f"camera_gate:{x}" for x in _cgate]
+                # fix217: verify + log the cached segment;
+                # a soft music-peak miss does not reject the
+                # cache (it was re-questioned/WARN-accepted
+                # when first chosen; rejecting would burn a
+                # full re-ask every run).  AI judgment kept.
+                progress(music_peak_log_line(
+                    plan.get("music_peak_verification"),
+                    plan.get("music_segment_shifts"),
+                    attempt="cache"))
+                _cache_peak = music_peak_problems(
+                    plan.get("music_peak_verification"))
+                if _cache_peak:
+                    progress(
+                        "  [MUSIC-PEAK] WARN accept cached "
+                        "AI judgment: "
+                        + "; ".join(_cache_peak))
                 if not missing:
                     progress(f"  [AI-MASTER] cache hit (key={key})")
                     return plan
@@ -9656,8 +10066,22 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 result, analysis, kills, cfg)
             if plan_probe is None:
                 problems.append("music_start/music_duration不正")
-            elif _music_mismatch(plan_probe):
-                problems.append(_music_mismatch(plan_probe))
+            else:
+                # fix217: post-shift (snap/phrase/fill)
+                # music verification; named re-question on
+                # peak miss / bottom-decile percentile,
+                # WARN-accept after re-question below.
+                progress(music_peak_log_line(
+                    plan_probe.get(
+                        "music_peak_verification"),
+                    plan_probe.get("music_segment_shifts"),
+                    attempt=attempt))
+                problems += music_peak_problems(
+                    plan_probe.get(
+                        "music_peak_verification"))
+                if _music_mismatch(plan_probe):
+                    problems.append(
+                        _music_mismatch(plan_probe))
             if isinstance(result, dict) and (
                     _best_global is None
                     or len(problems) < _best_global[0]):
@@ -9676,6 +10100,8 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 p.startswith("shot_groups")
                 or "neg_no_rapid_cut" in p
                 or "が選んだ区間" in p
+                or p.startswith("music_peak_")
+                or p.startswith("scene_repeat3")
                 for p in _best_global[2]):
             # fix138 completion-first (fix136 principle):
             # grouping is subordinate structure; when every
@@ -9735,16 +10161,31 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                 "  [GROUP-RECONCILE] least-problem global "
                 f"candidate kept problems={_best_global[2]} "
                 f"actions={_actions}")
+            _soft217 = [p for p in _best_global[2]
+                        if p.startswith("music_peak_")
+                        or p.startswith("scene_repeat3")]
+            if _soft217:
+                # fix217: soft gate was named in the
+                # re-question; AI kept its judgment.
+                progress(
+                    "  [MUSIC-PEAK] WARN accept AI "
+                    "judgment after re-question: "
+                    + "; ".join(_soft217))
             problems = []
         if problems and all(
                 p.startswith("scene_repeat3")
+                or p.startswith("music_peak_")
                 for p in problems):
-            # fix212: re-questioned; AI still chose it.
-            # WARN-accept AI judgment (Aimin: all AI),
-            # program never drops/merges the choice.
+            # fix212/fix217: re-questioned; AI still chose
+            # it.  WARN-accept AI judgment (Aimin: all AI),
+            # program never drops/merges/replaces the
+            # choice (music section stays the AI's).
+            _tag217 = ("[MUSIC-PEAK]" if any(
+                p.startswith("music_peak_")
+                for p in problems) else "[SCENE-REPEAT]")
             progress(
-                "  [SCENE-REPEAT] WARN accept AI judgment: "
-                + "; ".join(problems))
+                f"  {_tag217} WARN accept AI judgment "
+                "after re-question: " + "; ".join(problems))
             problems = []
         if problems and all(
                 p.startswith("shot_groups_infeasible")
@@ -11141,6 +11582,10 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
             f"segment_fill={segment_fill(result)}")
         if plan["reason"]:
             progress(f"  [AI-MASTER] {plan['reason']}")
+        progress(music_peak_log_line(
+            plan.get("music_peak_verification"),
+            plan.get("music_segment_shifts"),
+            attempt="final"))
         interp = plan.get("music_interpretation") or {}
         if interp:
             progress(
@@ -11297,6 +11742,10 @@ def apply_master_shots(shot_plan, master):
         "kill_order_reasons": master.get("kill_order_reasons"),
         "reason": master.get("reason"),
         "music_interpretation": master.get("music_interpretation"),
+        "music_peak_verification": master.get(
+            "music_peak_verification"),
+        "music_segment_shifts": master.get(
+            "music_segment_shifts"),
         "music_analysis_summary": master.get(
             "music_analysis_summary"),
         "edit_plan": master.get("edit_plan"),
