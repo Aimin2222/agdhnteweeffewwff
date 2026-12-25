@@ -5641,6 +5641,53 @@ def _critic_grade_eq(delta):
     return ("eq=" + ":".join(parts) + ",") if parts else ""
 
 
+_VALID_XFADE_TRANSITIONS = (
+    "fade", "fadeblack", "fadewhite", "wipeleft",
+    "wiperight", "wipeup", "wipedown", "slideleft",
+    "slideright", "dissolve", "zoomin", "pixelize",
+    "circleopen", "radial", "hblur")
+
+
+def _boundary_overlaps(transitions, count, fade=None):
+    """fix216 single source of truth: boundary overlap list
+    shared by video xfade and game-audio placement.
+    All-cut (name cut OR duration<=0.01, unified) = concat,
+    overlap 0.  Cut = 0.01 floor.  Valid AI transition =
+    its seconds clamped to the 0.15 safety cap (existing
+    execution cap, AI value itself unchanged in plan).
+    Missing/invalid row = default fade (legacy rows only;
+    AI direction validation names missing fields upstream).
+    montage_53 12s double: audio/video overlap mismatch
+    left 81ms of both beds audible after +18.84dB boost."""
+    fade = XFADE_DURATION if fade is None else max(
+        0.0, min(XFADE_DURATION, _safe_float(
+            fade, XFADE_DURATION)))
+    rows = transitions if isinstance(
+        transitions, (list, tuple)) else []
+    n = max(0, int(count or 0))
+    if n and len(rows) >= n and all(
+            isinstance(r, (list, tuple)) and len(r) >= 2
+            and (r[0] == "cut"
+                 or (_safe_float(r[1]) is not None
+                     and _safe_float(r[1]) <= 0.01))
+            for r in rows[:n]):
+        return [0.0] * n
+    out = []
+    for i in range(n):
+        row = rows[i] if i < len(rows) else None
+        if isinstance(row, (list, tuple)) and row:
+            if row[0] == "cut":
+                out.append(0.01)
+                continue
+            sec = _safe_float(row[1]) if len(row) > 1 else None
+            if row[0] in _VALID_XFADE_TRANSITIONS \
+                    and sec is not None:
+                out.append(max(0.01, min(fade, sec)))
+                continue
+        out.append(fade)
+    return out
+
+
 def _xfade_chain_impl(clips_and_durations, out_path,
                       fade_duration, transition="fade",
                       fade_in=0.5, fade_out=1.0,
@@ -5908,40 +5955,29 @@ def _xfade_chain_impl(clips_and_durations, out_path,
         prev = "[vin0]"
     else:
         prev = "[0:v]"
-    _valid_trans = ("fade", "fadeblack", "fadewhite", "wipeleft",
-                    "wiperight", "wipeup", "wipedown", "slideleft",
-                    "slideright", "dissolve", "zoomin", "pixelize",
-                    "circleopen", "radial", "hblur")
+    _overlaps = _boundary_overlaps(transitions, n - 1, fade)
     def _boundary(i):
+        # fix216: duration from the shared overlap list so
+        # picture and game audio shrink identically.
         row = None
         if isinstance(transitions, (list, tuple)) \
                 and i - 1 < len(transitions):
             row = transitions[i - 1]
-        if isinstance(row, (list, tuple)) and len(row) >= 2:
-            t, d = row[0], _safe_float(row[1])
-            if t == "cut":
-                # fix134: AI hard cut (neg_no_xfade).  xfade
-                # floor is 0.01s, visually a hard cut; never
-                # fall through to the default full fade.
-                return "fade", 0.01
-            if t in _valid_trans and d is not None:
-                return t, max(0.01, min(
-                    fade, _clamp(d, 0.0, XFADE_DURATION, fade)))
+        t = row[0] if isinstance(row, (list, tuple)) and row \
+            else None
+        if t == "cut":
+            return "fade", _overlaps[i - 1]
+        if t in _VALID_XFADE_TRANSITIONS:
+            return t, _overlaps[i - 1]
         is_last_pair = (i == n - 1)
         return ("fadeblack"
                 if is_last_pair and transition == "dip_finale"
-                else "fade"), fade
+                else "fade"), _overlaps[i - 1]
     # fix139: every boundary a hard cut (neg_no_xfade)
     # -> concat instead of an xfade chain of 0.01s fades.
     # Same encode/grade/audio; xfade filter cost removed.
-    _all_cut = bool(_nw) and isinstance(
-        transitions, (list, tuple)) and len(transitions) >= n - 1 \
-        and all(
-            isinstance(r, (list, tuple)) and len(r) >= 2
-            and (r[0] == "cut"
-                 or (_safe_float(r[1]) is not None
-                     and _safe_float(r[1]) <= 0.01))
-            for r in transitions[:n - 1])
+    _all_cut = bool(_nw) and n > 1 and all(
+        o == 0.0 for o in _overlaps)
     if _all_cut:
         total_dur = sum(d for _, d in clips_and_durations)
         fo_st = max(fade_in, total_dur - fade_out)
@@ -5996,7 +6032,9 @@ def _xfade_chain_impl(clips_and_durations, out_path,
                       "aformat=sample_fmts=fltp:"
                       "channel_layouts=stereo,")
             if i < n - 1:
-                trim_dur = max(0.1, dur - fade)
+                # fix216: per-boundary overlap, not global
+                # fade (140ms/boundary drift on cut rows).
+                trim_dur = max(0.1, dur - _overlaps[i])
                 aparts.append(
                     f"[{i}:a]{_anorm}atrim=0:{trim_dur:.3f},"
                     f"asetpts=PTS-STARTPTS[a{i}]")
@@ -6717,29 +6755,16 @@ def _leading_silence_s(path, max_s=1.5, window_s=0.05):
 
 
 def _effective_transition_overlap(transitions, i):
-    """fix156: video timeline shrink at boundary i (into
-    shot i+1), mirroring _xfade_chain_impl: cut = 0.01s
-    xfade floor, declared fade clamped 0.01..0.15, missing
-    = default 0.15.  All-cut runs take the concat path
-    (no shrink), so overlap is 0 there.  Game audio placed
-    with any other overlap drifts against the picture
-    (montage_34: +10ms/boundary on cuts)."""
+    """fix216: delegate to _boundary_overlaps (single
+    calculation shared with video).  Count unknown here,
+    so pass i+1 boundaries; all-cut needs the full list,
+    which callers with the shot count should prefer via
+    _boundary_overlaps directly."""
     rows = transitions if isinstance(
         transitions, (list, tuple)) else []
-    if rows and all(
-            isinstance(r, (list, tuple)) and r
-            and r[0] == "cut" for r in rows):
-        return 0.0
     if i >= len(rows):
         return 0.0
-    row = rows[i]
-    if isinstance(row, (list, tuple)) and row:
-        if row[0] == "cut":
-            return 0.01
-        sec = _safe_float(row[1]) if len(row) > 1 else None
-        if sec is not None:
-            return max(0.01, min(XFADE_DURATION, sec))
-    return XFADE_DURATION
+    return _boundary_overlaps(rows, len(rows))[i]
 
 
 def _audio_segment_mean_db(path, start_s, duration_s):
@@ -7072,7 +7097,8 @@ def _fix205_mapping_enabled():
         "MONTAGE_GAME_AUDIO_MAPPING", "1") != "0"
 
 
-def _dedup_audio_windows(windows, shot_start, used):
+def _dedup_audio_windows(windows, shot_start, used,
+                         capture_origin=None):
     """fix205 pure: mute source-time ranges already heard
     in an earlier shot (montage_48 shot-005/007 overlapped
     3.21s and shot-010/012 3.38s of match time, so the
@@ -7088,7 +7114,13 @@ def _dedup_audio_windows(windows, shot_start, used):
     surviving ranges.  Camera/presentation untouched."""
     used = [list(u) for u in (used or [])]
     out, dedup = [], 0.0
-    start = _safe_float(shot_start)
+    # fix216: capture src 0 is match capture_origin
+    # (shot.start + record offset, anchor-trimmed), not
+    # shot.start.  Normalising here stops same-source
+    # ranges hiding from dedup by the origin shift.
+    start = _safe_float(capture_origin)
+    if start is None:
+        start = _safe_float(shot_start)
     for w in windows or []:
         if start is None:
             out.append(w)
@@ -7580,6 +7612,11 @@ def _build_game_audio_track(shots, rendered, transitions,
     entries = []
     missing_shots = []
     offset = 0.0
+    _overlaps = _boundary_overlaps(
+        transitions, max(0, len(shots or []) - 1))
+    progress(
+        "  [GAME_AUDIO] fix216 boundary_overlaps_ms="
+        f"{[round(o * 1000) for o in _overlaps]}")
     for i, shot in enumerate(shots or []):
         if i >= len(rendered or []):
             break
@@ -7601,7 +7638,7 @@ def _build_game_audio_track(shots, rendered, transitions,
             seg = None
         if seg:
             entries.append((i, shot, seg, dur, offset))
-        overlap = _effective_transition_overlap(transitions, i)
+        overlap = _overlaps[i] if i < len(_overlaps) else 0.0
         offset += max(0.1, dur - overlap)
     total = 0.0
     if entries:
@@ -7673,12 +7710,39 @@ def _build_game_audio_track(shots, rendered, transitions,
         if windows and _fix205_mapping_enabled():
             # fix205: same match-time audio never plays
             # twice across overlapping shot windows.
+            _ga216 = shot.get("game_audio") \
+                if isinstance(shot, dict) else None
+            _origin216 = _safe_float(
+                _ga216.get("capture_origin_match_s")) \
+                if isinstance(_ga216, dict) else None
+            _cand216 = 0.0
+            _base216 = _origin216 if _origin216 is not None \
+                else _safe_float(shot.get("start")) \
+                if isinstance(shot, dict) else None
+            if _base216 is not None:
+                for _w216 in windows:
+                    for _ulo, _uhi in _used_match_ranges:
+                        _cand216 += max(0.0, min(
+                            _base216 + _w216["src_end"], _uhi)
+                            - max(_base216
+                                  + _w216["src_start"], _ulo))
             windows, _dd, _used_match_ranges = \
                 _dedup_audio_windows(
                     windows,
                     shot.get("start")
                     if isinstance(shot, dict) else None,
-                    _used_match_ranges)
+                    _used_match_ranges,
+                    capture_origin=_origin216)
+            progress(
+                f"  [GAME_AUDIO] shot={i + 1} fix216 "
+                f"capture_origin_match_s={_origin216} "
+                f"source_overlap_candidate_s="
+                f"{round(_cand216, 3)} dedup_s={_dd}")
+            if _cand216 > 0.05 and _dd == 0:
+                progress(
+                    f"  [GAME_AUDIO] WARNING shot={i + 1} "
+                    "fix216 source overlap >50ms but "
+                    "dedup=0 (origin mismatch?)")
             if _dd > 0:
                 _dedup_total_s += _dd
                 progress(
@@ -7799,13 +7863,14 @@ def _build_game_audio_track(shots, rendered, transitions,
         # double).  Previous shot ends and next starts at
         # the overlap centre; hard cut, no fade.
         _head = _tail = 0.0
-        if _fix205_mapping_enabled() \
-                and w["placement"] == "bed_1x":
-            if w["index"] > 0:
-                _head = _effective_transition_overlap(
-                    transitions, w["index"] - 1) / 2.0
-            _tail = _effective_transition_overlap(
-                transitions, w["index"]) / 2.0
+        if _fix205_mapping_enabled():
+            # fix216: centre cut ALL placements (anchored/
+            # warped previously overlapped the neighbour
+            # bed at full level, amix normalize=0).
+            if w["index"] > 0 and w["index"] - 1 < len(_overlaps):
+                _head = _overlaps[w["index"] - 1] / 2.0
+            if w["index"] < len(_overlaps):
+                _tail = _overlaps[w["index"]] / 2.0
         w["cut_head_s"] = round(_head, 3)
         w["cut_tail_s"] = round(_tail, 3)
         _chain = (f"[{j}:a]aresample=48000,"
@@ -7835,6 +7900,27 @@ def _build_game_audio_track(shots, rendered, transitions,
             f"onsets_n={w.get('onsets_n')} "
             f"windows={[(x['kind'], x['anchor_out']) for x in w['windows']]} "
             f"drift_ms={w.get('drift')}")
+    _intervals216 = sorted(
+        (w["start"] + w["cut_head_s"],
+         w["start"] + w["dur"] - w["cut_tail_s"],
+         w["index"] + 1, w["placement"]) for w in warped)
+    _max_ov216 = 0.0
+    for _a216, _b216 in zip(_intervals216,
+                            _intervals216[1:]):
+        _max_ov216 = max(_max_ov216, _a216[1] - _b216[0])
+    progress(
+        "  [GAME_AUDIO] fix216 output_overlap_max_ms="
+        f"{round(_max_ov216 * 1000, 1)} "
+        f"intervals={_intervals216}")
+    if _max_ov216 > 0.001:
+        raise RuntimeError(
+            "fix216 game-audio output overlap "
+            f"{_max_ov216 * 1000:.1f}ms > 1ms; "
+            "refusing doubled game audio")
+    diag["fix216_output_overlap_max_ms"] = round(
+        _max_ov216 * 1000, 1)
+    diag["fix216_boundary_overlaps_ms"] = [
+        round(o * 1000) for o in _overlaps]
     parts.append(
         "".join(labels)
         + f"amix=inputs={len(labels)}:duration=longest:"
@@ -8064,6 +8150,11 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
     _track_ok = bool(game_track) and _has_audio_stream(game_track)
     game_has_audio = _track_ok or _has_audio(video_with_game)
     _game_input = "2:a:0" if _track_ok else "0:a:0"
+    # fix216: exactly one game-audio source in final mix;
+    # assembled track present => clip audio never mapped.
+    progress(
+        f"  [GAME_AUDIO] fix216 game_input={_game_input} "
+        f"track_ok={_track_ok} single_source=true")
     _ga = cfg.get("game_audio_diag") or {}
     _ga_mode = _ga.get("mode") or (
         "dor_sync" if game_has_audio else "bgm_only")

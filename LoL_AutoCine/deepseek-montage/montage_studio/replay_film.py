@@ -1828,6 +1828,10 @@ def _capture_game_audio_1x(shot, out, start, end, offset_s,
         diag["audio_sync_offset_ms"] = round(
             ((wall1 - wall0) - dur) * 1000, 1)
     diag["trim_start_s"] = round(trim_start, 3)
+    # fix216: capture src 0 == match t0 (start+offset);
+    # dedup must normalise on this origin, not shot.start.
+    diag["capture_origin_match_s"] = round(t0, 3)
+    diag["record_offset_s"] = round(offset_s, 3)
     seg = out.with_name(out.stem + "_game_seg.wav")
     ok, rms = _ga.trim_wav_segment(str(wav), seg, trim_start, dur)
     if not ok:
