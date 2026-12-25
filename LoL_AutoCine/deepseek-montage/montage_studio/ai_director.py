@@ -3281,6 +3281,21 @@ def missing_required_ai_fields(
                 ai["subject_occupancy_target_pct"] = \
                     _derived_occ
                 ai["subject_occupancy_derived"] = True
+        elif _is_number(_occ) and 0 < float(_occ) <= 1:
+            # fix234: AI answered a fraction (0.57) for a
+            # percent field; normalise to percent (57)
+            # and flag it.  Out-of-range after that is
+            # warn-accepted and clamped at apply.
+            ai["subject_occupancy_target_pct"] = round(
+                float(_occ) * 100.0, 2)
+            ai["subject_occupancy_fraction_converted"] = True
+            if not (OCCUPANCY_RANGE[0]
+                    <= ai["subject_occupancy_target_pct"]
+                    <= OCCUPANCY_RANGE[1]):
+                missing.append(
+                    f"shot-{i + 1:03d}:"
+                    "subject_occupancy_target_pct:"
+                    f"{ai['subject_occupancy_target_pct']}")
         elif not _is_number(_occ) or not (
                 OCCUPANCY_RANGE[0] <= float(_occ)
                 <= OCCUPANCY_RANGE[1]):
@@ -6337,6 +6352,13 @@ _WARN_PROBLEM_MARKS224 = (
     "merihari_profile", "merihari_push_seconds",
     "merihari_hold_after_s", "merihari_pull_seconds",
     "merihari_strength",
+    # fix234 (montage_58 shot-010): present-but-out-of-
+    # range occupancy is executable (apply clamps to
+    # OCCUPANCY_RANGE and records it); a fraction like
+    # 0.57 is normalised to percent in validation.
+    # Only a wholly absent, underivable occupancy (no
+    # colon suffix) stays hard.
+    "subject_occupancy_target_pct:",
 )
 
 
