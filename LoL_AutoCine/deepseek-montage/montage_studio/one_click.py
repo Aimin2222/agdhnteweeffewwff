@@ -280,6 +280,10 @@ def _trip_gpu_shot_circuit(reason=""):
             "  [RENDER-CIRCUIT] GPU shot path access "
             f"violation ({str(reason)[:120]}); GPU shot "
             "attempts disabled for this run, CPU-safe direct")
+        _degraded222(
+            "gpu_circuit_tripped_cpu_safe",
+            "GPU shot path access violation; remaining "
+            f"shots cpu-safe: {str(reason)[:160]}")
     return first
 
 
@@ -1709,10 +1713,14 @@ def solve_camera_for_shots(shot_plan, cfg):
         return filtered[best]
 
     def _apply_ai_camera_jumps(keys, shot, kill_rel, total_dur):
-        """fix229: AI camera_jumps -> key discontinuity.
+        """fix229/236: AI camera_jumps -> keyframe step.
 
-        Applied after rate limits (limits must not smooth
-        the jump away).  Beat anchor uses the measured beat
+        Default transition=cut switches angle/dist/height
+        in one key step at at_s (blur/flash add only a short
+        render window; whip is the old continuous move, AI
+        explicit only).  Applied after rate limits (limits
+        must not smooth the jump away).  Beat anchor uses
+        the measured beat
         grid + output_start; skill_hit uses the measured
         cast time when present.  Records + dropped reasons
         land on shot["camera"]["camera_jumps"] (direction
@@ -1763,10 +1771,15 @@ def solve_camera_for_shots(shot_plan, cfg):
             "dropped": dropped + dropped2}
         for _r in records:
             _safe_print(
-                f"  [CAM-WHIP] {shot.get('shot_id')} "
+                f"  [CAM-JUMP] {shot.get('shot_id')} "
                 f"trigger={_r.get('trigger')} "
                 f"anchor={_r.get('anchor')} "
+                f"transition={_r.get('transition') or 'cut'} "
                 f"at_rel={_r.get('at_s')}s "
+                f"key_t={_r.get('key_t')} "
+                f"prev_key_t={_r.get('prev_key_t')} "
+                f"step={_r.get('step')} "
+                f"duration={_r.get('duration_s')}s "
                 f"yaw {_r.get('from', {}).get('yaw')}->"
                 f"{_r.get('to', {}).get('yaw')} "
                 f"pitch {_r.get('from', {}).get('pitch')}->"
@@ -1777,7 +1790,7 @@ def solve_camera_for_shots(shot_plan, cfg):
                    if _r.get("dropped") else ""))
         for _d in dropped + dropped2:
             _safe_print(
-                f"  [CAM-WHIP-DROP] {shot.get('shot_id')} {_d}")
+                f"  [CAM-JUMP-DROP] {shot.get('shot_id')} {_d}")
         return keys
 
     def _build_preset_keys(preset_name, shot, is_first_shot):
@@ -3234,7 +3247,10 @@ def _build_zoom_expr(shot, kill_rel, total_dur, fps, cfg):
     if _safe_float(shot.get("ai_punch")) is not None:
         punch = _clamp(shot.get("ai_punch"), 0.0, 1.0, punch)
         z_settle = z_base + punch * 0.30
-    elif cfg.get("ai_required"):
+    elif cfg.get("ai_required") and "ai_punch" not in (
+            shot.get(
+                "ai_presentation_dropped_incomplete")
+            or []):
         raise RuntimeError(
             f"{shot.get('shot_id')}: ai_punchが無いため描画"
             "しません（演出判断はAI必須）")
@@ -3760,29 +3776,62 @@ def _tmix_filter(motion_blur):
             "strong": "tmix=frames=2:weights='1 1'"}.get(motion_blur)
 
 
-def _whip_blur_filter(shot):
-    """fix229: tmix only inside AI whip windows.
+def _cam_jump_filter(shot):
+    """fix236: render window for AI camera-jump transitions.
 
-    The whip move (0.2-0.5s, >100deg/s) reads as a snap
-    with motion blur; outside the window no blur is added
-    (whole-shot tmix was the fps-feel killer, fix112)."""
+    cut (default keyframe step): no filter at all -- the
+    angle simply switches between adjacent frames.
+    blur: short tmix window straddling the step.
+    flash: short eq-brightness gaussian at the step.
+    whip (explicit AI choice only): tmix over the
+    continuous move, as fix229.  Outside these windows no
+    blur is added (whole-shot tmix was the fps-feel
+    killer, fix112).  Legacy records without transition
+    but motion_blur=whip_window still render as whip."""
     records = ((shot.get("camera") or {})
                .get("camera_jumps") or {}).get("records") or []
-    windows = []
+    blur_windows = []
+    flash_terms = []
     for r in records:
         if not isinstance(r, dict) or r.get("dropped"):
             continue
+        transition = r.get("transition") or (
+            "whip" if r.get("motion_blur") == "whip_window"
+            else "cut")
         at = _safe_float(r.get("at_s"))
-        dur = _safe_float(r.get("duration_s"), 0.3)
         if at is None:
             continue
-        windows.append(
-            f"between(t\\,{at:.3f}\\,{at + dur:.3f})")
-    if not windows:
-        return None
-    enable = "+".join(windows)
-    return ("tmix=frames=3:weights='1 2 1'"
-            f":enable='{enable}'")
+        if transition == "whip":
+            dur = max(0.15, min(
+                0.5, _safe_float(r.get("duration_s"), 0.3)))
+            blur_windows.append(
+                f"between(t\\,{at:.3f}\\,{at + dur:.3f})")
+        elif transition == "blur":
+            dur = max(0.05, min(
+                0.20, _safe_float(r.get("duration_s"), 0.12)))
+            blur_windows.append(
+                f"between(t\\,{max(0.0, at - dur / 2):.3f}\\,"
+                f"{at + dur / 2:.3f})")
+        elif transition == "flash":
+            dur = max(0.05, min(
+                0.20, _safe_float(r.get("duration_s"), 0.12)))
+            width = max(0.02, dur / 3.0)
+            flash_terms.append(
+                f"0.300*exp(-pow((t-{at:.3f})/{width:.3f},2))")
+        # cut: intentionally nothing
+    parts = []
+    if blur_windows:
+        enable = "+".join(blur_windows)
+        parts.append("tmix=frames=3:weights='1 2 1'"
+                     f":enable='{enable}'")
+    if flash_terms:
+        parts.append("eq=brightness='"
+                     + "+".join(flash_terms) + "':eval=frame")
+    return ",".join(parts) if parts else None
+
+
+# fix236: old name kept as an alias (other callers/branches).
+_whip_blur_filter = _cam_jump_filter
 
 
 def _shake_freq_rad(cfg):
@@ -5526,6 +5575,14 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                         if not (f.startswith("ai_zoom_")
                                 or f.startswith(
                                     "ai_merihari_"))]
+        # fix235: warn-accepted presentation fields
+        # dropped at apply (flagged) pass; unflagged
+        # absence still stops named below.
+        _dropped235 = shot.get(
+            "ai_presentation_dropped_incomplete") or []
+        if _dropped235:
+            _missing = [f for f in _missing
+                        if f not in _dropped235]
         if _missing:
             raise RuntimeError(
                 f"{shot.get('shot_id')}: AIフィールド欠落 "
@@ -5617,11 +5674,12 @@ def _render_shot_base(shot, source_video, cfg, out_path,
     if _mb_filter and source_kind != "recording" \
             and "motion_blur" not in _blur_dropped:
         filters.append(_mb_filter)
-    # fix229: whip-window blur regardless of whole-shot
-    # motion_blur choice (window is 0.2-0.5s only).
-    _whip_filter = _whip_blur_filter(shot)
-    if _whip_filter and source_kind != "recording":
-        filters.append(_whip_filter)
+    # fix236: camera-jump transition window (blur/flash/
+    # explicit whip only; default cut adds nothing),
+    # regardless of whole-shot motion_blur choice.
+    _jump_filter = _cam_jump_filter(shot)
+    if _jump_filter and source_kind != "recording":
+        filters.append(_jump_filter)
     bright_terms = []
     flash_width = 0.11 if is_skill else 0.09  # fix121 restored
     if not _ke_names or any(
@@ -5934,6 +5992,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
                 _safe_print(
                     f"  [GPU-LUT] libplacebo failed ({exc}); "
                     "CPU lut3d fallback")
+                _degraded222(
+                    "gpu_lut_cpu_fallback",
+                    f"libplacebo failed, CPU lut3d: {exc}")
                 _drop = set(_vulkan_device_args())
                 _cmd141 = [c for c in _cmd141
                            if c not in _drop]
@@ -5957,6 +6018,9 @@ def _render_shot_base(shot, source_video, cfg, out_path,
         # retry the same shot on the CPU lut3d segment.
         _safe_print(f"  [GPU-LUT] libplacebo failed ({exc}); "
                     "CPU lut3d fallback")
+        _degraded222(
+            "gpu_lut_cpu_fallback",
+            f"libplacebo failed, CPU lut3d: {exc}")
         _vf_cpu = vf.replace(_lut_seg_gpu, _lut_seg_cpu)
         _drop = set(_vulkan_device_args())
         cmd = [c for c in cmd if c not in _drop]
@@ -6717,6 +6781,10 @@ def _xfade_chain(clips_and_durations, out_path, fade_duration,
         _safe_print(
             "  [FINAL-RENDER-RETRY] recovered on CPU-safe "
             "chain")
+        _degraded222(
+            "gpu_cpu_safe_fallback",
+            "final xfade/grade rendered cpu-safe after "
+            f"GPU chain failure: {str(exc)[:160]}")
         return result
 
 
@@ -6876,6 +6944,15 @@ def _render_one_shot_worker(shot, idx, source_video, cfg,
                 _safe_print(
                     f"  [RENDER-RETRY] shot {idx + 1} "
                     "recovered on CPU-safe chain")
+                _degraded222(
+                    "gpu_cpu_safe_fallback",
+                    f"shot {idx + 1} rendered cpu-safe "
+                    "after GPU path failure")
+            elif cpu_safe:
+                _degraded222(
+                    "gpu_cpu_safe_fallback",
+                    f"shot {idx + 1} rendered cpu-safe "
+                    "(gpu circuit tripped earlier)")
             _safe_print(
                 f"  [RENDER-ATTEMPT] shot {idx + 1} "
                 f"path={'cpu-safe' if cpu_safe else 'gpu'} "
@@ -7809,9 +7886,33 @@ def _integrated_lufs(path):
     return _loudness_measure(path)[0]
 
 
+# fix236 LUFS raise caps (production caller passes these;
+# the pure defaults below keep the fix230 contract for
+# existing callers/tests).  Basis in numbers: the game
+# track peak is capped at -3dBFS at build and again in
+# balance, so the old +6dB/remix x2 remixes could push
+# game peaks to +9dBFS pre-limiter -- >=10.5dB of gain
+# reduction against the 0.841 (-1.5dB) ceiling, i.e. the
+# limiter, not the mix, sets the game sound (crackle /
+# squash, Aimin verdict).  +2dB/remix and +3dB total keep
+# game peaks <=0dBFS pre-limiter (<=1.5dB GR from game
+# alone).  Extra limiter: old 2dB lowered the ceiling to
+# -3.5dBTP, adding GR to every peak above -3.5dB; 1dB
+# (-2.5dBTP floor) keeps the AAC overshoot margin
+# without turning the ceiling into a squash control.
+# Shortfall that caps cannot reach stays short and is
+# reported lufs_target_unreached -- never forced.
+FIX236_LUFS_MAX_GAME_GAIN_DB_PER_REMIX = 2.0
+FIX236_LUFS_MAX_GAME_GAIN_DB_TOTAL = 3.0
+FIX236_LUFS_MAX_LIMITER_EXTRA_DB = 1.0
+
+
 def _lufs_remix_adjust(measured_lufs, target_lufs,
                        true_peak_dbtp=None,
-                       bgm_cut_available_db=None):
+                       bgm_cut_available_db=None,
+                       max_game_gain_db=6.0,
+                       max_limiter_extra_db=2.0,
+                       crackle_detected=False):
     """fix230 pure: one remix step toward target LUFS.
 
     Shortfall is split: game gain up + BGM cut down (BGM
@@ -7820,7 +7921,11 @@ def _lufs_remix_adjust(measured_lufs, target_lufs,
     Each side moves at most 3dB per remix (max 2 remixes
     in the caller).  Peak ceiling: when true peak is
     already above -1.5dBTP and we would raise level, add
-    up to 2dB extra limiter instead of clipping."""
+    up to 2dB extra limiter instead of clipping.
+    fix236: production caps (see constants above) bound
+    game gain / extra limiter, and crackle_detected
+    blocks any raise outright (safe side: a crackling
+    mix is never made louder to chase LUFS)."""
     measured = _safe_float(measured_lufs)
     target = _safe_float(target_lufs)
     if measured is None or target is None:
@@ -7829,7 +7934,13 @@ def _lufs_remix_adjust(measured_lufs, target_lufs,
     if abs(delta) <= 0.5:
         return {"delta_db": round(delta, 2),
                 "game_gain_db": 0.0, "bgm_cut_delta_db": 0.0,
-                "limiter_extra_db": 0.0, "done": True}
+                "limiter_extra_db": 0.0, "done": True,
+                "blocked_crackle": False}
+    if delta > 0 and crackle_detected:
+        return {"delta_db": round(delta, 2),
+                "game_gain_db": 0.0, "bgm_cut_delta_db": 0.0,
+                "limiter_extra_db": 0.0, "done": False,
+                "blocked_crackle": True}
     half = max(-3.0, min(3.0, delta / 2.0))
     # BGM side can only move while a cut remains to give
     # back (raising) -- if none, game side takes the rest
@@ -7838,19 +7949,24 @@ def _lufs_remix_adjust(measured_lufs, target_lufs,
     avail = _safe_float(bgm_cut_available_db)
     if delta > 0 and avail is not None:
         bgm_move = max(0.0, min(half, avail))
-    game_move = max(-6.0, min(6.0, delta - bgm_move)) \
+    _game_cap = max(0.0, _safe_float(max_game_gain_db, 6.0)
+                    or 0.0)
+    game_move = max(-6.0, min(_game_cap,
+                              delta - bgm_move)) \
         if delta > 0 else half
     if delta < 0:
         bgm_move = half
     limiter_extra = 0.0
     tp = _safe_float(true_peak_dbtp)
     if delta > 0 and tp is not None and tp > -1.5:
-        limiter_extra = round(min(2.0, tp + 1.5), 2)
+        _lim_cap = max(0.0, _safe_float(
+            max_limiter_extra_db, 2.0) or 0.0)
+        limiter_extra = round(min(_lim_cap, tp + 1.5), 2)
     return {"delta_db": round(delta, 2),
             "game_gain_db": round(game_move, 2),
             "bgm_cut_delta_db": round(-bgm_move, 2),
             "limiter_extra_db": limiter_extra,
-            "done": False}
+            "done": False, "blocked_crackle": False}
 
 
 def _chunk_gap_metrics(windows, slot_dur):
@@ -8543,6 +8659,112 @@ def _anchored_window_graph(windows, slot_dur):
     return ";".join(parts)
 
 
+def _boundary_step_shift236(prev_samples, next_samples,
+                            rate, prev_centre_frame,
+                            next_centre_frame,
+                            max_shift_frames, channels=2):
+    """fix236 pure: shift a shot-boundary cut point by
+    at most +-max_shift_frames to minimise the waveform
+    step |next[first] - prev[last]| (max over channels),
+    with a small penalty for moving far from the planned
+    centre.  This is the fix217 zero-cross idea applied
+    to shot boundaries: NO fade/crossfade is added
+    (fix193/fix210: no fades on game audio; the anchored
+    window graph's afade stays exactly as it was for the
+    placements that already had it).  Returns
+    (shift_frames, step_before, step_after)."""
+    ch = max(1, int(channels or 1))
+    prev = prev_samples or []
+    nxt = next_samples or []
+    best = None
+    step_before = None
+    for k in range(-int(max_shift_frames),
+                   int(max_shift_frames) + 1):
+        pi = (prev_centre_frame + k - 1) * ch
+        ni = (next_centre_frame + k) * ch
+        if pi < 0 or ni < 0:
+            continue
+        if pi + ch > len(prev) or ni + ch > len(nxt):
+            continue
+        step = max(abs(nxt[ni + c] - prev[pi + c])
+                   for c in range(ch))
+        if k == 0:
+            step_before = step
+        score = step + 0.02 * abs(k) / max(
+            1, int(max_shift_frames))
+        if best is None or score < best[0]:
+            best = (score, k, step)
+    if best is None:
+        return 0, None, None
+    return best[1], step_before, best[2]
+
+
+def _shot_boundary_shifts236(warped, overlaps,
+                             progress=print):
+    """fix236: per-boundary cut shifts for the assembled
+    game track.  Only consecutive shots whose xfade
+    overlap leaves room (head/tail centre cut, fix216)
+    move; the shift is bounded by overlap/2 so neither
+    side overlaps the other (fix216 invariant: output
+    overlap stays 0, no doubled audio) and by 5ms so
+    picture sync moves at most 5ms.  Cut transitions
+    (overlap floor 10ms) get +-5ms; a boundary with no
+    room or unreadable audio keeps the centre cut.
+    Returns ({next_shot_index: shift_s}, diag list)."""
+    shifts = {}
+    diag = []
+    rows = list(warped or [])
+    for prev, nxt in zip(rows, rows[1:]):
+        idx = prev.get("index")
+        if idx is None or nxt.get("index") != idx + 1:
+            continue
+        overlap = (overlaps[idx]
+                   if idx < len(overlaps or []) else 0.0)
+        max_shift = min(0.005, overlap / 2.0 - 0.0005)
+        if max_shift < 0.001:
+            continue
+        rate = 48000
+        prev_centre_t = prev["dur"] - overlap / 2.0
+        next_centre_t = overlap / 2.0
+        span = 2 * max_shift + 0.002
+        prev_start = max(0.0, prev_centre_t - max_shift
+                         - 0.001)
+        next_start = max(0.0, next_centre_t - max_shift
+                         - 0.001)
+        prev_s = _decode_audio_f32(
+            prev["path"], prev_start, span, 1.0)
+        next_s = _decode_audio_f32(
+            nxt["path"], next_start, span, 1.0)
+        if prev_s is None or next_s is None:
+            diag.append({"boundary_after_shot": idx + 1,
+                         "shift_ms": 0.0,
+                         "reason": "unreadable"})
+            continue
+        k, step0, step1 = _boundary_step_shift236(
+            prev_s, next_s, rate,
+            int(round((prev_centre_t - prev_start) * rate)),
+            int(round((next_centre_t - next_start) * rate)),
+            int(round(max_shift * rate)), channels=2)
+        # assembly trims/delays are ms-quantised (atrim
+        # .3f, adelay ms); round the shift to whole ms so
+        # diag, applied cut and fix216 intervals agree.
+        shift_s = round(round(k / rate * 1000.0) / 1000.0, 6)
+        if shift_s:
+            shifts[idx + 1] = shift_s
+        diag.append({
+            "boundary_after_shot": idx + 1,
+            "shift_ms": round(shift_s * 1000.0, 3),
+            "step_before": (round(step0, 4)
+                            if step0 is not None else None),
+            "step_after": (round(step1, 4)
+                           if step1 is not None else None)})
+    if diag:
+        progress(
+            "  [GAME_AUDIO] fix236 boundary_zero_cross "
+            f"shifts={diag} (no fade added)")
+    return shifts, diag
+
+
 def _build_game_audio_track(shots, rendered, transitions,
                             out_wav, progress=print,
                             anchored=None):
@@ -8853,6 +9075,11 @@ def _build_game_audio_track(shots, rendered, transitions,
     reference = means[len(means) // 2] if means else None
     # Pass 2: leveling gain, slot fit (trim/fade at the slot
     # boundary, never leak into the next shot), placement.
+    # fix236: boundary cut points move <=5ms to the
+    # smallest waveform step (zero-cross class, no fade).
+    _bshifts236, _bdiag236 = _shot_boundary_shifts236(
+        warped, _overlaps, progress=progress)
+    diag["fix236_boundary_shifts"] = _bdiag236
     inputs, parts, labels = [], [], []
     for j, w in enumerate(warped):
         gain = _leveling_gain_db(w["mean_db"], reference)
@@ -8876,6 +9103,12 @@ def _build_game_audio_track(shots, rendered, transitions,
                 _head = _overlaps[w["index"] - 1] / 2.0
             if w["index"] < len(_overlaps):
                 _tail = _overlaps[w["index"]] / 2.0
+            # fix236: both sides of a boundary move by the
+            # same shift, so contiguity (fix216) is kept.
+            _head = max(0.0, _head + _bshifts236.get(
+                w["index"], 0.0))
+            _tail = max(0.0, _tail - _bshifts236.get(
+                w["index"] + 1, 0.0))
         w["cut_head_s"] = round(_head, 3)
         w["cut_tail_s"] = round(_tail, 3)
         _chain = (f"[{j}:a]aresample=48000,"
@@ -9103,7 +9336,7 @@ def _game_track_cache_key(shots, rendered, transitions):
                 for x in _t))
         else:
             trans.append(str(_t))
-    return ("fix217-audio-zc", tuple(parts),
+    return ("fix236-audio-boundary-zc", tuple(parts),
             tuple(trans))
 
 
@@ -9370,21 +9603,80 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
         # uniform master raise.
         if game_has_audio:
             _bgm_cur, _game_cur = _bgm_eff_vol, _game_eff_vol
+            _game_gain_total236 = 0.0
+            _bounds236 = [
+                _e236.get("offset_s")
+                for _e236 in (_ga.get("leveling") or [])
+                if isinstance(_e236, dict)
+                and _safe_float(_e236.get("offset_s"))
+                is not None][1:]
             for _remix in range(3):
                 _measured, _tp_now = _loudness_measure(
                     out_path)
+                # fix236: never raise a crackling mix to
+                # chase LUFS.  Measure the current mix
+                # (proxy indicators, audio_qa236) only
+                # when a raise is on the table.
+                _crackle236 = False
+                if (_measured is not None
+                        and _lufs_target - _measured > 0.5
+                        and _remix < 2):
+                    try:
+                        from .audio_qa236 import (
+                            analyze_file as _qa236)
+                        _qa_rep236 = _qa236(
+                            out_path,
+                            boundaries_s=_bounds236,
+                            ffmpeg=FFMPEG,
+                            true_peak_dbtp=_tp_now)
+                        _crackle236 = bool(_qa_rep236.get(
+                            "crackle_detected"))
+                        progress(
+                            "  [AUDIO-QA236] pre-remix "
+                            f"attempt={_remix} crackle="
+                            f"{_crackle236} warnings="
+                            f"{[w['name'] for w in _qa_rep236.get('warnings') or []]}")
+                    except Exception as _qa_exc236:
+                        progress(
+                            "  [AUDIO-QA236] pre-remix "
+                            "measure failed "
+                            f"({type(_qa_exc236).__name__}: "
+                            f"{_qa_exc236}); raise blocked "
+                            "safe-side")
+                        _crackle236 = True
                 _adj = _lufs_remix_adjust(
                     _measured, _lufs_target, _tp_now,
                     bgm_cut_available_db=(
                         20.0 * math.log10(
                             bgm_vol / _bgm_cur)
-                        if _bgm_cur > 0 else 0.0))
+                        if _bgm_cur > 0 else 0.0),
+                    max_game_gain_db=min(
+                        FIX236_LUFS_MAX_GAME_GAIN_DB_PER_REMIX,
+                        max(0.0,
+                            FIX236_LUFS_MAX_GAME_GAIN_DB_TOTAL
+                            - _game_gain_total236)),
+                    max_limiter_extra_db=(
+                        FIX236_LUFS_MAX_LIMITER_EXTRA_DB),
+                    crackle_detected=_crackle236)
                 progress(
                     "  [LUFS] fix230 "
                     f"attempt={_remix} measured={_measured} "
                     f"target={_lufs_target} "
                     f"true_peak_dbtp={_tp_now} adjust={_adj}")
                 if _adj is None or _adj["done"]:
+                    break
+                if _adj.get("blocked_crackle"):
+                    progress(
+                        "  [LUFS-WARN] "
+                        "lufs_raise_blocked_crackle236 "
+                        f"measured={_measured} "
+                        f"target={_lufs_target} (crackle "
+                        "proxy detected; not raising, "
+                        "ear check required)")
+                    _degraded222(
+                        "lufs_raise_blocked_crackle236",
+                        f"measured={_measured} "
+                        f"target={_lufs_target}", progress)
                     break
                 if _remix >= 2:
                     progress(
@@ -9397,6 +9689,8 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                         f"measured={_measured} "
                         f"target={_lufs_target}", progress)
                     break
+                _game_gain_total236 += max(
+                    0.0, _adj["game_gain_db"])
                 _game_cur *= 10 ** (
                     _adj["game_gain_db"] / 20.0)
                 # BGM cut delta: negative raises BGM back
@@ -9460,6 +9754,52 @@ def _mix_bgm_with_game_audio(video_with_game, audio_file,
                 progress(
                     "  [LIMITER] fix217 proxy unavailable: "
                     f"{type(_lim_exc).__name__}: {_lim_exc}")
+        # fix236: finished-mix QA (crackle / double /
+        # boundary step; drift vs the game track when
+        # present).  Measurement only: named warnings are
+        # recorded degraded and ear check stays required
+        # either way -- numbers never declare it clean.
+        try:
+            from .audio_qa236 import (
+                analyze_file as _qa_final236)
+            _bounds_final236 = [
+                _e236.get("offset_s")
+                for _e236 in (_ga.get("leveling") or [])
+                if isinstance(_e236, dict)
+                and _safe_float(_e236.get("offset_s"))
+                is not None][1:]
+            _rep236 = _qa_final236(
+                out_path, boundaries_s=_bounds_final236,
+                # no reference: BGM dominates the final
+                # envelope, so drift vs the game stem
+                # would be a spurious lag; drift stays
+                # unmeasured here (CLI --reference does
+                # stem-vs-stem), ear check decides.
+                ffmpeg=FFMPEG,
+                true_peak_dbtp=_final_tp217)
+            progress(
+                "  [AUDIO-QA236] final "
+                f"status={_rep236.get('status')} "
+                f"clip_pct={_rep236.get('clip_pct')} "
+                f"pinned_pct="
+                f"{_rep236.get('ceiling_pinned_window_pct')} "
+                f"large_delta_per_s="
+                f"{_rep236.get('large_delta_per_s')} "
+                f"double_proxy={_rep236.get('double_proxy')} "
+                f"drift={_rep236.get('drift')} "
+                f"boundaries={_rep236.get('boundaries')} "
+                "ear_check_required=true")
+            for _w236 in _rep236.get("warnings") or []:
+                _degraded222(
+                    f"audio_qa236_{_w236.get('name')}",
+                    f"value={_w236.get('value')} "
+                    f"threshold={_w236.get('threshold')} "
+                    f"{_w236.get('detail')}", progress)
+        except Exception as _qa_exc236:
+            _degraded222(
+                "audio_qa236_unmeasured",
+                f"{type(_qa_exc236).__name__}: "
+                f"{_qa_exc236}", progress)
         return str(out_path)
     except Exception as exc:
         if "空でした" in str(exc):
@@ -9503,6 +9843,40 @@ _NVENC_LISTED = None
 _GPU_STATE = None
 _GPU_LOCK = threading.RLock()  # fix125: parallel workers
 # (RLock: bench choice probes GPU state while holding it)
+
+
+def _gpu_route(nvenc, bench_encode="gpu", bench_scale="gpu",
+               lut="gpu", force_cpu=False,
+               circuit_tripped=False):
+    """fix236 pure: GPU is the default render route.
+
+    Returns {"path", "reason", "degraded"}.  cpu-safe is
+    taken only when the probe failed or the GPU path
+    actually failed (access-violation circuit / explicit
+    force after a failure); both are degraded.  A bench
+    that measured CPU faster for one block (fix122/129)
+    is a named measured choice, not a degradation, and
+    never silently becomes the whole-route default."""
+    if force_cpu or circuit_tripped:
+        return {"path": "cpu-safe",
+                "reason": ("gpu_circuit_tripped"
+                           if circuit_tripped
+                           else "force_cpu_after_gpu_failure"),
+                "degraded": True}
+    if not nvenc:
+        return {"path": "cpu-safe",
+                "reason": "nvenc_probe_failed",
+                "degraded": True}
+    _cpu_blocks = [name for name, choice in (
+        ("encode", bench_encode), ("scale", bench_scale),
+        ("lut", lut)) if choice == "cpu"]
+    if _cpu_blocks:
+        return {"path": "gpu",
+                "reason": "bench_measured_cpu_faster:"
+                          + ",".join(_cpu_blocks),
+                "degraded": False}
+    return {"path": "gpu", "reason": "gpu_default",
+            "degraded": False}
 
 
 def _gpu_state(progress=None):
@@ -9550,6 +9924,15 @@ def _gpu_state_probe(progress=None):
     if progress:
         progress(f"  [GPU] nvenc={state['nvenc']} "
                  f"({state['reason']})")
+    if not state["nvenc"]:
+        # fix236: GPU is the default route; falling to
+        # cpu-safe on probe failure is a named degraded
+        # state, never a silent CPU render.
+        _degraded222(
+            "gpu_probe_failed_cpu_safe",
+            f"nvenc unavailable ({state['reason']}); "
+            "rendering cpu-safe (libx264, CPU scale/lut)",
+            progress)
     return state
 
 
@@ -10322,13 +10705,29 @@ def _nvenc_encoder_listed():
     return _NVENC_LISTED
 
 
+# fix236: shot fields that never change the rendered shot
+# pixels/audio.  game_audio is a diagnostic record (pid,
+# rms, anchor counts); the audio itself lives in the
+# render_source file, whose identity is fingerprinted
+# separately.  _kill_context_cache is filming input already
+# baked into the filmed clip.  render_source is excluded
+# here so a replaced/repaired source is named
+# source_changed, not masked as shot_changed.
+_SHOT_NONPIXEL_KEYS = frozenset((
+    "reason", "evaluation", "evaluations", "_derived",
+    "ai_reason", "skip_render", "skip_reason",
+    "game_audio", "_kill_context_cache", "render_source",
+    "ai_capture_pass_planned", "ai_capture_pass_executed",
+    "ai_capture_pass_winner", "qa", "detect_s", "judge_s"))
+
+
 def _hashable_shot(value):
     # fix140: strip non-pixel metadata so round2 re-renders
     # only shots whose techniques/params actually changed.
     if isinstance(value, dict):
         return {k: _hashable_shot(v) for k, v in value.items()
                 if not k.startswith("critic_")
-                and k not in ("reason", "evaluation", "evaluations", "_derived", "ai_reason", "skip_render", "skip_reason")}
+                and k not in _SHOT_NONPIXEL_KEYS}
     if isinstance(value, (list, tuple)):
         return [_hashable_shot(v) for v in value]
     return value
@@ -10349,14 +10748,42 @@ def _source_identity(path):
         return f"{path}|missing"
 
 
+# fix236: cfg keys that cannot change a rendered shot.
+# fix231 hashed every scalar, so keys mutated between the
+# prerender (filming time) and render_final_mp4, or during
+# round 1 for the final grade/mix (ai_beat_pulse,
+# bgm/game volume), made cfg_changed fire for every shot
+# (montage_58 render cache hit 0/11).  Denylist, not
+# whitelist: an unknown future key still invalidates.
+# ai_base_lut/saturation/contrast DO change shot pixels
+# and stay in (prerender cfg now carries them too, see
+# _apply_base_grade_cfg).
+_CFG_NONPIXEL_KEYS = frozenset((
+    "game_audio_diag", "target_duration_seconds",
+    "climax_position", "pre_kill_seconds",
+    "post_kill_seconds", "beat_snap_tolerance",
+    "game_volume", "bgm_volume", "ai_beat_pulse",
+    "ai_sfx_ducking", "fade_in_seconds",
+    "fade_out_seconds", "ai_director", "ai_required",
+    "replayonly_mode", "critic_enabled",
+    "critic_max_rounds", "critic_abort_on_timeout",
+    "vlm_model", "vlm_url", "vlm_timeout",
+    "use_janetto_refs", "ref_frames_per_shot",
+    "target_player", "protagonist_champion",
+    "recording_dir", "replay_film", "replay_id",
+    "parallel_workers", "effect_peak_enabled",
+    "allow_non_ai_test", "capture_pass_max_extra",
+    "ffmpeg", "ollama_url", "ai_skill_audio_events"))
+
+
 def _cfg_fingerprint(cfg):
-    """fix231: hash of every scalar cfg value that can
-    change pixels (volatile runtime objects excluded)."""
+    """fix231/236: hash of cfg values that can change a
+    rendered shot (non-pixel/volatile keys excluded)."""
     if not isinstance(cfg, dict):
         return None
     keep = {}
     for k, v in cfg.items():
-        if k in ("game_audio_diag",) or str(k).startswith(
+        if k in _CFG_NONPIXEL_KEYS or str(k).startswith(
                 ("_prerender", "_generation")):
             continue
         if isinstance(v, (str, int, float, bool)) or v is None:
@@ -10365,6 +10792,13 @@ def _cfg_fingerprint(cfg):
                 isinstance(x, (str, int, float, bool))
                 for x in v):
             keep[k] = list(v)
+        elif isinstance(v, dict) and all(
+                isinstance(x, (str, int, float, bool))
+                for x in v.values()):
+            # fix236: luts / skillshot_colors maps were
+            # silently dropped by fix231; they do change
+            # pixels, so a remap must invalidate.
+            keep[k] = dict(sorted(v.items()))
     try:
         payload = json.dumps(keep, sort_keys=True,
                              default=str)
@@ -10494,6 +10928,31 @@ def _glitch_cache_store(out_mp4, cache):
         pass
 
 
+def _apply_base_grade_cfg(cfg, shot_plan):
+    """fix236: (cfg, applied) with the AI fixed base grade
+    (ai_base_lut/saturation/contrast) wired in.
+
+    render_final_mp4 always applied this; the filming
+    prerender did not, so every prerender was rendered
+    without the base grade and its fingerprint could never
+    match (cfg_changed, montage_58 hit 0/11).  Both paths
+    now share this one wiring."""
+    _bg = ((shot_plan or {}).get("ai_master") or {}).get(
+        "base_grade") or {}
+    if not (isinstance(_bg, dict) and (
+            _bg.get("lut") or _bg.get("saturation") is not None
+            or _bg.get("contrast") is not None)):
+        return cfg, False
+    out = dict(cfg or {})
+    if _bg.get("lut"):
+        out["ai_base_lut"] = _bg["lut"]
+    if _bg.get("saturation") is not None:
+        out["ai_base_saturation"] = _bg["saturation"]
+    if _bg.get("contrast") is not None:
+        out["ai_base_contrast"] = _bg["contrast"]
+    return out, True
+
+
 def render_final_mp4(shot_plan, source_video, audio_file,
                      out_mp4, cfg, progress=print):
     cfg = _sanitize_cfg(cfg)
@@ -10552,19 +11011,11 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             "soft_only=true cinema_bars=kept")
     except Exception as _cb_exc:
         progress(f"  [COLOR_BASE] skipped ({_cb_exc})")
-    # fix215: wire AI fixed base grade into cfg for all shots.
-    _bg = (shot_plan.get("ai_master") or {}).get(
-        "base_grade") or {}
-    if isinstance(_bg, dict) and (
-            _bg.get("lut") or _bg.get("saturation") is not None
-            or _bg.get("contrast") is not None):
-        cfg = dict(cfg)
-        if _bg.get("lut"):
-            cfg["ai_base_lut"] = _bg["lut"]
-        if _bg.get("saturation") is not None:
-            cfg["ai_base_saturation"] = _bg["saturation"]
-        if _bg.get("contrast") is not None:
-            cfg["ai_base_contrast"] = _bg["contrast"]
+    # fix215/236: wire AI fixed base grade into cfg for
+    # all shots (same helper the filming prerender uses,
+    # so prerender pixels and fingerprint match).
+    cfg, _bg_applied = _apply_base_grade_cfg(cfg, shot_plan)
+    if _bg_applied:
         progress(f"  [COLOR_BASE] fixed base lut="
                  f"{cfg.get('ai_base_lut')} sat="
                  f"{cfg.get('ai_base_saturation')} con="
@@ -10623,6 +11074,13 @@ def render_final_mp4(shot_plan, source_video, audio_file,
         cfg = dict(cfg)
         cfg["_beat_period"] = _bp["period"]
         cfg["_beat_first"] = _bp["first"]
+    # fix236: shot-render cfg snapshot.  Round 1 mutates
+    # cfg for the final grade/mix (ai_beat_pulse,
+    # bloom_opacity mean, bgm/game volume); shot cache
+    # lookup/store and shot workers must keep using the
+    # cfg the shots were actually rendered with, or every
+    # critic-round lookup misses (cfg_changed).
+    _shot_cfg = dict(cfg)
     try:
         _src_exists = bool(source_video) and \
             Path(str(source_video)).exists()
@@ -10663,6 +11121,14 @@ def render_final_mp4(shot_plan, source_video, audio_file,
              f"{'yes' if has_audio else 'no'}")
     _gs = _gpu_state(progress)
     _bench0 = _bench_block_choice(progress)
+    _route236 = _gpu_route(
+        _gs["nvenc"], _bench0.get("encode"),
+        _bench0.get("scale"),
+        _lut_bench_choice(progress).get("lut"),
+        circuit_tripped=_gpu_shot_circuit_tripped())
+    progress(f"  [GPU-ROUTE] path={_route236['path']} "
+             f"reason={_route236['reason']} "
+             f"degraded={_route236['degraded']}")
     progress(f"  [ENCODER] gpu_nvenc={_gs['nvenc']} "
              f"({_gs['reason']}), final="
              f"{'h264_nvenc CQ16 p5 maxrate40M' if _gs['nvenc'] else 'libx264 (CPU fallback)'}, "
@@ -11068,7 +11534,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             _reused = 0
             for i, shot in enumerate(shots):
                 _hit = _render_cache_lookup(
-                    _render_cache, i, shot, cfg)
+                    _render_cache, i, shot, _shot_cfg)
                 if _hit:
                     rendered_by_idx[i] = _hit
                     _reused += 1
@@ -11105,7 +11571,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                                 f"accepted={_accepted}")
                         _reuse, _why = (
                             _prerender_reuse_decision(
-                                _phash, shots[_pi], cfg)
+                                _phash, shots[_pi],
+                                _shot_cfg)
                             if isinstance(_phash, dict)
                             else (False, "legacy_entry"))
                         if _err:
@@ -11161,7 +11628,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     src, src_dur, src_audio = _shot_source(shot)
                     futures[ex.submit(
                         _render_one_shot_worker,
-                        shot, i, src, cfg, _round_dir,
+                        shot, i, src, _shot_cfg, _round_dir,
                         fps, src_dur, src_audio)] = i
                 for fut in as_completed(futures):
                     try:
@@ -11223,7 +11690,7 @@ def render_final_mp4(shot_plan, source_video, audio_file,
                     _shot_source(shots[_vi])
                 _ri, _rp, _rd, _rha, _rerr = \
                     _render_one_shot_worker(
-                        shots[_vi], _vi, _vsrc, cfg,
+                        shots[_vi], _vi, _vsrc, _shot_cfg,
                         _round_dir, fps, _vsrc_dur,
                         _vsrc_audio)
                 _rinfo = _probe_video_info(_rp) if _rp else None
@@ -11266,7 +11733,8 @@ def render_final_mp4(shot_plan, source_video, audio_file,
             for _ci in rendered_by_idx:
                 if _ci < len(shots):
                     _render_cache_store(
-                        _render_cache, _ci, shots[_ci], cfg,
+                        _render_cache, _ci, shots[_ci],
+                        _shot_cfg,
                         rendered_by_idx[_ci][0],
                         rendered_by_idx[_ci][1])
             _t_shots = time.monotonic() - _t_round
@@ -12248,9 +12716,14 @@ def _film_3d_shots(vplan, version_name, target_path, progress,
     (finally; cache-only runs never touched playback)."""
     _state = {"actually_filmed": False}
     try:
-        return _film_3d_shots_impl(
-            vplan, version_name, target_path, progress, _state,
-            cfg=cfg)
+        # fix236: HUD/nearClip applied once for the whole
+        # filming loop (verified per shot, restored at
+        # session end) instead of per shot.
+        from .replay_film import film_session as _fs236
+        with _fs236(progress):
+            return _film_3d_shots_impl(
+                vplan, version_name, target_path, progress,
+                _state, cfg=cfg)
     finally:
         if _state["actually_filmed"]:
             try:
@@ -12624,6 +13097,11 @@ def _film_3d_shots_impl(vplan, version_name, target_path,
         if _pipe_ex is not None:
             try:
                 _pcfg = _sanitize_cfg(cfg or {})
+                # fix236: prerender must render with the
+                # same base grade render_final_mp4 applies,
+                # else reuse is correctly refused every time.
+                _pcfg, _ = _apply_base_grade_cfg(
+                    _pcfg, vplan)
                 _pbp = _beat_params(
                     (vplan.get("music") or {}).get("beats")
                     or [], 0.5)

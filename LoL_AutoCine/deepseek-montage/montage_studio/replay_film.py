@@ -308,12 +308,73 @@ def hud_hide_values():
     # Kept name for callers/tests; semantics are HP-only now.
     return hud_hp_only_values()
 
+# fix236: filming-session HUD/nearClip state.  Every shot
+# used to hide+verify+restore HUD and apply+restore
+# nearClip (about 8 Replay API round trips per shot) even
+# though the next shot immediately re-applied the same
+# values.  Inside film_session() the values stay applied
+# across shots; each shot still verifies by read-back and
+# re-applies if the client reset them, and restoration
+# happens once at session end (also on failure).  Outside
+# a session the per-shot behaviour is unchanged.
+_FILM_SESSION = {"depth": 0, "hud_saved": None,
+                 "hud_applied": False, "clip_saved": None,
+                 "clip_applied": False}
+
+
+class film_session:
+    """Context manager: one HUD/nearClip apply+restore for
+    a whole filming loop instead of per shot (fix236)."""
+
+    def __init__(self, progress=print):
+        self.progress = progress
+
+    def __enter__(self):
+        _FILM_SESSION["depth"] += 1
+        return self
+
+    def __exit__(self, *exc):
+        _FILM_SESSION["depth"] = max(
+            0, _FILM_SESSION["depth"] - 1)
+        if _FILM_SESSION["depth"] == 0:
+            if _FILM_SESSION["clip_applied"]:
+                _restore_near_clip_now(
+                    _FILM_SESSION["clip_saved"],
+                    self.progress)
+            if _FILM_SESSION["hud_applied"]:
+                _restore_hud_now(
+                    _FILM_SESSION["hud_saved"],
+                    self.progress)
+            _FILM_SESSION.update(
+                hud_saved=None, hud_applied=False,
+                clip_saved=None, clip_applied=False)
+        return False
+
+
 def _hide_hud(progress=print):
     """Hide HUD, verify by read-back; return saved values or None.
 
     Saved covers every flag (unknown -> visible) so restoration is
     complete even from a partial render() dict (main fix26/48/53b).
     """
+    if (_FILM_SESSION["depth"] > 0
+            and _FILM_SESSION["hud_applied"]):
+        # fix236: already hidden this session; verify by
+        # read-back only, re-apply below if reset.
+        try:
+            state = _http("GET", "/replay/render",
+                          timeout=2.0)
+        except Exception:
+            state = None
+        want = hud_hide_values()
+        wrong = [k for k in HUD_FLAGS
+                 if isinstance(state, dict)
+                 and isinstance(state.get(k), bool)
+                 and state[k] is not want[k]]
+        if isinstance(state, dict) and not wrong:
+            return _FILM_SESSION["hud_saved"]
+        progress("  [HUD] session HUD reset detected "
+                 f"({wrong}); re-applying")
     try:
         before = _http("GET", "/replay/render", timeout=2.0)
     except Exception:
@@ -343,6 +404,11 @@ def _hide_hud(progress=print):
                 f"interfaceMinimap={state.get('interfaceMinimap')} "
                 f"healthBarMinions={state.get('healthBarMinions')} "
                 "verified")
+            if _FILM_SESSION["depth"] > 0:
+                if not _FILM_SESSION["hud_applied"]:
+                    _FILM_SESSION["hud_saved"] = saved
+                _FILM_SESSION["hud_applied"] = True
+                return _FILM_SESSION["hud_saved"]
             return saved
     # fix98: HUD hide is mandatory (Aimin).  Filming with the HUD
     # in frame is the defect being fixed, so fail visibly instead
@@ -354,6 +420,14 @@ def _hide_hud(progress=print):
     raise err
 
 def _restore_hud(saved, progress=print):
+    if (_FILM_SESSION["depth"] > 0
+            and _FILM_SESSION["hud_applied"]
+            and saved is _FILM_SESSION["hud_saved"]):
+        return  # fix236: deferred to session end
+    _restore_hud_now(saved, progress)
+
+
+def _restore_hud_now(saved, progress=print):
     if not saved:
         return
     try:
@@ -401,6 +475,9 @@ def near_clip_values(before):
 
 def _apply_near_clip(progress=print):
     """Apply object-erase nearClip; return saved originals or {}."""
+    if (_FILM_SESSION["depth"] > 0
+            and _FILM_SESSION["clip_applied"]):
+        return _FILM_SESSION["clip_saved"] or {}
     try:
         before = _http("GET", "/replay/render", timeout=2.0)
     except Exception:
@@ -424,9 +501,20 @@ def _apply_near_clip(progress=print):
            for k in values}
     progress(f"  [NEARCLIP] オブジェクト消し適用 {values} "
              f"読み戻し={got} 元={saved}")
+    if _FILM_SESSION["depth"] > 0 and saved:
+        _FILM_SESSION["clip_saved"] = saved
+        _FILM_SESSION["clip_applied"] = True
     return saved
 
 def _restore_near_clip(saved, progress=print):
+    if (_FILM_SESSION["depth"] > 0
+            and _FILM_SESSION["clip_applied"]
+            and saved is _FILM_SESSION["clip_saved"]):
+        return  # fix236: deferred to session end
+    _restore_near_clip_now(saved, progress)
+
+
+def _restore_near_clip_now(saved, progress=print):
     if not saved:
         return
     try:
@@ -456,6 +544,42 @@ def _probe_filmed_frames(path):
     span = max(pts) - min(pts)
     eff = (len(pts) - 1) / span if span > 0 and len(pts) > 1 else 0.0
     return len(pts), round(max(pts), 3), round(eff, 1)
+
+def _probe_filmed_file(path):
+    """fix236: (stream_str, frames) from ONE ffprobe.
+
+    _record_sequence used to spawn two ffprobes per shot
+    (stream info, then packet pts for effective fps);
+    both are log/QA only, so one combined probe suffices.
+    Falls back to the legacy pair on any failure."""
+    try:
+        import subprocess as _sp
+        r = _sp.run(
+            ["ffprobe", "-v", "quiet", "-select_streams",
+             "v:0", "-show_entries",
+             "stream=width,height,r_frame_rate,codec_name"
+             ":packet=pts_time",
+             "-of", "json", str(path)],
+            capture_output=True, text=True, timeout=60)
+        data = json.loads(r.stdout or "{}")
+        st = (data.get("streams") or [{}])[0]
+        probe = ",".join(str(st.get(k, "")) for k in (
+            "width", "height", "r_frame_rate",
+            "codec_name")).strip(",")
+        pts = [float(p["pts_time"])
+               for p in data.get("packets") or []
+               if isinstance(p, dict)
+               and p.get("pts_time") is not None]
+        if not pts:
+            return probe, None
+        span = max(pts) - min(pts)
+        eff = ((len(pts) - 1) / span
+               if span > 0 and len(pts) > 1 else 0.0)
+        return probe, (len(pts), round(max(pts), 3),
+                       round(eff, 1))
+    except Exception:
+        return "", _probe_filmed_frames(path)
+
 
 def _probe_chunk_info(path):
     """fix210: ffprobe dict for the pre-concat SAR/geometry
@@ -1023,9 +1147,11 @@ ANGULAR_ACCEL_MAX = 60.0  # deg/s^2
 
 def _rotation_caps():
     """fix229 (Aimin): rotation caps abolished by default
-    (whip is >100deg/s).  MONTAGE_CAMERA_RATE_LIMIT=1
-    restores yaw12/pitch8/accel60.  Ground-height and
-    pitch-range safety clamps are separate and stay."""
+    (whip is >100deg/s; fix236 keyframe step is a 1-key
+    jump).  MONTAGE_CAMERA_RATE_LIMIT=1 restores
+    yaw12/pitch8/accel60 -- applied per jump segment, so
+    even then it never ramps across an AI jump.  Ground-
+    height and pitch-range safety clamps stay."""
     if os.environ.get("MONTAGE_CAMERA_RATE_LIMIT") == "1":
         return YAW_RATE_MAX, PITCH_RATE_MAX, ANGULAR_ACCEL_MAX
     return None, None, None
@@ -1084,16 +1210,20 @@ def _smooth_key_values(values, radius=1, passes=2):
     return pts
 
 def _jump_segments(picked):
-    """[(lo, hi, is_whip)] ranges split at whip boundaries.
+    """[(lo, hi, is_whip)] ranges split at jump boundaries.
 
-    fix229: whip keys (0.2-0.5s ultra-fast move) form
-    their own segment and are never smoothed or
-    kinematic-limited; the segments before/after smooth
-    as before.  No whip -> one normal segment."""
+    fix229: explicit-whip keys (0.15-0.5s continuous move)
+    form their own segment and are never smoothed or
+    kinematic-limited.  fix236: a keyframe-step key
+    (jump_cut) starts a new normal segment, so smoothing/
+    LPF/kinematics keep its pose exact as the segment
+    endpoint and never ramp across the step; motion after
+    the step smooths as before.  No jump -> one segment."""
     starts = [0]
     for i, k in enumerate(picked):
         if i > 0 and isinstance(k, dict) and (
-                k.get("whip_start") or k.get("whip_end")):
+                k.get("whip_start") or k.get("whip_end")
+                or k.get("jump_cut")):
             starts.append(i)
     out = []
     for n, s in enumerate(starts):
@@ -1131,12 +1261,16 @@ def build_sequence(shot, target, focus_track=None,
     picked = list(keys[::step])
     if picked[-1] is not keys[-1]:
         picked.append(keys[-1])
-    # fix229: AI whip boundary keys (start/end) must
-    # survive dense-key picking, or the fast move spreads
-    # over the picking interval and loses its snap.
+    # fix229/236: AI jump boundary keys must survive
+    # dense-key picking, with their predecessor: a whip
+    # start/end or the keyframe-step key (jump_cut) plus
+    # the last pre-jump key, or the move/step spreads over
+    # the picking interval and turns back into a fast
+    # continuous rotation instead of a frame skip.
     _jump_idx = [i for i, k in enumerate(keys)
                  if isinstance(k, dict) and (
-                     k.get("whip_start") or k.get("whip_end"))]
+                     k.get("whip_start") or k.get("whip_end")
+                     or k.get("jump_cut"))]
     if _jump_idx:
         _keep = {id(k) for k in picked}
         for _i in _jump_idx:
@@ -1229,7 +1363,7 @@ def build_sequence(shot, target, focus_track=None,
     _seg_starts = {lo for lo, _hi, _w in _segments}
     for i in range(1, len(_pos_vals)):
         if i in _seg_starts:
-            continue  # fix229: never merge across a whip
+            continue  # fix229/236: never merge across a jump
         if math.dist(_pos_vals[i], _pos_vals[i - 1]) < 0.5:
             _pos_vals[i] = _pos_vals[i - 1]
     for entry, (x, y, z), (_fx, _fy, _fz) in zip(
@@ -1252,8 +1386,8 @@ def build_sequence(shot, target, focus_track=None,
     _rot_vals = _smooth_by_segment(_rot_vals, _segments)
     # fix119: LPF 6Hz + velocity/acceleration caps on the
     # dense rotation keys (count unchanged, no rounding).
-    # fix229: per jump segment, so the caps reset at an
-    # AI-declared jump instead of ramping across it.
+    # fix229/236: per jump segment, so the caps reset at
+    # an AI-declared jump instead of ramping across it.
     _times = [e["time"] for e in rot]
     _kin_clamped = 0
     for _lo, _hi, _is_whip in _segments:
@@ -1280,20 +1414,35 @@ def build_sequence(shot, target, focus_track=None,
                  f" focus_y={min(_focus_ys):.0f}.."
                  f"{max(_focus_ys):.0f}"
                  f" kin_clamp={_kin_clamped}")
-        # fix229: intentional whip windows, recorded so a
-        # fast angle switch in the video can be told apart
-        # from foreign-frame flicker (defect).
+        # fix229/236: intentional jumps, recorded so an
+        # angle switch in the video can be told apart from
+        # foreign-frame flicker (defect): [CAM-JUMP] is the
+        # keyframe step (default cut / blur / flash),
+        # [CAM-WHIP] only an explicit continuous whip.
         for _lo, _hi, _is_whip in _segments:
-            if not _is_whip:
-                continue
-            progress(
-                f"  [CAM-WHIP] {shot.get('shot_id')} "
-                f"at_rel={float(picked[_lo].get('t') or 0.0):.3f}s "
-                f"abs={_times[_lo]:.3f}s "
-                f"yaw={_rot_vals[_lo - 1][0]:.1f}->"
-                f"{_rot_vals[_hi - 1][0]:.1f} "
-                f"pitch={_rot_vals[_lo - 1][1]:.1f}->"
-                f"{_rot_vals[_hi - 1][1]:.1f}")
+            if _is_whip:
+                progress(
+                    f"  [CAM-WHIP] {shot.get('shot_id')} "
+                    f"transition=whip "
+                    f"at_rel={float(picked[_lo].get('t') or 0.0):.3f}s "
+                    f"abs={_times[_lo]:.3f}s "
+                    f"yaw={_rot_vals[_lo - 1][0]:.1f}->"
+                    f"{_rot_vals[_hi - 1][0]:.1f} "
+                    f"pitch={_rot_vals[_lo - 1][1]:.1f}->"
+                    f"{_rot_vals[_hi - 1][1]:.1f}")
+            elif _lo > 0 and isinstance(picked[_lo], dict) \
+                    and picked[_lo].get("jump_cut"):
+                progress(
+                    f"  [CAM-JUMP] {shot.get('shot_id')} "
+                    f"transition="
+                    f"{picked[_lo].get('cam_jump') or 'cut'} "
+                    f"at_rel={float(picked[_lo].get('t') or 0.0):.3f}s "
+                    f"abs={_times[_lo]:.3f}s "
+                    f"yaw={_rot_vals[_lo - 1][0]:.1f}->"
+                    f"{_rot_vals[_lo][0]:.1f} "
+                    f"pitch={_rot_vals[_lo - 1][1]:.1f}->"
+                    f"{_rot_vals[_lo][1]:.1f} "
+                    f"step=1key intentional_keyframe_skip")
     # fix124: env-gated 1-shot static-camera diagnostic
     # (default off).  Middle-key pose on every key; times and
     # blend are untouched so only camera motion is removed.
@@ -2258,18 +2407,8 @@ def _record_sequence(shot, out, seq, start, end, timeout, progress):
             f"（{out.stat().st_size if out.exists() else 0} bytes）")
     # fix110: verify the actual filmed file (resolution/fps) so a
     # low-res capture is visible in the log, not guessed later.
-    _probe = ""
-    try:
-        import subprocess as _sp
-        _r = _sp.run(
-            ["ffprobe", "-v", "quiet", "-select_streams", "v:0",
-             "-show_entries", "stream=width,height,r_frame_rate,codec_name",
-             "-of", "csv=p=0", str(out)],
-            capture_output=True, text=True, timeout=30)
-        _probe = (_r.stdout or "").strip()
-    except Exception:
-        _probe = ""
-    _frames = _probe_filmed_frames(out)
+    # fix236: one combined ffprobe (was two per shot)
+    _probe, _frames = _probe_filmed_file(out)
     progress(f"  [FILM] {shot.get('shot_id')} ok "
              f"({out.stat().st_size} bytes"
              + (f", {_probe}" if _probe else "")

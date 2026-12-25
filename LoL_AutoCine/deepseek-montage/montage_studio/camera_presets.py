@@ -11,7 +11,12 @@ except ImportError:  # direct script execution
 
 # fix222: janetto median ~2.1deg/s is material, not a cap.
 # fix229 (Aimin): rotation rate caps abolished -- a whip
-# move is >100deg/s and the cap made it impossible.  The
+# move is >100deg/s and the cap made it impossible.
+# fix236 (Aimin): continuous fast rotation is no longer
+# the camera-jump default (it felt bad); the default is a
+# keyframe step to another angle, whip only when the AI
+# explicitly declares transition=whip.  Caps stay off.
+# The
 # old values stay as the restore point: set
 # MONTAGE_CAMERA_RATE_LIMIT=1 (or pass explicit caps /
 # cfg camera_yaw_rate_max etc.) to bring them back.
@@ -311,11 +316,15 @@ def compute_velocity_profile(keys):
                 "velocity_change_frames": 0}
     velocities = []
     for i in range(1, len(keys)):
-        if keys[i].get("whip") or keys[i - 1].get("whip"):
-            # fix229: AI-declared whip move is intentional
-            # presentation, not a flicker spike.  Its real
-            # peak rate is in the jump record.
-            velocities.append(0.0)
+        if keys[i].get("whip") or keys[i - 1].get("whip") \
+                or keys[i].get("jump_cut"):
+            # fix229/236: AI-declared jump (whip move or
+            # keyframe step into keys[i]) is intentional
+            # presentation, not a flicker spike.  Its size
+            # is in the jump record.  Excluded (None), not
+            # zero-filled, so no fake accel spike either
+            # side of the step.
+            velocities.append(None)
             continue
         dt = max(1e-4, keys[i]["t"] - keys[i - 1]["t"])
         dyaw = keys[i]["yaw"] - keys[i - 1]["yaw"]
@@ -323,9 +332,12 @@ def compute_velocity_profile(keys):
         velocities.append(math.hypot(dyaw, dpitch) / dt)
     accelerations = []
     for i in range(1, len(velocities)):
+        if velocities[i] is None or velocities[i - 1] is None:
+            continue
         dt = max(1e-4, keys[i]["t"] - keys[i - 1]["t"])
         accelerations.append(
             abs(velocities[i] - velocities[i - 1]) / dt)
+    velocities = [v for v in velocities if v is not None]
     jump_frames = sum(1 for a in accelerations if a > 150.0)
 
     def _capped(values):
@@ -488,15 +500,33 @@ def generate_segment_keys(segments, kill_rel, total_dur, fps,
     return out
 
 
-# fix229: AI-declared camera jump (instant angle/distance/
-# height switch inside one shot, Aimin: teleport-like snappy
-# camera).  The AI decides trigger/timing/destination/count
-# (or none); the program only clamps to safety bounds and
-# records what it did.  No pass/fail gate: malformed entries
-# are dropped with a named reason, never a re-question.
+# fix229/236: AI-declared camera jump (angle/distance/
+# height switch inside one shot).  The AI decides
+# trigger/timing/destination/count/transition (or none);
+# the program only clamps to safety bounds and records
+# what it did.  No pass/fail gate: malformed entries are
+# dropped/coerced with a named reason, never a re-question.
+# fix236 (Aimin: continuous instant rotation felt bad;
+# janetto-style is likely frame-skipping to another angle
+# at a keyframe): default transition=cut is a step change
+# at the at_s keyframe -- yaw/pitch/dist switch in one key
+# step, no intermediate interpolation keys.  blur/flash
+# keep the same step and only add a short render window
+# when the AI explicitly declares them.  whip (the old
+# continuous 0.15-0.5s smoothstep move) remains available
+# ONLY as an explicit AI choice, never the default.
 CAMERA_JUMP_MAX = 3
 CAMERA_JUMP_MIN_SEPARATION_S = 0.30
 CAMERA_JUMP_TRIGGERS = ("kill", "beat", "skill_hit", "time")
+CAMERA_JUMP_TRANSITIONS = ("cut", "blur", "flash", "whip")
+# transition -> (default, min, max) duration_s.  cut is a
+# step, so its duration is forced to 0 whatever was sent.
+_CAMERA_JUMP_DURATION = {
+    "cut": (0.0, 0.0, 0.0),
+    "blur": (0.12, 0.05, 0.20),
+    "flash": (0.12, 0.05, 0.20),
+    "whip": (0.3, 0.15, 0.5),
+}
 
 
 def normalize_camera_jumps(raw):
@@ -505,9 +535,12 @@ def normalize_camera_jumps(raw):
     Each jump: trigger kill|beat|skill_hit|time, offset_s
     (kill/skill_hit: seconds from that anchor; beat/time:
     shot-relative seconds), yaw_delta_deg (-180..180),
-    optional pitch_deg (25..65) and dist_mult (0.6..1.6).
-    Missing/empty -> ([], []): not using jumps is a valid
-    AI choice and stays bit-identical to the old path."""
+    optional pitch_deg (25..65) and dist_mult (0.6..1.6),
+    transition cut|blur|flash|whip (default cut, the
+    keyframe step; duration_s only sizes the blur/flash
+    window or the explicit whip move).  Missing/empty ->
+    ([], []): not using jumps is a valid AI choice and
+    stays bit-identical to the old path."""
     jumps, dropped = [], []
     if raw is None or raw == []:
         return jumps, dropped
@@ -524,6 +557,15 @@ def normalize_camera_jumps(raw):
         if trigger not in CAMERA_JUMP_TRIGGERS:
             dropped.append(f"camera_jump_bad_trigger:{trigger!r}")
             continue
+        transition = row.get("transition")
+        if transition is None:
+            transition = "cut"
+        elif transition not in CAMERA_JUMP_TRANSITIONS:
+            # Named coercion, not a gate: the jump the AI
+            # asked for still happens, as the default step.
+            dropped.append(
+                f"camera_jump_bad_transition:{transition!r}->cut")
+            transition = "cut"
         yaw_delta = _clamp(_finite(row.get("yaw_delta_deg"), 0.0),
                            -180.0, 180.0)
         pitch = row.get("pitch_deg")
@@ -539,11 +581,13 @@ def normalize_camera_jumps(raw):
                 and dist_mult in (None, 1.0):
             dropped.append("camera_jump_no_change")
             continue
+        _default, _lo, _hi = _CAMERA_JUMP_DURATION[transition]
         jumps.append({
-            "duration_s": round(_clamp(
-                _finite(row.get("duration_s"), 0.3),
-                0.15, 0.5), 3),
             "trigger": trigger,
+            "transition": transition,
+            "duration_s": round(_clamp(
+                _finite(row.get("duration_s"), _default),
+                _lo, _hi), 3),
             "offset_s": round(_clamp(
                 _finite(row.get("offset_s"), 0.0), -3.0, 10.0), 3),
             "yaw_delta_deg": round(yaw_delta, 2),
@@ -611,56 +655,105 @@ def resolve_camera_jump_times(jumps, kill_rel, total_dur,
 
 
 def apply_camera_jumps(keys, resolved):
-    """(keys, records): whip move at each resolved jump.
+    """(keys, records): camera jump at each resolved jump.
 
-    fix229 (sub reference): the teleport feel is not a
-    1-frame hard cut but a 0.2-0.5s ultra-fast camera move
-    with motion blur, concentrated at skill-hit/kill
-    peaks.  The shift (yaw delta cumulative, pitch landing
-    on pitch_deg, dist scaling by dist_mult) eases in with
-    smoothstep over duration_s; keys inside the window are
-    marked whip=True so filming smoothing/kinematics and
-    the render blur window treat them as intentional.
-    No re-film, no extra filming time.  No jumps -> keys
-    returned unchanged."""
+    fix236: default (cut, and blur/flash which only add a
+    short render window) is a keyframe step: the first key
+    at/after at_s already carries the full new yaw/pitch/
+    dist shift and the previous key carries none of it --
+    no intermediate interpolation keys, so the filmed
+    camera skips straight to the other angle between two
+    adjacent keys.  That key is marked jump_cut=True and
+    cam_jump=<transition> so filming smoothing/kinematics
+    split there instead of ramping across the step, and
+    the record/log can tell it from foreign-frame flicker.
+    transition=whip (explicit AI choice only) keeps the
+    fix229 continuous smoothstep move over duration_s,
+    marked whip=True as before.  The shift is cumulative
+    (yaw delta adds, pitch lands on pitch_deg, dist scales
+    by dist_mult).  No re-film.  No jumps -> keys unchanged.
+    """
     keys = [dict(k) for k in (keys or [])]
     records = []
     if not keys or not resolved:
         return keys, records
-    # cumulative shift state before/after each whip
+    # cumulative shift state before/after each jump
     state = {"yaw": 0.0, "pitch": 0.0, "dist": 1.0}
     pending = sorted(resolved, key=lambda r: r["at_s"])
-    active = None  # (jump, from_state, to_state)
+    active = None  # explicit whip: (jump, dur, from, to)
+    prev_t = None
     for key in keys:
+        if active is not None:
+            _aj, _adur, _afrom, _ato = active
+            if (key["t"] - _aj["at_s"]) / _adur >= 1.0:
+                state = _ato
+                active = None
+                key["whip_end"] = True
         while pending and key["t"] >= pending[0]["at_s"]:
             jump = pending.pop(0)
-            dur = _clamp(_finite(jump.get("duration_s"), 0.3),
-                         0.15, 0.5)
-            from_state = dict(state)
-            to_state = dict(state)
-            to_state["yaw"] = (state["yaw"]
+            transition = jump.get("transition")
+            if transition not in CAMERA_JUMP_TRANSITIONS:
+                transition = "cut"
+            _default, _lo, _hi = \
+                _CAMERA_JUMP_DURATION[transition]
+            dur = _clamp(
+                _finite(jump.get("duration_s"), _default),
+                _lo, _hi)
+            if active is not None:
+                # New jump lands mid-whip: start from the
+                # shift actually on screen at this key.
+                _aj, _adur, _afrom, _ato = active
+                _u = max(0.0, min(
+                    1.0, (key["t"] - _aj["at_s"]) / _adur))
+                _e = _u * _u * (3.0 - 2.0 * _u)
+                from_state = {
+                    "yaw": _afrom["yaw"] + _e * (
+                        _ato["yaw"] - _afrom["yaw"]),
+                    "pitch": _afrom["pitch"] + _e * (
+                        _ato["pitch"] - _afrom["pitch"]),
+                    "dist": _afrom["dist"] * (
+                        _ato["dist"]
+                        / max(1e-9, _afrom["dist"])) ** _e}
+            else:
+                from_state = dict(state)
+            to_state = dict(from_state)
+            to_state["yaw"] = (from_state["yaw"]
                                + (jump.get("yaw_delta_deg")
                                   or 0.0))
             if jump.get("pitch_deg") is not None:
                 to_state["pitch"] = (jump["pitch_deg"]
                                      - key["pitch"])
             if jump.get("dist_mult") is not None:
-                to_state["dist"] = (state["dist"]
+                to_state["dist"] = (from_state["dist"]
                                     * jump["dist_mult"])
-            active = (jump, dur, from_state, to_state)
+            _is_whip = transition == "whip"
             records.append({
                 "trigger": jump.get("trigger"),
                 "anchor": jump.get("anchor"),
                 "at_s": jump["at_s"],
-                "duration_s": dur,
+                "transition": transition,
+                "duration_s": round(dur, 3),
+                "step": not _is_whip,
+                "intermediate_keys": (
+                    None if _is_whip else 0),
                 "key_t": round(key["t"], 3),
+                "prev_key_t": (round(prev_t, 3)
+                               if prev_t is not None
+                               else None),
                 "yaw_delta_deg": jump.get("yaw_delta_deg"),
                 "pitch_deg": jump.get("pitch_deg"),
                 "dist_mult": jump.get("dist_mult"),
-                "motion_blur": "whip_window",
-                "peak_yaw_rate_deg_s": round(
+                "motion_blur": {
+                    "cut": "none",
+                    "blur": "jump_blur_window",
+                    "flash": "none",
+                    "whip": "whip_window"}[transition],
+                "step_yaw_deg": (None if _is_whip else round(
+                    to_state["yaw"] - from_state["yaw"], 2)),
+                "peak_yaw_rate_deg_s": (round(
                     1.5 * abs(jump.get("yaw_delta_deg") or 0.0)
-                    / dur, 1),
+                    / dur, 1) if _is_whip and dur > 0
+                    else None),
                 "from": {
                     "yaw": round(key["yaw"] + from_state["yaw"], 2),
                     "pitch": round(
@@ -675,7 +768,16 @@ def apply_camera_jumps(keys, resolved):
                     "dist": round(max(
                         DIST_FLOOR,
                         key["dist"] * to_state["dist"]), 1)}})
-            key["whip_start"] = True
+            key["cam_jump"] = transition
+            if _is_whip:
+                active = (jump, dur, from_state, to_state)
+                key["whip_start"] = True
+            else:
+                # Keyframe step: full shift from this key
+                # on, none of it on the previous key.
+                state = to_state
+                active = None
+                key["jump_cut"] = True
         if active is not None:
             jump, dur, from_state, to_state = active
             u = (key["t"] - jump["at_s"]) / dur
@@ -701,8 +803,11 @@ def apply_camera_jumps(keys, resolved):
             PITCH_MIN_DEG, PITCH_MAX_DEG), 3)
         key["dist"] = round(max(
             DIST_FLOOR, key["dist"] * state["dist"]), 1)
+        prev_t = key["t"]
     for jump in pending:
         records.append({"trigger": jump.get("trigger"),
                         "at_s": jump["at_s"],
+                        "transition": jump.get("transition")
+                        or "cut",
                         "dropped": "camera_jump_after_last_key"})
     return keys, records

@@ -2073,7 +2073,7 @@ TECHNIQUE_DESCRIPTIONS = {
     "close_quarter_cam": "密着寄りでスキルVFXを見せる近接戦",
     "wide_establish_cam": "引きで状況説明する導入・静かな区間",
     "viewpoint_switch": "1ショット内で視点切替。camera_jumps="
-                        "0.2-0.4秒の超高速移動+ブラーで角度切替",
+                        "別角度へ飛ぶ切替",
     "capture_passes": "複数パターン撮りcriticが選ぶ山場",
     "height_rising": "高さが上がり解放感を出す終盤",
     "height_falling": "高さが下がり緊張を高める接近",
@@ -3118,6 +3118,16 @@ def missing_required_ai_fields(
                 and max(0.0, float(tf["killer"]))
                 + max(0.0, float(tf["victim"])) > 0):
             missing.append(f"shot-{i + 1:03d}:target_focus")
+        _fb235 = ai.get("target_focus_fallback")
+        if isinstance(_fb235, str):
+            _syn235 = {"killer": "killer_only",
+                       "victim": "victim_only",
+                       "killer-only": "killer_only",
+                       "victim-only": "victim_only"}
+            if _fb235.strip().lower() in _syn235:
+                ai["target_focus_fallback"] = \
+                    _syn235[_fb235.strip().lower()]
+                ai["target_focus_fallback_normalised"] = True
         if not _valid_target_focus_fallback(
                 ai.get("target_focus_fallback")):
             missing.append(
@@ -6359,6 +6369,26 @@ _WARN_PROBLEM_MARKS224 = (
     # Only a wholly absent, underivable occupancy (no
     # colon suffix) stays hard.
     "subject_occupancy_target_pct:",
+    # fix235 (montage_58 delay investigation): numeric /
+    # vocabulary / missing presentation fields are warn,
+    # not attempt-stopping hard.  Apply copies each only
+    # when numeric/valid (absent = that effect absent,
+    # never a program default) and records dropped ones
+    # in ai_presentation_dropped_incomplete so the render
+    # ai_required gate passes flagged fields only.
+    # Camera geometry absent = the AI preset geometry
+    # executes.  Hard stays: shots/not_dict,
+    # camera_preset, target_focus(+fallback),
+    # push_in_* (existing test classification),
+    # occupancy absent+underivable.
+    "camera_distance_mult", "camera_yaw_offset_deg",
+    "camera_base_yaw_deg", "camera_pitch_deg",
+    "punch_strength", "speed_ramp_slow",
+    "speed_ramp_fast", "skillshot_emphasis",
+    "saturation", "contrast", "bloom_opacity",
+    ":shake", "flash_brightness", "cinema_bar_fraction",
+    "transition_mask_seconds", "transition_mask_strength",
+    "camera_kill_moment", ":techniques",
 )
 
 
@@ -8733,6 +8763,36 @@ def _validate_and_apply(shot_plan, ai_result):
             applied += 3 + len(_zoom_num233)
         else:
             shot["ai_merihari_dropped_incomplete"] = True
+            # fix235: warn-accepted missing/invalid numeric
+        # or vocabulary presentation fields are recorded
+        # as dropped (that effect absent); render passes
+        # flagged fields only, unflagged absence still
+        # stops named (AI-required unchanged).
+        _dropped235 = []
+        for _f235, _ai235 in (
+                ("flash_brightness", "ai_flash_brightness"),
+                ("shake", "ai_shake"),
+                ("saturation", "ai_saturation"),
+                ("contrast", "ai_contrast"),
+                ("bloom_opacity", "ai_bloom_opacity"),
+                ("punch_strength", "ai_punch"),
+                ("skillshot_emphasis",
+                 "ai_skillshot_emphasis")):
+            if shot.get(_ai235) is None:
+                _dropped235.append(_ai235)
+        for _f235, _ai235, _valid235 in (
+                ("tier", "ai_tier", VALID_TIERS),
+                ("transition_in", "ai_transition",
+                 VALID_TRANSITIONS),
+                ("skillshot_timing", "ai_skillshot_timing",
+                 VALID_SS_TIMINGS),
+                ("skillshot_color", "ai_skillshot_color",
+                 VALID_SS_COLORS)):
+            if ai.get(_f235) not in _valid235:
+                _dropped235.append(_ai235)
+        if _dropped235:
+            shot["ai_presentation_dropped_incomplete"] = \
+                sorted(set(_dropped235))
         _profile = clamp_push_profile(ai)
         shot["ai_push_in_rate_pct_per_s"] = \
             _profile["push_in_rate_pct_per_s"]
@@ -10437,8 +10497,9 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         "- fix226:占有15%以上で寄る、木・壁が前景を塞ぐ画角回避、"
         "3.8-5.0秒。camera_jumps最大3"
         "[{trigger:kill/beat/skill_hit/time,offset_s,"
-        "duration_s,yaw_delta_deg,pitch_deg,dist_mult}]"
-        "キル/拍/着弾で高速切替、無し[]",
+        "transition:cut/blur/flash/whip,yaw_delta_deg,"
+        "pitch_deg,dist_mult}]"
+        "既定cut別角度、whip連続明示時のみ、無し[]",
         # fix168: per-shot saturation/contrast choices get
         # the same numeric gap material (AI judgment only).
         # fix233: duplicate colour-base line dropped
