@@ -1659,6 +1659,40 @@ def camera_allocation_material(prev_choices, index, n):
         f"{dom_note}")
 
 
+def fix238_material(prev_choices, index, n):
+    """fix238 (montage_59 evaluation): close-up / wide-run /
+    technique-bias material.  59 had close framing only
+    ~10s of 60s and dominant high wide shots.  Material
+    only: no quota, no gate, AI decides every shot."""
+    prev=[c for c in (prev_choices or []) if isinstance(c,dict)]
+    occ=[float(c["subject_occupancy_target_pct"]) for c in prev
+         if _is_number(c.get("subject_occupancy_target_pct"))]
+    close=sum(1 for v in occ if v>=15)
+    wide=sum(1 for v in occ if v<10)
+    run=0
+    for v in reversed(occ):
+        if v<10: run+=1
+        else: break
+    pitches=[float(c["camera_pitch_deg"]) for c in prev
+             if _is_number(c.get("camera_pitch_deg"))]
+    high=sum(1 for v in pitches if v>=50)
+    presets={}
+    for c in prev:
+        if c.get("camera_preset"):
+            presets[c["camera_preset"]]=presets.get(c["camera_preset"],0)+1
+    top=", ".join(f"{k}x{v}" for k,v in sorted(
+        presets.items(),key=lambda kv:-kv[1])[:4]) or "なし"
+    return (
+        "- fix238寄り/偏り(判断はAI、強制・合否なし): "
+        "占有 ワイド4-8/通常10-18/寄り15-25/"
+        "hero25-50%。"
+        f"既出{len(prev)}中 寄り(15%以上){close}・"
+        f"ワイド(10%未満){wide}・俯瞰pitch50度以上{high}・"
+        f"直前ワイド連続{run}。59は寄り約10秒/60秒で俯瞰が"
+        "長く記録に見えた。山場は寄り、位置関係はワイド。"
+        f"preset上位={top}。繰り返しも意図あれば正当")
+
+
 def _kill_xy(kill):
     pos = (kill or {}).get("position") if isinstance(kill, dict) else None
     if isinstance(pos, dict):
@@ -1728,6 +1762,21 @@ def camera_direction_material(kill, index, n, erow=None, ctx=None,
             risk = max(0.0, min(1.0, 1.0 - edge / 4500.0))
             risks.append(f"{deg}度:端リスク{risk:.0%}")
         occ_text = "方向別マップ端/遮蔽リスク推定 " + " ".join(risks)
+        # fix238: name the risky vs safer directions so the
+        # AI can choose an angle that foreground trees/rocks
+        # (montage_59 36-47s) do not block. Material only.
+        _pairs = []
+        for _r in risks:
+            _d, _, _v = _r.partition("度:端リスク")
+            try:
+                _pairs.append((int(_d), int(_v.rstrip("%"))))
+            except ValueError:
+                pass
+        _risky = [d for d, v in _pairs if v >= 50]
+        _safer = [d for d, v in _pairs if v < 25]
+        occ_text += (
+            f"。前景遮蔽リスク高方向={_risky or 'なし'}"
+            f"低方向={_safer or 'なし'}方向選択はAI")
     else:
         pos_text = "キル位置=未取得"
         occ_text = ("方向別マップ端/遮蔽リスク=位置未取得のため"
@@ -6698,14 +6747,28 @@ def classify_validation_problems(problems, current_shot=None):
         num = _problem_shot_number(text)
         past = cur is not None and num is not None \
             and num != cur
-        if not past and _problem_field237(text) \
-                in EXECUTION_REQUIRED_FIELDS237:
+        _fld = _problem_field237(text)
+        if not past and (text.startswith("shots") or _fld == "not_dict"
+                or _fld in EXECUTION_REQUIRED_FIELDS237
+                or (_fld or "").startswith("push_in_")
+                or (_fld == "subject_occupancy_target_pct"
+                    and ":" not in text.split(":", 1)[-1])):
+            # fix238: these stay hard (fix234/235 tests):
+            # push_in envelope and underivable occupancy
+            # have no executable shot without them.
             hard.append(prob)
         elif past or is_deadline_problem(text) or any(
                 m in text for m in _WARN_PROBLEM_MARKS224):
             warn.append(prob)
         else:
-            hard.append(prob)
+            # fix238: hard is filming-execution fields only
+            # (handled above).  Numeric range, vocabulary
+            # and missing presentation fields normalise /
+            # warn-accept at apply (absent = that effect
+            # absent, never a program default), so a new
+            # field name can no longer stop the attempt
+            # (montage_58/59: one new hard field per try).
+            warn.append(prob)
     return hard, warn
 
 
@@ -10568,8 +10631,6 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
         # the same numeric gap material (AI judgment only).
         # fix233: duplicate colour-base line dropped
         # (color_base_note above states it; budget).
-        MOTION_TARGET_COMPACT,
-        JANETTO_SPEC_COMPACT,
         _CHAMPION_MATERIAL_TEXT,
         camera_allocation_material(prev_choices, index, n),
         camera_direction_material(
@@ -10578,6 +10639,7 @@ def build_shot_prompt(global_plan, kills, index, prev_choices, analysis=None, pr
                        if index > 0 and index - 1 < len(order)
                        and 0 <= order[index - 1] < len(kills)
                        else None)),
+        fix238_material(prev_choices, index, n),
         f"- 音楽文脈（実測。判断はあなた）: 区間内位置"
         f"{ctx['rel_position']:.0%}、セクション={ctx['section']}、"
         f"エネルギー={ctx['energy']}（前={ctx['energy_prev']} "

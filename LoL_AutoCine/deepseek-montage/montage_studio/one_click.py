@@ -10961,10 +10961,19 @@ def _apply_base_grade_cfg(cfg, shot_plan):
     out = dict(cfg or {})
     if _bg.get("lut"):
         out["ai_base_lut"] = _bg["lut"]
-    if _bg.get("saturation") is not None:
-        out["ai_base_saturation"] = _bg["saturation"]
-    if _bg.get("contrast") is not None:
-        out["ai_base_contrast"] = _bg["contrast"]
+    # fix238: fixed base within the effective range on
+    # BOTH paths (prerender + final share this wiring), so
+    # the base cannot sink grey-dark early or blow out
+    # late (montage_59).  Non-numeric = dropped, never a
+    # program default; effect-only enhancement stays in
+    # the masked wash (fix215/222), base itself unmoved.
+    if _safe_float(_bg.get("saturation")) is not None:
+        out["ai_base_saturation"] = _clamp(
+            _bg["saturation"], 0.90, 1.25, 1.0)
+    if _safe_float(_bg.get("contrast")) is not None:
+        out["ai_base_contrast"] = _clamp(
+            _bg["contrast"], CONTRAST_RANGE[0],
+            CONTRAST_RANGE[1], 1.0)
     return out, True
 
 
