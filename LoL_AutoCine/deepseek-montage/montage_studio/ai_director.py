@@ -2952,7 +2952,12 @@ DIVERSITY_SELECTION_POLICY = "fix210-p0-no-completion-v1"
 # directed under old material (was stuck at fix153 policy).
 _PROMPT_MATERIAL_HASH = hashlib.sha256(
     (JANETTO_TIER1 + "|" + UNIT_SHOT_GUIDANCE + "|"
-     + BASE_GRADE_CANDIDATES_TEXT).encode(
+     + BASE_GRADE_CANDIDATES_TEXT
+     # fix239: fix238 per-shot material was not in this
+     # hash, so a cached plan directed under old material
+     # was replayed instead of re-judged (montage_60).
+     + "|fix238-material-v1"
+     + "|fix239-group-scene-reconcile-v1").encode(
         "utf-8")).hexdigest()[:12]
 _TECHNIQUE_CATALOG_FINGERPRINT = hashlib.sha256(
     (",".join(VALID_TECHNIQUES) + "|"
@@ -4215,6 +4220,44 @@ def split_infeasible_groups(result, kills):
             new_groups.append(g)
     result["shot_groups"] = new_groups
     return result, actions
+
+
+def reconcile_global_problems(result, kills, problems):
+    """fix239: mixed completion-first reconcile.
+
+    montage_60 attempt1 global ended with
+    shot_groups_infeasible x3 + scene_repeat3.  Each kind
+    alone already reconciled (fix138 split infeasible
+    groups to singletons; fix212/217 WARN-accept scene /
+    music after the named re-question), but the mixed set
+    matched neither branch and stopped the run.  When
+    every remaining problem is one of those kinds, split
+    only the infeasible groups and WARN-accept the rest;
+    the AI plan otherwise stands.  Any other problem
+    (kill_order, structure, ...) is returned untouched.
+    Returns (result, actions, remaining_problems)."""
+    problems = [str(x) for x in (problems or [])]
+    if not problems:
+        return result, [], []
+    soft = [x for x in problems
+            if x.startswith("scene_repeat3")
+            or x.startswith("music_peak_")]
+    infeasible = [x for x in problems
+                  if x.startswith("shot_groups_infeasible")]
+    if len(soft) + len(infeasible) != len(problems):
+        return result, [], problems
+    actions = []
+    if infeasible:
+        result, split_actions = split_infeasible_groups(
+            result, kills)
+        actions.append(
+            "infeasible groups split to singletons: "
+            f"{split_actions}")
+    if soft:
+        actions.append(
+            "WARN accept AI judgment after re-question: "
+            + "; ".join(soft))
+    return result, actions, []
 
 
 def dominant_color_soft_notes(plan):
@@ -11583,33 +11626,14 @@ def ask_ai_master_plan(analysis, kills, cfg, progress=print):
                     "judgment after re-question: "
                     + "; ".join(_soft217))
             problems = []
-        if problems and all(
-                p.startswith("scene_repeat3")
-                or p.startswith("music_peak_")
-                for p in problems):
-            # fix212/fix217: re-questioned; AI still chose
-            # it.  WARN-accept AI judgment (Aimin: all AI),
-            # program never drops/merges/replaces the
-            # choice (music section stays the AI's).
-            _tag217 = ("[MUSIC-PEAK]" if any(
-                p.startswith("music_peak_")
-                for p in problems) else "[SCENE-REPEAT]")
-            progress(
-                f"  {_tag217} WARN accept AI judgment "
-                "after re-question: " + "; ".join(problems))
-            problems = []
-        if problems and all(
-                p.startswith("shot_groups_infeasible")
-                for p in problems):
-            # fix138 completion-first: split only the
-            # infeasible groups; the rest of the AI plan
-            # stands and metrics then match execution.
-            result, _split_actions = \
-                split_infeasible_groups(result, kills)
-            progress(
-                "  [GROUP-RECONCILE] infeasible groups "
-                f"split to singletons: {_split_actions}")
-            problems = []
+        if problems:
+            # fix239: mixed infeasible+scene/music sets
+            # reconcile too (montage_60 attempt1).
+            result, _rec_actions, problems = \
+                reconcile_global_problems(
+                    result, kills, problems)
+            for _act239 in _rec_actions:
+                progress(f"  [GROUP-RECONCILE] {_act239}")
         if problems:
             progress(
                 f"  [NEG] gate_retry_count={_neg_gate_retries} "
